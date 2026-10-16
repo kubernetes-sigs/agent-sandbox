@@ -533,8 +533,7 @@ class AgentSandboxProvider(SandboxProvider):
             sdk_sandbox = sandbox._sbx
             try:
                 # terminate() is idempotent and 404-tolerant, and orders
-                # close-then-delete internally; delete_sandbox() would swallow
-                # failures and report success either way.
+                # close-then-delete internally.
                 sdk_sandbox.terminate()
             except Exception as terminate_error:
                 # Connection teardown failed; still destroy the claim

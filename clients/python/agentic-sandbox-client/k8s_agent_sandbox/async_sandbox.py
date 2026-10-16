@@ -323,6 +323,9 @@ class AsyncSandbox:
         if self._is_closed:
             return
 
+        # Clear before awaiting close() so a failed or cancelled close cannot
+        # leave a stale pod name for the next reconnect, matching Sandbox.
+        self._pod_name = None
         await self.connector.close()
 
         self._commands = None

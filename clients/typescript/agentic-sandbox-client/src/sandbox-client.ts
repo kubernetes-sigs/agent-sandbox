@@ -385,6 +385,7 @@ type WatchPassResult<V> =
 /** What a Ready Sandbox object tells us about how to reach it. */
 interface ReadySandbox {
   sandboxName: string;
+  sandboxUid?: string;
   podName: string;
   /** True when podName came from the pod-name annotation. */
   podNameFromAnnotation: boolean;
@@ -420,6 +421,7 @@ function readSandbox(
   const podIPs = Array.isArray(status.podIPs) ? status.podIPs : [];
   return {
     sandboxName,
+    sandboxUid: typeof metadata.uid === "string" ? metadata.uid : undefined,
     podName: podNameAnnotation || sandboxName,
     podNameFromAnnotation: Boolean(podNameAnnotation),
     podIP: selectPodIP(podIPs),
@@ -637,13 +639,13 @@ export class SandboxClient {
       await this.beginSandboxTracing();
 
     let ready: ReadySandbox;
+    let expectedUid: string | undefined;
     const named = opts?.claimName !== undefined;
     let swept = false;
 
     try {
       const traceContextStr =
         sandboxTracingManager?.getTraceContextJson() ?? "";
-      let expectedUid: string | undefined;
       try {
         const created = await this.createClaim(
           claimName,
@@ -730,6 +732,7 @@ export class SandboxClient {
       ready,
       sandboxTracingManager,
       await this.ensureMetrics(),
+      expectedUid,
     );
 
     // A repeated create of a named claim finds its handle already registered.
@@ -896,15 +899,17 @@ export class SandboxClient {
       this.registry.delete(key);
     }
 
-    // Verify the claim exists in Kubernetes
+    // Verify the claim exists in Kubernetes and pin the handle to its UID.
+    let claimUid: string | undefined;
     try {
-      await this.customObjectsApi.getNamespacedCustomObject({
+      const claim = (await this.customObjectsApi.getNamespacedCustomObject({
         group: CLAIM_API_GROUP,
         version: CLAIM_API_VERSION,
         namespace: ns,
         plural: CLAIM_PLURAL_NAME,
         name: claimName,
-      });
+      })) as { metadata?: { uid?: string } };
+      claimUid = claim?.metadata?.uid;
     } catch (err) {
       // Distinguish 404 (not found) from other K8s errors.
       if (isK8s404(err)) {
@@ -935,6 +940,7 @@ export class SandboxClient {
           ? opts.resolveTimeout * 1000
           : undefined,
         opts?.waitForReady ?? true,
+        claimUid,
       );
     } catch (err) {
       sandboxTracingManager?.endLifecycleSpan();
@@ -948,6 +954,7 @@ export class SandboxClient {
         ready,
         sandboxTracingManager,
         await this.ensureMetrics(),
+        claimUid,
       ),
     );
 
@@ -1406,10 +1413,13 @@ export class SandboxClient {
     ready: ReadySandbox,
     tracingManager: TracerManager | null,
     metricsManager: MetricsManager,
+    claimUid?: string,
   ): SandboxInit {
     return {
       claimName,
+      claimUid,
       sandboxName: ready.sandboxName,
+      sandboxUid: ready.sandboxUid,
       podName: ready.podName,
       podIP: ready.podIP,
       serviceFQDN: ready.serviceFQDN,

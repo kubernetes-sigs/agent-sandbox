@@ -64,6 +64,17 @@ func newFakeClient(scheme *runtime.Scheme, initialObjs ...runtime.Object) client
 		Build()
 }
 
+func newFakeClientWithInterceptor(scheme *runtime.Scheme, funcs interceptor.Funcs, initialObjs ...runtime.Object) client.WithWatch {
+	return fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithStatusSubresource(&extensionsv1beta1.SandboxWarmPool{}).
+		WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
+		WithIndex(&extensionsv1beta1.SandboxWarmPool{}, extensionsv1beta1.TemplateRefField, sandboxTemplateRefNameIndexer).
+		WithRuntimeObjects(initialObjs...).
+		WithInterceptorFuncs(funcs).
+		Build()
+}
+
 // syncPoolExpectations simulates the informer watch catching up with every
 // write the reconciler issued. The fake client is strongly consistent (writes
 // are immediately visible to the next List), so after a reconcile the state a
@@ -662,6 +673,127 @@ func TestReconcilePoolControllerRef(t *testing.T) {
 			require.Equal(t, tc.expectedReplicas, warmPool.Status.Replicas, "status replicas mismatch")
 		})
 	}
+}
+
+// TestReconcileAdoptsOnlyForLiveWarmPool runs reconcilePool with a cached
+// WarmPool that looks live, while the API server's copy is being deleted,
+// gone, or recreated with a new UID. An unowned Sandbox carrying the pool
+// label must stay unowned unless the API server's copy is live.
+func TestReconcileAdoptsOnlyForLiveWarmPool(t *testing.T) {
+	poolName := "test-pool"
+	poolNamespace := "default"
+	replicas := int32(1)
+	scheme := newTestScheme()
+	template := createTemplate(poolNamespace)
+	poolNameHash := sandboxcontrollers.NameHash(poolName)
+
+	cachedPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      poolName,
+			Namespace: poolNamespace,
+			UID:       "warmpool-uid-123",
+		},
+		Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+			Replicas: &replicas,
+			TemplateRef: extensionsv1beta1.SandboxTemplateRef{
+				Name: template.Name,
+			},
+		},
+	}
+	deletingPool := cachedPool.DeepCopy()
+	deletingPool.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	deletingPool.Finalizers = []string{metav1.FinalizerOrphanDependents}
+	recreatedPool := cachedPool.DeepCopy()
+	recreatedPool.UID = "recreated-warmpool-uid"
+
+	testCases := []struct {
+		name        string
+		apiPool     *extensionsv1beta1.SandboxWarmPool
+		wantAdopted bool
+	}{
+		{name: "warm pool is being deleted", apiPool: deletingPool},
+		{name: "warm pool is gone"},
+		{name: "warm pool was recreated with a new UID", apiPool: recreatedPool},
+		{name: "warm pool is live", apiPool: cachedPool, wantAdopted: true},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			orphan := createPoolSandbox(poolName, poolNamespace, poolNameHash, template, "-orphan")
+			var apiObjs []runtime.Object
+			if tc.apiPool != nil {
+				apiObjs = append(apiObjs, tc.apiPool.DeepCopy())
+			}
+			r := SandboxWarmPoolReconciler{
+				Client:       newFakeClient(scheme, template, cachedPool.DeepCopy(), orphan),
+				APIReader:    newFakeClient(scheme, apiObjs...),
+				Scheme:       scheme,
+				MaxBatchSize: sandboxCreateDeleteMaxBatchSize,
+			}
+			ctx := context.Background()
+			pool := cachedPool.DeepCopy()
+
+			_, err := r.reconcilePool(ctx, pool)
+			require.NoError(t, err)
+			_, err = r.reconcilePool(ctx, pool)
+			require.NoError(t, err)
+
+			list := &sandboxv1beta1.SandboxList{}
+			require.NoError(t, r.List(ctx, list, &client.ListOptions{Namespace: poolNamespace}))
+			require.Len(t, list.Items, 1, "pool must not create a replacement while the orphan is still present")
+
+			live := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, r.Get(ctx, types.NamespacedName{Name: orphan.Name, Namespace: poolNamespace}, live))
+			if !tc.wantAdopted {
+				require.Empty(t, live.OwnerReferences, "expected sandbox %q to stay unowned", live.Name)
+				return
+			}
+			ownerRef := metav1.GetControllerOf(live)
+			require.NotNil(t, ownerRef, "expected sandbox %q to be adopted", live.Name)
+			require.Equal(t, cachedPool.UID, ownerRef.UID)
+			require.Equal(t, sandboxv1beta1.SandboxLaunchTypeWarm, live.Labels[sandboxv1beta1.SandboxLaunchTypeLabel])
+		})
+	}
+}
+
+func TestReconcilePoolReturnsErrorWhenWarmPoolReadFails(t *testing.T) {
+	poolName := "test-pool"
+	poolNamespace := "default"
+	replicas := int32(1)
+	scheme := newTestScheme()
+	template := createTemplate(poolNamespace)
+	poolNameHash := sandboxcontrollers.NameHash(poolName)
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      poolName,
+			Namespace: poolNamespace,
+			UID:       "warmpool-uid-123",
+		},
+		Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+			Replicas: &replicas,
+			TemplateRef: extensionsv1beta1.SandboxTemplateRef{
+				Name: template.Name,
+			},
+		},
+	}
+	orphan := createPoolSandbox(poolName, poolNamespace, poolNameHash, template, "-orphan")
+	r := SandboxWarmPoolReconciler{
+		Client: newFakeClient(scheme, template, warmPool.DeepCopy(), orphan),
+		APIReader: newFakeClientWithInterceptor(scheme, interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return errors.New("apiserver unavailable")
+			},
+		}),
+		Scheme:       scheme,
+		MaxBatchSize: sandboxCreateDeleteMaxBatchSize,
+	}
+
+	_, err := r.reconcilePool(context.Background(), warmPool.DeepCopy())
+	require.ErrorContains(t, err, "apiserver unavailable")
+
+	live := &sandboxv1beta1.Sandbox{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: orphan.Name, Namespace: poolNamespace}, live))
+	require.Empty(t, live.OwnerReferences)
 }
 
 // Several pools may share one SandboxTemplate (for example a small and a large

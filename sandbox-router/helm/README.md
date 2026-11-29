@@ -74,7 +74,7 @@ helm uninstall sandbox-router --namespace agent-sandbox-system
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `image.tag` | Router image tag, **required** unless `image.digest` is set | `""` |
-| `image.digest` | Router image digest (e.g. `sha256:<hex>`). When set, the image is `<repository>@<digest>` and `image.tag` only sets the `app.kubernetes.io/version` label | `""` |
+| `image.digest` | Router image digest, `sha256:` followed by 64 lowercase hex characters. When set, the image is `<repository>@<digest>` and `image.tag` only sets the `app.kubernetes.io/version` label | `""` |
 | `image.repository` | Router image repository | `registry.k8s.io/agent-sandbox/sandbox-router-go` |
 | `image.pullPolicy` | Image pull policy | `IfNotPresent` |
 | `imagePullSecrets` | Image pull secrets for the Deployment | `[]` |

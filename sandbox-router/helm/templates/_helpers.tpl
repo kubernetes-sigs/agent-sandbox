@@ -48,6 +48,9 @@ digest; image.tag then only sets the app.kubernetes.io/version label.
 */}}
 {{- define "sandbox-router.image" -}}
 {{- if .Values.image.digest }}
+{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" .Values.image.digest) }}
+{{- fail (printf "image.digest must be sha256: followed by 64 lowercase hex characters, got %q" .Values.image.digest) }}
+{{- end }}
 {{- printf "%s@%s" .Values.image.repository .Values.image.digest }}
 {{- else }}
 {{- $tag := required "image.tag or image.digest is required" .Values.image.tag }}

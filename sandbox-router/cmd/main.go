@@ -252,6 +252,7 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 		QueryParam: cfg.AuthzCookieQueryParam,
 		CookieName: cfg.AuthzCookieName,
 	}
+	warnIgnoredAuthToken(log, cfg.AuthzMode)
 	var authorizer authz.Authorizer = authz.AllowAll{}
 	if cfg.AuthzMode == config.AuthzTokenReview {
 		tr, err := authz.NewTokenReviewAuthorizer(authz.TokenReviewOptions{
@@ -390,6 +391,16 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 		"pathRoutingRewriteResponses", cfg.PathRoutingRewriteResponses,
 	)
 	return srv.Run(ctx)
+}
+
+// warnIgnoredAuthToken warns when ROUTER_AUTH_TOKEN is set. The Python router
+// enforces it, so a deployment migrated with its env intact would otherwise
+// become open without any error. Only allow-all warns: the other modes
+// authenticate through their own credentials.
+func warnIgnoredAuthToken(log logr.Logger, mode config.AuthzMode) {
+	if mode == config.AuthzAllowAll && os.Getenv("ROUTER_AUTH_TOKEN") != "" {
+		log.Info("ROUTER_AUTH_TOKEN is ignored and requests are not authenticated; set --authz-mode to tokenreview or scoped-token")
+	}
 }
 
 // buildKubernetesClient returns a typed client built from kubeconfigPath

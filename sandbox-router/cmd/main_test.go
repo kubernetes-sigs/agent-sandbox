@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 
 	"sigs.k8s.io/agent-sandbox/sandbox-router/config"
 )
@@ -147,5 +148,30 @@ users:
 	}
 	if code != http.StatusServiceUnavailable {
 		t.Fatalf("readyz during sync: got %d want 503", code)
+	}
+}
+
+func TestWarnIgnoredAuthToken(t *testing.T) {
+	tests := []struct {
+		name     string
+		token    string
+		mode     config.AuthzMode
+		wantWarn bool
+	}{
+		{"token with allow-all", "secret", config.AuthzAllowAll, true},
+		{"no token with allow-all", "", config.AuthzAllowAll, false},
+		{"token with tokenreview", "secret", config.AuthzTokenReview, false},
+		{"token with scoped-token", "secret", config.AuthzScopedToken, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("ROUTER_AUTH_TOKEN", tt.token)
+			warned := false
+			log := funcr.New(func(_, _ string) { warned = true }, funcr.Options{})
+			warnIgnoredAuthToken(log, tt.mode)
+			if warned != tt.wantWarn {
+				t.Errorf("warned = %v, want %v", warned, tt.wantWarn)
+			}
+		})
 	}
 }

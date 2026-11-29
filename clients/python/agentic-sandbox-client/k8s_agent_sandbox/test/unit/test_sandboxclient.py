@@ -15,6 +15,7 @@
 import ast
 import gc
 import json
+import signal
 import subprocess
 import sys
 import threading
@@ -1104,6 +1105,41 @@ def test_dropped_client_is_freed_and_its_exit_hook_still_cleans_up(tracked):
         helper.delete_sandbox_claim.assert_not_called()
     assert not generated.is_active
     assert not explicit.is_active
+
+
+def test_enable_auto_cleanup_deletes_tracked_sandboxes_on_sigterm():
+    script = """
+import os, signal, time
+from unittest.mock import patch
+from k8s_agent_sandbox.sandbox_client import SandboxClient
+from k8s_agent_sandbox.models import SandboxDirectConnectionConfig
+
+class Tracked:
+    def terminate(self):
+        print("terminated", flush=True)
+
+with patch("k8s_agent_sandbox.sandbox_client.K8sHelper"):
+    client = SandboxClient(connection_config=SandboxDirectConnectionConfig(api_url="http://unused:8080"))
+client._active_connection_sandboxes[("default", "claim-abc")] = Tracked()
+client.enable_auto_cleanup()
+os.kill(os.getpid(), signal.SIGTERM)
+time.sleep(30)
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == -signal.SIGTERM, result.stderr
+    assert result.stdout == "terminated\n"
+
+
+def test_cleanup_client_does_not_install_sigterm_handler():
+    # Start from the default action, since the handler is only installed over it.
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        with patch("k8s_agent_sandbox.sandbox_client.K8sHelper"), \
+                patch("k8s_agent_sandbox.sandbox_client.atexit"):
+            SandboxClient(connection_config=SandboxDirectConnectionConfig(api_url="http://sandbox.invalid"), cleanup=True)
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == '__main__':

@@ -2473,6 +2473,7 @@ users:
         """Runs a client that never closes, so only its atexit hook can delete the claim."""
         # A live non-daemon thread would block a SystemExit-based shutdown before atexit runs.
         send_sigterm = (
+            "    client.enable_auto_cleanup()\n"
             "    threading.Thread(target=threading.Event().wait).start()\n"
             "    os.kill(os.getpid(), signal.SIGTERM)\n"
             "    await asyncio.sleep(30)\n"
@@ -2550,6 +2551,18 @@ asyncio.run(main())
         self._run_atexit_script(kubeconfig_path, tmpdir=leak_dir)
 
         self.assertEqual(os.listdir(leak_dir), [])
+
+
+def test_default_client_does_not_install_sigterm_handler():
+    # Start from the default action, since the handler is only installed over it.
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        with patch("k8s_agent_sandbox.async_sandbox_client.AsyncK8sHelper"), \
+                patch("k8s_agent_sandbox.async_sandbox_client.atexit"):
+            AsyncSandboxClient(connection_config=SandboxDirectConnectionConfig(api_url="http://sandbox.invalid"))
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 @pytest.mark.asyncio

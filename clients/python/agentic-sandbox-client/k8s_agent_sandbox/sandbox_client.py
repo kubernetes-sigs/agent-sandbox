@@ -22,7 +22,7 @@ import atexit
 import functools
 import logging
 from types import TracebackType
-from typing import Any, Dict, Generic, List, Literal, Self, Tuple, Type, TypeVar
+from typing import Any, Callable, Dict, Generic, List, Literal, Self, Tuple, Type, TypeVar
 
 from kubernetes import client
 from kubernetes.client import ApiException
@@ -103,15 +103,25 @@ class SandboxClient(Generic[T]):
         self._active_connection_sandboxes: Dict[Tuple[str, str], T] = {}
         self._explicit_claims: set[tuple[str, str]] = set()
         
+        # Bind a static method to the cleanup data with functools.partial, so the hook never keeps
+        # the client alive. A bound method of the client would keep it alive until exit.
+        self._exit_cleanup = functools.partial(
+            SandboxClient._delete_automatic_sandboxes, self._active_connection_sandboxes, self._explicit_claims
+        )
         # Optional automatic cleanup of sandboxes on program termination
         if cleanup:
-            # Register a static method bound to the cleanup data with functools.partial, so the hook
-            # never keeps the client alive. A bound method of the client would keep it alive until exit.
-            cleanup_hook = functools.partial(
-                SandboxClient._delete_automatic_sandboxes, self._active_connection_sandboxes, self._explicit_claims
-            )
-            atexit.register(cleanup_hook)
-            run_cleanup_on_sigterm(cleanup_hook)
+            atexit.register(self._exit_cleanup)
+
+    def enable_auto_cleanup(self) -> Callable[[], None]:
+        """Deletes tracked sandboxes on SIGTERM, then terminates the process.
+
+        Claims named explicitly in create_sandbox() are kept, as in atexit cleanup.
+        Cleanup is cut off after 10 seconds. Returns a function that stops it, and
+        repeated calls return a no-op until then. Call it from the main thread,
+        since other threads cannot install a signal handler. An existing SIGTERM
+        handler or an ignored SIGTERM is left alone.
+        """
+        return run_cleanup_on_sigterm(self._exit_cleanup)
 
     def __enter__(self) -> Self:
         return self

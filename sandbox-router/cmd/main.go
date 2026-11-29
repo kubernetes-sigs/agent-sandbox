@@ -399,7 +399,7 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 // authenticate through their own credentials.
 func warnIgnoredAuthToken(log logr.Logger, mode config.AuthzMode) {
 	if mode == config.AuthzAllowAll && os.Getenv("ROUTER_AUTH_TOKEN") != "" {
-		log.Info("ROUTER_AUTH_TOKEN is ignored and requests are not authenticated; set --authz-mode to tokenreview or scoped-token")
+		log.Info("ROUTER_AUTH_TOKEN is ignored and requests are not authenticated; set --authz-mode=scoped-token, or tokenreview with --authz-tokenreview-require-token")
 	}
 }
 

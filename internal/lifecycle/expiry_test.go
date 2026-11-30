@@ -113,7 +113,7 @@ func TestTimeLeft(t *testing.T) {
 func TestTimeLeftAfterCreated(t *testing.T) {
 	now := time.Date(2026, time.April, 13, 12, 0, 0, 0, time.UTC)
 	createdThirtySecondsAgo := metav1.NewTime(now.Add(-30 * time.Second))
-	zero := int32(0)
+	oneSecond := int32(1)
 	oneMinute := int32(60)
 
 	testCases := []struct {
@@ -124,9 +124,10 @@ func TestTimeLeftAfterCreated(t *testing.T) {
 		wantRequeue time.Duration
 	}{
 		{name: "ttl unset lives forever", createdAt: createdThirtySecondsAgo},
-		{name: "missing creation timestamp does not expire", ttl: &zero},
+		{name: "missing creation timestamp does not expire", ttl: &oneSecond},
+		{name: "minimum ttl at creation requeues", createdAt: metav1.NewTime(now), ttl: &oneSecond, wantRequeue: time.Second},
 		{name: "future expiry requeues", createdAt: createdThirtySecondsAgo, ttl: &oneMinute, wantRequeue: 30 * time.Second},
-		{name: "zero ttl expires immediately", createdAt: createdThirtySecondsAgo, ttl: &zero, wantExpired: true},
+		{name: "minimum ttl at deadline expires", createdAt: metav1.NewTime(now.Add(-time.Second)), ttl: &oneSecond, wantExpired: true},
 	}
 
 	for _, tc := range testCases {

@@ -23,6 +23,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
@@ -212,6 +213,54 @@ func createTemplate(t *testing.T, tc *framework.TestContext, namespace, name str
 	}
 	require.NoError(t, tc.CreateWithCleanup(t.Context(), template))
 	return template
+}
+
+// TestCreationTTLValidation checks the API boundary without creating live claims or pools.
+func TestCreationTTLValidation(t *testing.T) {
+	tc := framework.NewTestContext(t)
+	ctx := t.Context()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "creation-ttl-validation-"}}
+	require.NoError(t, tc.CreateWithCleanup(ctx, ns))
+
+	for _, tt := range []struct {
+		name string
+		ttl  *int32
+	}{
+		{name: "omitted"},
+		{name: "minimum", ttl: new(int32(1))},
+		{name: "zero", ttl: new(int32(0))},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, resource := range []struct {
+				kind     string
+				plural   string
+				refField string
+			}{
+				{kind: "SandboxWarmPool", plural: "sandboxwarmpools", refField: "sandboxTemplateRef"},
+				{kind: "SandboxClaim", plural: "sandboxclaims", refField: "warmPoolRef"},
+			} {
+				gv := extensionsv1beta1.GroupVersion
+				spec := map[string]any{resource.refField: map[string]any{"name": "ttl-fixture"}}
+				if tt.ttl != nil {
+					spec["ttlSecondsAfterCreated"] = int64(*tt.ttl)
+				}
+				obj := &unstructured.Unstructured{Object: map[string]any{
+					"apiVersion": gv.String(),
+					"kind":       resource.kind,
+					"metadata":   map[string]any{"name": "ttl-validation", "namespace": ns.Name},
+					"spec":       spec,
+				}}
+				_, err := tc.DynamicClient().Resource(gv.WithResource(resource.plural)).Namespace(ns.Name).
+					Create(ctx, obj, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
+				if tt.ttl != nil && *tt.ttl == 0 {
+					require.True(t, apierrors.IsInvalid(err), "%s: %v", resource.kind, err)
+					require.ErrorContains(t, err, "spec.ttlSecondsAfterCreated")
+				} else {
+					require.NoError(t, err, "%s", resource.kind)
+				}
+			}
+		})
+	}
 }
 
 // TestWarmPoolTTLCollectsUnclaimedMembers verifies real Kubernetes garbage

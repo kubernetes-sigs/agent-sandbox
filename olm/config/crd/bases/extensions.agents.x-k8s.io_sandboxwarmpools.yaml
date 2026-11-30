@@ -60,7 +60,7 @@ spec:
                 type: object
               ttlSecondsAfterCreated:
                 format: int32
-                minimum: 0
+                minimum: 1
                 type: integer
               updateStrategy:
                 properties:

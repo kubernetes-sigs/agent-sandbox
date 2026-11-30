@@ -48,7 +48,7 @@ type SandboxWarmPoolSpec struct {
 	// ttlSecondsAfterCreated limits how long the SandboxWarmPool exists after creation.
 	// When set, the controller deletes the SandboxWarmPool after the TTL expires.
 	// When unset, the SandboxWarmPool is not automatically reaped based on its age.
-	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Minimum=1
 	// +optional
 	TTLSecondsAfterCreated *int32 `json:"ttlSecondsAfterCreated,omitempty"`
 

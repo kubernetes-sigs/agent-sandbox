@@ -36,7 +36,7 @@ In this example, we show how to scale a pool of warm sandboxes dynamically based
    - **Minimum Capacity**: 10 sandboxes 
    - **Maximum Capacity**: 100 sandboxes (sets a hard budget ceiling).
    - **Metric**: Raw Prometheus metric `agent_sandbox_claim_creation_total`, which the GKE Custom Metrics Adapter exposes to the HPA as `prometheus.googleapis.com|agent_sandbox_claim_creation_total|counter`. This is a counter metric that is incremented every time a sandbox claim is created.
-   - **The Target**: 0.5 rate of claims created per second. The HPA will adjust the warmpool replicas to maintain this target.
+   - **The Target**: 0.05 claims per second for each warm sandbox (`AverageValue`). The HPA sets replicas to the claim rate divided by 0.05, so 1 claim per second keeps 20 sandboxes warm.
 
    > **Note:**
    > In the GKE Custom Metrics Adapter, metrics from Prometheus Managed Service are mapped to the `prometheus.googleapis.com|...` format. In this example, `hpa.yaml` uses the adapter-mapped metric name `prometheus.googleapis.com|agent_sandbox_claim_creation_total|counter`, and the counter is evaluated as a rate of change (rate per second).
@@ -59,40 +59,18 @@ In this example, we show how to scale a pool of warm sandboxes dynamically based
 
    Example output:
    ```text
-   [2026-04-12 20:49:24] NAME                 REFERENCE                             TARGETS   MINPODS   MAXPODS   REPLICAS   AGE
-   [2026-04-12 20:49:24] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   0/500m    10        100       10         2d23h
-   [2026-04-12 20:52:27] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   250m/500m   10        100       10         2d23h
-   [2026-04-12 20:52:42] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   250m/500m   10        100       16         2d23h
-   [2026-04-12 20:52:58] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   750m/500m   10        100       23         2d23h
-   [2026-04-12 20:53:13] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   750m/500m   10        100       46         2d23h
-   [2026-04-12 20:53:28] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   1/500m      10        100       92         2d23h
-   [2026-04-12 20:53:43] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   1/500m      10        100       100        2d23h
-   [2026-04-12 20:53:58] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   999m/500m   10        100       100        2d23h
-   [2026-04-12 20:54:14] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   999m/500m   10        100       100        2d23h
-   [2026-04-12 20:55:00] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   1/500m      10        100       100        2d23h
-   [2026-04-12 20:55:31] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   999m/500m   10        100       100        2d23h
-   [2026-04-12 20:56:01] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   866m/500m   10        100       100        2d23h
-   [2026-04-12 20:56:31] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   999m/500m   10        100       100        2d23h
-   [2026-04-12 20:57:02] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   1132m/500m   10        100       100        2d23h
-   [2026-04-12 20:57:17] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   1132m/500m   10        100       100        2d23h
-   [2026-04-12 20:57:32] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   982m/500m    10        100       100        2d23h
-   [2026-04-12 20:58:02] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   999m/500m    10        100       100        2d23h
-   [2026-04-12 20:58:33] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   1016m/500m   10        100       100        2d23h
-   [2026-04-12 20:59:03] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   1/500m       10        100       100        2d23h
-   [2026-04-12 21:00:04] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   999m/500m    10        100       100        2d23h
-   [2026-04-12 21:00:34] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   1/500m       10        100       100        2d23h
-   [2026-04-12 21:01:04] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   999m/500m    10        100       100        2d23h
-   [2026-04-12 21:02:05] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   1/500m       10        100       100        2d23h
-   [2026-04-12 21:02:35] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   749m/500m    10        100       100        2d23h
-   [2026-04-12 21:02:50] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   272m/500m    10        100       100        2d23h
-   [2026-04-12 21:03:06] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   266m/500m    10        100       100        2d23h
-   [2026-04-12 21:03:21] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   16m/500m     10        100       100        2d23h
-   [2026-04-12 21:03:51] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   0/500m       10        100       100        2d23h
-   [2026-04-12 21:07:23] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   0/500m       10        100       100        2d23h
-   [2026-04-12 21:07:38] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   0/500m       10        100       96         2d23h
-   [2026-04-12 21:07:53] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   0/500m       10        100       43         2d23h
-   [2026-04-12 21:08:08] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   0/500m       10        100       43         2d23h
-   [2026-04-12 21:08:23] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   0/500m       10        100       10         2d23h
-   [2026-04-12 21:08:39] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   0/500m       10        100       10         2d23h
+   [2026-11-30 13:03:19] NAME                 REFERENCE                             TARGETS               MINPODS   MAXPODS   REPLICAS   AGE
+   [2026-11-30 13:03:19] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   0/50m (avg)           10        100       10         0s
+   [2026-11-30 13:04:35] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   34m/50m (avg)         10        100       10         76s
+   [2026-11-30 13:04:50] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   67m/50m (avg)         10        100       10         91s
+   [2026-11-30 13:05:05] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   72m/50m (avg)         10        100       14         106s
+   [2026-11-30 13:05:20] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   50m/50m (avg)         10        100       20         2m1s
+   [2026-11-30 13:06:20] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   49m/50m (avg)         10        100       20         3m1s
+   [2026-11-30 13:10:21] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   35m/50m (avg)         10        100       20         7m2s
+   [2026-11-30 13:10:36] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   18m/50m (avg)         10        100       20         7m17s
+   [2026-11-30 13:10:51] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   2m/50m (avg)          10        100       20         7m32s
+   [2026-11-30 13:11:06] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   0/50m (avg)           10        100       20         7m47s
+   [2026-11-30 13:15:22] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   0/50m (avg)           10        100       14         12m
+   [2026-11-30 13:15:37] agent-warmpool-hpa   SandboxWarmPool/python-sdk-warmpool   0/50m (avg)           10        100       10         12m
    ```
   

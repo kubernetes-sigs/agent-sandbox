@@ -18,6 +18,8 @@ Before you begin, ensure you have the following:
 - `kubectl` access to a Kubernetes **Standard** cluster with permissions to install Helm charts.
 - Helm v3+ installed on your local machine.
 
+Only the OSS Gatekeeper path needs Helm and a Standard cluster. It uses Helm for the install in Step 1 and the uninstall in section 5. The [GKE Policy Controller path](#7-using-gke-policy-controller) needs neither, and it also works on GKE Autopilot.
+
 ---
 
 ## 3. Configuration Steps
@@ -55,7 +57,27 @@ kubectl get crds | grep gatekeeper
 
 If either CRD is not found, stop and resolve that issue before proceeding.
 
-### Step 3: Define the ConstraintTemplate
+### Step 3: Define the Config and understanding Rego logic
+
+- The `ConstraintTemplate` that you apply in Step 4 uses Rego code that tries to look up other resources in the cluster. Specifically, it uses `data.inventory` to find `Pod` objects, this is from the Rego logic:
+
+```bash
+# Find a pod using this ServiceAccount in the same namespace
+pod := data.inventory.namespace[sa_namespace]["v1"]["Pod"][_]
+```
+
+- This line of code means: "Iterate through all Pods in the same namespace as the ServiceAccount in the RoleBinding/ClusterRoleBinding."
+- `data.inventory` Comes from a Cache: Gatekeeper doesn't query the Kubernetes API server live for every admission request when data.inventory is used. This would be too slow and overload the API server. Instead, it maintains an in-memory cache of certain Kubernetes resources.
+- The `Config` Resource Populates the Cache: The `Config` object in the `gatekeeper-system` namespace, specifically the `spec.sync.syncOnly` section, tells Gatekeeper which resources to watch and put into its cache.
+
+Apply the config:
+```bash
+kubectl apply -f config-sandbox-binding.yaml
+```
+
+Apply the `Config` before the `ConstraintTemplate` and the `Constraint`. A `Constraint` that is active before Gatekeeper syncs the Pods admits a binding that it should deny, and admission does not check that binding again later. On a cluster that already runs `Sandbox` Pods, give Gatekeeper time to sync them before you apply the `Constraint` in Step 5.
+
+### Step 4: Define the ConstraintTemplate
 
 The ConstraintTemplate provides the Rego logic that Gatekeeper will use to enforce the policy. This template looks for `Pods` using the targeted `ServiceAccount` and checks if they are owned by a `Sandbox` CR.
 
@@ -74,30 +96,12 @@ kubectl get crd k8spreventactiveserviceaccountbinding
 k8spreventactiveserviceaccountbinding.constraints.gatekeeper.sh   
 ```
 
-### Step 4: Define the Constraint
+### Step 5: Define the Constraint
 
 The `Constraint` instantiates the template and specifies which resources it should apply to.
 
 ```bash
 kubectl apply -f constraint-sandbox-binding.yaml
-```
-
-### Step 5: Define the Config and understanding Rego logic
-
-- The `ConstraintTemplate` uses Rego code that tries to look up other resources in the cluster. Specifically, it uses `data.inventory` to find `Pod` objects, this is from the Rego logic:
-
-```bash
-# Find a pod using this ServiceAccount in the same namespace
-pod := data.inventory.namespace[sa_namespace]["v1"]["Pod"][_]
-```
-
-- This line of code means: "Iterate through all Pods in the same namespace as the ServiceAccount in the RoleBinding/ClusterRoleBinding."
-- `data.inventory` Comes from a Cache: Gatekeeper doesn't query the Kubernetes API server live for every admission request when data.inventory is used. This would be too slow and overload the API server. Instead, it maintains an in-memory cache of certain Kubernetes resources.
-- The `Config` Resource Populates the Cache: The `Config` object in the `gatekeeper-system` namespace, specifically the `spec.sync.syncOnly` section, tells Gatekeeper which resources to watch and put into its cache.
-
-Apply the config:
-```bash
-kubectl apply -f config-sandbox-binding.yaml
 ```
 
 Gatekeeper will now start enforcing this policy on any new or updated `RoleBinding` or `ClusterRoleBinding` resources.
@@ -230,4 +234,132 @@ helm delete gatekeeper --namespace gatekeeper-system
 
 # helm won't remove the crds so you have to run the following 
 kubectl delete crd -l gatekeeper.sh/system=yes
+```
+## 6. Troubleshooting
+
+The order in which you apply the manifests matters. Apply the `Config` first, then the `ConstraintTemplate`, and then the `Constraint`. If the status of the `ConstraintTemplate` shows an error, or Gatekeeper rejects the `Constraint`, delete the `Config` and the `ConstraintTemplate`, then restart the controller:
+
+```bash
+kubectl delete config config -n gatekeeper-system
+kubectl delete constrainttemplate k8spreventactiveserviceaccountbinding
+kubectl get pods -n gatekeeper-system
+kubectl delete pod gatekeeper-controller-manager-xxxx-xxxx -n gatekeeper-system
+```
+
+Replace `gatekeeper-controller-manager-xxxx-xxxx` with the name that `kubectl get pods` prints.
+
+Deleting the `ConstraintTemplate` also deletes every `Constraint` of its kind. Until you apply the `Constraint` again, nothing denies these bindings, so avoid changing bindings for Sandbox ServiceAccounts during the reset. If you created other constraints of this kind, apply them again as well.
+
+Wait for the `gatekeeper-controller-manager` Pod to run again. Then apply the `Config` and the `ConstraintTemplate`. Describe the `ConstraintTemplate` and verify again that its status shows no errors. Then apply the `Constraint`.
+
+## 7. Using GKE Policy Controller
+
+[Policy Controller](https://cloud.google.com/kubernetes-engine/enterprise/policy-controller/docs/how-to/installing-policy-controller) is the Gatekeeper distribution that Google Cloud manages for GKE Standard and GKE Autopilot clusters. It accepts the same `Config`, `ConstraintTemplate`, and `Constraint` manifests, so only the installation and the uninstallation differ from this guide.
+
+These steps assume a cluster that does not already use Policy Controller for other policies. On a cluster that does, do not apply `config-sandbox-binding.yaml` over the existing `Config`, and do not disable Policy Controller during cleanup. Applying the file replaces the list of kinds that the existing `Config` syncs, and disabling Policy Controller stops every policy it enforces.
+
+Set these variables in your shell:
+
+```bash
+CLUSTER_LOCATION=<YOUR_CLUSTER_LOCATION>
+CLUSTER_NAME=<YOUR_CLUSTER_NAME>
+PROJECT_ID=$(gcloud config get project)
+MEMBERSHIP_NAME=agentic-sandbox-fleet
+```
+
+Policy Controller is a fleet feature, so replace Step 1 with the following commands. They enable the API, register the cluster to a fleet, and enable Policy Controller. Run the `gcloud container fleet memberships register` command only if your cluster is not already registered. If it is already registered, set `MEMBERSHIP_NAME` to the name of the existing membership instead:
+
+```bash
+gcloud services enable anthospolicycontroller.googleapis.com
+
+gcloud container fleet memberships register ${MEMBERSHIP_NAME} \
+  --gke-cluster=${CLUSTER_LOCATION}/${CLUSTER_NAME} \
+  --enable-workload-identity \
+  --project=${PROJECT_ID}
+
+gcloud container fleet policycontroller enable \
+  --memberships=${MEMBERSHIP_NAME} \
+  --project=${PROJECT_ID}
+```
+
+The registration fails on a GKE Standard cluster that does not have Workload Identity enabled. In that case, enable Workload Identity on the cluster, update each node pool to use the GKE metadata server, and register the cluster again. Updating a node pool recreates its nodes.
+
+```bash
+gcloud container clusters update ${CLUSTER_NAME} \
+  --location=${CLUSTER_LOCATION} \
+  --workload-pool=${PROJECT_ID}.svc.id.goog \
+  --project=${PROJECT_ID}
+
+gcloud container node-pools list \
+  --cluster=${CLUSTER_NAME} \
+  --location=${CLUSTER_LOCATION} \
+  --project=${PROJECT_ID}
+
+gcloud container node-pools update YOUR_NODE_POOL_NAME \
+  --cluster=${CLUSTER_NAME} \
+  --location=${CLUSTER_LOCATION} \
+  --workload-metadata=GKE_METADATA \
+  --project=${PROJECT_ID}
+```
+
+After the registration succeeds, run the `gcloud container fleet policycontroller enable` command again. The first attempt could not install Policy Controller, because the membership did not exist yet.
+
+The `ConstraintTemplate` reads `data.inventory`, which Policy Controller populates only when referential rules are enabled:
+
+```bash
+gcloud container fleet policycontroller update \
+  --memberships=${MEMBERSHIP_NAME} \
+  --referential-rules \
+  --project=${PROJECT_ID}
+```
+
+Check that the admission and audit components report the state `ACTIVE`:
+
+```bash
+gcloud container fleet policycontroller describe \
+  --memberships=${MEMBERSHIP_NAME} \
+  --project=${PROJECT_ID}
+```
+
+Then follow Step 2 to verify the CRDs, and apply the manifests in this order:
+
+```bash
+kubectl apply -f config-sandbox-binding.yaml
+kubectl apply -f template-sandbox-binding.yaml
+kubectl apply -f constraint-sandbox-binding.yaml
+```
+
+Apply the `Config` first. It tells Policy Controller to sync Pods into `data.inventory`, and the `ConstraintTemplate` finds a `Sandbox`-owned Pod only there. A `Constraint` that is active before the Pods are synced admits a binding that it should deny, and admission does not check that binding again later. Steps 3 through 5 explain what each manifest does. The testing section applies unchanged.
+
+To uninstall, delete the `Constraint`, the `ConstraintTemplate`, and the `Config`. Then disable Policy Controller and unregister the cluster from the fleet, instead of running `helm delete`:
+
+```bash
+kubectl delete K8sPreventActiveServiceAccountBinding prevent-active-sa-binding
+kubectl delete constrainttemplate k8spreventactiveserviceaccountbinding
+kubectl delete config config -n gatekeeper-system
+
+gcloud container fleet policycontroller disable \
+  --memberships=${MEMBERSHIP_NAME} \
+  --project=${PROJECT_ID}
+```
+
+The `disable` command returns before Policy Controller is gone from the cluster. Wait until the `gatekeeper-system` namespace no longer exists, which can take a few minutes, and check that no Gatekeeper CRDs remain:
+
+```bash
+kubectl get namespace gatekeeper-system
+kubectl get crds | grep gatekeeper.sh
+```
+
+Delete any CRD that remains, for example:
+
+```bash
+kubectl delete crd configs.config.gatekeeper.sh
+```
+
+Then unregister the cluster, unless it was already registered before you followed this guide. Unregistering earlier removes fleet management while Policy Controller can still run on the cluster.
+
+```bash
+gcloud container fleet memberships unregister ${MEMBERSHIP_NAME} \
+  --gke-cluster=${CLUSTER_LOCATION}/${CLUSTER_NAME} \
+  --project=${PROJECT_ID}
 ```

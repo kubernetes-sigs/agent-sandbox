@@ -24,6 +24,9 @@ import xml.etree.ElementTree as ET
 def parse_histogram(metric_name, data):
     """Parses Prometheus histogram buckets and computes interpolated percentiles.
 
+    A percentile in the first bucket is reported as that bucket's upper bound,
+    because there is no data below it to interpolate from.
+
     The controller histograms are labeled (e.g. launch_type, sandbox_template). This parser
     aggregates bucket counts across all label sets (equivalent to PromQL `sum(...) by (le)`).
     """
@@ -54,7 +57,7 @@ def parse_histogram(metric_name, data):
         prev_le, prev_count = 0.0, 0.0
         for le, count in buckets:
             if count >= target:
-                if count == prev_count:
+                if count == prev_count or prev_le == 0.0:
                     return le
                 # Linear interpolation between adjacent histogram buckets
                 fraction = (target - prev_count) / (count - prev_count)
@@ -62,7 +65,15 @@ def parse_histogram(metric_name, data):
             prev_le, prev_count = le, count
         return float("inf")
 
-    return get_percentile(0.50), get_percentile(0.90), get_percentile(0.99), int(total)
+    first_le = buckets[0][0] if buckets else 0.0
+    return get_percentile(0.50), get_percentile(0.90), get_percentile(0.99), int(total), first_le
+
+
+def format_ms(value, first_le):
+    """Formats a percentile, marking one in the first bucket as an upper bound."""
+    if value <= first_le:
+        return f"<= {value:.1f}"
+    return f"~{value:.1f}"
 
 
 def write_junit(path, testcases):
@@ -133,14 +144,14 @@ def main():
         res = parse_histogram("agent_sandbox_claim_controller_startup_latency_ms", raw)
         print("  • Controller Claim Adoption Latency (ms):")
         if res:
-            p50, p90, p99, count = res
+            p50, p90, p99, count, first_le = res
             v50 = " [VIOLATION]" if p50 > args.threshold_50 else ""
             v90 = " [VIOLATION]" if p90 > args.threshold_90 else ""
             v99 = " [VIOLATION]" if p99 > args.threshold_99 else ""
             print(f"      Sample Size: {count}")
-            print(f"      P50: ~{p50:.1f} ms (Target: <= {args.threshold_50:.1f} ms){v50}")
-            print(f"      P90: ~{p90:.1f} ms (Target: <= {args.threshold_90:.1f} ms){v90}")
-            print(f"      P99: ~{p99:.1f} ms (Target: <= {args.threshold_99:.1f} ms){v99}")
+            print(f"      P50: {format_ms(p50, first_le)} ms (Target: <= {args.threshold_50:.1f} ms){v50}")
+            print(f"      P90: {format_ms(p90, first_le)} ms (Target: <= {args.threshold_90:.1f} ms){v90}")
+            print(f"      P99: {format_ms(p99, first_le)} ms (Target: <= {args.threshold_99:.1f} ms){v99}")
             for label, value, threshold in (
                 ("p50", p50, args.threshold_50),
                 ("p90", p90, args.threshold_90),
@@ -149,7 +160,7 @@ def main():
                 failure = None
                 if value > threshold:
                     failure = (
-                        f"{label.upper()}: ~{value:.1f} ms exceeded target <= {threshold:.1f} ms"
+                        f"{label.upper()}: {format_ms(value, first_le)} ms exceeded target <= {threshold:.1f} ms"
                     )
                 testcases.append((f"claim-adoption-latency-{label}", failure))
             if p50 > args.threshold_50 or p90 > args.threshold_90 or p99 > args.threshold_99:
@@ -168,9 +179,12 @@ def main():
         # 2. Sandbox Pod Provisioning Latency (Informational Telemetry)
         res_prov = parse_histogram("agent_sandbox_creation_latency_ms", raw)
         if res_prov:
-            p50, p90, p99, count = res_prov
+            p50, p90, p99, count, first_le = res_prov
             print(f"  • Sandbox Pod Provisioning Latency (ms) (Sample Size: {count}):")
-            print(f"      P50: ~{p50:.1f} ms | P90: ~{p90:.1f} ms | P99: ~{p99:.1f} ms")
+            print(
+                f"      P50: {format_ms(p50, first_le)} ms | P90: {format_ms(p90, first_le)} ms"
+                f" | P99: {format_ms(p99, first_le)} ms"
+            )
         else:
             print("  • Sandbox Pod Provisioning Latency (ms): No metrics recorded")
 

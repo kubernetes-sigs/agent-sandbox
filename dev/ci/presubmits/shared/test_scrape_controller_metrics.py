@@ -22,7 +22,7 @@ import xml.etree.ElementTree as ET
 # Make the test importable regardless of how it is invoked (pytest, unittest, etc.)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from scrape_controller_metrics import main, parse_histogram, write_junit
+from scrape_controller_metrics import format_ms, main, parse_histogram, write_junit
 
 import http.server
 import threading
@@ -43,7 +43,7 @@ agent_sandbox_claim_controller_startup_latency_ms_bucket{scale="large",idle="fal
 """
         res = parse_histogram("agent_sandbox_claim_controller_startup_latency_ms", mock_data)
         self.assertIsNotNone(res)
-        p50, p90, p99, count = res
+        p50, p90, p99, count, _ = res
         self.assertEqual(count, 100)
         self.assertEqual(p50, 100.0)
 
@@ -59,10 +59,28 @@ agent_sandbox_claim_controller_startup_latency_ms_bucket{launch_type="cold",le="
 """
         res = parse_histogram("agent_sandbox_claim_controller_startup_latency_ms", mock_data)
         self.assertIsNotNone(res)
-        p50, p90, p99, count = res
+        p50, p90, p99, count, _ = res
         self.assertEqual(count, 100)
         self.assertEqual(p50, 100.0)
         self.assertAlmostEqual(p90, 260.0)
+
+    def test_first_bucket_percentiles_report_upper_bound(self):
+        """Verify that samples all below the first bucket are not interpolated from 0."""
+        mock_data = """
+agent_sandbox_claim_controller_startup_latency_ms_bucket{le="100"} 64
+agent_sandbox_claim_controller_startup_latency_ms_bucket{le="300"} 64
+agent_sandbox_claim_controller_startup_latency_ms_bucket{le="+Inf"} 64
+"""
+        p50, p90, p99, count, first_le = parse_histogram(
+            "agent_sandbox_claim_controller_startup_latency_ms", mock_data
+        )
+        self.assertEqual((p50, p90, p99), (100.0, 100.0, 100.0))
+        self.assertEqual(count, 64)
+        self.assertEqual(first_le, 100.0)
+
+    def test_format_ms(self):
+        self.assertEqual(format_ms(100.0, 100.0), "<= 100.0")
+        self.assertEqual(format_ms(260.0, 100.0), "~260.0")
 
     def test_empty_or_zero_counts(self):
         """Verify that empty data or 0-count histograms return None."""

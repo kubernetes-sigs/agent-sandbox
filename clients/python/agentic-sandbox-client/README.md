@@ -174,6 +174,13 @@ with SandboxClient(connection_config=SandboxLocalTunnelConnectionConfig()) as cl
     print(sandbox.commands.run("echo 'Hello from Local!'").stdout)
 ```
 
+Neither the `with` block nor the `cleanup=True` atexit hook runs when the
+process receives SIGTERM (`kill`, `docker stop`, Pod shutdown). To also delete
+tracked sandboxes on SIGTERM, call `stop = client.enable_auto_cleanup()` from
+the main thread. Cleanup is cut off after 10 seconds. An application's own
+SIGTERM handler, or an ignored SIGTERM, is left alone. `AsyncSandboxClient` has
+the same method.
+
 You can pass per-claim environment variables when creating a sandbox:
 
 ```python
@@ -349,7 +356,7 @@ For async applications (FastAPI, aiohttp, async agent orchestrators), use the `A
 Install the async extras first:
 
 ```bash
-pip install k8s-agent-sandbox[async]
+pip install "k8s-agent-sandbox[async]"
 ```
 
 The async client requires an explicit connection config — `SandboxLocalTunnelConnectionConfig`

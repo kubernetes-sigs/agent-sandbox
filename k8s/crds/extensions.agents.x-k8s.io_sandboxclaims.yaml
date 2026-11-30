@@ -260,6 +260,10 @@ spec:
                     items:
                       type: string
                     type: array
+                  podName:
+                    type: string
+                  podUID:
+                    type: string
                   serviceFQDN:
                     type: string
                 type: object

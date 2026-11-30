@@ -235,6 +235,8 @@ _Appears in:_
 | `service` _string_ | service is the name of the headless Service created for this Sandbox. It is empty<br />when no Service exists for the Sandbox (for example when spec.service is false, or<br />unset with no pre-existing Service). See serviceFQDN for the fully qualified<br />in-cluster DNS name of this Service. |  | Optional: \{\} <br /> |
 | `conditions` _[Condition](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#condition-v1-meta) array_ | conditions defines the status conditions array |  | Optional: \{\} <br /> |
 | `selector` _string_ | selector is the label selector for pods. |  | Optional: \{\} <br /> |
+| `podName` _string_ | podName is the name of the underlying pod. Together with podUID, it tells<br />clients which pod incarnation they are talking to, because suspend/resume<br />and recreation can replace the pod under the same name.<br />Like podIPs, it is cleared whenever the pod is absent (e.g. while suspended). |  | Optional: \{\} <br /> |
+| `podUID` _[UID](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#uid-types-pkg)_ | podUID is the UID of the underlying pod. It is cleared together with podName. |  | Optional: \{\} <br /> |
 | `podIPs` _string array_ | podIPs are the IP addresses of the underlying pod.<br />A pod may have multiple IPs in dual-stack clusters.<br />This field is populated only while a backing pod exists. It is cleared whenever<br />the pod is absent, for example when the Sandbox is suspended<br />(operatingMode: Suspended) or before the pod has been created. |  | Optional: \{\} <br /> |
 | `nodeName` _string_ | nodeName is the name of the node where the underlying pod is scheduled.<br />Like podIPs, it is cleared whenever the pod is absent (e.g. while suspended). |  | Optional: \{\} <br /> |
 
@@ -435,6 +437,8 @@ _Appears in:_
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
 | `name` _string_ | name is the name of the Sandbox created from this claim |  | Optional: \{\} <br /> |
+| `podName` _string_ | podName is the name of the underlying pod, mirrored from the backing<br />Sandbox's status. It is cleared whenever the pod is absent. |  | Optional: \{\} <br /> |
+| `podUID` _[UID](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#uid-types-pkg)_ | podUID is the UID of the underlying pod, mirrored from the backing<br />Sandbox's status. It is cleared together with podName. |  | Optional: \{\} <br /> |
 | `podIPs` _string array_ | podIPs are the IP addresses of the underlying pod, mirrored from the backing<br />Sandbox's status. A pod may have multiple IPs in dual-stack clusters.<br />This is populated only while the backing Sandbox has a running pod with assigned<br />IPs; it is cleared whenever the pod is absent (e.g. before the pod has been<br />created or while the Sandbox is suspended). |  | Optional: \{\} <br /> |
 | `serviceFQDN` _string_ | serviceFQDN is the in-cluster DNS name of the bound Sandbox's service,<br />mirrored from the Sandbox's status.serviceFQDN so consumers can reach<br />the sandbox from the claim alone. Like name and podIPs, it is eventually<br />consistent: it may lag the Sandbox by a reconcile, and is cleared when<br />the claim loses its sandbox. |  | Optional: \{\} <br /> |
 

@@ -412,6 +412,8 @@ func TestSandboxClaimReconcile(t *testing.T) {
 		Reason:  "SandboxReady",
 		Message: "Sandbox is ready",
 	}}
+	readySandbox.Status.PodName = "test-claim-pod"
+	readySandbox.Status.PodUID = "test-claim-pod-uid"
 	readySandbox.Status.PodIPs = []string{"10.244.0.6"}
 	readySandbox.Status.ServiceFQDN = "test-claim.default.svc.cluster.local"
 
@@ -1211,6 +1213,9 @@ func TestSandboxClaimReconcile(t *testing.T) {
 					if diff := cmp.Diff(tc.expectedPodIPs, updatedClaim.Status.SandboxStatus.PodIPs); diff != "" {
 						t.Errorf("unexpected PodIPs:\n%s", diff)
 					}
+					if got := updatedClaim.Status.SandboxStatus; got.PodName != "test-claim-pod" || got.PodUID != "test-claim-pod-uid" {
+						t.Errorf("expected mirrored pod identity test-claim-pod/test-claim-pod-uid, got %q/%q", got.PodName, got.PodUID)
+					}
 
 				}
 				// Asserted unconditionally: cases with no bound sandbox (or a
@@ -1584,6 +1589,8 @@ func TestSandboxClaimCleanupPolicy(t *testing.T) {
 				// Seed the mirrored fields so the cleared-status assertions
 				// below actually exercise the clear path (against the
 				// zero-value fixture they pass vacuously).
+				tc.claim.Status.SandboxStatus.PodName = "previous-pod"
+				tc.claim.Status.SandboxStatus.PodUID = "previous-pod-uid"
 				tc.claim.Status.SandboxStatus.PodIPs = []string{"10.0.0.99"}
 				tc.claim.Status.SandboxStatus.ServiceFQDN = "previous-sandbox.default.svc.cluster.local"
 			}
@@ -1635,6 +1642,9 @@ func TestSandboxClaimCleanupPolicy(t *testing.T) {
 				if tc.expectSandboxStatusCleared {
 					if fetchedClaim.Status.SandboxStatus.Name != "" {
 						t.Errorf("expected SandboxStatus.Name to be empty, got %q", fetchedClaim.Status.SandboxStatus.Name)
+					}
+					if fetchedClaim.Status.SandboxStatus.PodName != "" || fetchedClaim.Status.SandboxStatus.PodUID != "" {
+						t.Errorf("expected SandboxStatus pod identity to be empty, got %q/%q", fetchedClaim.Status.SandboxStatus.PodName, fetchedClaim.Status.SandboxStatus.PodUID)
 					}
 					if fetchedClaim.Status.SandboxStatus.PodIPs != nil {
 						t.Errorf("expected SandboxStatus.PodIPs to be nil, got %v", fetchedClaim.Status.SandboxStatus.PodIPs)
@@ -7330,6 +7340,17 @@ func TestSandboxStatusRelevantChange(t *testing.T) {
 				Status: sandboxv1beta1.SandboxStatus{
 					ServiceFQDN: "sb.default.svc.cluster.local",
 				},
+			},
+			expected: true,
+		},
+		{
+			// A replacement pod can keep the same IPs, so identity alone must wake the claim.
+			name: "pod UID changed",
+			oldSb: &sandboxv1beta1.Sandbox{
+				Status: sandboxv1beta1.SandboxStatus{PodName: "sb", PodUID: "uid-1"},
+			},
+			newSb: &sandboxv1beta1.Sandbox{
+				Status: sandboxv1beta1.SandboxStatus{PodName: "sb", PodUID: "uid-2"},
 			},
 			expected: true,
 		},

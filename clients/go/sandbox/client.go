@@ -299,9 +299,7 @@ func (c *Client) closeTracked(ctx context.Context, keepNamed bool) {
 	// delay the deletes of the rest.
 	var wg sync.WaitGroup
 	for _, t := range snapshot {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			var err error
 			if t.keep {
 				err = t.sb.Disconnect(ctx)
@@ -311,7 +309,7 @@ func (c *Client) closeTracked(ctx context.Context, keepNamed bool) {
 			if err != nil {
 				c.log.Error(err, "cleanup failed", "claim", t.key.ClaimName, "namespace", t.key.Namespace)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

@@ -356,7 +356,7 @@ For async applications (FastAPI, aiohttp, async agent orchestrators), use the `A
 Install the async extras first:
 
 ```bash
-pip install k8s-agent-sandbox[async]
+pip install "k8s-agent-sandbox[async]"
 ```
 
 The async client requires an explicit connection config — `SandboxLocalTunnelConnectionConfig`

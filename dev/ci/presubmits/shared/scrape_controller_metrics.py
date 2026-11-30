@@ -76,6 +76,17 @@ def format_ms(value, first_le):
     return f"~{value:.1f}"
 
 
+def gate(value, threshold, first_le):
+    """Returns "pass", "fail" or "skip" for a percentile checked against its threshold.
+
+    A first-bucket percentile is only an upper bound, so a threshold below the
+    first boundary cannot be validated and is skipped instead of failed.
+    """
+    if value <= first_le and threshold < first_le:
+        return "skip"
+    return "fail" if value > threshold else "pass"
+
+
 def write_junit(path, testcases):
     """Writes a JUnit XML report with one testcase per validated metric.
 
@@ -103,7 +114,13 @@ def write_junit(path, testcases):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Scrape and validate Agent Sandbox controller metrics.")
+    parser = argparse.ArgumentParser(
+        description=(
+            "Scrape and validate Agent Sandbox controller metrics. A threshold below the first "
+            "histogram bucket boundary cannot be validated, so percentiles in that bucket are "
+            "skipped for it."
+        )
+    )
     parser.add_argument(
         "--metrics-url",
         default=os.environ.get("CONTROLLER_METRICS_URL", "http://127.0.0.1:8081/metrics"),
@@ -145,25 +162,31 @@ def main():
         print("  • Controller Claim Adoption Latency (ms):")
         if res:
             p50, p90, p99, count, first_le = res
-            v50 = " [VIOLATION]" if p50 > args.threshold_50 else ""
-            v90 = " [VIOLATION]" if p90 > args.threshold_90 else ""
-            v99 = " [VIOLATION]" if p99 > args.threshold_99 else ""
+            notes = {
+                "pass": "",
+                "fail": " [VIOLATION]",
+                "skip": f" [SKIPPED: below the first bucket boundary of {first_le:.1f} ms]",
+            }
             print(f"      Sample Size: {count}")
-            print(f"      P50: {format_ms(p50, first_le)} ms (Target: <= {args.threshold_50:.1f} ms){v50}")
-            print(f"      P90: {format_ms(p90, first_le)} ms (Target: <= {args.threshold_90:.1f} ms){v90}")
-            print(f"      P99: {format_ms(p99, first_le)} ms (Target: <= {args.threshold_99:.1f} ms){v99}")
+            outcomes = []
             for label, value, threshold in (
                 ("p50", p50, args.threshold_50),
                 ("p90", p90, args.threshold_90),
                 ("p99", p99, args.threshold_99),
             ):
+                outcome = gate(value, threshold, first_le)
+                outcomes.append(outcome)
+                print(
+                    f"      {label.upper()}: {format_ms(value, first_le)} ms"
+                    f" (Target: <= {threshold:.1f} ms){notes[outcome]}"
+                )
                 failure = None
-                if value > threshold:
+                if outcome == "fail":
                     failure = (
                         f"{label.upper()}: {format_ms(value, first_le)} ms exceeded target <= {threshold:.1f} ms"
                     )
                 testcases.append((f"claim-adoption-latency-{label}", failure))
-            if p50 > args.threshold_50 or p90 > args.threshold_90 or p99 > args.threshold_99:
+            if "fail" in outcomes:
                 print("      Status: [FAILED] ❌ (Latency exceeded threshold)")
                 all_passed = False
             else:

@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -22,7 +24,7 @@ import xml.etree.ElementTree as ET
 # Make the test importable regardless of how it is invoked (pytest, unittest, etc.)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from scrape_controller_metrics import format_ms, main, parse_histogram, write_junit
+from scrape_controller_metrics import format_ms, gate, main, parse_histogram, write_junit
 
 import http.server
 import threading
@@ -81,6 +83,17 @@ agent_sandbox_claim_controller_startup_latency_ms_bucket{le="+Inf"} 64
     def test_format_ms(self):
         self.assertEqual(format_ms(100.0, 100.0), "<= 100.0")
         self.assertEqual(format_ms(260.0, 100.0), "~260.0")
+
+    def test_gate(self):
+        for value, threshold, want in (
+            (100.0, 50.0, "skip"),  # first bucket, threshold below its boundary
+            (100.0, 100.0, "pass"),
+            (100.0, 300.0, "pass"),
+            (260.0, 50.0, "fail"),  # beyond the first bucket the threshold is checked as usual
+            (260.0, 300.0, "pass"),
+        ):
+            with self.subTest(value=value, threshold=threshold):
+                self.assertEqual(gate(value, threshold, 100.0), want)
 
     def test_empty_or_zero_counts(self):
         """Verify that empty data or 0-count histograms return None."""
@@ -165,10 +178,11 @@ class TestMainCLI(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_address[1]}/metrics"
 
-    def run_main(self, url, junit_path):
+    def run_main(self, url, junit_path, thresholds=("300", "300", "500")):
+        t50, t90, t99 = thresholds
         argv = ["scrape_controller_metrics.py", "--metrics-url", url,
-                "--threshold-50", "300", "--threshold-90", "300",
-                "--threshold-99", "500", "--junit-out", junit_path]
+                "--threshold-50", t50, "--threshold-90", t90,
+                "--threshold-99", t99, "--junit-out", junit_path]
         with mock.patch.object(sys, "argv", argv):
             try:
                 main()
@@ -188,6 +202,21 @@ class TestMainCLI(unittest.TestCase):
             self.assertEqual(suite.get("failures"), "3")
             messages = [f.get("message") for f in suite.iter("failure")]
             self.assertTrue(any("exceeded target" in m for m in messages))
+
+    def test_threshold_below_first_bucket_is_skipped(self):
+        data = (
+            'agent_sandbox_claim_controller_startup_latency_ms_bucket{le="100"} 64\n'
+            'agent_sandbox_claim_controller_startup_latency_ms_bucket{le="300"} 64\n'
+            'agent_sandbox_claim_controller_startup_latency_ms_bucket{le="+Inf"} 64\n'
+        )
+        with tempfile.TemporaryDirectory() as d:
+            junit_path = os.path.join(d, "junit.xml")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = self.run_main(self.serve(data), junit_path, thresholds=("50", "50", "50"))
+            self.assertEqual(code, 0)
+            self.assertEqual(out.getvalue().count("SKIPPED"), 3)
+            self.assertEqual(ET.parse(junit_path).getroot().get("failures"), "0")
 
     def test_metrics_unavailable_exits_nonzero_with_failing_junit(self):
         with tempfile.TemporaryDirectory() as d:

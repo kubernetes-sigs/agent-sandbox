@@ -187,6 +187,36 @@ func TestPutAppliesMode(t *testing.T) {
 	require.Equal(t, os.FileMode(0o755), info.Mode().Perm())
 }
 
+func TestPutOverwriteKeepsExistingMode(t *testing.T) {
+	_, handler, root := newRESTFixture(t)
+
+	require.Equal(t, http.StatusNoContent,
+		doRequest(handler, http.MethodPut, "/v1/files/run.sh?mode=0755", []byte("#!/bin/sh"), nil).Code)
+	require.Equal(t, http.StatusNoContent,
+		doRequest(handler, http.MethodPut, "/v1/files/run.sh", []byte("#!/bin/sh\necho hi"), nil).Code)
+
+	info, err := os.Stat(filepath.Join(root, "run.sh"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o755), info.Mode().Perm())
+
+	require.Equal(t, http.StatusNoContent,
+		doRequest(handler, http.MethodPut, "/v1/files/run.sh?mode=0600", []byte("x"), nil).Code)
+	info, err = os.Stat(filepath.Join(root, "run.sh"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+}
+
+func TestPutNewFileDefaultsTo0644(t *testing.T) {
+	_, handler, root := newRESTFixture(t)
+
+	require.Equal(t, http.StatusNoContent,
+		doRequest(handler, http.MethodPut, "/v1/files/f.txt", []byte("x"), nil).Code)
+
+	info, err := os.Stat(filepath.Join(root, "f.txt"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+}
+
 func TestPutInvalidModeRejected(t *testing.T) {
 	_, handler, _ := newRESTFixture(t)
 

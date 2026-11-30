@@ -583,14 +583,14 @@ func (r *SandboxClaimReconciler) initializeAnnotations(ctx context.Context, clai
 // user intent and the controller must not write to it. Whichever configured
 // deadline comes first wins.
 func (r *SandboxClaimReconciler) checkExpiration(claim *extensionsv1beta1.SandboxClaim) (bool, time.Duration) {
-	now := time.Now()
-	ttlExpired, ttlTimeLeft := lifecycle.TimeLeftAfterCreated(now, claim.CreationTimestamp, claim.Spec.TTLSecondsAfterCreated)
-	if claim.Spec.Lifecycle == nil {
-		return ttlExpired, ttlTimeLeft
+	config := claim.Spec.Lifecycle
+	if config == nil {
+		return false, 0
 	}
-
+	now := time.Now()
+	ttlExpired, ttlTimeLeft := lifecycle.TimeLeftAfterCreated(now, claim.CreationTimestamp, config.TTLSecondsAfterCreated)
 	finishedCondition := lifecycle.FinishedCondition(claim.Status.Conditions, string(v1beta1.SandboxConditionFinished))
-	lifecycleExpired, lifecycleTimeLeft := lifecycle.TimeLeft(now, claim.Spec.Lifecycle.ShutdownTime, claim.Spec.Lifecycle.TTLSecondsAfterFinished, finishedCondition)
+	lifecycleExpired, lifecycleTimeLeft := lifecycle.TimeLeft(now, config.ShutdownTime, config.TTLSecondsAfterFinished, finishedCondition)
 	if ttlExpired || lifecycleExpired {
 		return true, 0
 	}

@@ -1261,8 +1261,8 @@ func TestSandboxClaimReconcileRequeuesForActiveTTL(t *testing.T) {
 	claim := &extensionsv1beta1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "active-ttl-claim", Namespace: "default", CreationTimestamp: metav1.NewTime(createdAt)},
 		Spec: extensionsv1beta1.SandboxClaimSpec{
-			WarmPoolRef:            extensionsv1beta1.SandboxWarmPoolRef{Name: warmPool.Name},
-			TTLSecondsAfterCreated: &ttl,
+			WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: warmPool.Name},
+			Lifecycle:   &extensionsv1beta1.Lifecycle{TTLSecondsAfterCreated: &ttl},
 		},
 	}
 	client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim, warmPool, template).WithStatusSubresource(claim).Build()
@@ -1275,7 +1275,7 @@ func TestSandboxClaimReconcileRequeuesForActiveTTL(t *testing.T) {
 	// The deadline is derived at reconcile time; the controller must not write it into spec.
 	fetched := &extensionsv1beta1.SandboxClaim{}
 	require.NoError(t, client.Get(context.Background(), types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}, fetched))
-	require.Nil(t, fetched.Spec.Lifecycle)
+	require.Nil(t, fetched.Spec.Lifecycle.ShutdownTime)
 	require.Equal(t, claim.Spec, fetched.Spec)
 }
 
@@ -1292,7 +1292,8 @@ func TestSandboxClaimReconcileExpiredTTLHonorsShutdownPolicy(t *testing.T) {
 		wantDeleteMsg string
 	}{
 		{
-			name: "nil lifecycle retains the claim",
+			name:      "default policy retains the claim",
+			lifecycle: &extensionsv1beta1.Lifecycle{},
 		},
 		{
 			name:      "retain policy keeps the claim",
@@ -1316,11 +1317,9 @@ func TestSandboxClaimReconcileExpiredTTLHonorsShutdownPolicy(t *testing.T) {
 					Namespace:         "default",
 					CreationTimestamp: metav1.NewTime(time.Now().Add(-2 * time.Minute)),
 				},
-				Spec: extensionsv1beta1.SandboxClaimSpec{
-					TTLSecondsAfterCreated: &ttl,
-					Lifecycle:              tc.lifecycle,
-				},
+				Spec: extensionsv1beta1.SandboxClaimSpec{Lifecycle: tc.lifecycle},
 			}
+			claim.Spec.Lifecycle.TTLSecondsAfterCreated = &ttl
 			client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim).WithStatusSubresource(claim).Build()
 			reconciler := &SandboxClaimReconciler{Client: client, Scheme: scheme, Recorder: fakeRecorder, Tracer: asmetrics.NewNoOp()}
 			key := types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}
@@ -1353,11 +1352,15 @@ func TestSandboxClaimCheckExpirationTTLAfterCreated(t *testing.T) {
 	earlierShutdown := metav1.NewTime(time.Now().Add(10 * time.Second))
 	laterShutdown := metav1.NewTime(time.Now().Add(2 * time.Hour))
 	pastShutdown := metav1.NewTime(time.Now().Add(-time.Second))
+	finished := metav1.Condition{
+		Type: string(sandboxv1beta1.SandboxConditionFinished), Status: metav1.ConditionTrue,
+		LastTransitionTime: metav1.NewTime(time.Now().Add(-5 * time.Second)),
+	}
 
 	testCases := []struct {
 		name         string
-		ttl          *int32
 		lifecycle    *extensionsv1beta1.Lifecycle
+		conditions   []metav1.Condition
 		wantExpired  bool
 		wantTimeLeft time.Duration
 	}{
@@ -1366,31 +1369,39 @@ func TestSandboxClaimCheckExpirationTTLAfterCreated(t *testing.T) {
 		},
 		{
 			name:         "ttl alone sets the deadline",
-			ttl:          &ttl,
+			lifecycle:    &extensionsv1beta1.Lifecycle{TTLSecondsAfterCreated: &ttl},
 			wantTimeLeft: 30 * time.Second,
 		},
 		{
 			name:         "ttl with lifecycle lacking shutdownTime sets the deadline",
-			ttl:          &ttl,
-			lifecycle:    &extensionsv1beta1.Lifecycle{ShutdownPolicy: extensionsv1beta1.ShutdownPolicyDelete},
+			lifecycle:    &extensionsv1beta1.Lifecycle{TTLSecondsAfterCreated: &ttl, ShutdownPolicy: extensionsv1beta1.ShutdownPolicyDelete},
 			wantTimeLeft: 30 * time.Second,
 		},
 		{
 			name:         "earlier shutdownTime wins over ttl",
-			ttl:          &ttl,
-			lifecycle:    &extensionsv1beta1.Lifecycle{ShutdownTime: &earlierShutdown},
+			lifecycle:    &extensionsv1beta1.Lifecycle{TTLSecondsAfterCreated: &ttl, ShutdownTime: &earlierShutdown},
 			wantTimeLeft: 10 * time.Second,
 		},
 		{
 			name:         "earlier ttl wins over later shutdownTime",
-			ttl:          &ttl,
-			lifecycle:    &extensionsv1beta1.Lifecycle{ShutdownTime: &laterShutdown},
+			lifecycle:    &extensionsv1beta1.Lifecycle{TTLSecondsAfterCreated: &ttl, ShutdownTime: &laterShutdown},
+			wantTimeLeft: 30 * time.Second,
+		},
+		{
+			name:         "finished TTL wins when it has the earliest deadline",
+			lifecycle:    &extensionsv1beta1.Lifecycle{TTLSecondsAfterCreated: &ttl, TTLSecondsAfterFinished: new(int32(15)), ShutdownTime: &laterShutdown},
+			conditions:   []metav1.Condition{finished},
+			wantTimeLeft: 10 * time.Second,
+		},
+		{
+			name:         "creation TTL wins when the finished TTL is later",
+			lifecycle:    &extensionsv1beta1.Lifecycle{TTLSecondsAfterCreated: &ttl, TTLSecondsAfterFinished: new(int32(60)), ShutdownTime: &laterShutdown},
+			conditions:   []metav1.Condition{finished},
 			wantTimeLeft: 30 * time.Second,
 		},
 		{
 			name:        "expired shutdownTime expires despite active ttl",
-			ttl:         &ttl,
-			lifecycle:   &extensionsv1beta1.Lifecycle{ShutdownTime: &pastShutdown},
+			lifecycle:   &extensionsv1beta1.Lifecycle{TTLSecondsAfterCreated: &ttl, ShutdownTime: &pastShutdown},
 			wantExpired: true,
 		},
 	}
@@ -1399,10 +1410,8 @@ func TestSandboxClaimCheckExpirationTTLAfterCreated(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			claim := &extensionsv1beta1.SandboxClaim{
 				ObjectMeta: metav1.ObjectMeta{Name: "ttl-claim", Namespace: "default", CreationTimestamp: createdAt},
-				Spec: extensionsv1beta1.SandboxClaimSpec{
-					TTLSecondsAfterCreated: tc.ttl,
-					Lifecycle:              tc.lifecycle,
-				},
+				Spec:       extensionsv1beta1.SandboxClaimSpec{Lifecycle: tc.lifecycle},
+				Status:     extensionsv1beta1.SandboxClaimStatus{Conditions: tc.conditions},
 			}
 			reconciler := &SandboxClaimReconciler{}
 
@@ -9810,7 +9819,7 @@ func TestTTLDeleteRejectsConcurrentChanges(t *testing.T) {
 					if kind == "claim-foreground" {
 						policy = extensionsv1beta1.ShutdownPolicyDeleteForeground
 					}
-					obj = &extensionsv1beta1.SandboxClaim{ObjectMeta: metadata, Spec: extensionsv1beta1.SandboxClaimSpec{TTLSecondsAfterCreated: new(int32(60)), Lifecycle: &extensionsv1beta1.Lifecycle{ShutdownPolicy: policy}}, Status: extensionsv1beta1.SandboxClaimStatus{Conditions: []metav1.Condition{{Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: extensionsv1beta1.ClaimExpiredReason}}}}
+					obj = &extensionsv1beta1.SandboxClaim{ObjectMeta: metadata, Spec: extensionsv1beta1.SandboxClaimSpec{Lifecycle: &extensionsv1beta1.Lifecycle{TTLSecondsAfterCreated: new(int32(60)), ShutdownPolicy: policy}}, Status: extensionsv1beta1.SandboxClaimStatus{Conditions: []metav1.Condition{{Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: extensionsv1beta1.ClaimExpiredReason}}}}
 				}
 				base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(obj, createTemplate("default")).
 					WithStatusSubresource(&extensionsv1beta1.SandboxClaim{}, &extensionsv1beta1.SandboxWarmPool{}).
@@ -9834,7 +9843,7 @@ func TestTTLDeleteRejectsConcurrentChanges(t *testing.T) {
 					}
 					switch latest := latest.(type) {
 					case *extensionsv1beta1.SandboxClaim:
-						latest.Spec.TTLSecondsAfterCreated = ttl
+						latest.Spec.Lifecycle.TTLSecondsAfterCreated = ttl
 					case *extensionsv1beta1.SandboxWarmPool:
 						latest.Spec.TTLSecondsAfterCreated = ttl
 					}

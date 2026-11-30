@@ -79,15 +79,15 @@ spec:
                   shutdownTime:
                     format: date-time
                     type: string
+                  ttlSecondsAfterCreated:
+                    format: int32
+                    minimum: 1
+                    type: integer
                   ttlSecondsAfterFinished:
                     format: int32
                     minimum: 0
                     type: integer
                 type: object
-              ttlSecondsAfterCreated:
-                format: int32
-                minimum: 1
-                type: integer
               volumeClaimTemplates:
                 items:
                   properties:

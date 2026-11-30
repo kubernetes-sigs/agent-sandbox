@@ -242,7 +242,11 @@ func TestCreationTTLValidation(t *testing.T) {
 				gv := extensionsv1beta1.GroupVersion
 				spec := map[string]any{resource.refField: map[string]any{"name": "ttl-fixture"}}
 				if tt.ttl != nil {
-					spec["ttlSecondsAfterCreated"] = int64(*tt.ttl)
+					if resource.kind == "SandboxClaim" {
+						spec["lifecycle"] = map[string]any{"ttlSecondsAfterCreated": int64(*tt.ttl)}
+					} else {
+						spec["ttlSecondsAfterCreated"] = int64(*tt.ttl)
+					}
 				}
 				obj := &unstructured.Unstructured{Object: map[string]any{
 					"apiVersion": gv.String(),
@@ -254,7 +258,11 @@ func TestCreationTTLValidation(t *testing.T) {
 					Create(ctx, obj, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
 				if tt.ttl != nil && *tt.ttl == 0 {
 					require.True(t, apierrors.IsInvalid(err), "%s: %v", resource.kind, err)
-					require.ErrorContains(t, err, "spec.ttlSecondsAfterCreated")
+					if resource.kind == "SandboxClaim" {
+						require.ErrorContains(t, err, "spec.lifecycle.ttlSecondsAfterCreated")
+					} else {
+						require.ErrorContains(t, err, "spec.ttlSecondsAfterCreated")
+					}
 				} else {
 					require.NoError(t, err, "%s", resource.kind)
 				}

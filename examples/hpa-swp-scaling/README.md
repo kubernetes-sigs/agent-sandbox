@@ -36,7 +36,7 @@ In this example, we show how to scale a pool of warm sandboxes dynamically based
    - **Minimum Capacity**: 10 sandboxes 
    - **Maximum Capacity**: 100 sandboxes (sets a hard budget ceiling).
    - **Metric**: Raw Prometheus metric `agent_sandbox_claim_creation_total`, which the GKE Custom Metrics Adapter exposes to the HPA as `prometheus.googleapis.com|agent_sandbox_claim_creation_total|counter`. This is a counter metric that is incremented every time a sandbox claim is created.
-   - **The Target**: 0.05 claims per second for each warm sandbox (`AverageValue`). The HPA sets replicas to the claim rate divided by 0.05, so 1 claim per second keeps 20 sandboxes warm.
+   - **The Target**: 0.05 claims per second for each warm sandbox (`AverageValue`). The HPA aims for the claim rate divided by 0.05 replicas, within the min and max, so 1 claim per second keeps about 20 sandboxes warm.
 
    > **Note:**
    > In the GKE Custom Metrics Adapter, metrics from Prometheus Managed Service are mapped to the `prometheus.googleapis.com|...` format. In this example, `hpa.yaml` uses the adapter-mapped metric name `prometheus.googleapis.com|agent_sandbox_claim_creation_total|counter`, and the counter is evaluated as a rate of change (rate per second).

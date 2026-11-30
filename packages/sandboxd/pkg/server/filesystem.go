@@ -538,7 +538,7 @@ func (s *RESTServer) handlePutFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Replacing a file must not drop its execute bit when no mode is given.
-	if statErr == nil && r.URL.Query().Get("mode") == "" {
+	if statErr == nil && !createOnly && !appendMode && r.URL.Query().Get("mode") == "" {
 		mode = info.Mode().Perm()
 	}
 

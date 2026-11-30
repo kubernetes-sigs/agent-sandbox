@@ -67,9 +67,16 @@ If your cluster still has `v1alpha1`-serialized resources in etcd or if you are 
 
    This ordering applies to both Helm and release-manifest installations. In particular, server-side apply (`kubectl apply --server-side`) of the target CRDs can fail even after storage migration: the `v0.5.x` controller owns the conversion webhook's injected `caBundle`, so your applying field manager does not remove it. That leaves a `caBundle` without `strategy: Webhook`, which the API server rejects. The v0.5.2 Helm migration guide also used server-side apply, so do not assume a Helm installation is unaffected. `kubectl replace` replaces each CRD's complete spec, including removal of the old conversion configuration.
 
-   **Helm:** From a checkout of the target release, replace the CRDs first, then run your usual `helm upgrade`:
+   **Helm:** From a checkout of the target release, replace only the CRDs that are already installed, then run your usual `helm upgrade`. This also supports installations using `--skip-crds` or with optional extension CRDs removed; absent extension CRDs stay absent. The core Sandbox CRD is required, and API errors other than not-found stop the procedure:
    ```bash
-   kubectl replace -f helm/crds/
+   set -euo pipefail
+   kubectl get crd sandboxes.agents.x-k8s.io -o name > /dev/null
+   for crd_manifest in helm/crds/*.yaml; do
+     installed=$(kubectl get -f "${crd_manifest}" --ignore-not-found -o name)
+     if [[ -n "${installed}" ]]; then
+       kubectl replace -f "${crd_manifest}"
+     fi
+   done
    # Now run helm upgrade with your existing release name and values.
    ```
 
@@ -106,7 +113,7 @@ If your cluster still has `v1alpha1`-serialized resources in etcd or if you are 
 
 Helm does not upgrade CRDs in `crds/` (see [helm/README.md](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/helm/README.md)), so the order matters. Apply the CRDs **before** `helm upgrade`, otherwise the chart removes the webhook Service while the old CRDs still reference it for conversion.
 
-Follow Migration Step 5 above: replace the CRDs from the target release with `kubectl replace -f helm/crds/` while the old conversion webhook is still running, then run `helm upgrade`. After the owner-reference and garbage-collector steps, delete the orphaned cert Secret as described below. This ordering also covers CRDs previously installed with server-side apply.
+Follow the Helm commands in Migration Step 5 above to replace each installed CRD from the target release while the old conversion webhook is still running, leaving absent optional extension CRDs absent. Then run `helm upgrade`. After the owner-reference and garbage-collector steps, delete the orphaned cert Secret as described below. This ordering also covers CRDs previously installed with server-side apply.
 
 ## Post-Upgrade Cleanup
 

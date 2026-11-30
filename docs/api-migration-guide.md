@@ -8,13 +8,16 @@ If your cluster still has `v1alpha1`-serialized resources in etcd or if you are 
 
 1. **Upgrade to `v0.5.x` first**: Upgrade your installation to a `v0.5.x` release.
 2. **Run the v0.5 migration**: Follow the [v0.5.x API migration guide](https://github.com/kubernetes-sigs/agent-sandbox/blob/v0.5.2/docs/api-migration-guide.md) to migrate all existing resources to `v1beta1` and prune legacy `storedVersions`.
-3. **Rewrite `v1alpha1` owner references**: The storage migration rewrites each resource, but not the `ownerReferences` that other objects hold to it. Pods, Services, PersistentVolumeClaims, and NetworkPolicies that the controller created on `v0.4.x` still name their owning `Sandbox` or `SandboxTemplate` with `apiVersion: agents.x-k8s.io/v1alpha1` or `extensions.agents.x-k8s.io/v1alpha1`. So do `Sandbox` objects that a `SandboxClaim` adopted. After the upgrade, the Kubernetes garbage collector cannot resolve a `v1alpha1` owner (see [kubernetes/kubernetes#102641](https://github.com/kubernetes/kubernetes/issues/102641)). Deleting a pre-upgrade `SandboxClaim` with `--cascade=foreground` then leaves it in `foregroundDeletion`, and its `Sandbox` and Pod are never collected. With the default background deletion, the claim may disappear while its Sandbox and Pod remain orphaned. Automatic rewriting is proposed in [#2129](https://github.com/kubernetes-sigs/agent-sandbox/pull/2129); do not assume that a `v1.0.x` release includes it. Unless the target release explicitly documents that it refreshes these references, the manual rewrite below is **required** while `v0.5.x` is still running. The `test` operation makes each patch fail rather than touch a reference that changed in the meantime:
+3. **Rewrite `v1alpha1` owner references**: The storage migration rewrites each resource, but not the `ownerReferences` that other objects hold to it. Pods, Services, PersistentVolumeClaims, and NetworkPolicies that the controller created on `v0.4.x` still name their owning `Sandbox` or `SandboxTemplate` with `apiVersion: agents.x-k8s.io/v1alpha1` or `extensions.agents.x-k8s.io/v1alpha1`. So do `Sandbox` objects owned by a `SandboxClaim` or `SandboxWarmPool`. After the upgrade, the Kubernetes garbage collector cannot resolve a `v1alpha1` owner (see [kubernetes/kubernetes#102641](https://github.com/kubernetes/kubernetes/issues/102641)). Deleting a pre-upgrade `SandboxClaim` with `--cascade=foreground` then leaves it in `foregroundDeletion`, and its `Sandbox` and Pod are never collected. With the default background deletion, the claim may disappear while its Sandbox and Pod remain orphaned. Automatic rewriting is proposed in [#2129](https://github.com/kubernetes-sigs/agent-sandbox/pull/2129); do not assume that a `v1.0.x` release includes it. Unless the target release explicitly documents that it refreshes these references, the manual rewrite below is **required** while `v0.5.x` is still running.
+
+   **Already-terminating owners still require the manual rewrite**, even when the target release includes #2129: a terminating `Sandbox` repairs only PVC references, while its Pod and Service references are skipped; terminating `SandboxClaim`, `SandboxWarmPool`, and `SandboxTemplate` owners also skip automatic reference refresh. For objects already stuck in foreground deletion, perform the manual rewrite while they still exist, verify the references, and restart the garbage collector as described in step 6.
+
+   The `test` operation makes each patch fail rather than touch a reference that changed in the meantime:
    ```bash
    set -euo pipefail
    STALE='^(extensions\.)?agents\.x-k8s\.io/v1alpha1$'
    for kind in pods services persistentvolumeclaims networkpolicies \
-       sandboxes.agents.x-k8s.io sandboxclaims.extensions.agents.x-k8s.io \
-       sandboxwarmpools.extensions.agents.x-k8s.io sandboxtemplates.extensions.agents.x-k8s.io; do
+       sandboxes.agents.x-k8s.io; do
      kubectl get "${kind}" -A -o json | jq -r --arg stale "${STALE}" '
        .items[]
        | [.metadata.namespace, .metadata.name,
@@ -28,7 +31,7 @@ If your cluster still has `v1alpha1`-serialized resources in etcd or if you are 
      done
    done
    ```
-4. **Pre-upgrade check**: Before upgrading from `v0.5.x` to `v1.0.0`, verify that every agent-sandbox CustomResourceDefinition reports only `v1beta1` in `status.storedVersions`:
+4. **Pre-upgrade check**: Before upgrading from `v0.5.x` to `v1.0.0`, verify that every installed agent-sandbox CustomResourceDefinition reports only `v1beta1` in `status.storedVersions`:
    ```bash
    set -euo pipefail
    for crd in \
@@ -36,25 +39,31 @@ If your cluster still has `v1alpha1`-serialized resources in etcd or if you are 
        sandboxclaims.extensions.agents.x-k8s.io \
        sandboxtemplates.extensions.agents.x-k8s.io \
        sandboxwarmpools.extensions.agents.x-k8s.io; do
+     crd_json=$(kubectl get crd "${crd}" --ignore-not-found -o json)
+     if [[ -z "${crd_json}" ]]; then
+       if [[ "${crd}" == sandboxes.agents.x-k8s.io ]]; then
+         printf 'Required Sandbox CRD is not installed\n' >&2
+         exit 1
+       fi
+       continue  # Optional extension CRD is not installed.
+     fi
      printf '%s: ' "${crd}"
-     kubectl get crd "${crd}" -o jsonpath='{.status.storedVersions}'
-     printf '\n'
+     jq -c '.status.storedVersions' <<< "${crd_json}"
    done
    ```
-   If `v1alpha1` is still listed on any CRD, complete the v0.5 storage migration and CRD status prune first—otherwise the Kubernetes apiserver will reject the upgrade.
+   Core-only installations need only the Sandbox CRD; missing optional extension CRDs are skipped. Other API errors still stop the check. If `v1alpha1` is still listed on any installed CRD, complete the v0.5 storage migration and CRD status prune first—otherwise the Kubernetes apiserver will reject the upgrade.
 
    After the manual rewrite in step 3, also verify that no object still names a `v1alpha1` owner. The following command prints nothing when the rewrite is complete:
    ```bash
    set -euo pipefail
    for kind in pods services persistentvolumeclaims networkpolicies \
-       sandboxes.agents.x-k8s.io sandboxclaims.extensions.agents.x-k8s.io \
-       sandboxwarmpools.extensions.agents.x-k8s.io sandboxtemplates.extensions.agents.x-k8s.io; do
+       sandboxes.agents.x-k8s.io; do
      kubectl get "${kind}" -A -o json | jq -r --arg kind "${kind}" \
        '.items[] | select(any(.metadata.ownerReferences[]?; .apiVersion | test("^(extensions\\.)?agents\\.x-k8s\\.io/v1alpha1$")))
         | "\($kind) \(.metadata.namespace)/\(.metadata.name)"'
    done
    ```
-5. **Replace the CRDs, then upgrade the controller**: Once all four CRDs report only `["v1beta1"]` and the owner-reference check prints nothing, install the target release's CRDs **while the `v0.5.x` controller and conversion webhook are still running**. Replace only CRDs before updating any controller or webhook resources.
+5. **Replace the CRDs, then upgrade the controller**: Once all installed CRDs report only `["v1beta1"]` and the owner-reference check prints nothing, install the target release's CRDs **while the `v0.5.x` controller and conversion webhook are still running**. Replace only CRDs before updating any controller or webhook resources.
 
    This ordering applies to both Helm and release-manifest installations. In particular, server-side apply (`kubectl apply --server-side`) of the target CRDs can fail even after storage migration: the `v0.5.x` controller owns the conversion webhook's injected `caBundle`, so your applying field manager does not remove it. That leaves a `caBundle` without `strategy: Webhook`, which the API server rejects. The v0.5.2 Helm migration guide also used server-side apply, so do not assume a Helm installation is unaffected. `kubectl replace` replaces each CRD's complete spec, including removal of the old conversion configuration.
 
@@ -89,7 +98,9 @@ If your cluster still has `v1alpha1`-serialized resources in etcd or if you are 
    ```bash
    kubectl delete sandboxclaim <name> -n <namespace> --cascade=foreground --wait=false
    ```
-   The claim, its `Sandbox`, and its Pod should be gone within a couple of minutes. If the claim stays in `foregroundDeletion`, check for `v1alpha1` owner references again (step 4) and repeat step 6. A claim disappearing under default background deletion is not proof that its dependents were collected.
+   On a core-only installation, select a disposable pre-upgrade `Sandbox` and use `kubectl delete sandbox <name> -n <namespace> --cascade=foreground --wait=false` instead.
+
+   The selected owner and its dependents should be gone within a couple of minutes. If the selected owner stays in `foregroundDeletion`, check for `v1alpha1` owner references again (step 4) and repeat step 6. An owner disappearing under default background deletion is not proof that its dependents were collected.
 
 ## Helm Upgrade Ordering
 

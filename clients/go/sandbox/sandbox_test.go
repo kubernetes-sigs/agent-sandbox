@@ -3465,16 +3465,13 @@ func TestDeleteClaim_EmptyName(t *testing.T) {
 }
 
 func newClaimHelper(claim *extv1beta1.SandboxClaim) (*K8sHelper, *fakeextensions.Clientset) {
-	extensionsCS := fakeextensions.NewClientset()
+	var objs []runtime.Object
 	if claim != nil {
-		if err := extensionsCS.Tracker().Create(claimGVR, claim, claim.Namespace); err != nil {
-			panic(err)
-		}
+		objs = append(objs, claim)
 	}
+	extensionsCS := fakeextensions.NewClientset(objs...)
 	return &K8sHelper{ExtensionsClient: extensionsCS.ExtensionsV1beta1(), Log: logr.Discard()}, extensionsCS
 }
-
-var claimGVR = schema.GroupVersionResource{Group: "extensions.agents.x-k8s.io", Version: "v1beta1", Resource: "sandboxclaims"}
 
 func TestDeleteClaimForeground_ConflictIsNotAnError(t *testing.T) {
 	h, extensionsCS := newClaimHelper(nil)
@@ -3542,6 +3539,7 @@ func claimGoneAfter(extensionsCS *fakeextensions.Clientset, gone *atomic.Bool) {
 type claimDelete struct {
 	name string
 	opts metav1.DeleteOptions
+	at   time.Time
 }
 
 // recordClaimDeletes records every SandboxClaim delete the fake receives and
@@ -3552,7 +3550,7 @@ func recordClaimDeletes(extensionsCS *fakeextensions.Clientset) func() []claimDe
 	extensionsCS.PrependReactor("delete", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
 		da := action.(ktesting.DeleteActionImpl)
 		mu.Lock()
-		deletes = append(deletes, claimDelete{da.GetName(), da.DeleteOptions})
+		deletes = append(deletes, claimDelete{da.GetName(), da.DeleteOptions, time.Now()})
 		mu.Unlock()
 		return false, nil, nil
 	})

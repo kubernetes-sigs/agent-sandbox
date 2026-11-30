@@ -529,7 +529,7 @@ The client ServiceAccount needs `get` permission on the namespaced Sandbox,
 and the Sandbox NetworkPolicy must admit the client on both sandboxd ports.
 See the Python SDK README for the full synchronous and asynchronous examples.
 
-The Python gRPC path requires the `grpc` extra: `pip install k8s-agent-sandbox[grpc]`.
+The Python gRPC path requires the `grpc` extra: `pip install "k8s-agent-sandbox[grpc]"`.
 
 ## Security model
 

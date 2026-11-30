@@ -113,7 +113,7 @@ Both select only objects labelled `harbor.io/managed-by=k8s-agent-sandbox-harbor
 ```bash
 cd clients/integrations/harbor
 python3.12 -m venv .venv && . .venv/bin/activate
-pip install -e ../../python/agentic-sandbox-client[async] -e '.[test]'
+pip install -e '../../python/agentic-sandbox-client[async]' -e '.[test]'
 pytest
 ```
 

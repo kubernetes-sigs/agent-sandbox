@@ -22,11 +22,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/go-logr/logr/funcr"
 
 	"sigs.k8s.io/agent-sandbox/sandbox-router/config"
 )
@@ -151,12 +151,12 @@ users:
 	}
 }
 
-func TestWarnIgnoredAuthToken(t *testing.T) {
+func TestRejectIgnoredAuthToken(t *testing.T) {
 	tests := []struct {
-		name     string
-		token    string
-		mode     config.AuthzMode
-		wantWarn bool
+		name    string
+		token   string
+		mode    config.AuthzMode
+		wantErr bool
 	}{
 		{"token with allow-all", "secret", config.AuthzAllowAll, true},
 		{"no token with allow-all", "", config.AuthzAllowAll, false},
@@ -166,12 +166,18 @@ func TestWarnIgnoredAuthToken(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("ROUTER_AUTH_TOKEN", tt.token)
-			warned := false
-			log := funcr.New(func(_, _ string) { warned = true }, funcr.Options{})
-			warnIgnoredAuthToken(log, tt.mode)
-			if warned != tt.wantWarn {
-				t.Errorf("warned = %v, want %v", warned, tt.wantWarn)
+			if err := rejectIgnoredAuthToken(tt.mode); (err != nil) != tt.wantErr {
+				t.Errorf("rejectIgnoredAuthToken() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestRun_RejectsIgnoredAuthToken(t *testing.T) {
+	t.Setenv("ROUTER_AUTH_TOKEN", "secret")
+	cfg := config.Defaults()
+	err := run(t.Context(), &cfg, logr.Discard())
+	if err == nil || !strings.Contains(err.Error(), "ROUTER_AUTH_TOKEN") {
+		t.Fatalf("run() error = %v, want one naming ROUTER_AUTH_TOKEN", err)
 	}
 }

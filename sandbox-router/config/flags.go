@@ -156,7 +156,8 @@ func RegisterFlags(fs *flag.FlagSet, c *Config, lookup LookupEnvFunc) {
 			"Auto-enabled when either env var is set; pass --enable-otel-metrics=false "+
 			"to override.")
 	stringEnumVar(fs, (*string)(&c.AuthzMode), "authz-mode", string(c.AuthzMode),
-		"Per-request authorization strategy: allow-all (default, no auth), "+
+		"Per-request authorization strategy: allow-all (default, no auth; "+
+			"startup fails if ROUTER_AUTH_TOKEN is set, since it is not read), "+
 			"tokenreview (validate Bearer tokens via the K8s TokenReview API), "+
 			"or scoped-token (validate a per-sandbox signed token minted "+
 			"out-of-band; see --authz-scoped-token-secret-file). "+

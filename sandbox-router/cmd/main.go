@@ -109,6 +109,9 @@ const cacheSyncTimeout = 90 * time.Second
 const probeStartupTimeout = 120 * time.Second
 
 func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
+	if err := rejectIgnoredAuthToken(cfg.AuthzMode); err != nil {
+		return err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -252,7 +255,6 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 		QueryParam: cfg.AuthzCookieQueryParam,
 		CookieName: cfg.AuthzCookieName,
 	}
-	warnIgnoredAuthToken(log, cfg.AuthzMode)
 	var authorizer authz.Authorizer = authz.AllowAll{}
 	if cfg.AuthzMode == config.AuthzTokenReview {
 		tr, err := authz.NewTokenReviewAuthorizer(authz.TokenReviewOptions{
@@ -393,14 +395,16 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 	return srv.Run(ctx)
 }
 
-// warnIgnoredAuthToken warns when ROUTER_AUTH_TOKEN is set. The Python router
-// enforces it, so a deployment migrated with its env intact would otherwise
-// become open without any error. Only allow-all warns: the other modes
+// rejectIgnoredAuthToken fails startup when ROUTER_AUTH_TOKEN is set with
+// allow-all. The Python router enforces that token, so a migrated deployment
+// would otherwise become open without any error. The other modes
 // authenticate through their own credentials.
-func warnIgnoredAuthToken(log logr.Logger, mode config.AuthzMode) {
+func rejectIgnoredAuthToken(mode config.AuthzMode) error {
 	if mode == config.AuthzAllowAll && os.Getenv("ROUTER_AUTH_TOKEN") != "" {
-		log.Info("ROUTER_AUTH_TOKEN is ignored and requests are not authenticated; set --authz-mode=scoped-token, or tokenreview with --authz-tokenreview-require-token")
+		return errors.New("ROUTER_AUTH_TOKEN is set but --authz-mode=allow-all ignores it and would leave the router open; " +
+			"set --authz-mode=scoped-token (or tokenreview with --authz-tokenreview-require-token), or unset ROUTER_AUTH_TOKEN")
 	}
+	return nil
 }
 
 // buildKubernetesClient returns a typed client built from kubeconfigPath

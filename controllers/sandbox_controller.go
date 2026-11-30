@@ -417,8 +417,10 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	ctx, end := r.Tracer.StartSpan(ctx, sandbox, "ReconcileSandbox", initialAttrs)
 	defer end()
 
-	// Do not recreate children during deletion; only repair owned PVC references
-	// so foreground garbage collection can resolve legacy owners.
+	// Do not recreate children during deletion; only repair owned PVC references.
+	// Pod/Service references on already-terminating Sandboxes still need the
+	// manual rewrite in docs/api-migration-guide.md, as do dependents of
+	// terminating SandboxClaim, SandboxWarmPool and SandboxTemplate owners.
 	if !sandbox.DeletionTimestamp.IsZero() {
 		ownerRefreshErr := r.refreshExistingPVCOwnerReferences(ctx, sandbox)
 		logger.Info("Sandbox is being deleted")

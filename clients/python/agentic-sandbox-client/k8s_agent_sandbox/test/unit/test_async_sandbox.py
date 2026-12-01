@@ -407,6 +407,8 @@ class TestAsyncSandbox(unittest.IsolatedAsyncioTestCase):
             await commands.run("echo hi")
         with self.assertRaises(SandboxClosedError):
             await files.list(".")
+        with self.assertRaises(SandboxClosedError):
+            await files.stat(".")
 
     async def test_close_connection(self):
         """Tests the public close_connection method."""

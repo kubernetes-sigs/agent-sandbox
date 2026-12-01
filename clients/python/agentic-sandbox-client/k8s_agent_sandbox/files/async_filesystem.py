@@ -446,6 +446,7 @@ class AsyncFilesystem(ClosableClient):
     @async_trace_span("stat")
     async def stat(self, path: str, timeout: int = 60) -> FileEntry:
         """Return the metadata of a sandboxd path. See ``Filesystem.stat``."""
+        self._ensure_open()
         span = trace.get_current_span()
         if span.is_recording():
             span.set_attribute("sandbox.file.path", path)

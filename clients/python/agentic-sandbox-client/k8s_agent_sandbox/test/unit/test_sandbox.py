@@ -316,6 +316,8 @@ class TestSandbox(unittest.TestCase):
             commands.run("echo hi")
         with self.assertRaises(SandboxClosedError):
             files.list(".")
+        with self.assertRaises(SandboxClosedError):
+            files.stat(".")
 
     def test_close_connection(self):
         """Tests the public close_connection method."""

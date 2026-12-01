@@ -729,6 +729,7 @@ class Filesystem(ClosableClient):
         fails with a 404 ``SandboxRequestError``. The legacy python-runtime
         raises NotImplementedError.
         """
+        self._ensure_open()
         span = trace.get_current_span()
         if span.is_recording():
             span.set_attribute("sandbox.file.path", path)

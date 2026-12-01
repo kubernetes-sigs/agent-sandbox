@@ -46,7 +46,7 @@ import (
 func main() {
 	ctx := context.Background()
 
-	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default"})
+	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default", RouterNamespace: "agent-sandbox-system"})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -116,7 +116,7 @@ import (
 func main() {
 	ctx := context.Background()
 
-	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default"})
+	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default", RouterNamespace: "agent-sandbox-system"})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -201,7 +201,7 @@ print(json.dumps(data))
 func main() {
 	ctx := context.Background()
 
-	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default"})
+	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default", RouterNamespace: "agent-sandbox-system"})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -277,7 +277,7 @@ import (
 func main() {
 	ctx := context.Background()
 
-	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default"})
+	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default", RouterNamespace: "agent-sandbox-system"})
 	if err != nil {
 		log.Fatal(err)
 	}

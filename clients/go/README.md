@@ -82,7 +82,9 @@ Use this for local development or CI. If you omit `GatewayName` and `APIURL`, th
 automatically establishes an SPDY port-forward tunnel to the Router Service.
 
 ```go
-client, err := sandbox.NewClient(ctx, sandbox.Options{})
+client, err := sandbox.NewClient(ctx, sandbox.Options{
+    RouterNamespace: "agent-sandbox-system",
+})
 if err != nil { log.Fatal(err) }
 defer client.DeleteAll(ctx)
 

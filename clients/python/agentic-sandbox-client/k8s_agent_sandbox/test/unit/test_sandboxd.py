@@ -224,6 +224,22 @@ class TestSandboxdFilesystem(unittest.TestCase):
                 args, _ = self._last_call()
                 self.assertEqual(args[:2], ("GET", endpoint))
 
+    def test_list_on_a_file_raises_409_without_its_contents(self):
+        # Like sandboxd, return the file for a plain GET and 409 for
+        # type=directory.
+        def send_request(method, endpoint, **kwargs):
+            if "type=directory" in endpoint:
+                raise SandboxRequestError("path is a file", status_code=409)
+            resp = MagicMock()
+            resp.text = "API_KEY=secret"
+            resp.json.side_effect = ValueError
+            return resp
+        self._connector.send_request.side_effect = send_request
+        with self.assertRaises(SandboxRequestError) as ctx:
+            self._fs.list("notes.txt")
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertNotIn("API_KEY", str(ctx.exception))
+
     def test_list_rejects_invalid_max_depth(self):
         for depth in (0, -1, True, "2"):
             with self.subTest(depth=depth), self.assertRaisesRegex(

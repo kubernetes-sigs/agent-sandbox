@@ -332,9 +332,6 @@ class AsyncFilesystem:
         levels it descends, where 1 lists only the directory's own entries.
         ``recursive=True`` needs the sandboxd runtime; the legacy python-runtime
         raises NotImplementedError.
-
-        On the sandboxd runtime, a file raises ``SandboxRequestError`` with
-        status 409.
         """
         span = trace.get_current_span()
         if span.is_recording():

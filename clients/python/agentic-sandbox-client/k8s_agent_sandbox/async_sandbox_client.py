@@ -28,7 +28,7 @@ import sys
 import tempfile
 import uuid
 from types import TracebackType
-from typing import Any, Generic, Literal, Self, TypeVar
+from typing import Any, Callable, Generic, Literal, Self, TypeVar
 
 from kubernetes import client as sync_client
 from kubernetes_asyncio import client as async_client
@@ -41,7 +41,7 @@ from .async_sandbox import AsyncSandbox
 from .exceptions import SandboxNotFoundError
 from .k8s_helper import K8sHelper
 from .pod_metadata import build_pod_metadata, validate_labels
-from .utils import construct_sandbox_claim_lifecycle_spec
+from .utils import construct_sandbox_claim_lifecycle_spec, run_cleanup_on_sigterm
 from .models import AdditionalPodMetadata, SandboxConnectionConfig, SandboxFileConfig, SandboxTracerConfig
 from .trace_manager import async_trace_span, create_tracer_manager, initialize_tracer, trace
 
@@ -200,13 +200,25 @@ class AsyncSandboxClient(Generic[T]):
         self._lock = asyncio.Lock()
         self._default_ssl_context = _DefaultSSLContext()
 
+        # Bind a static method to the cleanup data with functools.partial, so the hook never keeps
+        # the client alive. A bound method of the client would keep it alive until exit.
+        # Pass the api_client itself, not a copy, so exit cleanup reads its settings as they are at exit.
+        self._exit_cleanup = functools.partial(
+            AsyncSandboxClient._atexit_cleanup, self._active_connection_sandboxes, self._explicit_claims, api_client
+        )
         if cleanup:
-            # Register a static method bound to the cleanup data with functools.partial, so the hook
-            # never keeps the client alive. A bound method of the client would keep it alive until exit.
-            # Pass the api_client itself, not a copy, so exit cleanup reads its settings as they are at exit.
-            atexit.register(functools.partial(
-                AsyncSandboxClient._atexit_cleanup, self._active_connection_sandboxes, self._explicit_claims, api_client
-            ))
+            atexit.register(self._exit_cleanup)
+
+    def enable_auto_cleanup(self) -> Callable[[], None]:
+        """Deletes tracked sandboxes on SIGTERM, then terminates the process.
+
+        Claims named explicitly in create_sandbox() are kept, as in atexit cleanup.
+        Cleanup is cut off after 10 seconds. Returns a function that stops it, and
+        repeated calls return a no-op until then. Call it from the main thread,
+        since other threads cannot install a signal handler. An existing SIGTERM
+        handler or an ignored SIGTERM is left alone.
+        """
+        return run_cleanup_on_sigterm(self._exit_cleanup)
 
     async def __aenter__(self) -> Self:
         return self

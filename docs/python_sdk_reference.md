@@ -54,6 +54,22 @@ Initializes the SandboxClient.
 - `file_config` - File download limits for created and attached sandboxes.
   Defaults to unlimited downloads.
 
+<a id="k8s_agent_sandbox.sandbox_client.SandboxClient.enable_auto_cleanup"></a>
+
+#### enable\_auto\_cleanup
+
+```python
+def enable_auto_cleanup() -> Callable[[], None]
+```
+
+Deletes tracked sandboxes on SIGTERM, then terminates the process.
+
+Claims named explicitly in create_sandbox() are kept, as in atexit cleanup.
+Cleanup is cut off after 10 seconds. Returns a function that stops it, and
+repeated calls return a no-op until then. Call it from the main thread,
+since other threads cannot install a signal handler. An existing SIGTERM
+handler or an ignored SIGTERM is left alone.
+
 <a id="k8s_agent_sandbox.sandbox_client.SandboxClient.create_sandbox"></a>
 
 #### create\_sandbox

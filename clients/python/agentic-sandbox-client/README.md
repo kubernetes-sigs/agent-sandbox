@@ -174,6 +174,13 @@ with SandboxClient(connection_config=SandboxLocalTunnelConnectionConfig()) as cl
     print(sandbox.commands.run("echo 'Hello from Local!'").stdout)
 ```
 
+Neither the `with` block nor the `cleanup=True` atexit hook runs when the
+process receives SIGTERM (`kill`, `docker stop`, Pod shutdown). To also delete
+tracked sandboxes on SIGTERM, call `stop = client.enable_auto_cleanup()` from
+the main thread. Cleanup is cut off after 10 seconds. An application's own
+SIGTERM handler, or an ignored SIGTERM, is left alone. `AsyncSandboxClient` has
+the same method.
+
 You can pass per-claim environment variables when creating a sandbox:
 
 ```python
@@ -338,13 +345,18 @@ Neither is retried, and an append is not atomic. The legacy runtime raises
 a directory, or the sandbox root for `/`. `archive` is `bytes` or a binary file
 object. The legacy runtime raises `NotImplementedError`.
 
+`files.stat(path)` returns the `FileEntry` for one file or directory: its
+`name`, `type`, `size`, `mode` and `modified` time. `/` names the sandbox root.
+A missing path fails with a 404 `SandboxRequestError`. The legacy runtime
+raises `NotImplementedError`.
+
 ### 6. Async Client
 
 For async applications (FastAPI, aiohttp, async agent orchestrators), use the `AsyncSandboxClient`.
 Install the async extras first:
 
 ```bash
-pip install k8s-agent-sandbox[async]
+pip install "k8s-agent-sandbox[async]"
 ```
 
 The async client requires an explicit connection config — `SandboxLocalTunnelConnectionConfig`

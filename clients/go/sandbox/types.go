@@ -24,6 +24,7 @@ import (
 
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	extv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
+	processv1 "sigs.k8s.io/agent-sandbox/packages/sandboxd/spec/process/v1"
 )
 
 const (
@@ -92,6 +93,7 @@ type callOptions struct {
 	maxAttempts int // 0 = use default (maxAttempts const); 1 = no retry
 	env         map[string]string
 	cwd         string
+	pty         *processv1.PTY
 	appendWrite bool
 	createOnly  bool
 	recursive   bool
@@ -143,6 +145,15 @@ func WithEnv(env map[string]string) CallOption {
 func WithWorkingDir(dir string) CallOption {
 	return func(o *callOptions) {
 		o.cwd = dir
+	}
+}
+
+// WithPTY allocates a pseudo-terminal for Commands.Start and merges stderr into
+// stdout. Both dimensions must be in [1, 65535]. Run rejects the option; other
+// operations ignore it.
+func WithPTY(cols, rows uint32) CallOption {
+	return func(o *callOptions) {
+		o.pty = &processv1.PTY{Cols: cols, Rows: rows}
 	}
 }
 
@@ -222,6 +233,8 @@ type createOptions struct {
 	claimName            string
 	adoptExisting        bool
 	shutdownAfter        *time.Duration
+	shutdownPolicy       *extv1beta1.ShutdownPolicy
+	ttlAfterFinished     *int32
 	sandboxReadyTimeout  time.Duration
 }
 
@@ -242,6 +255,12 @@ func (co *createOptions) apply(o *Options) {
 	o.AdoptExisting = co.adoptExisting
 	if co.shutdownAfter != nil {
 		o.ShutdownAfter = *co.shutdownAfter
+	}
+	if co.shutdownPolicy != nil {
+		o.ShutdownPolicy = *co.shutdownPolicy
+	}
+	if co.ttlAfterFinished != nil {
+		o.TTLSecondsAfterFinished = co.ttlAfterFinished
 	}
 	if co.sandboxReadyTimeout != 0 {
 		o.SandboxReadyTimeout = co.sandboxReadyTimeout
@@ -313,6 +332,22 @@ func WithVolumeClaimTemplates(templates []sandboxv1beta1.PersistentVolumeClaimTe
 func WithShutdownAfter(d time.Duration) CreateOption {
 	return func(o *createOptions) {
 		o.shutdownAfter = &d
+	}
+}
+
+// WithShutdownPolicy sets spec.lifecycle.shutdownPolicy for a single
+// CreateSandbox call, replacing Client-level Options.ShutdownPolicy.
+func WithShutdownPolicy(p extv1beta1.ShutdownPolicy) CreateOption {
+	return func(o *createOptions) {
+		o.shutdownPolicy = &p
+	}
+}
+
+// WithTTLSecondsAfterFinished sets spec.lifecycle.ttlSecondsAfterFinished for a
+// single CreateSandbox call, replacing Client-level Options.TTLSecondsAfterFinished.
+func WithTTLSecondsAfterFinished(seconds int32) CreateOption {
+	return func(o *createOptions) {
+		o.ttlAfterFinished = &seconds
 	}
 }
 

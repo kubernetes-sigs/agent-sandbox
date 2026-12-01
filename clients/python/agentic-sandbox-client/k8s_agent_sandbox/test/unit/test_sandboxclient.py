@@ -15,6 +15,7 @@
 import ast
 import gc
 import json
+import signal
 import subprocess
 import sys
 import threading
@@ -115,6 +116,17 @@ class TestSandboxClient(unittest.TestCase):
             self.assertEqual(str(context.exception), "Timeout Error")
             # Ensure delete_sandbox_claim is called to cleanup orphan claim on failure
             self.mock_k8s_helper.delete_sandbox_claim.assert_called_once_with("sandbox-claim-1234abcd", "test-namespace")
+
+    @patch('uuid.uuid4')
+    def test_create_sandbox_interrupt_cleanup(self, mock_uuid):
+        mock_uuid.return_value.hex = '1234abcd'
+        self.mock_k8s_helper.wait_for_claim_ready.side_effect = KeyboardInterrupt()
+
+        with patch.object(self.client, '_create_claim'):
+            with self.assertRaises(KeyboardInterrupt):
+                self.client.create_sandbox("test-warmpool", "test-namespace")
+
+        self.mock_k8s_helper.delete_sandbox_claim.assert_called_once_with("sandbox-claim-1234abcd", "test-namespace")
 
     def test_get_sandbox_existing_active(self):
         mock_sandbox = MagicMock()
@@ -489,6 +501,16 @@ class TestSandboxClient(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             self.client.create_sandbox("test-warmpool", labels={"a" * 64: "value"})
         self.assertIn("exceeds max length", str(ctx.exception))
+
+    def test_validate_labels_rejects_trailing_newline(self):
+        # A regex "$" also matches before a trailing newline.
+        for labels in (
+            {"agent": "value\n"},
+            {"agent\n": "value"},
+            {"app.kubernetes.io\n/name": "value"},
+        ):
+            with self.subTest(labels=labels), self.assertRaises(ValueError):
+                validate_labels(labels)
 
     def test_validate_labels_accepts_prefixed_key(self):
         validate_labels({"app.kubernetes.io/name": "my-app"})
@@ -1003,6 +1025,7 @@ class TestConnectionConfigValidation(unittest.TestCase):
             "ns|sh",           # pipe attempt
             "ns&rm",           # ampersand attempt
             "",                # empty namespace
+            "default\n",       # trailing newline
         ]
         for ns in invalid_namespaces:
             with self.assertRaises(ValidationError):
@@ -1093,6 +1116,41 @@ def test_dropped_client_is_freed_and_its_exit_hook_still_cleans_up(tracked):
         helper.delete_sandbox_claim.assert_not_called()
     assert not generated.is_active
     assert not explicit.is_active
+
+
+def test_enable_auto_cleanup_deletes_tracked_sandboxes_on_sigterm():
+    script = """
+import os, signal, time
+from unittest.mock import patch
+from k8s_agent_sandbox.sandbox_client import SandboxClient
+from k8s_agent_sandbox.models import SandboxDirectConnectionConfig
+
+class Tracked:
+    def terminate(self):
+        print("terminated", flush=True)
+
+with patch("k8s_agent_sandbox.sandbox_client.K8sHelper"):
+    client = SandboxClient(connection_config=SandboxDirectConnectionConfig(api_url="http://unused:8080"))
+client._active_connection_sandboxes[("default", "claim-abc")] = Tracked()
+client.enable_auto_cleanup()
+os.kill(os.getpid(), signal.SIGTERM)
+time.sleep(30)
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == -signal.SIGTERM, result.stderr
+    assert result.stdout == "terminated\n"
+
+
+def test_cleanup_client_does_not_install_sigterm_handler():
+    # Start from the default action, since the handler is only installed over it.
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        with patch("k8s_agent_sandbox.sandbox_client.K8sHelper"), \
+                patch("k8s_agent_sandbox.sandbox_client.atexit"):
+            SandboxClient(connection_config=SandboxDirectConnectionConfig(api_url="http://sandbox.invalid"), cleanup=True)
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == '__main__':

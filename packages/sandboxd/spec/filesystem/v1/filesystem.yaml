@@ -148,7 +148,8 @@ paths:
             pattern: "^0[0-7]{3}$"
           description: >
             Octal permission bits applied to the written file (e.g. "0755" or "0644").
-            Defaults to "0644" for files and "0755" for directories.
+            Defaults to "0644" for new files and "0755" for directories. Replacing an
+            existing file keeps its permission bits.
             With append=true, applied only when the request creates the file.
             With type=directory or extract=tar, the bits apply only to a directory the request creates.
         - name: extract
@@ -226,6 +227,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+        "507":
+          $ref: "#/components/responses/InsufficientStorage"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -280,6 +283,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+        "507":
+          $ref: "#/components/responses/InsufficientStorage"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -312,6 +317,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+        "507":
+          $ref: "#/components/responses/InsufficientStorage"
         "500":
           $ref: "#/components/responses/InternalServerError"
 
@@ -546,6 +553,12 @@ components:
         The path's current state conflicts with the request, for example a directory
         that is not empty when recursive=false, a path that is not of the kind
         requested by the type query, or a file at the path when type=directory
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InsufficientStorage:
+      description: The sandbox filesystem is full or its quota is exhausted (code RESOURCE_EXHAUSTED)
       content:
         application/json:
           schema:

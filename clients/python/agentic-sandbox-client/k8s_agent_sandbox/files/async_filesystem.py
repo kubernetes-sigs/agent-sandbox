@@ -36,11 +36,14 @@ from k8s_agent_sandbox.files.filesystem import (
     _STREAM_CHUNK_SIZE,
     _list_endpoint,
     _mkdir_endpoint,
+    _require_stat_json,
     _check_write_options,
     _sandboxd_files_endpoint,
     _sandboxd_read_endpoint,
     _sandboxd_op_endpoint,
     _sandboxd_write_request,
+    _stat_endpoint,
+    _stat_entry,
     _transfer_endpoint,
 )
 from k8s_agent_sandbox.models import FileEntry, SandboxFileConfig
@@ -201,6 +204,9 @@ class AsyncFilesystem(ClosableClient):
         A configured ``max_download_size`` is enforced while downloading;
         exceeding it raises ``SandboxResponseTooLargeError`` without returning
         partial content. Downloads remain unlimited when it is unset.
+
+        On the sandboxd runtime, a directory raises ``SandboxRequestError``
+        with status 409, and the root path ``/`` raises ``ValueError``.
         """
         self._ensure_open()
         if self._file_config.max_download_size is not None:
@@ -248,6 +254,9 @@ class AsyncFilesystem(ClosableClient):
         ``SandboxResponseTooLargeError`` (a ``RuntimeError`` subclass). Data
         written before an error or cancellation remains in the destination.
         The returned value is the number of bytes written.
+
+        On the sandboxd runtime, a directory raises ``SandboxRequestError``
+        with status 409, and the root path ``/`` raises ``ValueError``.
         """
         self._ensure_open()
         return await self._read_to(path, destination, timeout, allow_unsafe_paths, max_bytes)
@@ -433,6 +442,30 @@ class AsyncFilesystem(ClosableClient):
         if span.is_recording():
             span.set_attribute("sandbox.file.exists", exists)
         return bool(exists)
+
+    @async_trace_span("stat")
+    async def stat(self, path: str, timeout: int = 60) -> FileEntry:
+        """Return the metadata of a sandboxd path. See ``Filesystem.stat``."""
+        span = trace.get_current_span()
+        if span.is_recording():
+            span.set_attribute("sandbox.file.path", path)
+        endpoint = _stat_endpoint(self.connector, path)
+        response = await self.connector.send_request(
+            "GET", endpoint, timeout=timeout, stream=True
+        )
+        try:
+            _require_stat_json(response.headers)
+            await response.aread()
+            return _stat_entry(response)
+        except httpx.HTTPError:
+            transport_token = response.extensions.get("sandboxd_transport_token")
+            if transport_token is not None:
+                await self.connector.invalidate_sandboxd_transport(
+                    None, transport_token=transport_token
+                )
+            raise
+        finally:
+            await response.aclose()
 
     @async_trace_span("delete")
     async def delete(

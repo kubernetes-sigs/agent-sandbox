@@ -99,6 +99,13 @@ PYTHON_TEST_SUITES = [
         "requirements": "requirements.txt",
     },
     {
+        "name": "ci-runner-sandbox",
+        # run_ci_job.py drives the Python SDK; the test mocks SandboxClient,
+        # so only the SDK wheel (requirements.txt) is needed, no cluster.
+        "dir": os.path.join("examples", "ci-runner-sandbox"),
+        "requirements": "requirements.txt",
+    },
+    {
         "name": "firecracker-sandbox",
         "dir": os.path.join("examples", "firecracker-sandbox"),
         "requirements": "requirements.txt",
@@ -246,6 +253,18 @@ PYTHON_TEST_SUITES = [
         "editable_installs": [
             (PYTHON_SDK_DIR, ""),
             (os.path.join("clients", "integrations", "openhands"), "[test]"),
+        ],
+    },
+    {
+        "name": "integrations-harbor",
+        "dir": os.path.join("clients", "integrations", "harbor"),
+        # Harbor itself requires Python >= 3.12. The harness is a test
+        # dependency: the suite exercises the environment against Harbor's
+        # real BaseEnvironment, so a Harbor signature change fails here.
+        "min_python": (3, 12),
+        "editable_installs": [
+            (os.path.join("clients", "python", "agentic-sandbox-client"), "[async]"),
+            (os.path.join("clients", "integrations", "harbor"), "[test]"),
         ],
     },
 ]

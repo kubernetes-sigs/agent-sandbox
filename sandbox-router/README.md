@@ -590,7 +590,7 @@ The Docker image is built by `dev/tools/push-images`, which is patched to use th
 
 ## Compatibility with the Python router
 
-This Go router is a **drop-in replacement** for the protocol contract: same `sandbox-router-svc:8080` Service name, same headers, same JSON error shape, same `PROXY_TIMEOUT_SECONDS` and `CLUSTER_DOMAIN` env-var support. It does not enforce `ROUTER_AUTH_TOKEN`, which the Python router requires, and refuses to start while it is set unless `--authz-mode` rejects tokenless requests (`scoped-token`, or `tokenreview` with `--authz-tokenreview-require-token`). The Python router's source is retained at `clients/python/agentic-sandbox-client/sandbox-router/` for reference until deprecation is formalized; the Docker images, however, are distinct (`sandbox-router` vs `sandbox-router-go`).
+This Go router is a **drop-in replacement** for the protocol contract: same `sandbox-router-svc:8080` Service name, same headers, same JSON error shape, same `PROXY_TIMEOUT_SECONDS` and `CLUSTER_DOMAIN` env-var support. It does not enforce `ROUTER_AUTH_TOKEN`, which the Python router requires, and refuses to start while it is set unless `--authz-mode` rejects tokenless requests (`scoped-token`, or `tokenreview` with `--authz-tokenreview-require-token`). Clients that send the shared token are rejected in both modes, so issue each a matching credential first. `tokenreview` admits any cluster-authenticated principal, so restrict router reachability or use `scoped-token`. The Python router's source is retained at `clients/python/agentic-sandbox-client/sandbox-router/` for reference until deprecation is formalized; the Docker images, however, are distinct (`sandbox-router` vs `sandbox-router-go`).
 
 What's new beyond the Python router:
 

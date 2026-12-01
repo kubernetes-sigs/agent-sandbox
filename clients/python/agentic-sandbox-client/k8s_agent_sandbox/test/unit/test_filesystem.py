@@ -489,7 +489,8 @@ class TestAsyncSandboxdFilesystem(unittest.IsolatedAsyncioTestCase):
 
         args, _ = self.connector.send_request.call_args
         self.assertEqual(
-            args[:2], ("GET", "v1/files/notes?recursive=true&max_depth=2")
+            args[:2],
+            ("GET", "v1/files/notes?type=directory&recursive=true&max_depth=2"),
         )
 
     async def test_list_rejects_invalid_max_depth(self):

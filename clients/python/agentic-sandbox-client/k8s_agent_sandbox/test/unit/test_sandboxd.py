@@ -211,12 +211,13 @@ class TestSandboxdFilesystem(unittest.TestCase):
         resp.json.return_value = {"path": "/notes", "entries": []}
         self._connector.send_request.return_value = resp
         for kwargs, endpoint in (
-            ({}, "v1/files/notes"),
-            ({"recursive": True}, "v1/files/notes?recursive=true"),
+            ({}, "v1/files/notes?type=directory"),
+            ({"recursive": True},
+             "v1/files/notes?type=directory&recursive=true"),
             ({"recursive": True, "max_depth": 2},
-             "v1/files/notes?recursive=true&max_depth=2"),
+             "v1/files/notes?type=directory&recursive=true&max_depth=2"),
             # max_depth has no effect without recursive.
-            ({"max_depth": 2}, "v1/files/notes"),
+            ({"max_depth": 2}, "v1/files/notes?type=directory"),
         ):
             with self.subTest(kwargs=kwargs):
                 self._fs.list("notes", **kwargs)

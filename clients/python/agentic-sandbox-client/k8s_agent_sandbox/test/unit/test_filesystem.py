@@ -489,8 +489,26 @@ class TestAsyncSandboxdFilesystem(unittest.IsolatedAsyncioTestCase):
 
         args, _ = self.connector.send_request.call_args
         self.assertEqual(
-            args[:2], ("GET", "v1/files/notes?recursive=true&max_depth=2")
+            args[:2],
+            ("GET", "v1/files/notes?type=directory&recursive=true&max_depth=2"),
         )
+
+    async def test_list_on_a_file_raises_409_without_its_contents(self):
+        # Like sandboxd, return the file for a plain GET and 409 for
+        # type=directory.
+        async def send_request(method, endpoint, **kwargs):
+            if "type=directory" in endpoint:
+                raise SandboxRequestError("path is a file", status_code=409)
+            response = MagicMock()
+            response.text = "API_KEY=secret"
+            response.json.side_effect = ValueError
+            return response
+        self.connector.send_request.side_effect = send_request
+
+        with self.assertRaises(SandboxRequestError) as ctx:
+            await self.fs.list("notes.txt")
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertNotIn("API_KEY", str(ctx.exception))
 
     async def test_list_rejects_invalid_max_depth(self):
         with self.assertRaisesRegex(ValueError, "max_depth"):

@@ -102,6 +102,25 @@ func TestExtractControllerMetrics(t *testing.T) {
 		},
 		{
 			// Bare descriptor; Gauge type comes from the MustNewConstMetric
+			// call in warmpool_expectations_collector.go.
+			Name:   "agent_sandbox_warmpool_expectations_pending",
+			Type:   typeGauge,
+			Labels: []string{"namespace", "warmpool_name", "type"},
+		},
+		{
+			Name:   "agent_sandbox_warmpool_expectations_timeout_total",
+			Type:   typeCounter,
+			Labels: []string{"namespace", "warmpool_name"},
+		},
+		{
+			// Bare descriptor; Gauge type comes from the MustNewConstMetric
+			// call in warmpool_expectations_collector.go.
+			Name:   "agent_sandbox_warmpool_expectations_wait_seconds",
+			Type:   typeGauge,
+			Labels: []string{"namespace", "warmpool_name"},
+		},
+		{
+			// Bare descriptor; Gauge type comes from the MustNewConstMetric
 			// call in warmpool_collector.go.
 			Name:   "agent_sandbox_warmpool_size",
 			Type:   typeGauge,

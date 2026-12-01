@@ -62,6 +62,10 @@ const (
 	SandboxStatusSucceeded = "succeeded"
 	SandboxStatusFailed    = "failed"
 
+	// Expectation type values for the agent_sandbox_warmpool_expectations_pending metric.
+	ExpectationTypeCreate = "create"
+	ExpectationTypeDelete = "delete"
+
 	// ObservabilityAnnotation is the annotation key for the time the controller first observed the claim.
 	ObservabilityAnnotation = "agents.x-k8s.io/controller-first-observed-at"
 
@@ -299,6 +303,43 @@ var (
 		nil,
 	)
 
+	// AgentSandboxWarmPoolExpectationsPendingDesc describes the
+	// agent_sandbox_warmpool_expectations_pending metric.
+	// Labels:
+	// - namespace: the namespace of the warm pool
+	// - warmpool_name: the name of the warm pool
+	// - type: "create" | "delete".
+	AgentSandboxWarmPoolExpectationsPendingDesc = prometheus.NewDesc(
+		"agent_sandbox_warmpool_expectations_pending",
+		"Number of unsatisfied in-flight sandbox expectations per warm pool, by expectation type.",
+		[]string{"namespace", "warmpool_name", "type"},
+		nil,
+	)
+
+	// AgentSandboxWarmPoolExpectationsWaitSecondsDesc describes the
+	// agent_sandbox_warmpool_expectations_wait_seconds metric.
+	// Labels:
+	// - namespace: the namespace of the warm pool
+	// - warmpool_name: the name of the warm pool.
+	AgentSandboxWarmPoolExpectationsWaitSecondsDesc = prometheus.NewDesc(
+		"agent_sandbox_warmpool_expectations_wait_seconds",
+		"Age in seconds of each warm pool's outstanding expectations record, measured from the last raise.",
+		[]string{"namespace", "warmpool_name"},
+		nil,
+	)
+
+	// WarmPoolExpectationsTimeoutTotal counts warm pools unlocked by the expectations timeout.
+	// Labels:
+	// - namespace: the namespace of the warm pool
+	// - warmpool_name: the name of the warm pool.
+	WarmPoolExpectationsTimeoutTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "agent_sandbox_warmpool_expectations_timeout_total",
+			Help: "Total number of times the expectations timeout unlocked a warm pool after its watch events were lost or delayed.",
+		},
+		[]string{"namespace", "warmpool_name"},
+	)
+
 	buildVersionInfo = version.Get()
 
 	// BuildInfo exposes agent-sandbox-controller build metadata as a constant gauge.
@@ -332,6 +373,7 @@ func init() {
 	metrics.Registry.MustRegister(SandboxFinishedTotal)
 	metrics.Registry.MustRegister(SandboxExpiredTotal)
 	metrics.Registry.MustRegister(SandboxClaimCreationTotal)
+	metrics.Registry.MustRegister(WarmPoolExpectationsTimeoutTotal)
 	metrics.Registry.MustRegister(BuildInfo)
 }
 
@@ -454,4 +496,10 @@ func RecordSandboxExpired(namespace, templateName, ownedBy, shutdownPolicy strin
 // The createdBy value is automatically normalized.
 func RecordSandboxClaimCreation(namespace, templateName, launchType, warmPoolName, podCondition, createdBy string) {
 	SandboxClaimCreationTotal.WithLabelValues(namespace, templateName, launchType, warmPoolName, podCondition, NormalizeCreatedBy(createdBy)).Inc()
+}
+
+// RecordWarmPoolExpectationsTimeout increments the count of warm pools unlocked
+// by the expectations timeout.
+func RecordWarmPoolExpectationsTimeout(namespace, warmPoolName string) {
+	WarmPoolExpectationsTimeoutTotal.WithLabelValues(namespace, warmPoolName).Inc()
 }

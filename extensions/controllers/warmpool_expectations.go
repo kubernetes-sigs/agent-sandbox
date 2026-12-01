@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/types"
+	asmetrics "sigs.k8s.io/agent-sandbox/internal/metrics"
 )
 
 // expectationsTimeout is how long recorded expectations are trusted before the
@@ -104,6 +105,7 @@ func (e *warmPoolExpectations) satisfiedLocked(key types.NamespacedName) bool {
 		// Conservative fallback: a watch event was lost or the apiserver is
 		// severely degraded. Trust the cache again rather than wedging the
 		// pool forever.
+		asmetrics.RecordWarmPoolExpectationsTimeout(key.Namespace, key.Name)
 		delete(e.pools, key)
 		return true
 	}
@@ -239,4 +241,27 @@ func (e *warmPoolExpectations) Forget(key types.NamespacedName) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.pools, key)
+}
+
+// Snapshot exports each pool's outstanding expectations for the metrics
+// collector. It omits records past expectationsTimeout, which the gate
+// already treats as satisfied.
+func (e *warmPoolExpectations) Snapshot() []asmetrics.WarmPoolExpectationSnapshot {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.now()
+	var out []asmetrics.WarmPoolExpectationSnapshot
+	for key, entry := range e.pools {
+		if now.Sub(entry.raisedAt) > expectationsTimeout {
+			continue
+		}
+		out = append(out, asmetrics.WarmPoolExpectationSnapshot{
+			Namespace:        key.Namespace,
+			WarmPoolName:     key.Name,
+			PendingCreations: entry.pendingCreations,
+			PendingDeletions: len(entry.pendingDeletions),
+			RaisedAt:         entry.raisedAt,
+		})
+	}
+	return out
 }

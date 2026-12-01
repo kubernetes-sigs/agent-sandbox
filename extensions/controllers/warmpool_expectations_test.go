@@ -20,8 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
+	asmetrics "sigs.k8s.io/agent-sandbox/internal/metrics"
 )
 
 func expKey(name string) types.NamespacedName {
@@ -233,4 +235,70 @@ func TestWarmPoolExpectations_ConcurrentMixedOps(t *testing.T) {
 		e.Forget(key)
 		require.True(t, e.SatisfiedExpectations(key))
 	}
+}
+
+func TestWarmPoolExpectations_Snapshot(t *testing.T) {
+	e := newWarmPoolExpectations()
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	key := expKey("pool-a")
+
+	require.Empty(t, e.Snapshot())
+
+	require.True(t, e.TryExpectCreations(key, 2))
+	e.ExpectDeletion(key, "uid-1")
+	snap := e.Snapshot()
+	require.Len(t, snap, 1)
+	require.Equal(t, "default", snap[0].Namespace)
+	require.Equal(t, "pool-a", snap[0].WarmPoolName)
+	require.Equal(t, 2, snap[0].PendingCreations)
+	require.Equal(t, 1, snap[0].PendingDeletions)
+	require.Equal(t, now, snap[0].RaisedAt)
+
+	e.CreationObserved(key)
+	require.Equal(t, 1, e.Snapshot()[0].PendingCreations)
+
+	e.DeletionObserved(key, "uid-1")
+	e.CreationObserved(key)
+	require.Empty(t, e.Snapshot(), "satisfied records must not export series")
+}
+
+func TestWarmPoolExpectations_SnapshotForget(t *testing.T) {
+	e := newWarmPoolExpectations()
+	key := expKey("pool-a")
+	require.True(t, e.TryExpectCreations(key, 1))
+	e.Forget(key)
+	require.Empty(t, e.Snapshot())
+}
+
+func TestWarmPoolExpectations_SnapshotExcludesExpired(t *testing.T) {
+	e := newWarmPoolExpectations()
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	key := expKey("pool-a")
+	require.True(t, e.TryExpectCreations(key, 1))
+
+	now = now.Add(expectationsTimeout + time.Second)
+	// The gate already treats expired records as satisfied; the snapshot
+	// must agree without waiting for a reconcile to garbage collect them.
+	require.Empty(t, e.Snapshot())
+}
+
+func TestWarmPoolExpectations_TimeoutIncrementsCounter(t *testing.T) {
+	asmetrics.WarmPoolExpectationsTimeoutTotal.Reset()
+	e := newWarmPoolExpectations()
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	key := expKey("pool-a")
+
+	require.True(t, e.TryExpectCreations(key, 1))
+	now = now.Add(expectationsTimeout + time.Second)
+	require.True(t, e.SatisfiedExpectations(key))
+	require.InDelta(t, float64(1), testutil.ToFloat64(
+		asmetrics.WarmPoolExpectationsTimeoutTotal.WithLabelValues("default", "pool-a")), 1e-9)
+
+	// The record is gone; further checks must not count the unlock again.
+	require.True(t, e.SatisfiedExpectations(key))
+	require.InDelta(t, float64(1), testutil.ToFloat64(
+		asmetrics.WarmPoolExpectationsTimeoutTotal.WithLabelValues("default", "pool-a")), 1e-9)
 }

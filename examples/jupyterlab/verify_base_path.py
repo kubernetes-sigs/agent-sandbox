@@ -18,10 +18,10 @@ Run it against the sandbox-router (see README.md for the port-forward step):
 
     BASE_URL=http://127.0.0.1:8080 \
     PREFIX=/sandboxes/default/jupyterlab-base-path/8888 \
-      python3 verify.py
+      python3 verify_base_path.py
 
-PREFIX must match the sandbox's base_url in sandbox.yaml. Prints PASS/FAIL per
-check and exits non-zero on any FAIL.
+PREFIX must match the sandbox's base_url in jupyterlab-base-path.yaml. Prints
+PASS/FAIL per check and exits non-zero on any FAIL.
 """
 import http.client
 import http.cookiejar

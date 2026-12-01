@@ -239,7 +239,7 @@ function rateSeries(s) {
     const t = [], v = [];
     for (let i = 1; i < s.t.length; i++) {
         const dt = s.t[i] - s.t[i - 1];
-        if (dt <= 0) continue;
+        if (!(dt > 0)) continue;
         const dv = s.v[i] - s.v[i - 1];
         t.push((s.t[i] + s.t[i - 1]) / 2);
         v.push(dv < 0 ? null : dv / dt);

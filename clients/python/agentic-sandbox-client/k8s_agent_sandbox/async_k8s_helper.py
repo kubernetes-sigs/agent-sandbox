@@ -422,6 +422,10 @@ class AsyncK8sHelper:
 
     async def delete_sandbox_claim(self, name: str, namespace: str, *, expected_uid: str | None = None) -> None:
         """Deletes a SandboxClaim, optionally requiring a matching UID."""
+        # An empty name would DELETE the collection URL and remove every claim
+        # in the namespace.
+        if not name:
+            return
         await self._ensure_initialized()
 
         delete_kwargs: dict[str, Any] = {}

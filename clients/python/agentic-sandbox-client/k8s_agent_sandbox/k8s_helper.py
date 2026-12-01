@@ -386,6 +386,10 @@ class K8sHelper:
                 pair) forwarded to the underlying urllib3-based request.
             expected_uid: If provided, delete only the Claim with this UID.
         """
+        # An empty name would DELETE the collection URL and remove every claim
+        # in the namespace.
+        if not name:
+            return
         delete_kwargs: dict[str, Any] = {}
         if expected_uid is not None:
             delete_kwargs["body"] = client.V1DeleteOptions(

@@ -1139,6 +1139,11 @@ export class SandboxClient {
    * Closes the sandbox handle (if tracked) and deletes the Kubernetes resources.
    */
   async deleteSandbox(claimName: string, namespace?: string): Promise<void> {
+    // An empty name would DELETE the collection URL and remove every claim in
+    // the namespace. Handles from getSandboxByName() have claimName "".
+    if (!claimName) {
+      return;
+    }
     const ns = namespace || this.defaultNamespace;
     const key = `${ns}/${claimName}`;
 

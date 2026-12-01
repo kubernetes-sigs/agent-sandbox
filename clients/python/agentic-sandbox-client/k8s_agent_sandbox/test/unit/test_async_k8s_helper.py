@@ -567,10 +567,11 @@ class TestAsyncK8sHelperDeleteSandboxClaim(unittest.IsolatedAsyncioTestCase):
 
         await self.helper.delete_sandbox_claim("missing-claim", "default")
 
-    async def test_delete_empty_name_sends_no_request(self):
+    async def test_delete_invalid_name_sends_no_request(self):
         self.helper.custom_objects_api.delete_namespaced_custom_object = AsyncMock()
 
-        await self.helper.delete_sandbox_claim("", "default")
+        for name in ("", ".", ".."):
+            await self.helper.delete_sandbox_claim(name, "default")
 
         self.helper.custom_objects_api.delete_namespaced_custom_object.assert_not_called()
 

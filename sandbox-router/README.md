@@ -323,7 +323,7 @@ For every inbound request, the proxy resolves the upstream in this order: explic
 
 ## Authorization
 
-The router resolves the upstream after header parsing, then runs every request through an `authz.Authorizer` before proxying it, so authorization sees the Sandbox UID the cache selected. The default is `authz.AllowAll`, which does not authenticate requests: anything that reaches the router with a valid `X-Sandbox-ID` is forwarded. It does not read `ROUTER_AUTH_TOKEN`, so the router refuses to start with `allow-all` while that variable is set. Two other built-in authorizers — TokenReview and scoped-token, both described below — are selectable via `--authz-mode`.
+The router resolves the upstream after header parsing, then runs every request through an `authz.Authorizer` before proxying it, so authorization sees the Sandbox UID the cache selected. The default is `authz.AllowAll`, which does not authenticate requests: anything that reaches the router with a valid `X-Sandbox-ID` is forwarded. Two other built-in authorizers — TokenReview and scoped-token, both described below — are selectable via `--authz-mode`.
 
 The `Authorizer` interface is intentionally simple:
 
@@ -590,7 +590,7 @@ The Docker image is built by `dev/tools/push-images`, which is patched to use th
 
 ## Compatibility with the Python router
 
-This Go router is a **drop-in replacement** for the protocol contract: same `sandbox-router-svc:8080` Service name, same headers, same JSON error shape, same `PROXY_TIMEOUT_SECONDS` and `CLUSTER_DOMAIN` env-var support. It does not read `ROUTER_AUTH_TOKEN`, which the Python router requires, and refuses to start with the default `allow-all` while it is set. When switching, set `--authz-mode=scoped-token`, or `tokenreview` with `--authz-tokenreview-require-token`. The Python router's source is retained at `clients/python/agentic-sandbox-client/sandbox-router/` for reference until deprecation is formalized; the Docker images, however, are distinct (`sandbox-router` vs `sandbox-router-go`).
+This Go router is a **drop-in replacement** for the protocol contract: same `sandbox-router-svc:8080` Service name, same headers, same JSON error shape, same `PROXY_TIMEOUT_SECONDS` and `CLUSTER_DOMAIN` env-var support. It does not enforce `ROUTER_AUTH_TOKEN`, which the Python router requires, and refuses to start while it is set unless `--authz-mode` rejects tokenless requests (`scoped-token`, or `tokenreview` with `--authz-tokenreview-require-token`). The Python router's source is retained at `clients/python/agentic-sandbox-client/sandbox-router/` for reference until deprecation is formalized; the Docker images, however, are distinct (`sandbox-router` vs `sandbox-router-go`).
 
 What's new beyond the Python router:
 

@@ -41,6 +41,11 @@ const (
 
 	EnvTLSMinVersion   = "TLS_MIN_VERSION"
 	EnvTLSCipherSuites = "TLS_CIPHER_SUITES"
+
+	// EnvAuthToken is the shared token the Python router enforced. The Go
+	// router never reads its value; Validate refuses to start while it is
+	// set without an authorizer that rejects tokenless requests.
+	EnvAuthToken = "ROUTER_AUTH_TOKEN"
 )
 
 // LookupEnvFunc matches the signature of os.LookupEnv. Tests inject a fake.
@@ -156,8 +161,7 @@ func RegisterFlags(fs *flag.FlagSet, c *Config, lookup LookupEnvFunc) {
 			"Auto-enabled when either env var is set; pass --enable-otel-metrics=false "+
 			"to override.")
 	stringEnumVar(fs, (*string)(&c.AuthzMode), "authz-mode", string(c.AuthzMode),
-		"Per-request authorization strategy: allow-all (default, no auth; "+
-			"startup fails if ROUTER_AUTH_TOKEN is set, since it is not read), "+
+		"Per-request authorization strategy: allow-all (default, no auth), "+
 			"tokenreview (validate Bearer tokens via the K8s TokenReview API), "+
 			"or scoped-token (validate a per-sandbox signed token minted "+
 			"out-of-band; see --authz-scoped-token-secret-file). "+
@@ -352,6 +356,9 @@ func applyEnvDefaults(c *Config, lookup LookupEnvFunc) {
 	}
 	if v, ok := lookup(EnvKubeconfig); ok && v != "" {
 		c.Kubeconfig = v
+	}
+	if v, ok := lookup(EnvAuthToken); ok && v != "" {
+		c.legacyAuthTokenSet = true
 	}
 	if v, ok := lookup(EnvTLSMinVersion); ok && v != "" {
 		c.TLSMinVersion = v

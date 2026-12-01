@@ -109,9 +109,6 @@ const cacheSyncTimeout = 90 * time.Second
 const probeStartupTimeout = 120 * time.Second
 
 func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
-	if err := rejectIgnoredAuthToken(cfg.AuthzMode); err != nil {
-		return err
-	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -393,18 +390,6 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 		"pathRoutingRewriteResponses", cfg.PathRoutingRewriteResponses,
 	)
 	return srv.Run(ctx)
-}
-
-// rejectIgnoredAuthToken fails startup when ROUTER_AUTH_TOKEN is set with
-// allow-all. The Python router enforces that token, so a migrated deployment
-// would otherwise become open without any error. The other modes
-// authenticate through their own credentials.
-func rejectIgnoredAuthToken(mode config.AuthzMode) error {
-	if mode == config.AuthzAllowAll && os.Getenv("ROUTER_AUTH_TOKEN") != "" {
-		return errors.New("ROUTER_AUTH_TOKEN is set but --authz-mode=allow-all ignores it and would leave the router open; " +
-			"set --authz-mode=scoped-token (or tokenreview with --authz-tokenreview-require-token), or unset ROUTER_AUTH_TOKEN")
-	}
-	return nil
 }
 
 // buildKubernetesClient returns a typed client built from kubeconfigPath

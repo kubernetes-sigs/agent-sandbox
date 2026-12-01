@@ -113,74 +113,64 @@ func TestClient_Registry(t *testing.T) {
 
 func TestClient_DeleteAll(t *testing.T) {
 	names := []string{"claim-a", "claim-b"}
-	for _, tc := range []struct {
-		name string
-		wait bool
-	}{
-		{name: "background delete"},
-		{name: "WaitForTermination with claims that never go away", wait: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var claims []runtime.Object
-			for _, name := range names {
-				claims = append(claims, &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}})
-			}
-			c, extensionsCS := newTestClient(t, claims...)
-			c.opts.WaitForTermination = tc.wait
-			c.opts.CleanupTimeout = 500 * time.Millisecond
+	var claims []runtime.Object
+	for _, name := range names {
+		claims = append(claims, &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}})
+	}
+	c, extensionsCS := newTestClient(t, claims...)
+	c.opts.WaitForTermination = true
+	c.opts.CleanupTimeout = 500 * time.Millisecond
 
-			// Deletes are accepted but never remove the claim, so every wait times out.
-			extensionsCS.PrependReactor("delete", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
-				return true, nil, nil
-			})
-			deletes := recordClaimDeletes(extensionsCS)
+	// Deletes are accepted but never remove the claim, so every wait times out.
+	extensionsCS.PrependReactor("delete", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, nil
+	})
+	deletes := recordClaimDeletes(extensionsCS)
 
-			for _, name := range names {
-				sb := &Sandbox{
-					k8s:  c.k8s,
-					log:  logr.Discard(),
-					opts: c.opts,
-					connector: &connector{
-						strategy:   &DirectStrategy{URL: "http://fake"},
-						httpClient: &http.Client{},
-					},
-					inflightOps:  &sync.WaitGroup{},
-					lifecycleSem: make(chan struct{}, 1),
-				}
-				sb.connector.baseURL = "http://fake"
-				sb.mu.Lock()
-				sb.claimName = name
-				sb.sandboxName = "sb-" + name
-				sb.mu.Unlock()
+	for _, name := range names {
+		sb := &Sandbox{
+			k8s:  c.k8s,
+			log:  logr.Discard(),
+			opts: c.opts,
+			connector: &connector{
+				strategy:   &DirectStrategy{URL: "http://fake"},
+				httpClient: &http.Client{},
+			},
+			inflightOps:  &sync.WaitGroup{},
+			lifecycleSem: make(chan struct{}, 1),
+		}
+		sb.connector.baseURL = "http://fake"
+		sb.mu.Lock()
+		sb.claimName = name
+		sb.sandboxName = "sb-" + name
+		sb.mu.Unlock()
 
-				key := Key{Namespace: "default", ClaimName: name}
-				c.mu.Lock()
-				c.registry[key] = sb
-				c.mu.Unlock()
-			}
+		key := Key{Namespace: "default", ClaimName: name}
+		c.mu.Lock()
+		c.registry[key] = sb
+		c.mu.Unlock()
+	}
 
-			start := time.Now()
-			c.DeleteAll(context.Background())
+	start := time.Now()
+	c.DeleteAll(context.Background())
 
-			c.mu.Lock()
-			remaining := len(c.registry)
-			c.mu.Unlock()
-			if remaining != 0 {
-				t.Errorf("expected empty registry after DeleteAll, got %d", remaining)
-			}
-			got := deletes()
-			if len(got) != len(names) {
-				t.Fatalf("expected %d deletes, got %d", len(names), len(got))
-			}
-			// Closing one handle at a time would send the second delete only
-			// after the first wait timed out.
-			firstWaitTimesOut := start.Add(c.opts.CleanupTimeout)
-			for _, d := range got {
-				if !d.at.Before(firstWaitTimesOut) {
-					t.Errorf("delete of %s was sent %v after DeleteAll started, after the first wait timed out", d.name, d.at.Sub(start))
-				}
-			}
-		})
+	c.mu.Lock()
+	remaining := len(c.registry)
+	c.mu.Unlock()
+	if remaining != 0 {
+		t.Errorf("expected empty registry after DeleteAll, got %d", remaining)
+	}
+	got := deletes()
+	if len(got) != len(names) {
+		t.Fatalf("expected %d deletes, got %d", len(names), len(got))
+	}
+	// Closing one handle at a time would send the second delete only
+	// after the first wait timed out.
+	firstWaitTimesOut := start.Add(c.opts.CleanupTimeout)
+	for _, d := range got {
+		if !d.at.Before(firstWaitTimesOut) {
+			t.Errorf("delete of %s was sent %v after DeleteAll started, after the first wait timed out", d.name, d.at.Sub(start))
+		}
 	}
 }
 

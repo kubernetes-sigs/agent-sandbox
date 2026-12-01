@@ -492,7 +492,7 @@ func (c *Config) Validate() error {
 	}
 	if c.legacyAuthTokenSet && (c.AuthzMode == AuthzAllowAll ||
 		c.AuthzMode == AuthzTokenReview && !c.AuthzTokenReviewRequireToken) {
-		return fmt.Errorf("%s is set but this router does not read it and --authz-mode=%s would accept requests without credentials; "+
+		return fmt.Errorf("%s is set but this router does not enforce it and --authz-mode=%s would accept requests without credentials; "+
 			"use --authz-mode=scoped-token, or tokenreview with --authz-tokenreview-require-token, or unset %s",
 			EnvAuthToken, c.AuthzMode, EnvAuthToken)
 	}

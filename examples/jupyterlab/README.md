@@ -27,6 +27,8 @@ kubectl get pods -n agent-sandbox-system
 ├── ../../README.md              # Agent-sandbox installation guide
 ├── jupyterlab.yaml              # Modular deployment (Secret + Sandbox only)
 ├── jupyterlab-full.yaml         # All-in-one deployment (+ ConfigMap with file contents)
+├── jupyterlab-base-path.yaml    # Variant served under the sandbox-router path prefix
+├── verify_base_path.py          # Checks for the path-prefix variant
 └── files/
     ├── download_models.py       # Script to download HuggingFace models
     ├── experiment.ipynb         # Notebook demonstrating complete ML workflow
@@ -138,6 +140,123 @@ kubectl port-forward --address 0.0.0.0 pod/jupyterlab-sandbox 8888:8888
 - Or click `welcome.ipynb` in the JupyterLab file browser
 
 **No password required** (authentication disabled for sandbox use).
+
+## Variant: JupyterLab under a browser path prefix
+
+`jupyterlab-base-path.yaml` is a separate, smaller Sandbox named
+`jupyterlab-base-path`. It has no init container, ConfigMap, or PVC, so you can
+apply it without the installation steps above. It serves JupyterLab through the
+sandbox-router at a browser-safe path:
+
+```text
+/sandboxes/<namespace>/<sandbox-id>/<port>/...
+```
+
+It shows the contract that
+[#1109](https://github.com/kubernetes-sigs/agent-sandbox/issues/1109) asks for:
+the sandbox identity stays in the browser-visible path, and nothing in the
+browser needs a wildcard host or custom headers.
+
+### How it works
+
+The router runs with two flags:
+
+- `--path-routing-prefix=/sandboxes` lets a request address a sandbox by path.
+- `--path-routing-preserve-prefix` forwards the full path to the sandbox
+  instead of stripping the prefix.
+
+The manifest (`jupyterlab-base-path.yaml`) starts JupyterLab with
+`--ServerApp.base_url` set to the same prefix. JupyterLab then emits prefixed
+redirects, `Set-Cookie` paths, asset URLs, kernelspec URLs and kernel
+WebSockets on its own, so the router does not rewrite response bodies.
+
+Without `--path-routing-preserve-prefix`, the router strips the prefix and
+rewrites upstream `Location` and `Set-Cookie` paths under it. That mode is for
+apps that have no base-path setting.
+
+### Run it
+
+Requires a cluster with the agent-sandbox controller and the sandbox-router
+built from this repo (`sandbox-router/`).
+
+The router must run with the path-routing flags. Add these to the container
+`args` in `sandbox-router/deploy/deployment.yaml` (the manifest there ships
+without them, so header-only behavior is unchanged for everyone else):
+
+```yaml
+        args:
+        # ...existing args...
+        - --path-routing-prefix=/sandboxes
+        - --path-routing-preserve-prefix
+```
+
+Editing the file does not change a router that is already running. Apply the
+change the same way you deployed the router. For the base manifests, run
+`kubectl apply -k sandbox-router/deploy/` from the repository root. If you
+deployed the router from an overlay or from the router's own chart in
+`sandbox-router/helm`, set the two flags there instead, because the base
+command replaces your Deployment's settings. The chart takes them as
+`router.pathRoutingPrefix` and `router.extraArgs`.
+
+The commands below use the `agent-sandbox-system` namespace and the
+`sandbox-router-svc` Service, which is what the base manifests deploy. The
+chart deploys the router into the Helm release namespace unless you set
+`namespace.name`, and it names the Service after `service.name` when you set
+it. If your router differs, use your namespace and Service name in the
+`kubectl rollout status` and `kubectl port-forward` commands.
+
+Then wait for the new router Pods:
+
+```bash
+kubectl rollout status deployment/sandbox-router -n agent-sandbox-system
+```
+
+`verify_base_path.py` uses the `websocket-client` Python package for its
+kernel WebSocket check. Install it with `pip install websocket-client`.
+
+Then, from this directory:
+
+```bash
+kubectl apply -f jupyterlab-base-path.yaml
+kubectl wait --for=condition=Ready sandbox/jupyterlab-base-path -n default --timeout=300s
+
+# The base manifests name the router Service sandbox-router-svc and put it in
+# the agent-sandbox-system namespace (sandbox-router/deploy/service.yaml).
+kubectl port-forward svc/sandbox-router-svc 8080:8080 -n agent-sandbox-system &
+
+# Run the same contract checks against the router.
+BASE_URL=http://127.0.0.1:8080 \
+PREFIX=/sandboxes/default/jupyterlab-base-path/8888 \
+  python3 verify_base_path.py
+```
+
+`verify_base_path.py` checks that:
+
+- the app is not reachable without the prefix,
+- a prefix without a trailing slash redirects to a prefixed `Location`,
+- the lab page and its assets are under the prefix,
+- kernelspec resource URLs are under the prefix,
+- cookies are scoped to the prefix,
+- a kernel starts over REST and executes code over a WebSocket under the prefix.
+
+While the port-forward runs, the browser reaches JupyterLab at
+<http://127.0.0.1:8080/sandboxes/default/jupyterlab-base-path/8888/lab>.
+
+### Notes
+
+- Authentication is disabled (`--ServerApp.token=''`) to keep the demo short.
+  Do not expose this sandbox outside the cluster as written.
+- The router manifests in `sandbox-router/deploy/` leave the router at its
+  default `--authz-mode=allow-all`, which accepts requests without credentials.
+  Anyone who can reach the router can therefore reach this JupyterLab server.
+- Keep `--path-routing-preserve-prefix` on for this example. In the default
+  mode the router strips the prefix, so JupyterLab receives paths that do not
+  match its `base_url` and requests fail.
+- The XSRF check stays on. With `base_url` set, the `_xsrf` cookie is scoped to
+  the sandbox prefix instead of `Path=/`, so sandboxes do not collide.
+- `base_url` is built from the Pod's namespace and name through the Downward
+  API, so it matches the route the router uses without hardcoding either value.
+- Delete the variant with `kubectl delete sandbox jupyterlab-base-path -n default`.
 
 ## What Gets Deployed
 

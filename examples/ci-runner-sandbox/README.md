@@ -165,8 +165,7 @@ Three layers make sure no sandbox outlives its job:
   environment variable.
 * **Sizing the pool:** set warm pool `replicas` to your peak number of
   concurrent jobs; claims beyond the pool wait for a cold start. Autoscale
-  with [hpa-swp-scaling](../hpa-swp-scaling) or
-  [keda-scale-to-zero](../keda-scale-to-zero).
+  with [keda-scale-to-zero](../keda-scale-to-zero).
 * **Egress control:** CI jobs often only need your git host, package
   registries, and artifact storage. Restrict egress with a NetworkPolicy —
   see [composing-sandbox-nw-policies](../composing-sandbox-nw-policies) and

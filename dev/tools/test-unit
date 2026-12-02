@@ -89,11 +89,6 @@ PYTHON_TEST_SUITES = [
         "dir": os.path.join("examples", "deer-flow-sandbox"),
     },
     {
-        "name": "hpa-swp-scaling",
-        "dir": os.path.join("examples", "hpa-swp-scaling"),
-        "requirements": "requirements.txt",
-    },
-    {
         "name": "keda-scale-to-zero",
         "dir": os.path.join("examples", "keda-scale-to-zero"),
         "requirements": "requirements.txt",

@@ -84,7 +84,7 @@ class TemplateSpec(BaseModel):
   # a policy create and delete per template, and keep a per-template label
   # identity-relevant on GKE Dataplane V2 (Cilium). The SDK also patches the mode
   # onto a pre-existing template it owns.
-  # See examples/agent-sandbox-rl-network-policy.
+  # See examples/network_policy.
   network_policy_management: str | None = None
   # Pod hardening, stated explicitly in the rendered spec: no ServiceAccount
   # token (the controller already defaults automount to false on the pods it

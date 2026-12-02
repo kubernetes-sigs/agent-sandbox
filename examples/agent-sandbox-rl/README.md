@@ -676,7 +676,7 @@ way to declare a fresh grading sidecar next to the runtime container),
 NetworkPolicy per template; `"Unmanaged"` to run one namespace-wide policy on the
 shared `app=agent-sandbox-rl` pod label instead, and `preflight()` warns if no policy
 selects the fleet's pods; see
-[examples/agent-sandbox-rl-network-policy](../agent-sandbox-rl-network-policy)).
+[`examples/network_policy`](examples/network_policy/README.md)).
 
 **Dataset rows and image manifests:** `load_tasks` takes a `TaskSource`, a list of
 images, `Task`s, or dataset rows (dicts). A row's image is found under the SDK's

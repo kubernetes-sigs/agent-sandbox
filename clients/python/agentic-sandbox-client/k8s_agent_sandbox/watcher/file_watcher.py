@@ -136,6 +136,7 @@ class FileWatcher:
             # For server-streaming RPCs, stub.WatchDir() returns the stream
             # immediately; gRPC errors surface during iteration, not at the
             # call site. Wrap both to be safe.
+            stream = None
             try:
                 stream = stub.WatchDir(request)
                 for proto_event in stream:
@@ -157,6 +158,9 @@ class FileWatcher:
                 raise RuntimeError(
                     f"sandboxd file watcher service failed ({code}): {details}"
                 ) from e
+            finally:
+                if stream is not None:
+                    stream.cancel()
         except Exception:
             if span.is_recording():
                 try:

@@ -99,6 +99,29 @@ async def test_async_watch_cancels_stream_when_consumer_stops():
     stream.cancel.assert_called_once()
 
 
+def test_sync_watch_cancels_stream_when_consumer_stops():
+    pytest.importorskip("grpc")
+    from types import SimpleNamespace
+
+    from k8s_agent_sandbox.watcher.file_watcher import FileWatcher
+
+    watcher = FileWatcher(MagicMock(), MagicMock(), "test")
+    stub = MagicMock()
+    stream = stub.WatchDir.return_value
+    stream.__iter__.return_value = iter([SimpleNamespace(type=1, path="done", error="")])
+
+    with patch(
+        "k8s_agent_sandbox.watcher._watcher_stubs.watcher_pb2_grpc.FileWatcherServiceStub",
+        return_value=stub,
+    ):
+        events = watcher.watch(".")
+        for _ in events:
+            break
+        events.close()
+
+    stream.cancel.assert_called_once()
+
+
 class TestFileWatcher(unittest.TestCase):
     """Tests for the sync FileWatcher."""
 
@@ -145,7 +168,7 @@ class TestFileWatcher(unittest.TestCase):
 
         # Mock stub.
         mock_stub_instance = MagicMock()
-        mock_stub_instance.WatchDir.return_value = [proto_event]
+        mock_stub_instance.WatchDir.return_value.__iter__.return_value = iter([proto_event])
         mock_grpc = SimpleNamespace(
             FileWatcherServiceStub=MagicMock(return_value=mock_stub_instance)
         )
@@ -192,7 +215,7 @@ class TestFileWatcher(unittest.TestCase):
         )
 
         mock_stub_instance = MagicMock()
-        mock_stub_instance.WatchDir.return_value = iter([])
+        mock_stub_instance.WatchDir.return_value.__iter__.return_value = iter([])
         mock_grpc = SimpleNamespace(
             FileWatcherServiceStub=MagicMock(return_value=mock_stub_instance)
         )

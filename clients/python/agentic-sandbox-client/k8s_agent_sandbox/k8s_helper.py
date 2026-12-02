@@ -23,6 +23,7 @@ from kubernetes import client, config, watch
 import urllib3.exceptions
 from .exceptions import SandboxClaimFailedError, SandboxMetadataError, SandboxNotFoundError, SandboxTemplateNotFoundError, SandboxWarmPoolNotFoundError
 from .models import AdditionalPodMetadata
+from .claim_adoption import is_valid_dns_subdomain
 from .utils import (
     claim_delete_options,
     claim_uid,
@@ -428,6 +429,10 @@ class K8sHelper:
             foreground: Delete with foreground propagation, so the Claim stays
                 until the dependents the garbage collector knows about are gone.
         """
+        # An empty or "." name would DELETE the collection URL and remove every
+        # claim in the namespace.
+        if not is_valid_dns_subdomain(name):
+            return
         delete_kwargs: dict[str, Any] = {}
         body = claim_delete_options(
             expected_uid, foreground,

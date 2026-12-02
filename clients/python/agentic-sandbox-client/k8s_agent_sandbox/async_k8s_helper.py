@@ -37,6 +37,7 @@ from .constants import (
     TERMINAL_CLAIM_READY_REASONS,
 )
 from .models import AdditionalPodMetadata
+from .claim_adoption import is_valid_dns_subdomain
 from .exceptions import SandboxClaimFailedError, SandboxMetadataError, SandboxNotFoundError, SandboxTemplateNotFoundError, SandboxWarmPoolNotFoundError
 from .utils import (
     claim_delete_options,
@@ -427,6 +428,10 @@ class AsyncK8sHelper:
         self, name: str, namespace: str, *, expected_uid: str | None = None, foreground: bool = False,
     ) -> None:
         """Deletes a SandboxClaim, optionally requiring a matching UID and using foreground propagation."""
+        # An empty or "." name would DELETE the collection URL and remove every
+        # claim in the namespace.
+        if not is_valid_dns_subdomain(name):
+            return
         await self._ensure_initialized()
 
         delete_kwargs: dict[str, Any] = {}

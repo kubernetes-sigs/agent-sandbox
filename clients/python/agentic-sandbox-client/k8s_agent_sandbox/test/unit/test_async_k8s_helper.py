@@ -567,6 +567,14 @@ class TestAsyncK8sHelperDeleteSandboxClaim(unittest.IsolatedAsyncioTestCase):
 
         await self.helper.delete_sandbox_claim("missing-claim", "default")
 
+    async def test_delete_invalid_name_sends_no_request(self):
+        self.helper.custom_objects_api.delete_namespaced_custom_object = AsyncMock()
+
+        for name in ("", ".", ".."):
+            await self.helper.delete_sandbox_claim(name, "default")
+
+        self.helper.custom_objects_api.delete_namespaced_custom_object.assert_not_called()
+
     async def test_delete_non_404_reraises(self):
         from kubernetes_asyncio import client as async_client
         exc = async_client.ApiException(status=403)

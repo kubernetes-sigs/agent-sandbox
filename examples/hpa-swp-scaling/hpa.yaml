@@ -18,6 +18,7 @@ spec:
         selector:
           matchLabels:
             metric.labels.warmpool_name: "python-sdk-warmpool"
+            metric.labels.exported_namespace: "hpa-test"
       target:
-        type: Value 
-        value: "0.5"
+        type: AverageValue
+        averageValue: "0.05"

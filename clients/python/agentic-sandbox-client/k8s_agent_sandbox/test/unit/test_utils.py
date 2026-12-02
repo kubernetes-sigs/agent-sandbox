@@ -14,7 +14,10 @@
 
 import json
 import os
+import signal
 import stat
+import subprocess
+import sys
 import unittest
 from types import SimpleNamespace
 
@@ -23,6 +26,7 @@ from kubernetes import config as sync_config
 from kubernetes_asyncio import client as async_client
 from kubernetes_asyncio import config as async_config
 
+from k8s_agent_sandbox import utils
 from k8s_agent_sandbox.utils import (
     async_kubectl_kubeconfig_args,
     extract_sandbox_name_hash,
@@ -322,6 +326,91 @@ class TestMergeHeaders(unittest.TestCase):
         base = {"A": "1"}
         merge_headers(base, {"a": "2"}).clear()
         self.assertEqual(base, {"A": "1"})
+
+
+class TestRunCleanupOnSigterm(unittest.TestCase):
+
+    def _run(self, body: str) -> subprocess.CompletedProcess:
+        script = "import os, signal, sys, threading, time\nfrom k8s_agent_sandbox import utils\n" + body
+        return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+
+    def test_application_handler_is_left_alone(self):
+        for existing in (signal.SIG_IGN, lambda signum, frame: None):
+            previous = signal.signal(signal.SIGTERM, existing)
+            try:
+                stop = utils.run_cleanup_on_sigterm(lambda: None)
+                stop()
+                self.assertIs(signal.getsignal(signal.SIGTERM), existing)
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+
+    def test_repeated_registration_is_noop_until_stopped(self):
+        def cleanup():
+            pass
+        stop = utils.run_cleanup_on_sigterm(cleanup)
+        try:
+            noop = utils.run_cleanup_on_sigterm(cleanup)
+            self.assertEqual([c for _, c in utils._sigterm_cleanups.values()].count(cleanup), 1)
+            noop()
+            self.assertEqual([c for _, c in utils._sigterm_cleanups.values()].count(cleanup), 1)
+        finally:
+            stop()
+        self.assertNotIn(cleanup, [c for _, c in utils._sigterm_cleanups.values()])
+        self.assertIs(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+    def test_stale_stop_keeps_later_registration(self):
+        def cleanup():
+            pass
+        stale = utils.run_cleanup_on_sigterm(cleanup)
+        stale()
+        stop = utils.run_cleanup_on_sigterm(cleanup)
+        self.addCleanup(stop)
+        stale()
+        self.assertIn(cleanup, [c for _, c in utils._sigterm_cleanups.values()])
+
+    def test_failing_cleanup_does_not_stop_termination(self):
+        result = self._run("""
+def fail():
+    raise RuntimeError("boom")
+utils.run_cleanup_on_sigterm(fail)
+utils.run_cleanup_on_sigterm(lambda: print("second ran", flush=True))
+os.kill(os.getpid(), signal.SIGTERM)
+time.sleep(30)
+""")
+        self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
+        self.assertIn("second ran", result.stdout)
+        self.assertIn("SIGTERM cleanup failed: boom", result.stderr)
+
+    def test_hung_cleanup_is_bounded(self):
+        result = self._run("""
+utils._SIGTERM_CLEANUP_TIMEOUT_SECONDS = 1
+utils.run_cleanup_on_sigterm(threading.Event().wait)
+os.kill(os.getpid(), signal.SIGTERM)
+time.sleep(30)
+""")
+        self.assertEqual(result.returncode, -signal.SIGTERM, result.stderr)
+
+    def test_forked_child_skips_parent_cleanup(self):
+        script = """
+import os, signal, sys, time
+from k8s_agent_sandbox.utils import run_cleanup_on_sigterm
+run_cleanup_on_sigterm(lambda: print("cleanup ran", flush=True))
+ready_r, ready_w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.write(ready_w, b"x")
+    # A signal that lands just before a sleep is only handled when that sleep returns.
+    for _ in range(300):
+        time.sleep(0.1)
+    os._exit(0)
+os.read(ready_r, 1)
+os.kill(pid, signal.SIGTERM)
+_, status = os.waitpid(pid, 0)
+sys.exit(0 if os.WIFSIGNALED(status) else 1)
+"""
+        result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("cleanup ran", result.stdout)
 
 
 if __name__ == "__main__":

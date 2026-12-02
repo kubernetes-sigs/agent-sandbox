@@ -20,6 +20,7 @@ import type { WebSocket as WSType } from "ws";
 import { WebSocketServer } from "ws";
 import { SandboxClosedError, SandboxTimeoutError } from "../exceptions.js";
 import { noopLogger } from "../logger.js";
+import type { MetricsManager } from "../metrics.js";
 import {
   normalizeSandboxdOptions,
   Sandbox,
@@ -212,6 +213,7 @@ function makeSandbox(
     routerAuthToken?: string;
     serviceFQDN?: string;
     portForwardReadyTimeoutMs?: number;
+    metricsManager?: MetricsManager | null;
   } = {},
 ): Sandbox {
   const init: SandboxInit = {
@@ -237,9 +239,30 @@ function makeSandbox(
     }),
     tracingManager: null,
     traceServiceName: "test",
+    metricsManager: overrides.metricsManager ?? null,
     logger: noopLogger,
   };
   return new Sandbox(init);
+}
+
+/**
+ * A MetricsManager that captures every discovery latency sample so a test
+ * can assert the recorded attributes.
+ */
+function makeRecordingMetricsManager(): {
+  metricsManager: MetricsManager;
+  samples: Array<{ value: number; attributes: Record<string, string> }>;
+} {
+  const samples: Array<{ value: number; attributes: Record<string, string> }> =
+    [];
+  const metricsManager = {
+    discoveryLatency: {
+      record: (value: number, attributes?: Record<string, string>) => {
+        samples.push({ value, attributes: attributes ?? {} });
+      },
+    },
+  } as unknown as MetricsManager;
+  return { metricsManager, samples };
 }
 
 function makeTestKubeConfig(apiServerPort: number): k8s.KubeConfig {
@@ -402,4 +425,42 @@ describe("router-port-forward connectivity", () => {
     await expect(read).rejects.toBeInstanceOf(SandboxClosedError);
     expect(api.portForwardPods).toEqual([]);
   }, 4_000);
+
+  it("records one discovery sample with mode 'port_forward' on a successful connect", async () => {
+    router = await startFakeRouter();
+    api = await startFakeApiServer(router.port);
+    const { metricsManager, samples } = makeRecordingMetricsManager();
+    sandbox = makeSandbox(api.port, { metricsManager });
+
+    await sandbox.files.read("a.txt");
+
+    // The router tunnel records the Go and Python SDKs' port_forward label.
+    expect(samples).toHaveLength(1);
+    expect(samples[0]?.attributes).toEqual({
+      status: "success",
+      mode: "port_forward",
+    });
+    expect(samples[0]?.value).toBeGreaterThanOrEqual(0);
+  });
+
+  it("records a failure sample with mode 'port_forward' when the connect times out", async () => {
+    router = await startFakeRouter();
+    api = await startFakeApiServer(router.port, {
+      releaseEndpointSlice: new Promise(() => {}),
+    });
+    const { metricsManager, samples } = makeRecordingMetricsManager();
+    sandbox = makeSandbox(api.port, {
+      metricsManager,
+      portForwardReadyTimeoutMs: 300,
+    });
+
+    await expect(sandbox.files.read("a.txt")).rejects.toBeInstanceOf(
+      SandboxTimeoutError,
+    );
+    expect(samples).toHaveLength(1);
+    expect(samples[0]?.attributes).toEqual({
+      status: "failure",
+      mode: "port_forward",
+    });
+  });
 });

@@ -524,7 +524,8 @@ func (s *RESTServer) handlePutFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if info, err := os.Stat(target); err == nil && info.IsDir() {
+	info, statErr := os.Stat(target)
+	if statErr == nil && info.IsDir() {
 		if createOnly {
 			s.writePathExists(w)
 			return
@@ -535,6 +536,10 @@ func (s *RESTServer) handlePutFile(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "target path is a directory")
 		return
+	}
+	// Replacing a file must not drop its execute bit when no mode is given.
+	if statErr == nil && !createOnly && !appendMode && r.URL.Query().Get("mode") == "" {
+		mode = info.Mode().Perm()
 	}
 
 	body, cleanup, err := requestFileBody(r)

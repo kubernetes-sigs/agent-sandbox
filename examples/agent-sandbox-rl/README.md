@@ -586,7 +586,7 @@ When several people share a cluster, give each a namespace of their own and keep
 the task images shared. The image layers live in the node's image cache, below
 the namespace, so the second user on a node starts without a pull; the running
 pods live in the namespace, so the quota, the RBAC and the network policy are
-per user. [`examples/multi_tenant`](examples/multi_tenant/README.md) is the
+per user. [`examples/multi_tenant`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/examples/multi_tenant/README.md) is the
 worked example: an admin provisions `rl-<user>` (Role, ResourceQuota,
 LimitRange, one NetworkPolicy) and pre-pulls the image list once; each user
 runs experiments in their namespace with `run_isolation="names"`, and the
@@ -676,7 +676,7 @@ way to declare a fresh grading sidecar next to the runtime container),
 NetworkPolicy per template; `"Unmanaged"` to run one namespace-wide policy on the
 shared `app=agent-sandbox-rl` pod label instead, and `preflight()` warns if no policy
 selects the fleet's pods; see
-[`examples/network_policy`](examples/network_policy/README.md)).
+[`examples/network_policy`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/examples/network_policy/README.md)).
 
 **Dataset rows and image manifests:** `load_tasks` takes a `TaskSource`, a list of
 images, `Task`s, or dataset rows (dicts). A row's image is found under the SDK's

@@ -21,7 +21,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"sigs.k8s.io/agent-sandbox/examples/agentclientprotocol/pkg/acp"
+	"sigs.k8s.io/agent-sandbox/examples/sandboxed-tools/pkg/acp"
 )
 
 func newTestConsole(t *testing.T) (*console, string) {

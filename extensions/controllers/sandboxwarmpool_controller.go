@@ -503,6 +503,14 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	// Compute hash of the warm pool name for the pool label
 	poolNameHash := sandboxcontrollers.NameHash(warmPool.Name)
 
+	// Read the expectations before the List, as kube's ReplicaSet controller
+	// does. A watch event for one of our own writes can land between the List
+	// and a later check: the check then reads satisfied while the list still
+	// predates that write, and a create (or excess delete) computed from it
+	// repeats the write. Expectations satisfied before the List mean every
+	// earlier write is in the cache the List reads.
+	expectationsSatisfiedBeforeList := r.exp().SatisfiedExpectations(poolKey)
+
 	// List all Sandbox CRs with the warm pool label
 	sandboxList := &sandboxv1beta1.SandboxList{}
 	labelSelector := labels.SelectorFromSet(labels.Set{
@@ -714,7 +722,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 			// creating against it would overshoot the target (the #1215 runaway),
 			// so we skip and let the watch (or a fallback requeue) retrigger us.
 			// The granted tokens are refunded: no POST was issued for them.
-			case !r.exp().TryExpectCreations(poolKey, int(sandboxesToCreate)):
+			case !expectationsSatisfiedBeforeList || !r.exp().TryExpectCreations(poolKey, int(sandboxesToCreate)):
 				logger.Info("Skipping sandbox creation: waiting for in-flight creates/deletes to be observed",
 					"poolName", warmPool.Name)
 				r.refundRefillTokens(poolKey, sandboxesToCreate)
@@ -748,7 +756,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	// expectations are unsatisfied: a stale list could otherwise show a
 	// phantom surplus and delete healthy sandboxes.
 	if currentReplicas > desiredReplicas {
-		if !r.exp().SatisfiedExpectations(poolKey) {
+		if !expectationsSatisfiedBeforeList || !r.exp().SatisfiedExpectations(poolKey) {
 			logger.Info("Skipping excess sandbox deletion: waiting for in-flight creates/deletes to be observed",
 				"poolName", warmPool.Name)
 			requeueAfter = minNonZeroDuration(requeueAfter, expectationsPendingRequeueDelay)

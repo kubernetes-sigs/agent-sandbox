@@ -18,8 +18,8 @@ metadata:
   name: ci-runner-pool
 spec:
   # Keep a few ready sandboxes so concurrent CI jobs claim instantly.
-  # Scale this with your peak parallel job count; see ../hpa-swp-scaling
-  # and ../keda-scale-to-zero for autoscaling the pool.
+  # Scale this with your peak parallel job count; see
+  # ../keda-scale-to-zero for autoscaling the pool.
   replicas: 2
   sandboxTemplateRef:
     name: ci-runner-template

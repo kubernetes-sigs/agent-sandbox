@@ -143,7 +143,7 @@ func TestWarmPoolExpectations_Timeout(t *testing.T) {
 	require.True(t, e.TryExpectCreations(key, 1), "new raises are allowed after expiry")
 }
 
-func TestWarmPoolExpectations_TimeoutRefreshedByNewRaises(t *testing.T) {
+func TestWarmPoolExpectations_DeletionDoesNotExtendRecord(t *testing.T) {
 	e := newWarmPoolExpectations()
 	key := expKey("pool-a")
 
@@ -151,11 +151,32 @@ func TestWarmPoolExpectations_TimeoutRefreshedByNewRaises(t *testing.T) {
 	e.now = func() time.Time { return now }
 
 	require.True(t, e.TryExpectCreations(key, 1))
+	raisedAt := now
 	now = now.Add(expectationsTimeout - time.Minute)
-	// A new deletion raise refreshes the record's timestamp.
 	e.ExpectDeletion(key, "uid-1")
+	require.Equal(t, raisedAt, e.Snapshot()[0].RaisedAt, "adding a deletion must not restart the record's age")
 	now = now.Add(2 * time.Minute) // creation raise is now past its original window
-	require.False(t, e.SatisfiedExpectations(key), "record must live expectationsTimeout past the LAST raise")
+	require.True(t, e.SatisfiedExpectations(key), "deletion raises must not postpone the timeout fallback")
+}
+
+func TestWarmPoolExpectations_ExpiredRecordNotRevivedByDeletion(t *testing.T) {
+	asmetrics.WarmPoolExpectationsTimeoutTotal.Reset()
+	e := newWarmPoolExpectations()
+	key := expKey("pool-a")
+
+	now := time.Now()
+	e.now = func() time.Time { return now }
+
+	require.True(t, e.TryExpectCreations(key, 1))
+	now = now.Add(expectationsTimeout + time.Second)
+	// The stuck and stale delete paths record deletions before the gate. An
+	// expired record must still time out (and count it), not revive for
+	// another full window.
+	e.ExpectDeletion(key, "uid-1")
+	require.True(t, e.SatisfiedExpectations(key))
+	require.False(t, e.IsPendingDeletion(key, "uid-1"))
+	require.InDelta(t, float64(1), testutil.ToFloat64(
+		asmetrics.WarmPoolExpectationsTimeoutTotal.WithLabelValues("default", "pool-a")), 1e-9)
 }
 
 func TestWarmPoolExpectations_Forget(t *testing.T) {
@@ -282,6 +303,28 @@ func TestWarmPoolExpectations_SnapshotExcludesExpired(t *testing.T) {
 	// The gate already treats expired records as satisfied; the snapshot
 	// must agree without waiting for a reconcile to garbage collect them.
 	require.Empty(t, e.Snapshot())
+}
+
+func TestWarmPoolExpectations_ForgetDropsTimeoutSeries(t *testing.T) {
+	asmetrics.WarmPoolExpectationsTimeoutTotal.Reset()
+	e := newWarmPoolExpectations()
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	key, other := expKey("pool-a"), expKey("pool-b")
+
+	require.True(t, e.TryExpectCreations(key, 1))
+	require.True(t, e.TryExpectCreations(other, 1))
+	now = now.Add(expectationsTimeout + time.Second)
+	require.True(t, e.SatisfiedExpectations(key))
+	require.True(t, e.SatisfiedExpectations(other))
+	require.Equal(t, 2, testutil.CollectAndCount(asmetrics.WarmPoolExpectationsTimeoutTotal))
+
+	// Forgetting one pool drops only its series; the other pool's counter
+	// must survive until that pool is forgotten too.
+	e.Forget(key)
+	require.Equal(t, 1, testutil.CollectAndCount(asmetrics.WarmPoolExpectationsTimeoutTotal))
+	e.Forget(other)
+	require.Equal(t, 0, testutil.CollectAndCount(asmetrics.WarmPoolExpectationsTimeoutTotal))
 }
 
 func TestWarmPoolExpectations_TimeoutIncrementsCounter(t *testing.T) {

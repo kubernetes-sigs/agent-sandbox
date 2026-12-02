@@ -503,3 +503,9 @@ func RecordSandboxClaimCreation(namespace, templateName, launchType, warmPoolNam
 func RecordWarmPoolExpectationsTimeout(namespace, warmPoolName string) {
 	WarmPoolExpectationsTimeoutTotal.WithLabelValues(namespace, warmPoolName).Inc()
 }
+
+// ForgetWarmPoolExpectationsTimeout drops a deleted warm pool's timeout counter
+// series so its labels do not outlive the pool until the controller restarts.
+func ForgetWarmPoolExpectationsTimeout(namespace, warmPoolName string) {
+	WarmPoolExpectationsTimeoutTotal.DeleteLabelValues(namespace, warmPoolName)
+}

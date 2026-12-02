@@ -78,8 +78,10 @@ type warmPoolExpectations struct {
 type poolExpectation struct {
 	pendingCreations int
 	pendingDeletions map[types.UID]struct{}
-	// raisedAt is refreshed every time new expectations are recorded; the
-	// whole record expires expectationsTimeout after the last raise.
+	// raisedAt is set once when the record is created; the record expires
+	// expectationsTimeout later. Adding deletions does not extend it, as in
+	// kube's ControllerExpectations, so a stream of deletes cannot postpone
+	// the timeout fallback.
 	raisedAt time.Time
 }
 
@@ -192,11 +194,13 @@ func (e *warmPoolExpectations) ExpectDeletion(key types.NamespacedName, uid type
 	defer e.mu.Unlock()
 	entry, ok := e.pools[key]
 	if !ok {
-		entry = &poolExpectation{pendingDeletions: make(map[types.UID]struct{})}
+		entry = &poolExpectation{
+			pendingDeletions: make(map[types.UID]struct{}),
+			raisedAt:         e.now(),
+		}
 		e.pools[key] = entry
 	}
 	entry.pendingDeletions[uid] = struct{}{}
-	entry.raisedAt = e.now()
 }
 
 // DeletionObserved clears a pending deletion. Called by the watch handler when
@@ -235,12 +239,13 @@ func (e *warmPoolExpectations) IsPendingDeletion(key types.NamespacedName, uid t
 	return pending
 }
 
-// Forget drops all expectation state for a pool. Called when the pool is
-// deleted.
+// Forget drops all expectation state for a pool, including its timeout counter
+// series. Called when the pool is deleted.
 func (e *warmPoolExpectations) Forget(key types.NamespacedName) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.pools, key)
+	asmetrics.ForgetWarmPoolExpectationsTimeout(key.Namespace, key.Name)
 }
 
 // Snapshot exports each pool's outstanding expectations for the metrics

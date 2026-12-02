@@ -323,7 +323,7 @@ var (
 	// - warmpool_name: the name of the warm pool.
 	AgentSandboxWarmPoolExpectationsWaitSecondsDesc = prometheus.NewDesc(
 		"agent_sandbox_warmpool_expectations_wait_seconds",
-		"Age in seconds of each warm pool's outstanding expectations record, measured from the last raise.",
+		"Age in seconds of each warm pool's outstanding expectations record, measured from when the record was created.",
 		[]string{"namespace", "warmpool_name"},
 		nil,
 	)

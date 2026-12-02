@@ -161,7 +161,7 @@ spec:
         memory: ${LIMIT_MAX_MEMORY}
 ---
 # One NetworkPolicy for every pod in this namespace. Its rules are those of
-# examples/network_policy: the fleet's templates are created
+# examples/agent-sandbox-rl/examples/network_policy: the fleet's templates are created
 # Unmanaged, so the controller makes none per template. It selects every pod,
 # not only pods labelled app=agent-sandbox-rl, because the Role lets a tenant
 # create a SandboxTemplate by hand, and a template may omit that label; the

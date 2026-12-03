@@ -197,11 +197,8 @@ func TestReconcilePool_NoOverCreationWithStaleCache(t *testing.T) {
 
 // TestReconcilePool_AddEventBetweenListAndGateDoesNotDuplicateCreate: the add
 // event for one pass's create lands between the next pass's List and its
-// expectations gate. The List still lacks the new member, but the gate already
-// reads satisfied, so the pass created a duplicate and a later pass deleted it
-// as excess. Seen on a live cluster after a template edit under the Recreate
-// strategy: "Created new pool sandbox" twice 46 ms apart at desired=1,
-// current=0, then "Deleting excess sandboxes".
+// expectations gate, so the gate reads satisfied while the List still lacks
+// the new member.
 func TestReconcilePool_AddEventBetweenListAndGateDoesNotDuplicateCreate(t *testing.T) {
 	const replicas = int32(1)
 	warmPool, template := newOverCreationFixture(replicas)
@@ -216,9 +213,6 @@ func TestReconcilePool_AddEventBetweenListAndGateDoesNotDuplicateCreate(t *testi
 		List: func(ctx context.Context, inner client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if err := inner.List(ctx, list, opts...); err != nil {
 				return err
-			}
-			if _, ok := list.(*sandboxv1beta1.SandboxList); !ok {
-				return nil
 			}
 			for _, key := range lc.catchUp() {
 				sb := &sandboxv1beta1.Sandbox{}
@@ -239,8 +233,8 @@ func TestReconcilePool_AddEventBetweenListAndGateDoesNotDuplicateCreate(t *testi
 	require.NoError(t, err)
 	require.Equal(t, 1, lc.createCount())
 
-	// Pass 2: re-enqueued (e.g. by the template or status write) before the
-	// add event; its List misses the new member, the event lands, the gate opens.
+	// Pass 2: the List misses the new member, and its add event lands right
+	// after the List.
 	_, err = r.reconcilePool(ctx, warmPool)
 	require.NoError(t, err)
 	require.Equal(t, int(replicas), lc.createCount(),

@@ -159,7 +159,7 @@ func TestWarmPoolExpectations_DeletionDoesNotExtendRecord(t *testing.T) {
 	require.True(t, e.SatisfiedExpectations(key), "deletion raises must not postpone the timeout fallback")
 }
 
-func TestWarmPoolExpectations_ExpiredRecordNotRevivedByDeletion(t *testing.T) {
+func TestWarmPoolExpectations_DeletionOnExpiredRecordStartsFresh(t *testing.T) {
 	asmetrics.WarmPoolExpectationsTimeoutTotal.Reset()
 	e := newWarmPoolExpectations()
 	key := expKey("pool-a")
@@ -169,13 +169,26 @@ func TestWarmPoolExpectations_ExpiredRecordNotRevivedByDeletion(t *testing.T) {
 
 	require.True(t, e.TryExpectCreations(key, 1))
 	now = now.Add(expectationsTimeout + time.Second)
-	// The stuck and stale delete paths record deletions before the gate. An
-	// expired record must still time out (and count it), not revive for
-	// another full window.
+	// The stuck and stale delete paths record deletions before the gate. A
+	// deletion landing on an expired record must count that record's timeout
+	// and start a fresh record, not be discarded untracked.
 	e.ExpectDeletion(key, "uid-1")
-	require.True(t, e.SatisfiedExpectations(key))
-	require.False(t, e.IsPendingDeletion(key, "uid-1"))
 	require.InDelta(t, float64(1), testutil.ToFloat64(
+		asmetrics.WarmPoolExpectationsTimeoutTotal.WithLabelValues("default", "pool-a")), 1e-9)
+	require.True(t, e.IsPendingDeletion(key, "uid-1"))
+	require.False(t, e.SatisfiedExpectations(key))
+	snap := e.Snapshot()
+	require.Len(t, snap, 1)
+	require.Equal(t, now, snap[0].RaisedAt)
+	require.Equal(t, 0, snap[0].PendingCreations)
+	require.Equal(t, 1, snap[0].PendingDeletions)
+
+	// The fresh record lives a full window from its own raise.
+	now = now.Add(expectationsTimeout)
+	require.False(t, e.SatisfiedExpectations(key))
+	now = now.Add(time.Second)
+	require.True(t, e.SatisfiedExpectations(key))
+	require.InDelta(t, float64(2), testutil.ToFloat64(
 		asmetrics.WarmPoolExpectationsTimeoutTotal.WithLabelValues("default", "pool-a")), 1e-9)
 }
 

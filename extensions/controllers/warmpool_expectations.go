@@ -192,15 +192,16 @@ func (e *warmPoolExpectations) ExpectDeletion(key types.NamespacedName, uid type
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	entry, ok := e.pools[key]
-	if !ok {
-		entry = &poolExpectation{
+	// Run the gate's expiry check first: a deletion landing on an expired
+	// record must count that record's timeout and start a fresh record with
+	// a full window, not be discarded untracked by the next gate check.
+	if e.satisfiedLocked(key) {
+		e.pools[key] = &poolExpectation{
 			pendingDeletions: make(map[types.UID]struct{}),
 			raisedAt:         e.now(),
 		}
-		e.pools[key] = entry
 	}
-	entry.pendingDeletions[uid] = struct{}{}
+	e.pools[key].pendingDeletions[uid] = struct{}{}
 }
 
 // DeletionObserved clears a pending deletion. Called by the watch handler when

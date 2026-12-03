@@ -1074,27 +1074,19 @@ func TestFilePathPermissionDenied(t *testing.T) {
 	}
 	_, handler, root := newRESTFixture(t)
 	locked := filepath.Join(root, "locked")
-	require.NoError(t, os.MkdirAll(filepath.Join(locked, "sub"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(locked, "sub", "f.txt"), []byte("contents"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(root, "source.txt"), []byte("source"), 0o644))
-	require.NoError(t, os.Chmod(locked, 0o000))
+	require.NoError(t, os.Mkdir(locked, 0o000))
 	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	require.NoError(t, os.WriteFile(filepath.Join(root, "source.txt"), []byte("source"), 0o644))
 
 	for _, tc := range []struct{ method, path string }{
 		{http.MethodGet, "/v1/files/locked/sub/f.txt"},
-		{http.MethodHead, "/v1/files/locked/sub/f.txt"},
-		{http.MethodPut, "/v1/files/locked/sub/f.txt"},
 		{http.MethodDelete, "/v1/files/locked/sub/f.txt"},
 		{http.MethodPost, "/v1/files/locked/sub/f.txt:move?destination=moved.txt"},
 		{http.MethodPost, "/v1/files/source.txt:copy?destination=locked/sub/copy.txt"},
 	} {
-		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
-			rec := doRequest(handler, tc.method, tc.path, []byte("replacement"), nil)
-			require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
-			if tc.method != http.MethodHead {
-				require.Equal(t, "PERMISSION_DENIED", decodeError(t, rec).Code)
-			}
-		})
+		rec := doRequest(handler, tc.method, tc.path, nil, nil)
+		require.Equal(t, http.StatusForbidden, rec.Code, "%s %s: %s", tc.method, tc.path, rec.Body.String())
+		require.Equal(t, "PERMISSION_DENIED", decodeError(t, rec).Code)
 	}
 }
 

@@ -21,6 +21,7 @@ keys early with the list of valid ones, and documents each knob in one place.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 from typing import Any, Literal
@@ -95,6 +96,8 @@ class EnvironmentOptions(BaseModel):
     """Memory limit as a multiple of the task's memory request; 0 sets no memory limit."""
     network: Literal["dns-public", "managed-default"] = "dns-public"
     """Template network policy: public internet plus cluster DNS, or the controller default."""
+    allowed_cidrs: list[str] = Field(default_factory=list)
+    """Comma-separated CIDRs inside the private ranges that a task's IP allowlist may use."""
     claim_ttl_s: int = Field(default=6 * 3600, ge=0)
     """Shutdown time of each claim, a safety net when the harness dies; 0 sets none."""
     max_output_bytes: int = Field(default=0, ge=0)
@@ -112,6 +115,14 @@ class EnvironmentOptions(BaseModel):
     @classmethod
     def _mapping(cls, v: Any) -> dict[str, str]:
         return _parse_mapping(v)
+
+    @field_validator("allowed_cidrs", mode="before")
+    @classmethod
+    def _cidrs(cls, v: Any) -> list[str]:
+        if v is None or v == "":
+            return []
+        items = v.split(",") if isinstance(v, str) else v
+        return [str(ipaddress.ip_network(str(c).strip(), strict=True)) for c in items if str(c).strip()]
 
     @field_validator("tolerations", mode="before")
     @classmethod

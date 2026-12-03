@@ -51,7 +51,7 @@ from .images import ImageResolver
 from .labels import (ANNOTATION_SESSION, LABEL_ENVIRONMENT, LABEL_TRIAL, label_value,
                      object_name)
 from .options import EnvironmentOptions
-from .templates import CONTAINER, ResourceSpec, common_labels, cpu_quantity
+from .templates import CONTAINER, ResourceSpec, allowlist_networks, common_labels, cpu_quantity
 from .transport.archive import pack_dir, pack_file, unpack
 from .transport.podexec import PodExecTransport
 
@@ -124,6 +124,8 @@ class AgentSandboxEnvironment(BaseEnvironment):
         self._dockerfile_workdir = (dockerfile_workdir(dockerfile.read_text())
                                     if dockerfile.is_file() else None)
         self.logger: logging.Logger = self.logger.getChild("agent_sandbox")
+        # Fail before a claim exists if the task's allowlist is out of bounds.
+        allowlist_networks(self._allowed_hosts() or (), tuple(self._options.allowed_cidrs))
 
     # --- Harbor contract: identity and capabilities ----------------------------
     @staticmethod

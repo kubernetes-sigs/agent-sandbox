@@ -21,7 +21,6 @@ from test.e2e.clients.python.framework.sdk_helpers import (
     GATEWAY_ROUTE_NAME,
     GATEWAY_YAML_PATH,
     ROUTER_YAML_PATH,
-    SANDBOXD_COLDPOOL_YAML_PATH,
     SANDBOXD_TEMPLATE_YAML_PATH,
     SANDBOXD_WARMPOOL_YAML_PATH,
     TEMPLATE_YAML_PATH,
@@ -224,7 +223,14 @@ def sandboxd_warmpool(tc, temp_namespace, sandboxd_template):
 @pytest.fixture
 def sandboxd_coldpool(tc, temp_namespace, sandboxd_template):
     """Deploys a zero-replica sandboxd SandboxWarmPool for cold start tests"""
-    with open(SANDBOXD_COLDPOOL_YAML_PATH, "r") as f:
-        manifest = yaml.safe_load(f)
-    tc.apply_manifest_text(yaml.safe_dump(manifest), namespace=temp_namespace)
-    return manifest["metadata"]["name"]
+    manifest = f"""apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: python-sdk-sandboxd-coldpool
+spec:
+  replicas: 0
+  sandboxTemplateRef:
+    name: {sandboxd_template}
+"""
+    tc.apply_manifest_text(manifest, namespace=temp_namespace)
+    return "python-sdk-sandboxd-coldpool"

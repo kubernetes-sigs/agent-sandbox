@@ -28,7 +28,6 @@ drives it against one.
 """
 
 import asyncio
-import contextlib
 import hashlib
 import io
 import os
@@ -42,26 +41,18 @@ from k8s_agent_sandbox.models import (
 )
 
 
-@contextlib.contextmanager
-def sandboxd_sandbox(pool, namespace):
-    """Yield a client and a sandboxd sandbox, and delete the sandbox on exit."""
-    client = SandboxClient(connection_config=SandboxdPodTunnelConnectionConfig())
-    try:
-        yield client, client.create_sandbox(warmpool=pool, namespace=namespace)
-    finally:
-        client.delete_all()
+def sandboxd_client():
+    return SandboxClient(connection_config=SandboxdPodTunnelConnectionConfig())
 
 
 def assert_round_trip(sandbox, path, size):
     """Stream `size` random bytes to `path` and back, then compare."""
     data = os.urandom(size)
-    # Pass a file object rather than bytes so the SDK uploads in chunks, which
-    # is what exercises the tunnel.
+    # A file object switches the SDK to a chunked upload.
     sandbox.files.write(path, io.BytesIO(data), timeout=120)
 
     buffer = io.BytesIO()
     sandbox.files.read_to(path, buffer, timeout=120)
-    # Judge correctness by content hash, never by elapsed time.
     assert hashlib.sha256(buffer.getvalue()).hexdigest() == (
         hashlib.sha256(data).hexdigest()
     )
@@ -91,27 +82,25 @@ def assert_streaming_exec_ends_on_a_signal(sandbox):
 
 
 def assert_reattach(sandbox, namespace):
-    """Check that a fresh client finds the live Pod and tunnels to it again."""
-    sandbox.files.write("reattach.txt", "written before re-attach\n")
-
+    """Re-attach with a fresh client and read back what the journey wrote."""
     # close_connection() drops only the local tunnel. The SandboxClaim and its
     # Pod keep running, as when an agent process restarts while its sandbox
     # stays up.
     sandbox.close_connection()
 
-    fresh_client = SandboxClient(connection_config=SandboxdPodTunnelConnectionConfig())
-    try:
-        reattached = fresh_client.get_sandbox(
-            sandbox.claim_name, namespace=namespace)
-        assert reattached.files.read("reattach.txt") == b"written before re-attach\n"
+    with sandboxd_client() as fresh_client:
+        reattached = fresh_client.get_sandbox(sandbox.claim_name, namespace=namespace)
+        assert reattached.files.read("via-rest.txt") == b"written via REST\n"
         assert reattached.commands.run("echo 'reattached ok'").exit_code == 0
-    finally:
-        fresh_client.delete_all()
 
 
 def test_sandboxd_journey(temp_namespace, sandboxd_warmpool):
     """One pass through everything the Pod tunnel has to carry."""
-    with sandboxd_sandbox(sandboxd_warmpool, temp_namespace) as (_, sandbox):
+    with sandboxd_client() as client:
+        sandbox = client.create_sandbox(
+            warmpool=sandboxd_warmpool, namespace=temp_namespace
+        )
+
         # REST and gRPC are different ports on the same Pod, so write through
         # one and read back through the other.
         sandbox.files.write("via-rest.txt", "written via REST\n")
@@ -122,10 +111,6 @@ def test_sandboxd_journey(temp_namespace, sandboxd_warmpool):
         assert_streaming_exec_ends_on_a_signal(sandbox)
         assert_round_trip(sandbox, "stream-roundtrip.bin", 4 * 1024 * 1024)
         assert_reattach(sandbox, temp_namespace)
-
-
-# AsyncSandboxClient has its own connector, port-forward handling, readiness
-# wait and get_sandbox(), so the test above does not cover any of it.
 
 
 class _AsyncBuffer:
@@ -172,27 +157,19 @@ async def assert_async_streaming_exec_ends_on_a_signal(sandbox):
 
 async def assert_async_reattach(sandbox, namespace):
     """Async counterpart of assert_reattach."""
-    await sandbox.files.write("reattach.txt", "written before re-attach\n")
     await sandbox.close_connection()
 
     async with async_sandboxd_client() as fresh_client:
         reattached = await fresh_client.get_sandbox(
             sandbox.claim_name, namespace=namespace
         )
-        assert await reattached.files.read("reattach.txt") == (
-            b"written before re-attach\n"
-        )
+        assert await reattached.files.read("via-rest.txt") == b"written via REST\n"
         result = await reattached.commands.run("echo 'reattached ok'")
         assert result.exit_code == 0
 
 
 def test_sandboxd_async_journey(temp_namespace, sandboxd_coldpool):
-    """The async client's own pass through the Pod tunnel, from a cold start.
-
-    The zero-replica pool leaves no slot to adopt, so this also covers the
-    async readiness wait, which watches the SandboxClaim with
-    kubernetes_asyncio rather than the sync client's kubernetes watch.
-    """
+    """The async client's pass through the Pod tunnel, from a zero-replica pool."""
 
     async def scenario():
         async with async_sandboxd_client() as client:

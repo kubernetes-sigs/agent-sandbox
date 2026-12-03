@@ -87,12 +87,20 @@ spec:
         - name: healthz
           containerPort: 8081
           protocol: TCP
+        volumeMounts:
+        - name: config-volume
+          mountPath: /etc/sandbox-config
+          readOnly: true
         # Uncomment when --metrics-secure-serving is enabled:
-        # volumeMounts:
         # - name: metrics-certs
         #   mountPath: /etc/metrics-certs
         #   readOnly: true
-      # volumes:
+      volumes:
+      - name: config-volume
+        configMap:
+          name: agent-sandbox-config
+          optional: true
+      # Uncomment when --metrics-secure-serving is enabled:
       # - name: metrics-certs
       #   secret:
       #     secretName: agent-sandbox-metrics-tls

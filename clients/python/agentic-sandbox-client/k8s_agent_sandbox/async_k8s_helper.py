@@ -510,10 +510,15 @@ class AsyncK8sHelper:
             else:
                 return expansion_result(updated)
 
-    async def get_sandbox(self, name: str, namespace: str) -> dict[str, Any] | None:
+    async def get_sandbox(
+        self, name: str, namespace: str, *, _request_timeout: float | None = None,
+    ) -> dict[str, Any] | None:
         """Gets a Sandbox custom resource."""
         await self._ensure_initialized()
 
+        request_options: dict[str, Any] = {}
+        if _request_timeout is not None:
+            request_options["_request_timeout"] = _request_timeout
         try:
             return cast(dict[str, Any], await self.custom_objects_api.get_namespaced_custom_object(
                 group=SANDBOX_API_GROUP,
@@ -521,6 +526,7 @@ class AsyncK8sHelper:
                 namespace=namespace,
                 plural=SANDBOX_PLURAL_NAME,
                 name=name,
+                **request_options,
             ))
         except client.ApiException as e:
             if e.status == 404:

@@ -24,6 +24,7 @@ from .models import VolumeExpansionCondition, VolumeExpansionResult, _parse_stor
 MAX_EXPANSION_ATTEMPTS = 5
 EXPANSION_RETRY_DELAY = 0.01
 MERGE_PATCH_CONTENT_TYPE = "application/merge-patch+json"
+CREATION_IDENTITY_LOOKUP_TIMEOUT = 2.0
 
 
 def can_skip_creation_identity_lookup(status: int | None) -> bool:

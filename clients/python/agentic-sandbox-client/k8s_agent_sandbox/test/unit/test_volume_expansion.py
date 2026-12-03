@@ -15,8 +15,10 @@
 """Exercise the same volume expansion contract through both public clients."""
 
 import asyncio
+import importlib
 import inspect
 import json
+from contextlib import suppress
 from decimal import localcontext
 from threading import Event
 from types import SimpleNamespace
@@ -28,7 +30,7 @@ import pytest_asyncio
 from kubernetes import client as sync_k8s
 from kubernetes.client.rest import RESTResponse
 from kubernetes_asyncio import client as async_k8s
-from urllib3.exceptions import MaxRetryError, ProtocolError
+from urllib3.exceptions import MaxRetryError, ProtocolError, ReadTimeoutError
 from urllib3.response import HTTPResponse
 
 from k8s_agent_sandbox import AsyncSandboxClient, SandboxClient, SandboxError, SandboxNotFoundError, VolumeExpansionResult
@@ -122,7 +124,8 @@ async def test_create_and_expand_volume_returns_the_patch_response(sdk):
     sandbox = await invoke(client.create_sandbox, "pool", NS)
     k8s.wait_for_claim_ready.assert_called_once()
     assert k8s.wait_for_claim_ready.call_args.kwargs["expected_uid"] == "claim-uid"
-    k8s.get_sandbox.assert_called_once_with(SANDBOX, NS)
+    expected_timeout = 2.0 if isinstance(client, AsyncSandboxClient) else (2.0, 2.0)
+    k8s.get_sandbox.assert_called_once_with(SANDBOX, NS, _request_timeout=expected_timeout)
 
     core = k8s.core_v1_api
     core.patch_namespaced_persistent_volume_claim.return_value = pvc_resource(
@@ -306,6 +309,120 @@ async def test_missing_template_and_unbound_handle_do_not_touch_pvc(sdk):
     with pytest.raises(SandboxError, match="verify the Sandbox UID"):
         await invoke(manual.expand_volume, "workspace", "2Gi")
     k8s.core_v1_api.read_namespaced_persistent_volume_claim.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("elapsed", [0.75, 1.0], ids=["budget-remaining", "budget-spent"])
+async def test_creation_identity_lookup_uses_remaining_ready_budget(sdk, monkeypatch, elapsed):
+    client, k8s, _ = sdk
+    module = importlib.import_module(type(client).__module__)
+    monkeypatch.setattr(module, "monotonic", Mock(side_effect=[10.0, 10.0 + elapsed]), raising=False)
+    if isinstance(client, AsyncSandboxClient):
+        read = AsyncMock(side_effect=TimeoutError())
+    else:
+        read = Mock(side_effect=ReadTimeoutError(None, "/", "sandbox lookup stalled"))
+    monkeypatch.setattr(k8s.custom_objects_api, "get_namespaced_custom_object", read)
+    k8s.get_sandbox = type(k8s).get_sandbox.__get__(k8s)
+
+    sandbox = await invoke(client.create_sandbox, "pool", NS, 1)
+    if elapsed == 1.0:
+        read.assert_not_called()
+    else:
+        read.assert_called_once()
+        expected_timeout = 0.25 if isinstance(client, AsyncSandboxClient) else (0.25, 0.25)
+        assert read.call_args.kwargs["_request_timeout"] == expected_timeout
+    assert sandbox.is_active
+    k8s.delete_sandbox_claim.assert_not_called()
+    with pytest.raises(SandboxError, match="verify the Sandbox UID"):
+        await invoke(sandbox.expand_volume, "workspace", "2Gi")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sdk", [True], indirect=True, ids=["async"])
+@pytest.mark.parametrize(("outcome", "elapsed", "watch_timeouts"), [
+    ("ready", 2.25, [3, 1]),
+    ("expired", 3.0, [3]),
+    ("pending", 2.95, [3, 1]),
+])
+async def test_async_adoption_revalidates_with_original_ready_deadline(
+    sdk, monkeypatch, outcome, elapsed, watch_timeouts,
+):
+    client, k8s, api_exception = sdk
+    now = 10.0
+    attached = None
+    watch_cancelled = asyncio.Event()
+    module = importlib.import_module(type(client).__module__)
+    monkeypatch.setattr(module, "monotonic", lambda: now)
+
+    conflict = api_exception(status=409)
+    conflict.body = json.dumps({"reason": "AlreadyExists"})
+    k8s.create_sandbox_claim.side_effect = conflict
+    k8s.get_sandbox_claim.return_value = {
+        "metadata": {"uid": "claim-uid", "resourceVersion": "4"},
+        "spec": {"warmPoolRef": {"name": "pool"}},
+    }
+
+    async def read_sandbox(*_args, **kwargs):
+        nonlocal attached, now
+        if kwargs.get("_request_timeout") and attached is None:
+            attached = await client.get_sandbox(CLAIM, NS)
+            now += elapsed
+        return sandbox_resource()
+
+    async def wait_for_ready(*_args, **kwargs):
+        if outcome == "pending" and "initial_claim" not in kwargs:
+            try:
+                await asyncio.Future()
+            finally:
+                watch_cancelled.set()
+        return SANDBOX
+
+    k8s.get_sandbox.side_effect = read_sandbox
+    k8s.wait_for_claim_ready.side_effect = wait_for_ready
+    adoption = client.create_sandbox("pool", NS, 3, claim_name=CLAIM, adopt_existing=True)
+    if outcome == "ready":
+        assert await adoption is attached
+    else:
+        task = asyncio.create_task(adoption)
+        try:
+            completed, _ = await asyncio.wait({task}, timeout=1)
+            assert task in completed, "Adoption kept waiting after its readiness deadline"
+            with pytest.raises(TimeoutError):
+                task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+    assert [entry.args[2] for entry in k8s.wait_for_claim_ready.await_args_list] == watch_timeouts
+    if outcome == "pending":
+        assert watch_cancelled.is_set()
+    assert attached is not None
+    assert client._active_connection_sandboxes[(NS, CLAIM)] is attached
+    k8s.delete_sandbox_claim.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sdk", [True], indirect=True, ids=["async"])
+async def test_async_creation_returns_when_identity_lookup_stalls(sdk, monkeypatch):
+    client, k8s, _ = sdk
+    module = importlib.import_module(type(client).__module__)
+    monkeypatch.setattr(module, "CREATION_IDENTITY_LOOKUP_TIMEOUT", 0.01, raising=False)
+    completed = asyncio.Event()
+
+    async def stall(*_args, **_kwargs):
+        try:
+            await asyncio.Future()
+        finally:
+            completed.set()
+
+    k8s.get_sandbox.side_effect = stall
+    sandbox = await asyncio.wait_for(client.create_sandbox("pool", NS), timeout=1)
+    assert completed.is_set()
+    assert sandbox.is_active
+    k8s.delete_sandbox_claim.assert_not_called()
+    with pytest.raises(SandboxError, match="verify the Sandbox UID"):
+        await sandbox.expand_volume("workspace", "2Gi")
 
 
 @pytest.mark.asyncio

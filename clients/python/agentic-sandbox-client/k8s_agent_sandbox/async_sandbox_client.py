@@ -24,9 +24,11 @@ import functools
 import asyncio
 import contextlib
 import logging
+import math
 import sys
 import tempfile
 import uuid
+from time import monotonic
 from types import TracebackType
 from typing import Any, Callable, Generic, Literal, Self, TypeVar
 
@@ -35,7 +37,12 @@ from kubernetes import client as sync_client
 from kubernetes_asyncio import client as async_client
 from kubernetes_asyncio.client import ApiException
 
-from ._volume_expansion import can_skip_creation_identity_lookup, resource_uid, sandbox_uid_for_claim
+from ._volume_expansion import (
+    CREATION_IDENTITY_LOOKUP_TIMEOUT,
+    can_skip_creation_identity_lookup,
+    resource_uid,
+    sandbox_uid_for_claim,
+)
 from .claim_adoption import validate_claim_name, validate_claim_for_adoption, is_already_exists
 from .async_k8s_helper import AsyncK8sHelper
 from .async_connector import _DefaultSSLContext
@@ -410,21 +417,47 @@ class AsyncSandboxClient(Generic[T]):
                 wait_kwargs["expected_uid"] = claim_uid
             if not generated_name:
                 wait_kwargs.update(expected_uid=claim_uid, initial_claim=created_claim)
-            while True:
-                async with self._lock:
-                    previous = self._active_connection_sandboxes.get(key)
-                sandbox_id = await self._wait_for_claim_ready(
-                    claim_name, namespace, sandbox_ready_timeout, resource_version=claim_rv,
-                    **wait_kwargs,
-                )
-                sandbox_uid = await self._try_read_created_sandbox_uid(sandbox_id, namespace, claim_uid)
+            ready_deadline = monotonic() + sandbox_ready_timeout
 
-                async with self._lock:
+            def remaining_revalidation_budget() -> float:
+                remaining = ready_deadline - monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Could not revalidate readiness of SandboxClaim '{claim_name}' "
+                        f"within {sandbox_ready_timeout} seconds."
+                    )
+                return remaining
+
+            revalidating = False
+            while True:
+                retry_timeout = remaining_revalidation_budget() if revalidating else None
+                # The Kubernetes watch takes integer seconds. Keep its timeout
+                # positive while the local timeout enforces the fractional budget.
+                async with asyncio.timeout(retry_timeout):
+                    async with self._lock:
+                        previous = self._active_connection_sandboxes.get(key)
+                    watch_timeout = (
+                        math.ceil(remaining_revalidation_budget()) if revalidating else sandbox_ready_timeout
+                    )
+                    sandbox_id = await self._wait_for_claim_ready(
+                        claim_name, namespace, watch_timeout, resource_version=claim_rv,
+                        **wait_kwargs,
+                    )
+                lookup_timeout = min(CREATION_IDENTITY_LOOKUP_TIMEOUT, ready_deadline - monotonic())
+                sandbox_uid = await self._try_read_created_sandbox_uid(
+                    sandbox_id, namespace, claim_uid, lookup_timeout,
+                )
+
+                # Let an already Ready claim publish immediately if its
+                # optional identity read used the last of the budget.
+                publish_timeout = max(0.0, ready_deadline - monotonic()) if revalidating else None
+                async with asyncio.timeout(publish_timeout), self._lock:
                     if self._active_connection_sandboxes.get(key) is not previous:
                         # Revalidate the original Claim without replaying its
                         # creation response before reusing or replacing a handle.
                         claim_rv = None
                         wait_kwargs.pop("initial_claim", None)
+                        revalidating = True
                         continue
                     if previous and self._matches_attachment(previous, sandbox_id, sandbox_uid, claim_uid):
                         # Preserve extension state across serial retries on this client.
@@ -447,12 +480,15 @@ class AsyncSandboxClient(Generic[T]):
         return sandbox
 
     async def _try_read_created_sandbox_uid(
-        self, sandbox_id: str, namespace: str, claim_uid: str | None,
+        self, sandbox_id: str, namespace: str, claim_uid: str | None, lookup_timeout: float,
     ) -> str | None:
-        if claim_uid is None:
+        if claim_uid is None or lookup_timeout <= 0:
             return None
         try:
-            sandbox_resource = await self.k8s_helper.get_sandbox(sandbox_id, namespace)
+            async with asyncio.timeout(lookup_timeout):
+                sandbox_resource = await self.k8s_helper.get_sandbox(
+                    sandbox_id, namespace, _request_timeout=lookup_timeout,
+                )
         except ApiException as error:
             if not can_skip_creation_identity_lookup(error.status):
                 raise

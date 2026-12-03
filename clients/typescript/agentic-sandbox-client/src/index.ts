@@ -37,6 +37,7 @@ export type {
   DeleteOptions,
   DirectoryListing,
   ExecutionResult,
+  ExpandVolumeOptions,
   FileCallOptions,
   FileEntry,
   FileEvent,
@@ -65,6 +66,7 @@ export type {
   StartOptions,
   SuspendResumeOptions,
   VolumeClaimTemplate,
+  VolumeExpansionResult,
   WatchOptions,
   WriteOptions,
 } from "./types.js";

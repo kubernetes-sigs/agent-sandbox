@@ -18,10 +18,10 @@ export interface SandboxClientOptions {
   /**
    * Kubernetes client configuration used for every API call, watch, and
    * port-forward. Defaults to `loadFromDefault()` (KUBECONFIG, then
-   * ~/.kube/config, then in-cluster). An injected config is used as given:
-   * the "no Kubernetes configuration found" check applies only to the
-   * default. Mirrors the Python client's `api_client` and the Go client's
-   * `Options.RestConfig`.
+   * ~/.kube/config, then in-cluster). The client keeps the context active at
+   * construction. The "no Kubernetes configuration found" check applies only
+   * to the default. Mirrors the Python client's `api_client` and the Go
+   * client's `Options.RestConfig`.
    */
   kubeConfig?: k8s.KubeConfig;
   namespace?: string;
@@ -167,6 +167,27 @@ export interface SuspendResumeOptions {
   /** Total budget (ms) for the call. Default: 180000. */
   timeoutMs?: number;
   signal?: AbortSignal;
+}
+
+/** Options for sandbox.expandVolume(). */
+export interface ExpandVolumeOptions {
+  /** Total budget (ms) for submitting the request. Default: 180000. */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/** The PVC state reported by Kubernetes when sandbox.expandVolume() returns. */
+export interface VolumeExpansionResult {
+  /** Effective storage request, as a Kubernetes quantity. */
+  requestedCapacity: string;
+  /** Capacity reported by Kubernetes, or undefined if it has not reported one. */
+  observedCapacity?: string;
+  /** Kubernetes resize status for storage, or undefined if absent. */
+  resizeStatus?: string;
+  /** PVC conditions, including resize progress and errors. */
+  conditions: k8s.V1PersistentVolumeClaimCondition[];
+  /** Whether the PVC has reached the request with no reported resize in progress or error. */
+  isComplete: boolean;
 }
 
 /**

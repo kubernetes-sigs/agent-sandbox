@@ -490,8 +490,13 @@ class K8sHelper:
             _return_http_data_only=True,
         ))
 
-    def get_sandbox(self, name: str, namespace: str) -> dict[str, Any] | None:
+    def get_sandbox(
+        self, name: str, namespace: str, *, _request_timeout: tuple[float, float] | None = None,
+    ) -> dict[str, Any] | None:
         """Gets a Sandbox custom resource."""
+        request_options: dict[str, Any] = {}
+        if _request_timeout is not None:
+            request_options["_request_timeout"] = _request_timeout
         try:
             # The generated client types custom-object responses as ``object``
             # (kubernetes >= 37); they are the decoded JSON dict at runtime.
@@ -501,6 +506,7 @@ class K8sHelper:
                 namespace=namespace,
                 plural=SANDBOX_PLURAL_NAME,
                 name=name,
+                **request_options,
             ))
         except client.ApiException as e:
             if e.status == 404:

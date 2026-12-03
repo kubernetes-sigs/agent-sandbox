@@ -21,6 +21,7 @@ import uuid
 import atexit
 import functools
 import logging
+from time import monotonic
 from types import TracebackType
 from typing import Any, Callable, Dict, Generic, List, Literal, Self, Tuple, Type, TypeVar
 
@@ -28,7 +29,12 @@ from kubernetes import client
 from kubernetes.client import ApiException
 from urllib3.exceptions import MaxRetryError, ProtocolError, TimeoutError as UrllibTimeoutError
 
-from ._volume_expansion import can_skip_creation_identity_lookup, resource_uid, sandbox_uid_for_claim
+from ._volume_expansion import (
+    CREATION_IDENTITY_LOOKUP_TIMEOUT,
+    can_skip_creation_identity_lookup,
+    resource_uid,
+    sandbox_uid_for_claim,
+)
 
 from .claim_adoption import validate_claim_name, validate_claim_for_adoption, is_already_exists
 
@@ -267,22 +273,27 @@ class SandboxClient(Generic[T]):
                 wait_kwargs["expected_uid"] = claim_uid
             if not generated_name:
                 wait_kwargs.update(expected_uid=claim_uid, initial_claim=created_claim)
+            ready_deadline = monotonic() + sandbox_ready_timeout
             sandbox_id = self._wait_for_claim_ready(
                 claim_name, namespace, sandbox_ready_timeout, resource_version=claim_rv,
                 **wait_kwargs,
             )
             sandbox_uid = None
-            if claim_uid is not None:
+            lookup_timeout = min(CREATION_IDENTITY_LOOKUP_TIMEOUT, ready_deadline - monotonic())
+            if claim_uid is not None and lookup_timeout > 0:
                 try:
-                    sandbox_resource = self.k8s_helper.get_sandbox(sandbox_id, namespace)
+                    # Older Kubernetes clients accept fractional timeouts only as a pair.
+                    sandbox_resource = self.k8s_helper.get_sandbox(
+                        sandbox_id, namespace, _request_timeout=(lookup_timeout, lookup_timeout),
+                    )
                 except ApiException as error:
                     if not can_skip_creation_identity_lookup(error.status):
                         raise
                     # The Claim is Ready. A failed identity lookup only prevents expansion.
-                except (ProtocolError, UrllibTimeoutError, ConnectionError):
+                except (ProtocolError, UrllibTimeoutError, ConnectionError, TimeoutError):
                     pass
                 except MaxRetryError as error:
-                    if not isinstance(error.reason, (ProtocolError, UrllibTimeoutError, ConnectionError)):
+                    if not isinstance(error.reason, (ProtocolError, UrllibTimeoutError, ConnectionError, TimeoutError)):
                         raise
                 else:
                     sandbox_uid = sandbox_uid_for_claim(sandbox_resource, sandbox_id, claim_uid)

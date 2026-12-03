@@ -750,11 +750,17 @@ The wait is a **single watch on the SandboxClaim**. The claim controller
 publishes the bound sandbox name (`status.sandbox.name`), the pod IPs
 (`status.sandbox.podIPs`) and the forwarded `Ready` condition in one status
 update when it adopts a warm-pool sandbox, so the first watch event that
-carries the sandbox name normally also carries `Ready=True`. The SDK then
-reads the Sandbox once to record its UID before returning the handle. On a
-cold start (no warm sandbox available, or `env`/`volume_claim_templates` set,
-which force cold starts), the same watch keeps streaming claim updates until
-the forwarded `Ready` condition flips to `True`.
+carries the sandbox name normally also carries `Ready=True`. On a cold start
+(no warm sandbox available, or `env`/`volume_claim_templates` set, which force
+cold starts), the same watch keeps streaming claim updates until the forwarded
+`Ready` condition flips to `True`.
+
+After the Claim is Ready, the SDK tries to read the Sandbox once to record its
+UID. The connection and read timeouts use the shorter of two seconds and the
+remaining readiness budget. The synchronous Kubernetes client applies its
+retry policy to that request. If the read times out or the budget is spent,
+the SDK returns a handle for runtime operations. Reattach with
+`get_sandbox()` to verify the Sandbox UID before expanding a volume.
 
 Latency guidance:
 
@@ -762,8 +768,10 @@ Latency guidance:
   loop to detect readiness; a poll interval of `T` adds an average of `T/2`
   (uniformly distributed 0..`T`) on top of the controller latency. Use
   `create_sandbox()` / the claim `Ready` condition watch.
-- `sandbox_ready_timeout` (default 180s) bounds the whole wait; the watch
-  returns as soon as the claim is Ready, the timeout only caps the worst case.
+- `sandbox_ready_timeout` (default 180s) sets the budget for the claim readiness
+  watch, which returns as soon as the claim is Ready. If the async client
+  revalidates the claim after a concurrent attachment, it uses the time
+  remaining from the original budget.
 - The Kubernetes client reuses a single authenticated connection pool for
   the watch, so no extra TLS handshakes occur on the ready path.
 - With the local-tunnel connection mode, the first request additionally pays

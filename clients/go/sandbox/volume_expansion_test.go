@@ -16,6 +16,7 @@ package sandbox
 import (
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -115,6 +116,122 @@ func TestSandbox_ExpandVolume_ReportsRequestedAndObservedCapacity(t *testing.T) 
 	result, err = sb.ExpandVolume(t.Context(), "workspace", resource.MustParse("30720Mi"))
 	require.NoError(t, err)
 	require.True(t, result.IsComplete())
+	require.Len(t, clientset.Actions(), 1)
+	require.Equal(t, "get", clientset.Actions()[0].GetVerb())
+}
+
+func TestSandbox_ExpandVolume_RejectsWireCapacityMismatch(t *testing.T) {
+	finerThanNano := resource.MustParse("10G")
+	finerThanNano.Add(*resource.NewScaledQuantity(1, -10))
+	for _, tc := range []struct {
+		name    string
+		current string
+		target  resource.Quantity
+	}{
+		{
+			name:    "decimal precision finer than Nano",
+			current: "9Gi",
+			target:  finerThanNano,
+		},
+		{
+			name:    "unsupported DecimalSI exponent would lower a pending request",
+			current: "30Gi",
+			target:  *resource.NewScaledQuantity(20_000_000_001, 21),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cr, pvc := newVolumeExpansionTestObjects()
+			pvc.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse(tc.current)
+			sb := newVolumeExpansionTestSandbox(t, cr)
+			clientset := fake.NewSimpleClientset(pvc)
+			sb.k8s.CoreClient = clientset.CoreV1()
+
+			_, err := sb.ExpandVolume(t.Context(), "workspace", tc.target)
+			require.ErrorContains(t, err, "target capacity cannot be represented exactly")
+			require.Empty(t, clientset.Actions())
+		})
+	}
+}
+
+func TestSandbox_ExpandVolume_RejectsExponentSignFlip(t *testing.T) {
+	cr, pvc := newVolumeExpansionTestObjects()
+	sb := newVolumeExpansionTestSandbox(t, cr)
+	clientset := fake.NewSimpleClientset(pvc)
+	sb.k8s.CoreClient = clientset.CoreV1()
+	// Stop at the Claim precondition if the unsafe target passes validation,
+	// so this regression never compares or submits the wrapped quantity.
+	sb.claimUID = ""
+	target := resource.NewScaledQuantity(1, resource.Scale(math.MinInt32+1))
+	target.Format = resource.DecimalExponent
+
+	_, err := sb.ExpandVolume(t.Context(), "workspace", *target)
+	require.ErrorContains(t, err, "target capacity cannot be represented exactly")
+	require.Empty(t, clientset.Actions())
+}
+
+func TestSandbox_ExpandVolume_UsesVerifiedWireCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		current string
+		target  resource.Quantity
+		want    string
+	}{
+		{"DecimalSI", "10Gi", *resource.NewScaledQuantity(3, 10), "30G"},
+		{"trailing zeroes below Nano scale", "1", *resource.NewScaledQuantity(15_000_000_000, -10), "1500m"},
+		{"decimal value above MaxInt64", "10Gi", resource.MustParse("9223372036854775808"), "9223372036854775808"},
+		{"scientific notation beyond DecimalSI", "10Gi", resource.MustParse("1e21"), "1e21"},
+		{"formatting exponent boundary", "10Gi", resource.MustParse("1e100"), "10e99"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cr, pvc := newVolumeExpansionTestObjects()
+			pvc.Spec.Resources.Requests[corev1.ResourceStorage] = resource.MustParse(tc.current)
+			sb := newVolumeExpansionTestSandbox(t, cr)
+			clientset := fake.NewSimpleClientset(pvc)
+			sb.k8s.CoreClient = clientset.CoreV1()
+
+			result, err := sb.ExpandVolume(t.Context(), "workspace", tc.target)
+			require.NoError(t, err)
+			require.Zero(t, result.RequestedCapacity.Cmp(tc.target))
+			require.Len(t, clientset.Actions(), 2)
+			require.JSONEq(t, fmt.Sprintf(`{
+				"metadata": {"uid": "pvc-uid", "resourceVersion": "10"},
+				"spec": {"resources": {"requests": {"storage": %q}}}
+			}`, tc.want), string(clientset.Actions()[1].(ktesting.PatchAction).GetPatch()))
+		})
+	}
+}
+
+func TestSandbox_ExpandVolume_RejectsOversizedExponent(t *testing.T) {
+	for _, exponent := range []resource.Scale{101, 1_000_000_000} {
+		t.Run(fmt.Sprint(exponent), func(t *testing.T) {
+			cr, pvc := newVolumeExpansionTestObjects()
+			sb := newVolumeExpansionTestSandbox(t, cr)
+			clientset := fake.NewSimpleClientset(pvc)
+			sb.k8s.CoreClient = clientset.CoreV1()
+			sb.claimUID = ""
+			target := resource.NewScaledQuantity(1, exponent)
+			target.Format = resource.DecimalExponent
+
+			_, err := sb.ExpandVolume(t.Context(), "workspace", *target)
+			require.ErrorContains(t, err, "target capacity exponent exceeds")
+			require.Empty(t, clientset.Actions())
+		})
+	}
+}
+
+func TestSandbox_ExpandVolume_LeavesExistingLargeRequestInPlace(t *testing.T) {
+	cr, pvc := newVolumeExpansionTestObjects()
+	current := resource.NewScaledQuantity(1, 1_000_000_000)
+	current.Format = resource.DecimalExponent
+	pvc.Spec.Resources.Requests[corev1.ResourceStorage] = *current
+	sb := newVolumeExpansionTestSandbox(t, cr)
+	clientset := fake.NewSimpleClientset(pvc)
+	sb.k8s.CoreClient = clientset.CoreV1()
+
+	result, err := sb.ExpandVolume(t.Context(), "workspace", resource.MustParse("30Gi"))
+	require.NoError(t, err)
+	require.Equal(t, *current, result.RequestedCapacity)
+	require.False(t, result.IsComplete())
 	require.Len(t, clientset.Actions(), 1)
 	require.Equal(t, "get", clientset.Actions()[0].GetVerb())
 }

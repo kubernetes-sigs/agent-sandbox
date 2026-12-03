@@ -27,6 +27,7 @@ package controllers
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -101,11 +102,18 @@ func (c *laggingClient) List(ctx context.Context, list client.ObjectList, opts .
 	return nil
 }
 
-// catchUp makes all previous creates cache-visible (the informer caught up).
-func (c *laggingClient) catchUp() {
+// catchUp makes all previous creates cache-visible (the informer caught up)
+// and returns the keys it revealed.
+func (c *laggingClient) catchUp() []types.NamespacedName {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	revealed := make([]types.NamespacedName, 0, len(c.hidden))
+	for key := range c.hidden {
+		namespace, name, _ := strings.Cut(key, "/")
+		revealed = append(revealed, types.NamespacedName{Namespace: namespace, Name: name})
+	}
 	c.hidden = map[string]struct{}{}
+	return revealed
 }
 
 func (c *laggingClient) createCount() int {
@@ -185,6 +193,58 @@ func TestReconcilePool_NoOverCreationWithStaleCache(t *testing.T) {
 	}
 	require.Equal(t, int(replicas), lc.createCount(), "steady state must not create more sandboxes")
 	require.Equal(t, replicas, warmPool.Status.Replicas)
+}
+
+// TestReconcilePool_AddEventBetweenListAndGateDoesNotDuplicateCreate: the add
+// event for one pass's create lands between the next pass's List and its
+// expectations gate. The List still lacks the new member, but the gate already
+// reads satisfied, so the pass created a duplicate and a later pass deleted it
+// as excess. Seen on a live cluster after a template edit under the Recreate
+// strategy: "Created new pool sandbox" twice 46 ms apart at desired=1,
+// current=0, then "Deleting excess sandboxes".
+func TestReconcilePool_AddEventBetweenListAndGateDoesNotDuplicateCreate(t *testing.T) {
+	const replicas = int32(1)
+	warmPool, template := newOverCreationFixture(replicas)
+	scheme := newTestScheme()
+	lc := newLaggingClient(newFakeClient(scheme, template, warmPool))
+
+	var h *warmPoolSandboxEventHandler
+	// The List hook returns the lagging snapshot (own creates hidden), then
+	// lets the informer catch up and deliver those creates' add events through
+	// the real handler before reconcilePool reaches its gate.
+	c := interceptor.NewClient(lc, interceptor.Funcs{
+		List: func(ctx context.Context, inner client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := inner.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			if _, ok := list.(*sandboxv1beta1.SandboxList); !ok {
+				return nil
+			}
+			for _, key := range lc.catchUp() {
+				sb := &sandboxv1beta1.Sandbox{}
+				if err := inner.Get(ctx, key, sb); err != nil {
+					return err
+				}
+				h.Create(ctx, event.CreateEvent{Object: sb}, nil)
+			}
+			return nil
+		},
+	})
+	r := SandboxWarmPoolReconciler{Client: c, Scheme: scheme, MaxBatchSize: sandboxCreateDeleteMaxBatchSize}
+	h = &warmPoolSandboxEventHandler{EventHandler: handler.Funcs{}, expectations: r.exp()}
+	ctx := context.Background()
+
+	// Pass 1: empty pool, one create.
+	_, err := r.reconcilePool(ctx, warmPool)
+	require.NoError(t, err)
+	require.Equal(t, 1, lc.createCount())
+
+	// Pass 2: re-enqueued (e.g. by the template or status write) before the
+	// add event; its List misses the new member, the event lands, the gate opens.
+	_, err = r.reconcilePool(ctx, warmPool)
+	require.NoError(t, err)
+	require.Equal(t, int(replicas), lc.createCount(),
+		"a pass whose List predates the add event must not create again")
 }
 
 // TestReconcilePool_NoOverCreationConcurrent asserts the create gate is

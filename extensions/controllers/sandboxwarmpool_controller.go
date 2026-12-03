@@ -503,12 +503,9 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	// Compute hash of the warm pool name for the pool label
 	poolNameHash := sandboxcontrollers.NameHash(warmPool.Name)
 
-	// Read the expectations before the List, as kube's ReplicaSet controller
-	// does. A watch event for one of our own writes can land between the List
-	// and a later check: the check then reads satisfied while the list still
-	// predates that write, and a create (or excess delete) computed from it
-	// repeats the write. Expectations satisfied before the List mean every
-	// earlier write is in the cache the List reads.
+	// Read the expectations before the List, as the ReplicaSet controller
+	// does. An add or delete event that arrives after the List would otherwise
+	// satisfy the gates below while the list still predates that write.
 	expectationsSatisfiedBeforeList := r.exp().SatisfiedExpectations(poolKey)
 
 	// List all Sandbox CRs with the warm pool label

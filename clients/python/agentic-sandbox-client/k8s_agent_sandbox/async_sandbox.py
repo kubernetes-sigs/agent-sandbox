@@ -31,6 +31,7 @@ from .models import (
     SandboxHealth,
     SandboxMetadata,
     SandboxTracerConfig,
+    VolumeExpansionResult,
 )
 from .trace_manager import create_tracer_manager
 from .trace_manager import async_trace_span
@@ -102,6 +103,7 @@ class AsyncSandbox:
         )
 
         self._lifecycle_uid: str | None = None
+        self._claim_uid: str | None = None
         self._lifecycle_lock = asyncio.Lock()
         self._is_closed = False
         self._pod_name: str | None = None
@@ -123,6 +125,29 @@ class AsyncSandbox:
         """Return whether the requested operating mode is `Suspended`."""
         return (await self._read_lifecycle())[1] == "Suspended"
 
+    async def expand_volume(self, template_name: str, target: str) -> VolumeExpansionResult:
+        """Request a larger PVC from a named volume claim template on this Sandbox.
+
+        Pass an absolute Kubernetes storage quantity such as ``"2Gi"``. An equal
+        or smaller target reports the current request and resize progress. The
+        caller needs permission to get the Sandbox and get and patch its PVC.
+        Kubernetes and the storage driver complete the expansion asynchronously.
+        """
+        async with self._lifecycle_lock:
+            self._ensure_open()
+            if self._lifecycle_uid is None or self._claim_uid is None:
+                raise SandboxError(
+                    "Volume expansion requires AsyncSandboxClient to verify the Sandbox UID when it creates or attaches the handle"
+                )
+            return await self.k8s_helper._expand_volume(
+                self.sandbox_id, self.namespace, self._lifecycle_uid, self._claim_uid,
+                template_name, target, ensure_open=self._ensure_open,
+            )
+
+    def _ensure_open(self) -> None:
+        if self._is_closed:
+            raise RuntimeError("Sandbox connection is closed")
+
     async def _read_lifecycle(self) -> tuple[dict[str, Any], str]:
         """Return the Sandbox and its requested operating mode,
         and raise if the Sandbox was replaced.
@@ -137,8 +162,7 @@ class AsyncSandbox:
         return resource, resource.get("spec", {}).get("operatingMode", "Running")
 
     async def _change_operating_mode(self, mode: Literal["Running", "Suspended"], timeout: int) -> None:
-        if self._is_closed:
-            raise RuntimeError("Sandbox connection is closed")
+        self._ensure_open()
         start = time.monotonic()
         try:
             # A free lock avoids wait_for's zero-timeout failures and cancellation handling.

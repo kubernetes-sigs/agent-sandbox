@@ -37,7 +37,9 @@ type LifecycleApplyConfiguration struct {
 	// Sandbox object:
 	// - Retain (default): the Sandbox object is kept after its resources are torn down.
 	// Its live status fields are cleared and a Ready=False condition with reason
-	// SandboxExpired is set so the expiry is observable.
+	// SandboxExpired is set so the expiry is observable. podIPs is the exception:
+	// it is kept while the deleted Pod drains and still serves (condition Serving
+	// True), and cleared once the Pod stops serving.
 	// - Delete: the Sandbox object is deleted once its underlying resources are removed.
 	// This field has no effect while shutdownTime is unset, since the Sandbox never expires.
 	ShutdownPolicy *apiv1beta1.ShutdownPolicy `json:"shutdownPolicy,omitempty"`

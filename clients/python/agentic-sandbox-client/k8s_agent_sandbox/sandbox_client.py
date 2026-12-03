@@ -21,11 +21,20 @@ import uuid
 import atexit
 import functools
 import logging
+from time import monotonic
 from types import TracebackType
 from typing import Any, Callable, Dict, Generic, List, Literal, Self, Tuple, Type, TypeVar
 
 from kubernetes import client
 from kubernetes.client import ApiException
+from urllib3.exceptions import MaxRetryError, ProtocolError, TimeoutError as UrllibTimeoutError
+
+from ._volume_expansion import (
+    CREATION_IDENTITY_LOOKUP_TIMEOUT,
+    can_skip_creation_identity_lookup,
+    resource_uid,
+    sandbox_uid_for_claim,
+)
 
 from .claim_adoption import validate_claim_name, validate_claim_for_adoption, is_already_exists
 
@@ -258,17 +267,42 @@ class SandboxClient(Generic[T]):
             if isinstance(created_claim, dict):
                 metadata = created_claim.get("metadata") or {}
                 claim_rv = metadata.get("resourceVersion")
-                claim_uid = metadata.get("uid")
-            wait_kwargs = {} if generated_name else {
-                "expected_uid": claim_uid, "initial_claim": created_claim,
-            }
+                claim_uid = resource_uid(created_claim)
+            wait_kwargs: dict[str, Any] = {}
+            if claim_uid is not None:
+                wait_kwargs["expected_uid"] = claim_uid
+            if not generated_name:
+                wait_kwargs.update(expected_uid=claim_uid, initial_claim=created_claim)
+            ready_deadline = monotonic() + sandbox_ready_timeout
             sandbox_id = self._wait_for_claim_ready(
                 claim_name, namespace, sandbox_ready_timeout, resource_version=claim_rv,
                 **wait_kwargs,
             )
+            sandbox_uid = None
+            lookup_timeout = min(CREATION_IDENTITY_LOOKUP_TIMEOUT, ready_deadline - monotonic())
+            if claim_uid is not None and lookup_timeout > 0:
+                try:
+                    # Older Kubernetes clients accept fractional timeouts only as a pair.
+                    sandbox_resource = self.k8s_helper.get_sandbox(
+                        sandbox_id, namespace, _request_timeout=(lookup_timeout, lookup_timeout),
+                    )
+                except ApiException as error:
+                    if not can_skip_creation_identity_lookup(error.status):
+                        raise
+                    # The Claim is Ready. A failed identity lookup only prevents expansion.
+                except (ProtocolError, UrllibTimeoutError, ConnectionError, TimeoutError):
+                    pass
+                except MaxRetryError as error:
+                    if not isinstance(error.reason, (ProtocolError, UrllibTimeoutError, ConnectionError, TimeoutError)):
+                        raise
+                else:
+                    sandbox_uid = sandbox_uid_for_claim(sandbox_resource, sandbox_id, claim_uid)
 
             existing = self._active_connection_sandboxes.get((namespace, claim_name))
-            if existing and existing.is_active and existing.sandbox_id == sandbox_id:
+            if existing and existing.is_active and existing.sandbox_id == sandbox_id and (
+                (sandbox_uid is None and (claim_uid is None or existing._claim_uid in (None, claim_uid)))
+                or (existing._lifecycle_uid, existing._claim_uid) == (sandbox_uid, claim_uid)
+            ):
                 # Preserve extension state (for example snapshot trigger cleanup).
                 return existing
 
@@ -281,6 +315,8 @@ class SandboxClient(Generic[T]):
                 k8s_helper=self.k8s_helper,
                 **({"file_config": self.file_config} if self.file_config is not None else {}),
             )
+            sandbox._lifecycle_uid = sandbox_uid
+            sandbox._claim_uid = claim_uid if sandbox_uid is not None else None
         except BaseException:
             if cleanup_generated:
                 # Preserve legacy rollback even if the create response was lost.
@@ -333,6 +369,8 @@ class SandboxClient(Generic[T]):
             sandbox_object = self.k8s_helper.get_sandbox(sandbox_id, namespace)
             if not sandbox_object:
                 raise SandboxNotFoundError(f"Underlying Sandbox '{sandbox_id}' not found.")
+            claim_uid = resource_uid(claim_object)
+            sandbox_uid = sandbox_uid_for_claim(sandbox_object, sandbox_id, claim_uid)
         except Exception as e:
             # Other callers may hold this handle, so close it only once its claim
             # or Sandbox is gone. It stays tracked because cleanup only reaches
@@ -342,7 +380,10 @@ class SandboxClient(Generic[T]):
             raise SandboxNotFoundError(f"Sandbox claim '{claim_name}' not found or resolution failed in namespace '{namespace}': {e}") from e
 
         # Reuse the tracked handle only while it is active and still bound to the claim's current Sandbox
-        if existing and existing.is_active and existing.sandbox_id == sandbox_id:
+        if existing and existing.is_active and existing.sandbox_id == sandbox_id and (
+            sandbox_uid is None
+            or (existing._lifecycle_uid, existing._claim_uid) == (sandbox_uid, claim_uid)
+        ):
             return existing
 
         # Close the inactive or stale handle. A failed close must not block its replacement.
@@ -363,6 +404,8 @@ class SandboxClient(Generic[T]):
             **({"file_config": self.file_config} if self.file_config is not None else {}),
         )
 
+        new_handle._lifecycle_uid = sandbox_uid
+        new_handle._claim_uid = claim_uid if sandbox_uid is not None else None
         new_handle._on_terminated = functools.partial(self._untrack, self._active_connection_sandboxes)
         self._active_connection_sandboxes[key] = new_handle
         return new_handle

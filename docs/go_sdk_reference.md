@@ -102,6 +102,7 @@ import "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
   - [func \(s \*Sandbox\) Delete\(ctx context.Context, path string, recursive bool, opts ...CallOption\) error](<#Sandbox.Delete>)
   - [func \(s \*Sandbox\) Disconnect\(ctx context.Context\) error](<#Sandbox.Disconnect>)
   - [func \(s \*Sandbox\) Exists\(ctx context.Context, path string, opts ...CallOption\) \(bool, error\)](<#Sandbox.Exists>)
+  - [func \(s \*Sandbox\) ExpandVolume\(ctx context.Context, templateName string, target resource.Quantity\) \(VolumeExpansionResult, error\)](<#Sandbox.ExpandVolume>)
   - [func \(s \*Sandbox\) Extract\(ctx context.Context, path string, archive io.Reader, opts ...CallOption\) error](<#Sandbox.Extract>)
   - [func \(s \*Sandbox\) Files\(\) \*Files](<#Sandbox.Files>)
   - [func \(s \*Sandbox\) Health\(ctx context.Context, opts ...CallOption\) \(\*Health, error\)](<#Sandbox.Health>)
@@ -126,6 +127,8 @@ import "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
   - [func \(s \*Sandbox\) Watchers\(\) \*Watchers](<#Sandbox.Watchers>)
   - [func \(s \*Sandbox\) Write\(ctx context.Context, path string, content \[\]byte, opts ...CallOption\) error](<#Sandbox.Write>)
   - [func \(s \*Sandbox\) WriteReader\(ctx context.Context, path string, content io.Reader, opts ...CallOption\) error](<#Sandbox.WriteReader>)
+- [type VolumeExpansionResult](<#VolumeExpansionResult>)
+  - [func \(r VolumeExpansionResult\) IsComplete\(\) bool](<#VolumeExpansionResult.IsComplete>)
 - [type Watchers](<#Watchers>)
   - [func \(w \*Watchers\) WatchDir\(ctx context.Context, path string, recursive bool, opts ...CallOption\) \(\_ \<\-chan FileEvent, retErr error\)](<#Watchers.WatchDir>)
 
@@ -1497,6 +1500,17 @@ func (s *Sandbox) Exists(ctx context.Context, path string, opts ...CallOption) (
 
 
 
+<a name="Sandbox.ExpandVolume"></a>
+#### func \(\*Sandbox\) [ExpandVolume](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/volume_expansion.go>)
+
+```go
+func (s *Sandbox) ExpandVolume(ctx context.Context, templateName string, target resource.Quantity) (VolumeExpansionResult, error)
+```
+
+ExpandVolume requests a storage increase for a named volume claim template on the Sandbox resolved by Open and returns the PVC state after submission. The original SandboxClaim must still control the Sandbox. Calling again with a target at or below the PVC's current request reads its progress without updating it.
+
+The caller needs permission to get the Sandbox and get and patch the PVC. Kubernetes and the storage driver apply the expansion asynchronously.
+
 <a name="Sandbox.Extract"></a>
 #### func \(\*Sandbox\) [Extract](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/sandbox.go>)
 
@@ -1716,6 +1730,33 @@ func (s *Sandbox) WriteReader(ctx context.Context, path string, content io.Reade
 ```
 
 WriteReader streams content from an io.Reader without buffering the entire payload. Streaming uploads use a single request attempt because a generic reader cannot be replayed safely. Passing WithMaxAttempts with a value greater than 1 returns an error; it is not silently reduced to one attempt.
+
+<a name="VolumeExpansionResult"></a>
+### type [VolumeExpansionResult](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/volume_expansion.go>)
+
+VolumeExpansionResult reports the requested storage and the capacity and resize status Kubernetes returned for the PVC.
+
+```go
+type VolumeExpansionResult struct {
+    // RequestedCapacity is the effective storage request on the PVC.
+    RequestedCapacity resource.Quantity
+    // ObservedCapacity is nil until the PVC reports a storage capacity.
+    ObservedCapacity *resource.Quantity
+    // ResizeStatus is the allocated resource status for storage, when reported.
+    ResizeStatus corev1.ClaimResourceStatus
+    // Conditions contains the PVC conditions, including resize progress and errors.
+    Conditions []corev1.PersistentVolumeClaimCondition
+}
+```
+
+<a name="VolumeExpansionResult.IsComplete"></a>
+#### func \(VolumeExpansionResult\) [IsComplete](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/volume_expansion.go>)
+
+```go
+func (r VolumeExpansionResult) IsComplete() bool
+```
+
+IsComplete reports whether the PVC has reached its effective requested capacity and reports no active resize or resize error.
 
 <a name="Watchers"></a>
 ### type [Watchers](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/watcher.go>)

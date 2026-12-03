@@ -143,6 +143,26 @@ These populate `spec.volumeClaimTemplates`, matching the Python SDK's
 this forces a cold start. The controller validates the templates against the
 SandboxTemplate's volume policy.
 
+Use `expandVolume()` to request more storage for an existing volume
+claim template:
+
+```typescript
+const result = await sandbox.expandVolume("my-volume", "3Gi");
+console.log(result.requestedCapacity, result.observedCapacity, result.isComplete);
+```
+
+The call returns the PVC state from Kubernetes. Expansion requires a
+StorageClass with `allowVolumeExpansion` and a storage driver that supports
+expansion. If the driver supports online expansion, the running Sandbox can
+see the additional capacity without restarting its Pod.
+The result includes `resizeStatus` and the PVC conditions. `observedCapacity`
+and `resizeStatus` are `undefined` until Kubernetes reports them. Call again
+with the same target to check progress. An equal or smaller target leaves an
+existing request in place.
+
+The Kubernetes credentials supplied to the client need permission to get the
+Sandbox and get and patch the PVC.
+
 ### Environment variables
 
 Use `env` to inject environment variables into the sandbox's first container:
@@ -233,9 +253,18 @@ kubeConfig.loadFromFile("/path/to/other-cluster.yaml");
 const client = new SandboxClient({ kubeConfig });
 ```
 
-The same config is used for every API call, watch, and port-forward. It is used
-as given, so the "no Kubernetes configuration found" error applies only to the
-default.
+The native Kubernetes transport uses the context that was active when you
+constructed the client for every API call, watch, and port-forward. It continues
+to use the pinned user's token if you update that user record in place. To use
+a different context, select it on the kubeconfig and construct a new client.
+Custom transport overrides run on the kubeconfig instance you supplied. A
+factory that forwards to the generated client keeps its native authentication
+bound to the selected context. Return a separate generated API instance for
+each `SandboxClient`. When overriding authentication, use a separate
+kubeconfig for each context. A custom transport that supplies its own API
+implementation is responsible for keeping its routing and credentials aligned.
+The "no Kubernetes configuration found" check applies when the client loads
+its default configuration.
 
 ### Timeouts
 

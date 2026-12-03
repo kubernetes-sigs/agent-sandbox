@@ -304,6 +304,36 @@ Exit code of the command.
 
 True if the runtime killed the command for exceeding its time limit.
 
+<a id="k8s_agent_sandbox.models.VolumeExpansionCondition"></a>
+
+### VolumeExpansionCondition Objects
+
+```python
+class VolumeExpansionCondition(BaseModel)
+```
+
+A condition reported on the PersistentVolumeClaim.
+
+<a id="k8s_agent_sandbox.models.VolumeExpansionResult"></a>
+
+### VolumeExpansionResult Objects
+
+```python
+class VolumeExpansionResult(BaseModel)
+```
+
+The effective storage request and the capacity and resize status Kubernetes reported.
+
+<a id="k8s_agent_sandbox.models.VolumeExpansionResult.is_complete"></a>
+
+#### is\_complete
+
+```python
+def is_complete() -> bool
+```
+
+Report whether the PVC reached its request with no active resize or resize error.
+
 <a id="k8s_agent_sandbox.models.LegacyExecuteRequest"></a>
 
 ### LegacyExecuteRequest Objects

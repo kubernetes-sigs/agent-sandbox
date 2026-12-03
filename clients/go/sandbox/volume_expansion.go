@@ -14,10 +14,12 @@
 package sandbox
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -29,6 +31,44 @@ import (
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	extv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 )
+
+// Formats like BinarySI and the Kubernetes parser can materialize powers of
+// ten. Bound that implicit expansion while allowing practical storage sizes.
+const maxVolumeExpansionExponent = 100
+
+type decimalCapacity struct {
+	sign     int
+	mantissa string
+	exponent int64
+}
+
+func exactDecimalCapacity(quantity resource.Quantity) decimalCapacity {
+	decimal := quantity.AsDec()
+	sign := decimal.Sign()
+	if sign == 0 {
+		return decimalCapacity{}
+	}
+	digits := strings.TrimPrefix(decimal.UnscaledBig().String(), "-")
+	mantissa := strings.TrimRight(digits, "0")
+	// Widen the scale before negating it or accounting for trailing zeros.
+	exponent := int64(len(digits)-len(mantissa)) - int64(decimal.Scale())
+	return decimalCapacity{sign: sign, mantissa: mantissa, exponent: exponent}
+}
+
+func (capacity decimalCapacity) compare(other decimalCapacity) int {
+	if capacity.sign != other.sign {
+		return cmp.Compare(capacity.sign, other.sign)
+	}
+	magnitude := int64(len(capacity.mantissa)) + capacity.exponent
+	otherMagnitude := int64(len(other.mantissa)) + other.exponent
+	order := cmp.Compare(magnitude, otherMagnitude)
+	if order == 0 {
+		// At equal magnitude, lexicographic order works because neither
+		// mantissa has trailing zeros. No rescaling is needed.
+		order = strings.Compare(capacity.mantissa, other.mantissa)
+	}
+	return capacity.sign * order
+}
 
 // VolumeExpansionResult reports the requested storage and the capacity and
 // resize status Kubernetes returned for the PVC.
@@ -49,9 +89,7 @@ func (r VolumeExpansionResult) IsComplete() bool {
 	if r.ObservedCapacity == nil || r.ResizeStatus != "" {
 		return false
 	}
-	// Comparing mixed Quantity representations can change the receiver's representation.
-	observedCapacity := *r.ObservedCapacity
-	if observedCapacity.Cmp(r.RequestedCapacity) < 0 {
+	if exactDecimalCapacity(*r.ObservedCapacity).compare(exactDecimalCapacity(r.RequestedCapacity)) < 0 {
 		return false
 	}
 	for _, condition := range r.Conditions {
@@ -78,6 +116,25 @@ func (r VolumeExpansionResult) IsComplete() bool {
 func (s *Sandbox) ExpandVolume(ctx context.Context, templateName string, target resource.Quantity) (VolumeExpansionResult, error) {
 	if templateName == "" || target.Sign() <= 0 {
 		return VolumeExpansionResult{}, fmt.Errorf("%s: ExpandVolume requires a volume claim template name and a positive capacity", s.errPrefix())
+	}
+
+	// A Quantity constructed in code can serialize to a different number when
+	// its scale is outside the range of its format. Check the exact decimal
+	// value before formatting, then verify the wire value without rescaling.
+	targetCapacity := exactDecimalCapacity(target)
+	if targetCapacity.exponent < int64(resource.Nano) {
+		return VolumeExpansionResult{}, fmt.Errorf("%s: target capacity cannot be represented exactly in its Kubernetes quantity format", s.errPrefix())
+	}
+	if targetCapacity.exponent > maxVolumeExpansionExponent {
+		return VolumeExpansionResult{}, fmt.Errorf("%s: target capacity exponent exceeds %d", s.errPrefix(), maxVolumeExpansionExponent)
+	}
+	storageRequest := target.String()
+	wireTarget, err := resource.ParseQuantity(storageRequest)
+	if err != nil {
+		return VolumeExpansionResult{}, fmt.Errorf("%s: parse encoded target capacity: %w", s.errPrefix(), err)
+	}
+	if targetCapacity != exactDecimalCapacity(wireTarget) {
+		return VolumeExpansionResult{}, fmt.Errorf("%s: target capacity cannot be represented exactly in its Kubernetes quantity format", s.errPrefix())
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -110,7 +167,7 @@ func (s *Sandbox) ExpandVolume(ctx context.Context, templateName string, target 
 	sandboxKind := sandboxv1beta1.GroupVersion.WithKind("Sandbox").GroupKind()
 	var pvcUID types.UID
 	var current *corev1.PersistentVolumeClaim
-	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -147,7 +204,8 @@ func (s *Sandbox) ExpandVolume(ctx context.Context, templateName string, target 
 		}
 		pvcUID = pvc.UID
 
-		if target.Cmp(pvc.Spec.Resources.Requests[corev1.ResourceStorage]) > 0 {
+		currentCapacity := exactDecimalCapacity(pvc.Spec.Resources.Requests[corev1.ResourceStorage])
+		if targetCapacity.compare(currentCapacity) > 0 {
 			if pvc.ResourceVersion == "" {
 				return fmt.Errorf("PVC has no resource version")
 			}
@@ -157,7 +215,7 @@ func (s *Sandbox) ExpandVolume(ctx context.Context, templateName string, target 
 				"metadata": map[string]string{"uid": string(pvcUID), "resourceVersion": pvc.ResourceVersion},
 				"spec": map[string]any{
 					"resources": map[string]any{
-						"requests": corev1.ResourceList{corev1.ResourceStorage: target},
+						"requests": map[corev1.ResourceName]string{corev1.ResourceStorage: storageRequest},
 					},
 				},
 			})

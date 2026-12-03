@@ -488,28 +488,183 @@ function loadDefaultKubeConfig(): k8s.KubeConfig {
   return kubeConfig;
 }
 
-function bindKubeConfig(kubeConfig: k8s.KubeConfig): k8s.KubeConfig {
-  if (typeof kubeConfig.getCurrentContext !== "function") return kubeConfig;
+interface GeneratedApiConfiguration {
+  authMethods: k8s.Configuration["authMethods"];
+  httpApi: k8s.Configuration["httpApi"];
+}
 
-  // Keep the injected transport and authenticators while pinning the context
-  // used by generated APIs, watches, and port-forwards. Own properties can
-  // shadow these fields even when the caller freezes the supplied config.
-  const field = { configurable: true, enumerable: true, writable: true };
-  return Object.create(kubeConfig, {
-    contexts: {
-      ...field,
-      value: kubeConfig.getContexts().map((context) => ({ ...context })),
+const generatedApiBindings = new WeakMap<
+  GeneratedApiConfiguration,
+  k8s.KubeConfig
+>();
+const delegatedAuthBindings = new WeakMap<k8s.KubeConfig, () => void>();
+
+function bindKubeConfig(kubeConfig: k8s.KubeConfig): {
+  config: k8s.KubeConfig;
+  checkContext?: () => void;
+} {
+  if (typeof kubeConfig.getCurrentContext !== "function") {
+    return { config: kubeConfig };
+  }
+
+  // A fresh native config owns its authentication and connection caches.
+  // Keep the existing user records so the pinned user's token can rotate.
+  const config = new k8s.KubeConfig();
+  const currentContext = kubeConfig.getCurrentContext();
+  config.loadFromOptions({
+    contexts: kubeConfig.getContexts().map((context) => ({ ...context })),
+    clusters: kubeConfig.getClusters().map((cluster) => ({ ...cluster })),
+    users: [...kubeConfig.getUsers()],
+    currentContext,
+  });
+  // client-node exposes addAuthenticator but no getter for these registrations.
+  const registrations: unknown = Reflect.get(
+    kubeConfig,
+    "custom_authenticators",
+  );
+  if (Array.isArray(registrations)) {
+    for (const authenticator of registrations)
+      config.addAuthenticator(authenticator);
+  }
+
+  const customMethods = (
+    [
+      "getContextObject",
+      "getCluster",
+      "getUser",
+      "getCurrentCluster",
+      "getCurrentUser",
+      "makeApiClient",
+      "applySecurityAuthentication",
+      "applyToHTTPSOptions",
+      "createDispatcherOptions",
+    ] as const
+  ).filter((name) => kubeConfig[name] !== k8s.KubeConfig.prototype[name]);
+  if (customMethods.length === 0) return { config };
+
+  const server = kubeConfig.getCurrentCluster()?.server;
+  const user = kubeConfig.getCurrentUser()?.name;
+  const checkContext = () => {
+    if (
+      kubeConfig.getCurrentContext() !== currentContext ||
+      kubeConfig.getCurrentCluster()?.server !== server ||
+      kubeConfig.getCurrentUser()?.name !== user
+    ) {
+      throw new SandboxError(
+        "The Kubernetes context for an injected transport changed. Construct a new SandboxClient to use it.",
+      );
+    }
+  };
+  const hasDelegatedHooks = customMethods.some(
+    (name) => name !== "makeApiClient",
+  );
+  let checkTransportContext = hasDelegatedHooks;
+  for (const name of customMethods) {
+    if (
+      name === "makeApiClient" ||
+      name === "applySecurityAuthentication" ||
+      name === "applyToHTTPSOptions"
+    )
+      continue;
+    const method = kubeConfig[name];
+    Object.defineProperty(config, name, {
+      value: (...args: unknown[]) => {
+        checkContext();
+        return Reflect.apply(method, kubeConfig, args);
+      },
+    });
+  }
+  if (hasDelegatedHooks) {
+    for (const name of [
+      "applySecurityAuthentication",
+      "applyToHTTPSOptions",
+    ] as const) {
+      const delegated = customMethods.includes(name);
+      const receiver = delegated ? kubeConfig : config;
+      const method = receiver[name];
+      Object.defineProperty(config, name, {
+        value: async (...args: unknown[]) => {
+          checkContext();
+          if (delegated) {
+            const originalBinding = delegatedAuthBindings.get(kubeConfig);
+            if (originalBinding) originalBinding();
+            else delegatedAuthBindings.set(kubeConfig, checkContext);
+          }
+          await Reflect.apply(method, receiver, args);
+          checkContext();
+        },
+      });
+    }
+  }
+  if (customMethods.includes("makeApiClient")) {
+    const makeApiClient = kubeConfig.makeApiClient;
+    config.makeApiClient = <T extends k8s.ApiType>(
+      apiType: k8s.ApiConstructor<T>,
+    ): T => {
+      checkContext();
+      // Subclasses may use private fields or compare the supplied constructor.
+      const api: T = Reflect.apply(makeApiClient, kubeConfig, [apiType]);
+      checkContext();
+      if (!(api instanceof apiType)) {
+        checkTransportContext = true;
+        return api;
+      }
+      const configuration = (
+        api as unknown as {
+          api?: { configuration?: GeneratedApiConfiguration };
+        }
+      ).api?.configuration;
+      if (
+        !configuration?.authMethods ||
+        typeof configuration.httpApi?.send !== "function"
+      ) {
+        throw new SandboxError(
+          "Cannot bind the generated Kubernetes API client to the selected context.",
+        );
+      }
+      const previousBinding = generatedApiBindings.get(configuration);
+      if (previousBinding) {
+        if (previousBinding !== config) {
+          throw new SandboxError(
+            "An injected Kubernetes API client cannot be shared across SandboxClient bindings.",
+          );
+        }
+        return api;
+      }
+
+      try {
+        // A forwarding override passes the original KubeConfig to client-node.
+        // Isolate its native authentication caches without replacing custom auth.
+        const { authMethods, httpApi } = configuration;
+        const usesSourceAuth = authMethods.default === kubeConfig;
+        if (usesSourceAuth) {
+          configuration.authMethods = { ...authMethods, default: config };
+        }
+        if (hasDelegatedHooks || !usesSourceAuth) {
+          checkTransportContext = true;
+          configuration.httpApi = {
+            send(request) {
+              checkContext();
+              return httpApi.send(request);
+            },
+          };
+        }
+      } catch (cause) {
+        throw new SandboxError(
+          "Cannot bind the generated Kubernetes API client to the selected context.",
+          { cause },
+        );
+      }
+      generatedApiBindings.set(configuration, config);
+      return api;
+    };
+  }
+  return {
+    config,
+    checkContext: () => {
+      if (checkTransportContext) checkContext();
     },
-    clusters: {
-      ...field,
-      value: kubeConfig.getClusters().map((cluster) => ({ ...cluster })),
-    },
-    users: {
-      ...field,
-      value: kubeConfig.getUsers().map((user) => ({ ...user })),
-    },
-    currentContext: { ...field, value: kubeConfig.getCurrentContext() },
-  }) as k8s.KubeConfig;
+  };
 }
 
 /**
@@ -530,6 +685,7 @@ export class SandboxClient {
   private metricsManagerPromise: Promise<MetricsManager> | null = null;
 
   protected readonly kubeConfig: k8s.KubeConfig;
+  private readonly checkKubeConfigContext?: () => void;
   protected readonly customObjectsApi: k8s.CustomObjectsApi;
 
   private readonly registry: Map<string, Sandbox> = new Map();
@@ -586,9 +742,13 @@ export class SandboxClient {
     this.logger = resolveLogger(options.logger, options.quiet);
     this.sandboxdOptions = normalizeSandboxdOptions(options.sandboxd);
 
-    this.kubeConfig = options.kubeConfig
-      ? bindKubeConfig(options.kubeConfig)
-      : loadDefaultKubeConfig();
+    if (options.kubeConfig) {
+      const binding = bindKubeConfig(options.kubeConfig);
+      this.kubeConfig = binding.config;
+      this.checkKubeConfigContext = binding.checkContext;
+    } else {
+      this.kubeConfig = loadDefaultKubeConfig();
+    }
     this.customObjectsApi = this.kubeConfig.makeApiClient(k8s.CustomObjectsApi);
   }
 
@@ -1500,6 +1660,7 @@ export class SandboxClient {
       namespace,
       customObjectsApi: this.customObjectsApi,
       kubeConfig: this.kubeConfig,
+      checkKubeConfigContext: this.checkKubeConfigContext,
       sandboxdOptions: this.sandboxdOptions,
       tracingManager,
       traceServiceName: this.traceServiceName,

@@ -555,6 +555,7 @@ export interface SandboxInit {
   namespace: string;
   customObjectsApi: CustomObjectsApi;
   kubeConfig: KubeConfig;
+  checkKubeConfigContext?: () => void;
   sandboxdOptions: ResolvedSandboxdOptions;
   tracingManager: TracerManager | null;
   traceServiceName: string;
@@ -595,6 +596,7 @@ export class Sandbox {
 
   private connectionStrategy: SandboxdConnectionStrategy;
   private readonly kubeConfig: KubeConfig;
+  private readonly checkKubeConfigContext?: () => void;
   private coreApi?: CoreV1Api;
   private readonly sandboxdOptions: ResolvedSandboxdOptions;
   private readonly traceServiceName: string;
@@ -634,6 +636,7 @@ export class Sandbox {
     this.namespace = init.namespace;
     this.customObjectsApi = init.customObjectsApi;
     this.kubeConfig = init.kubeConfig;
+    this.checkKubeConfigContext = init.checkKubeConfigContext;
     this.sandboxdOptions = init.sandboxdOptions;
     this.tracingManager = init.tracingManager;
     this.traceServiceName = init.traceServiceName;
@@ -845,6 +848,7 @@ export class Sandbox {
         const maxAttempts = 5;
         for (let attempt = 1; ; attempt++) {
           signal.throwIfAborted();
+          this.checkKubeConfigContext?.();
           const obj = await this.abortable(
             signal,
             this.readLiveSandbox(sandboxUid),
@@ -867,12 +871,14 @@ export class Sandbox {
             );
           }
           signal.throwIfAborted();
+          this.checkKubeConfigContext?.();
           this.coreApi ??= this.kubeConfig.makeApiClient(CoreV1Api);
           const core = this.coreApi;
           const pvc = await this.abortable(
             signal,
             core.readNamespacedPersistentVolumeClaim({ name, namespace }),
           );
+          this.checkKubeConfigContext?.();
           pvcUid = validateExpansionClaim(pvc, name, sandboxUid, pvcUid);
           const current = parseStorageQuantity(
             pvc.spec?.resources?.requests?.storage ?? "0",

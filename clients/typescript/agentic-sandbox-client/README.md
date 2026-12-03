@@ -253,10 +253,18 @@ kubeConfig.loadFromFile("/path/to/other-cluster.yaml");
 const client = new SandboxClient({ kubeConfig });
 ```
 
-The client keeps the context active when you construct it for every API call,
-watch, and port-forward. To use a different context, set it on the kubeconfig
-and construct a new client. The "no Kubernetes configuration found" check
-applies when the client loads its default configuration.
+The native Kubernetes transport uses the context that was active when you
+constructed the client for every API call, watch, and port-forward. It continues
+to use the pinned user's token if you update that user record in place. To use
+a different context, select it on the kubeconfig and construct a new client.
+Custom transport overrides run on the kubeconfig instance you supplied. A
+factory that forwards to the generated client keeps its native authentication
+bound to the selected context. Return a separate generated API instance for
+each `SandboxClient`. When overriding authentication, use a separate
+kubeconfig for each context. A custom transport that supplies its own API
+implementation is responsible for keeping its routing and credentials aligned.
+The "no Kubernetes configuration found" check applies when the client loads
+its default configuration.
 
 ### Timeouts
 

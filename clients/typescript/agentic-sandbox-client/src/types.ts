@@ -18,8 +18,9 @@ export interface SandboxClientOptions {
   /**
    * Kubernetes client configuration used for every API call, watch, and
    * port-forward. Defaults to `loadFromDefault()` (KUBECONFIG, then
-   * ~/.kube/config, then in-cluster). The client keeps the context active at
-   * construction. The "no Kubernetes configuration found" check applies only
+   * ~/.kube/config, then in-cluster). The native transport pins the context
+   * active at construction. Keep the supplied config stable when overriding
+   * its transport methods. The "no Kubernetes configuration found" check applies only
    * to the default. Mirrors the Python client's `api_client` and the Go
    * client's `Options.RestConfig`.
    */

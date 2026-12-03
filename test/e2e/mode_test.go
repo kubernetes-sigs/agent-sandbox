@@ -43,10 +43,9 @@ func TestSandboxSuspendResumeCycleWithOperatingMode(t *testing.T) {
 	sandboxObj.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeRunning
 	require.NoError(t, tc.CreateWithCleanup(t.Context(), sandboxObj))
 
-	nameHash := NameHash(sandboxObj.Name)
 	svc := "my-sandbox"
 	fqdn := fmt.Sprintf("my-sandbox.%s.svc.cluster.local", ns.Name)
-	selector := sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash
+	selector := sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxObj.UID)
 
 	// runningStatus / suspendedStatus describe the expected Sandbox status at a
 	// given spec generation. Suspended must persist across the whole lifecycle
@@ -177,13 +176,12 @@ func TestSandboxSuspensionWithTerminatingPod(t *testing.T) {
 	sandboxObj.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeRunning
 	require.NoError(t, tc.CreateWithCleanup(t.Context(), sandboxObj))
 
-	nameHash := NameHash(sandboxObj.Name)
 	// Wait for Sandbox to become Ready
 	p := []predicates.ObjectPredicate{
 		predicates.SandboxHasStatus(sandboxv1beta1.SandboxStatus{
 			Service:       "my-sandbox",
 			ServiceFQDN:   fmt.Sprintf("my-sandbox.%s.svc.cluster.local", ns.Name),
-			LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
+			LabelSelector: sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxObj.UID),
 			Conditions: []metav1.Condition{
 				{
 					Type:               string(sandboxv1beta1.SandboxConditionSuspended),
@@ -262,7 +260,7 @@ func TestSandboxSuspensionWithTerminatingPod(t *testing.T) {
 		predicates.SandboxHasStatus(sandboxv1beta1.SandboxStatus{
 			Service:       "my-sandbox",
 			ServiceFQDN:   fmt.Sprintf("my-sandbox.%s.svc.cluster.local", ns.Name),
-			LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
+			LabelSelector: sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxObj.UID),
 			Conditions: []metav1.Condition{
 				{
 					Type:               string(sandboxv1beta1.SandboxConditionSuspended),
@@ -317,7 +315,7 @@ func TestSandboxSuspensionWithTerminatingPod(t *testing.T) {
 		predicates.SandboxHasStatus(sandboxv1beta1.SandboxStatus{
 			Service:       "my-sandbox",
 			ServiceFQDN:   fmt.Sprintf("my-sandbox.%s.svc.cluster.local", ns.Name),
-			LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
+			LabelSelector: sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxObj.UID),
 			Conditions: []metav1.Condition{
 				{
 					Type:               string(sandboxv1beta1.SandboxConditionSuspended),
@@ -366,11 +364,10 @@ func TestSandboxPodDeletionKeepsSuspendedFalse(t *testing.T) {
 	sandboxObj.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeRunning
 	require.NoError(t, tc.CreateWithCleanup(t.Context(), sandboxObj))
 
-	nameHash := NameHash(sandboxObj.Name)
 	runningReady := sandboxv1beta1.SandboxStatus{
 		Service:       "my-sandbox",
 		ServiceFQDN:   fmt.Sprintf("my-sandbox.%s.svc.cluster.local", ns.Name),
-		LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
+		LabelSelector: sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxObj.UID),
 		Conditions: []metav1.Condition{
 			{
 				Type:               string(sandboxv1beta1.SandboxConditionSuspended),
@@ -489,10 +486,9 @@ func TestSandboxSuspensionBlockedByUnownedPodConflict(t *testing.T) {
 	}
 	require.NoError(t, tc.CreateWithCleanup(t.Context(), sandboxObj))
 
-	nameHash := NameHash(sandboxObj.Name)
 	svc := "my-sandbox-conflict"
 	fqdn := fmt.Sprintf("my-sandbox-conflict.%s.svc.cluster.local", ns.Name)
-	selector := sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash
+	selector := sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxObj.UID)
 
 	expectedStatus := sandboxv1beta1.SandboxStatus{
 		Service: svc, ServiceFQDN: fqdn, LabelSelector: selector,

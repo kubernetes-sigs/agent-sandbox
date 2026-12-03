@@ -40,6 +40,18 @@ A `SandboxWarmPool` can override the readiness grace period for its own sandboxe
 * `--cache-label-selectors` (default: `false`): Scope the manager's Pod and Service informer caches to objects carrying the sandbox tracking label (`agents.x-k8s.io/sandbox-name-hash`). The controller only ever creates/looks up Pods and Services it labeled itself, so on shared or high-churn clusters this cuts informer list/watch volume, JSON decode CPU, and cache memory from O(cluster) to O(sandboxes). CAVEAT: externally pre-provisioned resources that rely on the `agents.x-k8s.io/adoptable=true` adoption path MUST also carry the tracking label (value = the owning sandbox's name hash) to remain visible to the controller when this flag is enabled.
 * `--sandbox-write-behind-window` (default: `0`): Coalescing window for the Sandbox controller's recoverable metadata-only writes. `0` disables coalescing.
 
+## Sandbox Service routing upgrades
+
+The controller selects backing Pods with `agents.x-k8s.io/sandbox-uid=<Sandbox metadata.uid>`. The Sandbox's `status.selector` reports the same selector. Pod replacement, suspend/resume, and warm-pool Claim adoption preserve this identity because the Sandbox UID does not change. Deleting and recreating a Sandbox gives it a new identity. The controller retains `agents.x-k8s.io/sandbox-name-hash` for discovery and cache compatibility; it no longer uses that label for managed Service routing.
+
+On upgrade, reconciliation updates an existing owned Service's selector before adding the UID label to its backing Pod. It preserves the Service object, name, ClusterIP, and DNS name, and does not recreate running workload Pods. An interrupted migration retries on subsequent reconciliations. Routing-label writes are synchronous even when write-behind is enabled. Existing orphan adoption rules still apply; Services owned by other controllers are not migrated.
+
+**Plan for a routing interruption.** A Service can temporarily have no matching Pods between these writes. EndpointSlice and DNS propagation are asynchronous, so successful API writes do not establish an atomic traffic cutover or zero downtime. Verify convergence for every Sandbox before considering the upgrade complete, including suspended Sandboxes and warm-pool members.
+
+Clients that read `status.selector` must refresh it after upgrade rather than cache the old value. Custom Services or policies that independently select by name hash are not migrated by this controller.
+
+Do not run old and new controller writers concurrently. Downgrading to a controller that uses name-hash selectors can restore the old routing behavior. Keep this change in any rollback image, or treat a downgrade as a routing behavior rollback requiring separate qualification.
+
 ## Manager Settings
 
 These flags govern the controller manager process itself — the endpoints it serves, its leader

@@ -688,8 +688,7 @@ a new client retains its existing cleanup behavior.
 Random-name creation retains its existing cleanup behavior, including rollback
 when the create response is lost. Rollback uses a UID precondition when the
 response provided a UID; without one it retains the existing name-based delete.
-A `409` does not trigger rollback of the conflicting Claim. This feature does
-not add thread-safety guarantees or UID tracking to returned handles.
+A `409` does not trigger rollback of the conflicting Claim.
 
 ### 12. Custom Volume Claim Templates
 
@@ -719,6 +718,28 @@ sandbox = client.create_sandbox(
 
 The volume claim templates are validated against the warmpool template's policy and rules (e.g., whether custom volume claims are allowed or if overrides are permitted).
 
+#### Expand an existing workspace volume
+
+Call `expand_volume()` on a handle returned by `create_sandbox()` or
+`get_sandbox()`. Use the volume claim template name and an absolute
+Kubernetes storage quantity.
+
+```python
+result = sandbox.expand_volume("my-volume", "2Gi")
+print(result.requested_capacity, result.observed_capacity, result.is_complete())
+```
+
+With `AsyncSandboxClient`, call `await sandbox.expand_volume("my-volume", "2Gi")`.
+The caller needs Kubernetes permission to get the Sandbox and get and patch its
+PVC. The StorageClass must allow volume expansion and the storage driver
+must support it. The driver and filesystem determine whether the volume
+can grow while the Pod is running.
+
+Kubernetes expands the volume asynchronously. Call the method again with the
+same target to read progress without another update. A smaller target also
+returns the current request without shrinking the volume. The result includes
+the observed capacity when available, the resize status, and PVC conditions.
+
 ### 13. Startup Latency: How the SDK Waits for Readiness
 
 `create_sandbox()` is fully **watch-based** — it never polls the Kubernetes
@@ -729,11 +750,11 @@ The wait is a **single watch on the SandboxClaim**. The claim controller
 publishes the bound sandbox name (`status.sandbox.name`), the pod IPs
 (`status.sandbox.podIPs`) and the forwarded `Ready` condition in one status
 update when it adopts a warm-pool sandbox, so the first watch event that
-carries the sandbox name normally also carries `Ready=True` and
-`create_sandbox()` returns immediately. On a cold start (no warm sandbox
-available, or `env`/`volume_claim_templates` set, which force cold starts)
-the same watch simply keeps streaming claim updates until the forwarded
-`Ready` condition flips to `True`.
+carries the sandbox name normally also carries `Ready=True`. The SDK then
+reads the Sandbox once to record its UID before returning the handle. On a
+cold start (no warm sandbox available, or `env`/`volume_claim_templates` set,
+which force cold starts), the same watch keeps streaming claim updates until
+the forwarded `Ready` condition flips to `True`.
 
 Latency guidance:
 

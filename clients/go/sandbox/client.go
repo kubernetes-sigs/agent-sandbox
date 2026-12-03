@@ -160,7 +160,7 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: failed to verify claim %q in %q: %w", claimName, namespace, err)
 	}
-	sandboxName, err := c.k8s.resolveSandboxName(ctx, claimName, namespace, "", sandboxOpts.SandboxReadyTimeout, c.tracer, c.svcName)
+	sandboxName, err := c.k8s.resolveSandboxName(ctx, claimName, namespace, claim.UID, sandboxOpts.SandboxReadyTimeout, c.tracer, c.svcName)
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: failed to resolve sandbox for claim %q: %w", claimName, err)
 	}

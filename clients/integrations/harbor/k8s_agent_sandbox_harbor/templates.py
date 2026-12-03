@@ -140,14 +140,18 @@ def common_labels(options: EnvironmentOptions) -> dict[str, str]:
 
 def render_template(*, name: str, namespace: str, image: str, resources: ResourceSpec,
                     options: EnvironmentOptions, workdir: str | None,
-                    environment_name: str, environment_id: str) -> dict[str, Any]:
+                    environment_name: str, environment_id: str,
+                    no_network: bool = False) -> dict[str, Any]:
     spec: dict[str, Any] = {
         "podTemplate": {
             "metadata": {"labels": common_labels(options)},
             "spec": render_pod_spec(image, resources, options, workdir),
         },
     }
-    if options.network == "dns-public":
+    if no_network:
+        # A policy with no egress rules denies all egress, DNS included.
+        spec["networkPolicy"] = {"ingress": [], "egress": []}
+    elif options.network == "dns-public":
         # The controller's default policy blocks every private range, cluster
         # DNS included, so a task could not resolve a hostname. Harbor tasks
         # install packages and fetch test tooling, thus DNS and public egress.
@@ -180,14 +184,17 @@ def render_pool(*, name: str, namespace: str, template_name: str, replicas: int,
 
 
 def template_name_for(options: EnvironmentOptions, image: str, resources: ResourceSpec,
-                      workdir: str | None) -> str:
+                      workdir: str | None, no_network: bool = False) -> str:
     """Name from everything that shapes the pair, so equal inputs share one
     template and pool, and a changed input (a new image, other resources, a
     different replica count or labels) gets a new pair instead of a silent reuse."""
     pod = render_pod_spec(image, resources, options, workdir)
-    key = json.dumps({"pod": pod, "network": options.network,
-                      "replicas": options.warm_replicas, "labels": common_labels(options)},
-                     sort_keys=True)
+    parts: dict[str, Any] = {"pod": pod, "network": options.network,
+                             "replicas": options.warm_replicas, "labels": common_labels(options)}
+    if no_network:
+        # Added only when set, so other tasks keep their existing names.
+        parts["no_network"] = True
+    key = json.dumps(parts, sort_keys=True)
     return object_name(options.template_prefix, key)
 
 
@@ -229,9 +236,10 @@ class TemplateStore:
             raise
 
     async def ensure(self, *, image: str, resources: ResourceSpec, workdir: str | None,
-                     environment_name: str, environment_id: str) -> str:
+                     environment_name: str, environment_id: str,
+                     no_network: bool = False) -> str:
         """Return the pool name for ``image``, creating template and pool if needed."""
-        name = template_name_for(self._options, image, resources, workdir)
+        name = template_name_for(self._options, image, resources, workdir, no_network)
         if name in self._ready:
             return name
         async with self._lock(name):
@@ -240,7 +248,7 @@ class TemplateStore:
             template = render_template(
                 name=name, namespace=self._namespace, image=image, resources=resources,
                 options=self._options, workdir=workdir, environment_name=environment_name,
-                environment_id=environment_id)
+                environment_id=environment_id, no_network=no_network)
             created = await self._create(TEMPLATES, template)
             pool = render_pool(name=name, namespace=self._namespace, template_name=name,
                                replicas=self._options.warm_replicas,

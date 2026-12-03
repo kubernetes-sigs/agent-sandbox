@@ -98,8 +98,11 @@ Both select only objects labelled `harbor.io/managed-by=k8s-agent-sandbox-harbor
 ## Limits
 
 - Harbor's stream mode, Docker Compose tasks, GPU and TPU tasks and network
-  allowlists are not supported; `_validate_definition` rejects them before a
-  claim is created.
+  allowlists are not supported; Harbor or `_validate_definition` rejects them
+  before a claim is created.
+- A `no-network` task gets a template with no egress rules, so the pod reaches
+  nothing, DNS included. The network policy is fixed at start, so a task that
+  changes policy between phases is rejected.
 - Images are not built. A task that ships only a Dockerfile needs an
   `image_map` entry built elsewhere.
 - Harbor's pod labels are not forwarded to the pod: the controller admits pod

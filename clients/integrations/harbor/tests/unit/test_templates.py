@@ -79,6 +79,16 @@ def test_template_name_tracks_the_rendered_spec():
     assert a != template_name_for(EnvironmentOptions(extra_labels={"team": "x"}), "img:1", RES, "/app")
 
 
+def test_no_network_denies_all_egress_and_changes_the_name():
+    opts = EnvironmentOptions()
+    t = render_template(name="n", namespace="ns", image="i", resources=ResourceSpec(), options=opts,
+                        workdir=None, environment_name="x", environment_id="e", no_network=True)
+    assert t["spec"]["networkPolicy"] == {"ingress": [], "egress": []}
+    a = template_name_for(opts, "img:1", RES, "/app")
+    assert a == template_name_for(opts, "img:1", RES, "/app", False)
+    assert a != template_name_for(opts, "img:1", RES, "/app", True)
+
+
 def test_render_pool():
     p = render_pool(name="hb-abc", namespace="ns", template_name="hb-abc", replicas=3, labels={"a": "b"})
     assert p["kind"] == "SandboxWarmPool" and p["spec"] == {"replicas": 3, "sandboxTemplateRef": {"name": "hb-abc"}}

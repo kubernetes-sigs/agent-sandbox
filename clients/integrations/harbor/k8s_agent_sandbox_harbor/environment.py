@@ -43,6 +43,7 @@ from harbor.environments.base import BaseEnvironment, ExecResult
 from harbor.environments.capabilities import (EnvironmentCapabilities,
                                               EnvironmentResourceCapabilities)
 from harbor.environments.definition import effective_exec_cwd
+from harbor.models.task.config import NetworkMode
 from harbor.models.trial.config import ResourceMode
 from harbor.models.trial.paths import EnvironmentPaths
 
@@ -135,7 +136,8 @@ class AgentSandboxEnvironment(BaseEnvironment):
         # No stream mode (Harbor does not offer it to import-path environments),
         # no accelerators in this version, no network allowlists (a
         # NetworkPolicy cannot express hostnames), no compose, no host mounts.
-        return EnvironmentCapabilities()
+        # ``no-network`` is enforced by a template with no egress rules.
+        return EnvironmentCapabilities(disable_internet=True)
 
     @classmethod
     def resource_capabilities(cls) -> EnvironmentResourceCapabilities:
@@ -267,7 +269,8 @@ class AgentSandboxEnvironment(BaseEnvironment):
         self._pool = await clients.templates.ensure(
             image=self._image, resources=self._resources(),
             workdir=self.task_env_config.workdir or self._dockerfile_workdir,
-            environment_name=self.environment_name, environment_id=self.environment_id)
+            environment_name=self.environment_name, environment_id=self.environment_id,
+            no_network=self.network_policy.network_mode == NetworkMode.NO_NETWORK)
         self._timings["template_s"] = time.monotonic() - t0
 
         t1 = time.monotonic()

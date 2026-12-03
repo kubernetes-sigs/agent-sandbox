@@ -79,6 +79,22 @@ def test_template_name_tracks_the_rendered_spec():
     assert a != template_name_for(EnvironmentOptions(extra_labels={"team": "x"}), "img:1", RES, "/app")
 
 
+def test_allowlist_replaces_the_network_option_and_changes_the_name():
+    opts = EnvironmentOptions(network="managed-default")
+    t = render_template(name="n", namespace="ns", image="i", resources=ResourceSpec(), options=opts,
+                        workdir=None, environment_name="x", environment_id="e",
+                        allowed_hosts=("10.0.0.5",))
+    assert t["spec"]["networkPolicy"]["egress"] == [{"to": [{"ipBlock": {"cidr": "10.0.0.5/32"}}]}]
+    # An empty allowlist denies all egress rather than falling back to the option.
+    t = render_template(name="n", namespace="ns", image="i", resources=ResourceSpec(), options=opts,
+                        workdir=None, environment_name="x", environment_id="e", allowed_hosts=())
+    assert t["spec"]["networkPolicy"] == {"ingress": [], "egress": []}
+    a = template_name_for(opts, "img:1", RES, "/app")
+    assert a != template_name_for(opts, "img:1", RES, "/app", ("10.0.0.5",))
+    assert template_name_for(opts, "img:1", RES, "/app", ("10.0.0.5",)) != \
+        template_name_for(opts, "img:1", RES, "/app", ("10.0.0.6",))
+
+
 def test_render_pool():
     p = render_pool(name="hb-abc", namespace="ns", template_name="hb-abc", replicas=3, labels={"a": "b"})
     assert p["kind"] == "SandboxWarmPool" and p["spec"] == {"replicas": 3, "sandboxTemplateRef": {"name": "hb-abc"}}

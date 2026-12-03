@@ -133,9 +133,12 @@ class AgentSandboxEnvironment(BaseEnvironment):
     @property
     def capabilities(self) -> EnvironmentCapabilities:
         # No stream mode (Harbor does not offer it to import-path environments),
-        # no accelerators in this version, no network allowlists (a
+        # no accelerators in this version, no hostname allowlists (a
         # NetworkPolicy cannot express hostnames), no compose, no host mounts.
-        return EnvironmentCapabilities()
+        return EnvironmentCapabilities(
+            network_allowlist=True, network_allowlist_ipv4_addresses=True,
+            network_allowlist_ipv6_addresses=True, network_allowlist_ipv4_cidrs=True,
+            network_allowlist_ipv6_cidrs=True)
 
     @classmethod
     def resource_capabilities(cls) -> EnvironmentResourceCapabilities:
@@ -257,6 +260,11 @@ class AgentSandboxEnvironment(BaseEnvironment):
             raise RuntimeError("environment is not started")
         return self._transport
 
+    def _allowed_hosts(self) -> tuple[str, ...] | None:
+        if not self._network_is_allowlist:
+            return None
+        return tuple(sorted(set(self.network_policy.allowed_hosts)))
+
     # --- lifecycle ---------------------------------------------------------------
     async def start(self, force_build: bool) -> None:
         del force_build  # nothing is built here; the image is prebuilt
@@ -267,7 +275,8 @@ class AgentSandboxEnvironment(BaseEnvironment):
         self._pool = await clients.templates.ensure(
             image=self._image, resources=self._resources(),
             workdir=self.task_env_config.workdir or self._dockerfile_workdir,
-            environment_name=self.environment_name, environment_id=self.environment_id)
+            environment_name=self.environment_name, environment_id=self.environment_id,
+            allowed_hosts=self._allowed_hosts())
         self._timings["template_s"] = time.monotonic() - t0
 
         t1 = time.monotonic()

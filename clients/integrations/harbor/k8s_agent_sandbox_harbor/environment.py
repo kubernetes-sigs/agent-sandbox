@@ -144,12 +144,13 @@ class AgentSandboxEnvironment(BaseEnvironment):
             fractional_cpus=True)
 
     @classmethod
-    def preflight(cls) -> None:
+    def preflight(cls, kwargs: dict[str, Any] | None = None) -> None:
         """Fail before any trial is queued when the kubeconfig is unusable or
         the cluster does not serve the agent-sandbox extension CRDs.
 
-        Harbor calls this without the ``--ek`` options, so the context comes
-        from ``K8S_SANDBOX_HARBOR_KUBE_CONTEXT`` or the kubeconfig's current
+        Newer Harbor versions pass the ``--ek`` options as ``kwargs``, older
+        ones pass nothing. The context comes from ``kube_context``, then
+        ``K8S_SANDBOX_HARBOR_KUBE_CONTEXT``, then the kubeconfig's current
         context. An unreachable current context is reported as a warning, not
         a failure, when no context was named: the trials may target another
         one through ``--ek kube_context``, and each trial's ``start()`` fails
@@ -159,7 +160,7 @@ class AgentSandboxEnvironment(BaseEnvironment):
         from kubernetes import client as sync_client
         from kubernetes import config as sync_config
 
-        options = EnvironmentOptions.from_kwargs({})
+        options = EnvironmentOptions.from_kwargs(dict(kwargs or {}))
         named = options.kube_context is not None
         configuration = sync_client.Configuration()
         try:

@@ -196,6 +196,10 @@ server runs in.
 
 `cmd/acp-client` is a small terminal client for the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). It can spawn an ACP agent such as `gemini --acp`, connect to one over TCP, or drive the ACP server above. The protocol implementation lives in `pkg/acp` and uses only the Go standard library. `kubeservice://` targets also use `client-go`.
 
+ACP standardizes how editors and other clients talk to AI coding agents, using JSON-RPC 2.0 over `stdio` or network streams. With Agent Sandbox, the agent runs in an isolated Sandbox, and any ACP client can reach it through `kubectl exec`, port forwarding, or a gateway route.
+
+In `pkg/acp`, one reader goroutine routes responses to pending calls by `id`, dispatches `session/update` notifications, and answers agent requests. It handles all three concurrently because the agent calls back into the client while a prompt runs.
+
 The client covers the core ACP flows:
 
 - **Handshake (`initialize`)**: negotiates the protocol version and declares the file system read/write capabilities.
@@ -218,6 +222,21 @@ go run ./cmd/acp-client -yolo -prompt "Summarize the README in this directory"
 
 # An agent inside a Sandbox pod, with stdio wired through kubectl exec
 go run ./cmd/acp-client -cmd "kubectl exec -i sandbox-claim-pod -c agent -- gemini --acp"
+```
+
+An interactive session looks like this:
+
+```text
+> create a file named proof.txt containing hello
+
+[permission] Agent wants to run: echo hello > proof.txt
+  1) Allow for this session [allow_always]
+  2) Allow [allow_once]
+  3) Reject [reject_once]
+Choose 1-3 (Enter = 1):
+[tool] run_shell_command__call_963059 → completed
+Done. proof.txt now contains "hello".
+[turn ended: end_turn]
 ```
 
 | Flag | Description |
@@ -244,7 +263,7 @@ The client loads your kubeconfig and opens a port-forward stream to a Pod behind
 
 `<context>` is a kubeconfig context name, taken verbatim, so names with `:`, `/` or `@` work, such as EKS's `arn:aws:eks:us-west-2:123456789012:cluster/prod`. Leave it empty (`kubeservice:///<namespace>/<service>`) for the current context. `<port>` is a Service port number or name. You can omit it when the Service has a single port.
 
-The client uses only the Service's selector and port mapping, so a headless Service (`clusterIP: None`) is enough. The ACP server manifest deliberately ships no Service (see the security notes above), so create a headless one next to the Deployment:
+The client uses only the Service's selector and port mapping, so a headless Service (`clusterIP: None`) is enough. It gives the client a stable name with no routable in-cluster address. The ACP server manifest deliberately ships no Service (see the security notes above), so create a headless one next to the Deployment:
 
 ```bash
 kubectl -n default expose deployment sandboxed-tools-acp-server --cluster-ip=None --port=8090

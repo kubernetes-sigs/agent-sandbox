@@ -198,6 +198,8 @@ func (s *RESTServer) resolveUserPath(w http.ResponseWriter, userPath string,
 		} else if errors.Is(err, syscall.ENOTDIR) {
 			// A parent component is a regular file, so the path cannot exist.
 			s.writeError(w, http.StatusNotFound, "NOT_FOUND", "path does not exist within the sandbox")
+		} else if errors.Is(err, os.ErrPermission) {
+			s.writeError(w, http.StatusForbidden, "PERMISSION_DENIED", "permission denied")
 		} else {
 			s.writeUnexpectedFSError(w, err)
 		}

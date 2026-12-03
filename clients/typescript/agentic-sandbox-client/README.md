@@ -19,6 +19,7 @@ try {
   console.log(result.stdout, result.exitCode);
 
   // No shell is involved; invoke one explicitly for pipes, redirects, etc.
+  await sandbox.files.mkdir("work", { parents: true });
   await sandbox.commands.run("sh", ["-c", "ls | wc -l"], {
     env: { LC_ALL: "C" },
     cwd: "work",

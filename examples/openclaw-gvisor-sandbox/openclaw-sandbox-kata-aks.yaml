@@ -1,3 +1,7 @@
+# Kata Containers on AKS variant of the OpenClaw example. It runs the same
+# gateway Pod as openclaw-template.yaml as a single Sandbox, and it uses the
+# same openclaw-config.yaml ConfigMap. See the README section "Kata
+# Containers on AKS variant".
 apiVersion: agents.x-k8s.io/v1beta1
 kind: Sandbox
 metadata:
@@ -12,6 +16,7 @@ spec:
       # scheduling nodeSelector places the pod on a KataVmIsolation node pool, so
       # no explicit nodeSelector is needed here.
       runtimeClassName: kata-vm-isolation
+      dnsPolicy: ClusterFirst
       automountServiceAccountToken: false
       securityContext:
         runAsUser: 1000
@@ -22,10 +27,13 @@ spec:
         # The gateway rewrites its config on startup, so write the read-only
         # ConfigMap into a writable volume first. The init container also
         # generates a random gateway token there, so no token lives in this
-        # manifest and each Pod gets its own.
+        # manifest and each Pod gets its own. The token replaces the
+        # `gateway.auth` block of the ConfigMap that the gVisor variant shares.
         - name: init-config
           image: ghcr.io/openclaw/openclaw:2026.3.28
           securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
@@ -52,6 +60,7 @@ spec:
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: false
+            runAsNonRoot: true
             capabilities:
               drop:
                 - ALL

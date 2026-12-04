@@ -1862,7 +1862,8 @@ func (r *SandboxClaimReconciler) validateAdditionalPodMetadata(claimMeta *v1beta
 		}
 
 		// Block spoofing of system components
-		if isLabel && strings.EqualFold(key, "app") && strings.EqualFold(value, "sandbox-router") {
+		if isLabel && strings.EqualFold(key, "app") &&
+			(strings.EqualFold(value, sandboxRouterApp) || strings.EqualFold(value, sandboxPreviewRouterApp)) {
 			return fmt.Errorf("restricted system label value: %q=%q is not allowed in AdditionalPodMetadata", key, value)
 		}
 

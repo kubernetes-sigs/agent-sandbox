@@ -51,7 +51,14 @@ func TestRunServesPreviewAndRejectsReplacedSandbox(t *testing.T) {
 	require.NoError(t, err)
 	certificate, err := tls.X509KeyPair(certPEM, keyPEM)
 	require.NoError(t, err)
-	_, rootPEM := pem.Decode(certPEM)
+	// The helper returns the serving leaf first, followed by its issuer.
+	// Trust the issuer so the test exercises verification of the serving leaf.
+	leaf, rootPEM := pem.Decode(certPEM)
+	require.NotNil(t, leaf)
+	roots, err := cert.ParseCertsPEM(rootPEM)
+	require.NoError(t, err)
+	require.Len(t, roots, 1)
+	require.True(t, roots[0].IsCA)
 	caFile := filepath.Join(t.TempDir(), "preview-ca.pem")
 	require.NoError(t, os.WriteFile(caFile, rootPEM, 0o600))
 	backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -228,7 +235,11 @@ users:
 
 	token, err := authz.MintScopedTokenV2Preview(privateKey, keyID, namespace, name, uid, port, time.Minute)
 	require.NoError(t, err)
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	defer client.CloseIdleConnections()
 	require.Eventually(t, func() bool {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+cfg.HTTPAddr+"/healthz", nil)
 		if err != nil {

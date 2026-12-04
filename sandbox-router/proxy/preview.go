@@ -124,13 +124,35 @@ func (h *Handler) resolvePreview(uid types.UID, path, rawQuery string) (Target, 
 
 func (h *Handler) previewStillCurrent(entry cache.Entry, expires time.Time) bool {
 	current, ok := h.previewLookup(entry.SandboxUID)
-	return ok && current == entry && time.Now().Before(expires)
+	return ok && current == entry && h.previewClock.Now().Before(expires)
+}
+
+// refreshPreviewLease rechecks the same binding when a request outlives its lease.
+func (h *Handler) refreshPreviewLease(ctx context.Context, entry cache.Entry, expires time.Time) (time.Time, error) {
+	current, ok := h.previewLookup(entry.SandboxUID)
+	if !ok || current != entry {
+		return time.Time{}, errPreviewUnavailable
+	}
+	if h.previewClock.Now().Before(expires) {
+		return expires, nil
+	}
+	expires, err := h.previewVerify(ctx, entry)
+	if errors.Is(err, cache.ErrPreviewBindingChanged) {
+		return time.Time{}, errPreviewUnavailable
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	if !h.previewStillCurrent(entry, expires) {
+		return time.Time{}, errPreviewUnavailable
+	}
+	return expires, nil
 }
 
 func (h *Handler) verifiedPreviewDial(roots *x509.CertPool, dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
 	return func(transportCtx context.Context, network, addr string) (net.Conn, error) {
 		endpoint, ok := transportCtx.Value(previewEndpointKey{}).(previewEndpoint)
-		if !ok || addr != net.JoinHostPort(endpoint.entry.PodIP, strconv.Itoa(h.cfg.PreviewPort)) || !h.previewStillCurrent(endpoint.entry, endpoint.expires) {
+		if !ok || addr != net.JoinHostPort(endpoint.entry.PodIP, strconv.Itoa(h.cfg.PreviewPort)) {
 			return nil, errPreviewUnavailable
 		}
 		// Transport detaches its dial context from request cancellation.
@@ -140,6 +162,10 @@ func (h *Handler) verifiedPreviewDial(roots *x509.CertPool, dial func(context.Co
 		stop := context.AfterFunc(transportCtx, cancel)
 		defer stop()
 
+		expires, err := h.refreshPreviewLease(ctx, endpoint.entry, endpoint.expires)
+		if err != nil {
+			return nil, err
+		}
 		conn, err := dial(ctx, network, addr)
 		if err != nil {
 			return nil, err
@@ -162,15 +188,18 @@ func (h *Handler) verifiedPreviewDial(roots *x509.CertPool, dial func(context.Co
 		defer finishHandshake()
 		if err := tlsConn.HandshakeContext(handshakeCtx); err != nil {
 			conn.Close()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, fmt.Errorf("%w: %w", errPreviewVerification, err)
+		}
+		if _, err := h.refreshPreviewLease(ctx, endpoint.entry, expires); err != nil {
+			conn.Close()
+			return nil, err
 		}
 		if err := ctx.Err(); err != nil {
 			conn.Close()
 			return nil, err
-		}
-		if !h.previewStillCurrent(endpoint.entry, endpoint.expires) {
-			conn.Close()
-			return nil, errPreviewUnavailable
 		}
 		return tlsConn, nil
 	}
@@ -182,6 +211,8 @@ func previewVerificationError(err error) *Error {
 		return &Error{Status: http.StatusNotFound, Detail: errPreviewUnavailable.Error()}
 	case errors.Is(err, errPreviewVerification):
 		return &Error{Status: http.StatusBadGateway, Detail: errPreviewVerification.Error()}
+	case errors.Is(err, cache.ErrPreviewCheckFailed):
+		return &Error{Status: http.StatusServiceUnavailable, Detail: cache.ErrPreviewCheckFailed.Error()}
 	default:
 		return nil
 	}
@@ -235,6 +266,7 @@ func preparePreviewResponse(resp *http.Response) error {
 	resp.Header.Set("Cache-Control", "no-store")
 	resp.Header.Del("Access-Control-Allow-Origin")
 	resp.Header.Del("Access-Control-Allow-Credentials")
+	resp.Header.Del("Clear-Site-Data")
 	return nil
 }
 

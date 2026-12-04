@@ -59,6 +59,7 @@ func TestPreviewOwnershipAdmission(t *testing.T) {
 	binding := &admissionv1.ValidatingAdmissionPolicyBinding{}
 	require.NoError(t, decoder.Decode(policy))
 	require.NoError(t, decoder.Decode(binding))
+	require.Contains(t, policy.Spec.MatchConstraints.ResourceRules[0].Resources, "pods/status")
 	require.NoError(t, admin.Create(ctx, policy))
 	require.NoError(t, admin.Create(ctx, binding))
 	require.NoError(t, admin.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{
@@ -79,7 +80,10 @@ func TestPreviewOwnershipAdmission(t *testing.T) {
 	pod := func(name string) *corev1.Pod {
 		return &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Namespace: "preview-admission", Name: name},
-			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "test"}}},
+			Spec: corev1.PodSpec{
+				Containers:      []corev1.Container{{Name: "app", Image: "test"}},
+				SchedulingGates: []corev1.PodSchedulingGate{{Name: "preview-admission-test"}},
+			},
 		}
 	}
 	require.EventuallyWithT(t, func(t *assert.CollectT) {
@@ -104,6 +108,8 @@ func TestPreviewOwnershipAdmission(t *testing.T) {
 		Name: "workspace", UID: "workspace-uid", Controller: new(true),
 	}}
 	require.NoError(t, controller.Create(ctx, owned))
+	owned.Status.Message = "waiting for app readiness"
+	require.NoError(t, tenant.Status().Update(ctx, owned))
 	withOwner := pod("restricted-owner")
 	withOwner.OwnerReferences = owned.OwnerReferences
 	err = tenant.Create(ctx, withOwner, client.DryRunAll)

@@ -20,9 +20,11 @@ bash examples/sandbox-preview/verify.sh
 ```
 
 The script installs the Sandbox CRD, controller, and the preview ownership
-admission policy. It gives the router Sandbox read permissions in the preview
-namespace and permission to read only that Namespace object. It installs
-a wildcard frontend certificate and a separate CA for Pod identities.
+admission policy. It applies the [preview deployment overlay](../../sandbox-router/examples/preview/)
+with a locally built router image, then port-forwards the Service's HTTPS port.
+The overlay grants the router read access to Pods and Sandboxes in the preview
+namespace and permission to read that Namespace object. The script installs a
+wildcard frontend certificate and a separate CA for Pod identities.
 After each Pod starts, the script reads its UID and places a certificate
 for that UID in the mounted Secret. An operator or platform issuer would
 handle that provisioning in deployment.
@@ -33,6 +35,8 @@ and the frontend public key pin.
 
 ## What the script checks
 
+- The preview router can read Pods in the preview namespace. Pod reads in other
+  namespaces and cluster-wide Pod watches are denied.
 - Separate HTTPS URLs, root-relative JavaScript assets, WebSocket messages,
   and host-only session cookies for two Sandboxes.
 - Browser cross-origin read isolation, refusal of a credential for the other

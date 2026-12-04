@@ -17,6 +17,7 @@
 package v1beta1
 
 import (
+	types "k8s.io/apimachinery/pkg/types"
 	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
 )
 
@@ -43,6 +44,9 @@ type SandboxStatusApplyConfiguration struct {
 	// the pod is absent, for example when the Sandbox is suspended
 	// (operatingMode: Suspended) or before the pod has been created.
 	PodIPs []string `json:"podIPs,omitempty"`
+	// podUID is the UID of the backing Pod observed by the Sandbox controller.
+	// It is empty when the Sandbox has no backing Pod or its identity is ambiguous.
+	PodUID *types.UID `json:"podUID,omitempty"`
 	// nodeName is the name of the node where the underlying pod is scheduled.
 	// Like podIPs, it is cleared whenever the pod is absent (e.g. while suspended).
 	NodeName *string `json:"nodeName,omitempty"`
@@ -98,6 +102,14 @@ func (b *SandboxStatusApplyConfiguration) WithPodIPs(values ...string) *SandboxS
 	for i := range values {
 		b.PodIPs = append(b.PodIPs, values[i])
 	}
+	return b
+}
+
+// WithPodUID sets the PodUID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PodUID field is set to the value of the last call.
+func (b *SandboxStatusApplyConfiguration) WithPodUID(value types.UID) *SandboxStatusApplyConfiguration {
+	b.PodUID = &value
 	return b
 }
 

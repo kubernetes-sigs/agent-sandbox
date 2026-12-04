@@ -31,6 +31,7 @@ const (
 	scopedTokenV2SigningContext = "agent-sandbox/scoped-token/v2."
 	maxScopedTokenKeyIDLen      = 128
 	scopedTokenV2ScopeSandbox   = "sandbox"
+	scopedTokenV2ScopePreview   = "preview"
 )
 
 type scopedTokenV2Claims struct {
@@ -41,9 +42,8 @@ type scopedTokenV2Claims struct {
 	Method      string `json:"method"`
 	Path        string `json:"path"`
 	Exp         int64  `json:"exp"`
-	// Scope "sandbox" authorizes every port, method, and path of the
-	// Sandbox UID. Port, Method, and Path must stay zero so that routers
-	// without scope support deny the token.
+	// Sandbox scope authorizes the whole Sandbox. Preview scope authorizes
+	// all HTTP methods and paths on its one port, through preview routing.
 	Scope string `json:"scope,omitempty"`
 }
 
@@ -128,6 +128,20 @@ func MintScopedTokenV2Sandbox(privateKey ed25519.PrivateKey, keyID, namespace, n
 		SandboxName: name,
 		SandboxUID:  uid,
 		Scope:       scopedTokenV2ScopeSandbox,
+	}, ttl)
+}
+
+// MintScopedTokenV2Preview authorizes browser preview traffic to one
+// Sandbox UID and port. Ordinary router endpoints reject preview tokens.
+func MintScopedTokenV2Preview(privateKey ed25519.PrivateKey, keyID, namespace, name, uid string, port int, ttl time.Duration) (string, error) {
+	if namespace == "" || name == "" || uid == "" {
+		return "", errors.New("scopedtoken: namespace, name, and Sandbox UID are required")
+	}
+	if port < 1 || port > 65535 {
+		return "", errors.New("scopedtoken: preview port must be between 1 and 65535")
+	}
+	return mintScopedTokenV2(privateKey, keyID, scopedTokenV2Claims{
+		Namespace: namespace, SandboxName: name, SandboxUID: uid, Port: port, Scope: scopedTokenV2ScopePreview,
 	}, ttl)
 }
 

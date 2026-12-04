@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // ConditionType is a type of condition for a resource.
@@ -445,6 +446,11 @@ type SandboxStatus struct {
 	// (operatingMode: Suspended) or before the pod has been created.
 	// +optional
 	PodIPs []string `json:"podIPs,omitempty"`
+
+	// podUID is the UID of the backing Pod observed by the Sandbox controller.
+	// It is empty when the Sandbox has no backing Pod or its identity is ambiguous.
+	// +optional
+	PodUID types.UID `json:"podUID,omitempty"`
 
 	// nodeName is the name of the node where the underlying pod is scheduled.
 	// Like podIPs, it is cleared whenever the pod is absent (e.g. while suspended).

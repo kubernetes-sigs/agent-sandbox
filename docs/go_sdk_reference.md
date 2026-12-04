@@ -360,7 +360,7 @@ EnableAutoCleanup deletes tracked sandboxes on SIGINT/SIGTERM. Claims created wi
 func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*Sandbox, error)
 ```
 
-GetSandbox retrieves an existing sandbox by claim name. Returns the cached handle if connected, otherwise re\-attaches.
+GetSandbox retrieves an existing sandbox by claim name. Returns the cached handle if connected, otherwise re\-attaches. A suspended sandbox returns a handle that is not ready; call Resume on it.
 
 <a name="Client.ListActiveSandboxes"></a>
 #### func \(\*Client\) [ListActiveSandboxes](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)
@@ -1585,7 +1585,7 @@ Move renames a file or directory \(sandboxd runtime only\). See Files.Move.
 func (s *Sandbox) Open(ctx context.Context) (retErr error)
 ```
 
-Open creates a SandboxClaim and waits for the sandbox to become ready, then discovers the API URL based on the configured connection mode. On failure after claim creation, a claim with a generated name is automatically deleted; if deletion also fails, call Close\(\) to retry. A claim named by ClaimName is caller\-owned and is left in place.
+Open creates a SandboxClaim and waits for the sandbox to become ready, then discovers the API URL based on the configured connection mode. On failure after claim creation, a claim with a generated name is automatically deleted; if deletion also fails, call Close\(\) to retry. A claim named by ClaimName is caller\-owned and is left in place. Re\-opening a handle whose sandbox is suspended returns ErrNotReady and keeps the handle, so Resume can bring the sandbox back.
 
 <a name="Sandbox.PodIP"></a>
 #### func \(\*Sandbox\) [PodIP](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/sandbox.go>)

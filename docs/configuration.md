@@ -50,6 +50,8 @@ On upgrade, reconciliation updates an existing owned Service's selector before a
 
 Clients that read `status.selector` must refresh it after upgrade rather than cache the old value. Custom Services or policies that independently select by name hash are not migrated by this controller.
 
+**Upgrade Python snapshot clients before the controller.** Older Python SDKs extract the snapshot discovery hash only from the name-hash requirement in `status.selector`. A UID-only selector breaks snapshot listing and snapshot-enabled `suspend()`, even when `snapshot_before_suspend=False`. Install an SDK containing the name-based hash lookup before upgrading the controller. The updated SDK supports both legacy and UID-only selectors and can derive the unchanged discovery hash from the Sandbox name even when its Pod is absent.
+
 Do not run old and new controller writers concurrently. Downgrading to a controller that uses name-hash selectors can restore the old routing behavior. Keep this change in any rollback image, or treat a downgrade as a routing behavior rollback requiring separate qualification.
 
 ## Manager Settings

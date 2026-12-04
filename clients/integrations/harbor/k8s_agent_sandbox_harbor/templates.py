@@ -24,6 +24,7 @@ labels, so a changed input gets a new pair and an existing pair is never edited.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 from dataclasses import dataclass
@@ -48,6 +49,9 @@ CONTAINER = "main"
 _PRIVATE_V4 = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
                "100.64.0.0/10"]
 _PRIVATE_V6 = ["fc00::/7", "fe80::/10"]
+# Never reachable from an allowlist, whatever the operator permits.
+_LINK_LOCAL = [ipaddress.ip_network(c) for c in ("169.254.0.0/16", "fe80::/10")]
+_PRIVATE = [ipaddress.ip_network(c) for c in (*_PRIVATE_V4, *_PRIVATE_V6)]
 
 
 @dataclass(frozen=True)
@@ -97,6 +101,42 @@ def dns_public_egress() -> list[dict[str, Any]]:
     ]
 
 
+def allowlist_networks(allowed_hosts: tuple[str, ...], permitted: tuple[str, ...] = (),
+                       ) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
+    """Parse a task allowlist, rejecting entries that reach beyond public addresses.
+
+    Link-local entries, and any range that overlaps one, are always rejected. So
+    is a private range or a range that overlaps one (``0.0.0.0/0`` included),
+    unless it lies inside a CIDR the operator listed in ``permitted``. The task
+    author must not be able to set the sandbox's egress ceiling.
+    """
+    allowed = [ipaddress.ip_network(c) for c in permitted]
+    nets = []
+    for entry in allowed_hosts:
+        net = ipaddress.ip_network(entry, strict=True)
+        if any(net.overlaps(blocked) for blocked in _LINK_LOCAL):
+            raise ValueError(f"allowlist entry {entry!r} reaches link-local addresses")
+        if any(net.overlaps(private) for private in _PRIVATE) and not any(
+                net.version == ok.version and net.subnet_of(ok) for ok in allowed):
+            raise ValueError(f"allowlist entry {entry!r} reaches private addresses; "
+                             "list the range in the allowed_cidrs option to permit it")
+        nets.append(net)
+    return nets
+
+
+def allowlist_egress(allowed_hosts: tuple[str, ...],
+                     permitted: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+    """Egress to the listed IP addresses and CIDR ranges only.
+
+    A NetworkPolicy cannot express hostnames, so Harbor's capability flags keep
+    hostnames out. No DNS rule: an address needs no lookup.
+    """
+    if not allowed_hosts:
+        return []
+    return [{"to": [{"ipBlock": {"cidr": str(net)}}
+                    for net in allowlist_networks(allowed_hosts, permitted)]}]
+
+
 def render_pod_spec(image: str, resources: ResourceSpec, options: EnvironmentOptions,
                     workdir: str | None) -> dict[str, Any]:
     container: dict[str, Any] = {
@@ -140,14 +180,20 @@ def common_labels(options: EnvironmentOptions) -> dict[str, str]:
 
 def render_template(*, name: str, namespace: str, image: str, resources: ResourceSpec,
                     options: EnvironmentOptions, workdir: str | None,
-                    environment_name: str, environment_id: str) -> dict[str, Any]:
+                    environment_name: str, environment_id: str,
+                    allowed_hosts: tuple[str, ...] | None = None) -> dict[str, Any]:
     spec: dict[str, Any] = {
         "podTemplate": {
             "metadata": {"labels": common_labels(options)},
             "spec": render_pod_spec(image, resources, options, workdir),
         },
     }
-    if options.network == "dns-public":
+    if allowed_hosts is not None:
+        # A task allowlist replaces the option: the task states the egress it
+        # may use, whatever the cluster default or ``network`` would allow.
+        spec["networkPolicy"] = {"ingress": [], "egress": allowlist_egress(
+            allowed_hosts, tuple(options.allowed_cidrs))}
+    elif options.network == "dns-public":
         # The controller's default policy blocks every private range, cluster
         # DNS included, so a task could not resolve a hostname. Harbor tasks
         # install packages and fetch test tooling, thus DNS and public egress.
@@ -180,14 +226,17 @@ def render_pool(*, name: str, namespace: str, template_name: str, replicas: int,
 
 
 def template_name_for(options: EnvironmentOptions, image: str, resources: ResourceSpec,
-                      workdir: str | None) -> str:
+                      workdir: str | None, allowed_hosts: tuple[str, ...] | None = None) -> str:
     """Name from everything that shapes the pair, so equal inputs share one
     template and pool, and a changed input (a new image, other resources, a
     different replica count or labels) gets a new pair instead of a silent reuse."""
     pod = render_pod_spec(image, resources, options, workdir)
-    key = json.dumps({"pod": pod, "network": options.network,
-                      "replicas": options.warm_replicas, "labels": common_labels(options)},
-                     sort_keys=True)
+    parts: dict[str, Any] = {"pod": pod, "network": options.network,
+                             "replicas": options.warm_replicas, "labels": common_labels(options)}
+    if allowed_hosts is not None:
+        # Added only for allowlist tasks, so other tasks keep their existing names.
+        parts["allowed_hosts"] = allowed_hosts
+    key = json.dumps(parts, sort_keys=True)
     return object_name(options.template_prefix, key)
 
 
@@ -229,9 +278,10 @@ class TemplateStore:
             raise
 
     async def ensure(self, *, image: str, resources: ResourceSpec, workdir: str | None,
-                     environment_name: str, environment_id: str) -> str:
+                     environment_name: str, environment_id: str,
+                     allowed_hosts: tuple[str, ...] | None = None) -> str:
         """Return the pool name for ``image``, creating template and pool if needed."""
-        name = template_name_for(self._options, image, resources, workdir)
+        name = template_name_for(self._options, image, resources, workdir, allowed_hosts)
         if name in self._ready:
             return name
         async with self._lock(name):
@@ -240,7 +290,7 @@ class TemplateStore:
             template = render_template(
                 name=name, namespace=self._namespace, image=image, resources=resources,
                 options=self._options, workdir=workdir, environment_name=environment_name,
-                environment_id=environment_id)
+                environment_id=environment_id, allowed_hosts=allowed_hosts)
             created = await self._create(TEMPLATES, template)
             pool = render_pool(name=name, namespace=self._namespace, template_name=name,
                                replicas=self._options.warm_replicas,

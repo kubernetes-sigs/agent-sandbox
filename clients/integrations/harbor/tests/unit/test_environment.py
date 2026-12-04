@@ -47,6 +47,43 @@ def test_is_a_harbor_environment_with_static_capabilities(task_dir, trial_paths,
     assert env.claim_name.startswith("hb-trial-") and len(env.claim_name) <= 63
 
 
+async def test_ip_allowlist_becomes_ipblock_egress_and_hostnames_are_rejected(
+        task_dir, trial_paths, env_config, fake_clients):
+    from harbor.models.task.config import NetworkMode, NetworkPolicy
+
+    policy = NetworkPolicy(network_mode=NetworkMode.ALLOWLIST,
+                           allowed_hosts=["10.1.2.3", "192.168.0.0/16", "2001:db8::1"])
+    env = make_env(task_dir, trial_paths, env_config, network_policy=policy,
+                   allowed_cidrs="10.1.2.3/32,192.168.0.0/16")
+    await env.start(force_build=False)
+    template = fake_clients["custom"].objects[(TEMPLATES, env._pool)]
+    # Only the listed addresses, no DNS and no public egress.
+    assert template["spec"]["networkPolicy"] == {"ingress": [], "egress": [{"to": [
+        {"ipBlock": {"cidr": "10.1.2.3/32"}}, {"ipBlock": {"cidr": "192.168.0.0/16"}},
+        {"ipBlock": {"cidr": "2001:db8::1/128"}}]}]}
+
+    # A private range the operator did not list is refused before a claim exists.
+    with pytest.raises(ValueError, match="reaches private"):
+        make_env(task_dir, trial_paths, env_config, network_policy=policy)
+
+    # A NetworkPolicy cannot express hostnames, so Harbor refuses them at construction.
+    with pytest.raises(ValueError, match="hostnames"):
+        make_env(task_dir, trial_paths, env_config, network_policy=NetworkPolicy(
+            network_mode=NetworkMode.ALLOWLIST, allowed_hosts=["pypi.org"]))
+
+
+async def test_no_network_task_gets_a_template_with_no_egress(
+        task_dir, trial_paths, env_config, fake_clients):
+    from harbor.models.task.config import NetworkMode, NetworkPolicy
+
+    policy = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
+    env = make_env(task_dir, trial_paths, env_config, network_policy=policy)
+    assert env.capabilities.disable_internet is True
+    await env.start(force_build=False)
+    template = fake_clients["custom"].objects[(TEMPLATES, env._pool)]
+    assert template["spec"]["networkPolicy"] == {"ingress": [], "egress": []}
+
+
 def test_validate_definition_rejects_compose_and_imageless_tasks(task_dir, trial_paths, env_config):
     env_dir = task_dir / "task" / "environment"
     (env_dir / "docker-compose.yaml").write_text("services: {}")

@@ -3,7 +3,7 @@
 The agent-sandbox controller creates one Kubernetes `NetworkPolicy` per
 `SandboxTemplate`, selecting pods by the template's hash label. That is the right
 shape for a handful of long-lived templates. A fleet is a different shape:
-[`agent-sandbox-rl`](../agent-sandbox-rl) creates a template per task image, so a
+[`agent-sandbox-rl`](../..) creates a template per task image, so a
 namespace that runs a large task set holds hundreds of templates, and a fleet that
 warms and retires pools as its task set changes creates and deletes templates
 continuously. Each one brings a policy create, a policy delete, and a per-template
@@ -33,7 +33,7 @@ example removes; the identity part needs one more cluster-side change, described
 | Egress | public IPs only; private, link-local and cluster ranges denied | same, plus UDP/TCP 53 to kube-dns |
 | Pod DNS | controller sets `dnsPolicy: None` with public resolvers | pod default (`ClusterFirst`), hence the kube-dns rule |
 | Sandbox-to-sandbox traffic | denied | denied |
-| FQDN or L7 rules | not expressible | not expressible; layer [`ClusterNetworkPolicy`](../network-policy-api-sandbox) on top |
+| FQDN or L7 rules | not expressible | not expressible; layer [`ClusterNetworkPolicy`](../../../network-policy-api-sandbox) on top |
 
 The controller only rewrites pod DNS in secure-by-default mode (Managed with no
 custom rules). Unmanaged pods keep cluster DNS, which is why the policy allows
@@ -48,7 +48,7 @@ kube-dns. If your pods must not see cluster DNS, set `dnsPolicy: None` and
   manifest is plain Kubernetes `NetworkPolicy`, so any conformant implementation
   works as well.
 - The RL SDK installed from this checkout, as in the
-  [agent-sandbox-rl setup](../agent-sandbox-rl/README.md#3-install-the-python-packages-client-side).
+  [agent-sandbox-rl setup](../../README.md#3-install-the-python-packages-client-side).
 - `TemplateSpec.network_policy_management`, added together with this example.
 
 ## Steps
@@ -144,7 +144,7 @@ Cilium cluster it also prints how many identities still carry per-pod keys.
 Policies are additive, so per-tenant allows (a model gateway, an artifact mirror) go
 in a second policy in the same namespace with the same `podSelector`, and
 cluster-wide guardrails and FQDN allowlists go in `ClusterNetworkPolicy` objects as
-in [network-policy-api-sandbox](../network-policy-api-sandbox).
+in [network-policy-api-sandbox](../../../network-policy-api-sandbox).
 
 ## GKE Dataplane V2 identities
 

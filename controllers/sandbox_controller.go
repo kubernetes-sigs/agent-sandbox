@@ -569,7 +569,8 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	var recreateRequeue time.Duration
 	var podErr error
 	podMappingConflict := false
-	if routingErr == nil || sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended {
+	podReconciliationSkipped := routingErr != nil && sandbox.Spec.OperatingMode != sandboxv1beta1.SandboxOperatingModeSuspended
+	if !podReconciliationSkipped {
 		pod, recreateRequeue, podErr = r.reconcilePod(ctx, sandbox, nameHash, wd)
 		podMappingConflict = isMultipleSandboxPodsError(podErr)
 		if podMappingConflict {
@@ -583,13 +584,13 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		podErr = routingErr
 	}
 
-	if routingErr == nil && sandbox.UID != "" && (pod != nil || sandbox.Status.LabelSelector != "") {
+	if routingErr == nil && podErr == nil && sandbox.UID != "" && (pod != nil || sandbox.Status.LabelSelector != "") {
 		sandbox.Status.LabelSelector = sandboxv1beta1.SandboxUIDLabel + "=" + string(sandbox.UID)
 	}
 	if isOwnedBySandbox(pod, sandbox) {
 		sandbox.Status.PodIPs = podIPsFromStatus(pod.Status.PodIPs)
 		sandbox.Status.NodeName = pod.Spec.NodeName
-	} else {
+	} else if !podReconciliationSkipped {
 		sandbox.Status.PodIPs = nil
 		sandbox.Status.NodeName = ""
 	}

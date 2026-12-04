@@ -15,7 +15,7 @@ data:
       "source": [
         "# Data Analytics\n",
         "\n",
-        "This is an example notebook that demostrates how to use agent-sandbox as an analytics-tool for an LLM."
+        "This is an example notebook that demonstrates how to use agent-sandbox as an analytics-tool for an LLM."
       ]
       },
       {

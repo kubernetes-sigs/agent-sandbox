@@ -202,7 +202,7 @@ class AsyncSandbox:
         return self._pod_name
 
     async def get_sandbox_name_hash(self) -> str | None:
-        """Fetches the Sandbox object from Kubernetes and retrieves its name hash from selector.
+        """Fetches the Sandbox and reads its legacy selector or derives its name hash.
         Caches the result to avoid repeated API calls.
         """
         if self._sandbox_name_hash is not None:

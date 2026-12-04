@@ -21,12 +21,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	"sigs.k8s.io/agent-sandbox/test/e2e/framework"
 	"sigs.k8s.io/agent-sandbox/test/e2e/framework/predicates"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // NameHash generates an FNV-1a hash from a string and returns
@@ -90,7 +93,7 @@ func TestSimpleSandbox(t *testing.T) {
 		predicates.SandboxHasStatus(sandboxv1beta1.SandboxStatus{
 			Service:       "my-sandbox",
 			ServiceFQDN:   fmt.Sprintf("my-sandbox.%s.svc.cluster.local", ns.Name),
-			LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
+			LabelSelector: sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxObj.UID),
 			Conditions: []metav1.Condition{
 				{
 					Type:               string(sandboxv1beta1.SandboxConditionSuspended),
@@ -120,6 +123,7 @@ func TestSimpleSandbox(t *testing.T) {
 	p = []predicates.ObjectPredicate{
 		predicates.HasAnnotation("test-anno-key", "val-1"),
 		predicates.HasLabel("test-label-key", "val-2"),
+		predicates.HasLabel(sandboxv1beta1.SandboxUIDLabel, string(sandboxObj.UID)),
 		predicates.HasOwnerReferences([]metav1.OwnerReference{
 			{
 				APIVersion:         "agents.x-k8s.io/v1beta1",
@@ -152,6 +156,36 @@ func TestSimpleSandbox(t *testing.T) {
 	service.Name = "my-sandbox"
 	service.Namespace = ns.Name
 	tc.MustMatchPredicates(service, p...)
+	require.NoError(t, tc.Get(t.Context(), client.ObjectKeyFromObject(service), service))
+	require.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sandboxObj.UID)}, service.Spec.Selector)
+	require.NoError(t, tc.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+
+	// Discovery labels alone must not add another Pod to the Service.
+	other := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "other-pod", Namespace: ns.Name,
+			Labels: map[string]string{sandboxv1beta1.SandboxNameHashLabel: nameHash},
+		},
+		Spec: *sandboxObj.Spec.PodTemplate.Spec.DeepCopy(),
+	}
+	require.NoError(t, tc.CreateWithCleanup(t.Context(), other))
+	require.NoError(t, tc.WaitForObject(t.Context(), other, predicates.ReadyConditionIsTrue))
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		slices := &discoveryv1.EndpointSliceList{}
+		require.NoError(collect, tc.List(t.Context(), slices, client.InNamespace(ns.Name),
+			client.MatchingLabels{discoveryv1.LabelServiceName: service.Name}))
+		endpoints := 0
+		for _, slice := range slices.Items {
+			for _, endpoint := range slice.Endpoints {
+				endpoints++
+				require.NotNil(collect, endpoint.TargetRef)
+				assert.Equal(collect, pod.UID, endpoint.TargetRef.UID)
+				require.NotNil(collect, endpoint.Conditions.Ready)
+				assert.True(collect, *endpoint.Conditions.Ready)
+			}
+		}
+		assert.NotZero(collect, endpoints)
+	}, time.Minute, time.Second)
 }
 
 func TestSandboxServiceNameValidation(t *testing.T) {

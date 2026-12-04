@@ -40,6 +40,26 @@ A `SandboxWarmPool` can override the readiness grace period for its own sandboxe
 * `--cache-label-selectors` (default: `false`): Scope the manager's Pod and Service informer caches to objects carrying the sandbox tracking label (`agents.x-k8s.io/sandbox-name-hash`). The controller only ever creates/looks up Pods and Services it labeled itself, so on shared or high-churn clusters this cuts informer list/watch volume, JSON decode CPU, and cache memory from O(cluster) to O(sandboxes). CAVEAT: externally pre-provisioned resources that rely on the `agents.x-k8s.io/adoptable=true` adoption path MUST also carry the tracking label (value = the owning sandbox's name hash) to remain visible to the controller when this flag is enabled.
 * `--sandbox-write-behind-window` (default: `0`): Coalescing window for the Sandbox controller's recoverable metadata-only writes. `0` disables coalescing.
 
+## Sandbox Service routing upgrades
+
+The controller selects backing Pods with `agents.x-k8s.io/sandbox-uid=<Sandbox metadata.uid>`. The Sandbox's `status.selector` reports the same selector. Pod replacement, suspend/resume, and warm-pool Claim adoption preserve this identity because the Sandbox UID does not change. Deleting and recreating a Sandbox gives it a new identity. The controller retains `agents.x-k8s.io/sandbox-name-hash` for discovery and cache compatibility; it no longer uses that label for managed Service routing.
+
+`status.selector` can be set even when no matching Pod exists or is ready. The controller does not add the Sandbox UID label to Pods owned by another controller. Such a Pod may match the old name-hash selector but not the new UID selector. Clients must handle no matching Pods and check Sandbox conditions before connecting to the workload.
+
+On upgrade, reconciliation adds the UID label to an existing backing Pod while retaining its name-hash label, then updates the owned Service's selector. It preserves the Service object, name, ClusterIP, and DNS name, and does not recreate running workload Pods. If the Pod update fails, the controller leaves the Service unchanged. If the Service update fails, the Pod has both labels, so the legacy Service still selects it. An interrupted migration retries on subsequent reconciliations. Routing-label writes are synchronous even when write-behind is enabled. Existing orphan adoption rules still apply; Services owned by other controllers are not migrated.
+
+Service migration errors do not block Pod creation, failed-Pod recreation, or suspension. Explicitly setting `spec.service: false` is different: the controller deletes the owned Service before other Pod changes, but a failed deletion still does not block suspension. Suspension and failed-Pod recreation can leave a Service with no matching Pod.
+
+If multiple owned Pods make the backing-Pod mapping ambiguous, the controller reports `Ready=False` with reason `MultiplePods` and does not choose or modify a backing Pod. For enabled or unset Services, it leaves the existing Service and `status.selector` unchanged and does not create a missing Service. Migration resumes after the ambiguity is resolved. Resolve these invalid states before upgrading where possible; otherwise, the affected Sandboxes retain their existing routing and their migration remains incomplete until resolution.
+
+**This ordering reduces disruption but does not guarantee zero downtime.** It avoids switching a healthy Pod's Service to a label that has not been written yet. EndpointSlice and DNS propagation remain asynchronous, so successful API writes do not establish an atomic traffic cutover. Existing name-hash routing, including its collision risk, remains in effect until each Service migrates successfully. Verify convergence for every Sandbox before considering the upgrade complete, including suspended Sandboxes and warm-pool members.
+
+Clients that read `status.selector` must refresh it after upgrade rather than cache the old value. Custom Services or policies that independently select by name hash are not migrated by this controller.
+
+**Upgrade Python snapshot clients before the controller.** Older Python SDKs extract the snapshot discovery hash only from the name-hash requirement in `status.selector`. A UID-only selector breaks snapshot listing and snapshot-enabled `suspend()`, even when `snapshot_before_suspend=False`. Install an SDK containing the name-based hash lookup before upgrading the controller. The updated SDK supports both legacy and UID-only selectors and can derive the unchanged discovery hash from the Sandbox name even when its Pod is absent.
+
+Do not run old and new controller writers concurrently. Downgrading to a controller that uses name-hash selectors can restore the old routing behavior. Keep this change in any rollback image, or treat a downgrade as a routing behavior rollback requiring separate qualification.
+
 ## Manager Settings
 
 These flags govern the controller manager process itself — the endpoints it serves, its leader

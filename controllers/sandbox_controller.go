@@ -571,12 +571,10 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	var pod *corev1.Pod
 	var recreateRequeue time.Duration
 	var podErr error
-	podMappingConflict := false
 	podReconciliationSkipped := routingErr != nil && sandbox.Spec.OperatingMode != sandboxv1beta1.SandboxOperatingModeSuspended
 	if !podReconciliationSkipped {
 		pod, recreateRequeue, podErr = r.reconcilePod(ctx, sandbox, nameHash, wd)
-		podMappingConflict = isMultipleSandboxPodsError(podErr)
-		if podMappingConflict {
+		if isMultipleSandboxPodsError(podErr) {
 			conditionErrors = errors.Join(conditionErrors, podErr)
 			r.recordMultiplePodsEvent(sandbox, podErr)
 		} else {
@@ -587,9 +585,8 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		podErr = routingErr
 	}
 
-	// Keep legacy routing until the Pod update succeeds. An ambiguous Pod
-	// mapping still fences the existing Service without labeling any Pod.
-	if !serviceDisabled && (podErr == nil || podMappingConflict) {
+	// Keep existing routing until the backing Pod can be reconciled unambiguously.
+	if !serviceDisabled && podErr == nil {
 		routingErr = r.reconcileServiceRouting(ctx, sandbox, nameHash)
 		recordChildErr(routingErr)
 	}
@@ -605,8 +602,6 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		sandbox.Status.NodeName = ""
 	}
 
-	// Do not create a Service while the Pod mapping is ambiguous. Existing
-	// owned Services have already switched to the Sandbox UID selector.
 	var svc *corev1.Service
 	if routingErr == nil && podErr == nil {
 		var svcErr error

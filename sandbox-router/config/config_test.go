@@ -733,3 +733,46 @@ func TestValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestPreviewConfig(t *testing.T) {
+	valid := func() Config {
+		c := Defaults()
+		fs := flag.NewFlagSet("preview", flag.ContinueOnError)
+		RegisterFlags(fs, &c, fakeEnv(nil))
+		if err := fs.Parse([]string{
+			"--preview-domain=preview.example.test", "--preview-port=8080", "--preview-upstream-ca-file=ca.pem",
+			"--authz-mode=scoped-token", "--authz-scoped-token-verification-keys-file=keys.json",
+			"--cache-enabled", "--authz-trust-forwarded-proto",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	for _, tc := range []struct {
+		name   string
+		modify func(*Config)
+		want   string
+	}{
+		{"valid", func(*Config) {}, ""},
+		{"wildcard syntax", func(c *Config) { c.PreviewDomain = "*.preview.example.test" }, "lowercase DNS suffix"},
+		{"port alone", func(c *Config) { c.PreviewDomain = "" }, "--preview-port requires"},
+		{"missing upstream CA", func(c *Config) { c.PreviewUpstreamCAFile = "" }, "requires --preview-upstream-ca-file"},
+		{"missing port", func(c *Config) { c.PreviewPort = 0 }, "between 1 and 65535"},
+		{"plaintext", func(c *Config) { c.AuthzTrustForwardedProto = false }, "requires router TLS"},
+		{"no cache", func(c *Config) { c.CacheEnabled = false }, "verification keys and --cache-enabled"},
+		{"legacy token only", func(c *Config) { c.AuthzScopedTokenVerificationKeysFile = "" }, "scoped-token v2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := valid()
+			tc.modify(&cfg)
+			err := cfg.Validate()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("wanted error containing %q, got %v", tc.want, err)
+			}
+		})
+	}
+}

@@ -1,0 +1,55 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: sandbox-preview-ownership
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  variables:
+  # Use the controller ServiceAccount identity for your installation.
+  - name: trusted
+    expression: request.userInfo.username == 'system:serviceaccount:agent-sandbox-system:agent-sandbox-controller'
+  - name: protectedLabels
+    expression: "['agents.x-k8s.io/sandbox-name-hash', 'agents.x-k8s.io/adoptable', 'agents.x-k8s.io/warm-pool-sandbox']"
+  - name: labels
+    expression: "has(object.metadata.labels) ? object.metadata.labels : {}"
+  - name: oldLabels
+    expression: "oldObject != null && has(oldObject.metadata.labels) ? oldObject.metadata.labels : {}"
+  - name: owners
+    expression: >-
+      (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : [])
+      .filter(ref, ref.kind == 'Sandbox' &&
+      (ref.apiVersion == 'agents.x-k8s.io' || ref.apiVersion.startsWith('agents.x-k8s.io/')))
+  - name: oldOwners
+    expression: >-
+      (oldObject != null && has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
+      .filter(ref, ref.kind == 'Sandbox' &&
+      (ref.apiVersion == 'agents.x-k8s.io' || ref.apiVersion.startsWith('agents.x-k8s.io/')))
+  validations:
+  - expression: >-
+      variables.trusted || variables.protectedLabels.all(key,
+      (key in variables.labels) == (key in variables.oldLabels) &&
+      (!(key in variables.labels) || variables.labels[key] == variables.oldLabels[key]))
+    message: Only the Sandbox controller may modify preview ownership labels.
+    reason: Forbidden
+  - expression: >-
+      variables.trusted || variables.owners.all(ref, variables.oldOwners.exists(old, old == ref))
+    message: Only the Sandbox controller may add or modify Sandbox owner references.
+    reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: sandbox-preview-ownership
+spec:
+  policyName: sandbox-preview-ownership
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        agents.x-k8s.io/preview-isolation: enforced

@@ -41,6 +41,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
+	sandboxclient "sigs.k8s.io/agent-sandbox/clients/k8s/clientset/versioned"
 	asmetrics "sigs.k8s.io/agent-sandbox/internal/metrics"
 	"sigs.k8s.io/agent-sandbox/internal/version"
 	"sigs.k8s.io/agent-sandbox/sandbox-router/authz"
@@ -99,8 +100,8 @@ func main() {
 	}
 }
 
-// cacheSyncTimeout bounds the initial pod LIST. A slow API server should not
-// fail the pod, but a misconfigured RBAC should fail fast.
+// cacheSyncTimeout bounds the initial router cache sync, allowing time for
+// a slow API server while still surfacing RBAC errors at startup.
 const cacheSyncTimeout = 90 * time.Second
 
 // probeStartupTimeout bounds how long the pod may take to become ready before
@@ -202,42 +203,50 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 		}
 	}
 
-	// --- Kubernetes client (shared by cache + tokenreview) ----------------
-	// Build once if either feature needs it so we don't load kubeconfig
-	// twice. Nil when neither feature is on; helpers below handle that.
+	// Share one REST configuration across the Pod cache, TokenReview, and
+	// preview Sandbox lookups so they all use the same Kubernetes cluster.
+	var kubeRESTConfig *rest.Config
 	var k8sClient kubernetes.Interface
 	if cfg.CacheEnabled || cfg.AuthzMode == config.AuthzTokenReview {
-		c, err := buildKubernetesClient(cfg.Kubeconfig)
+		kubeRESTConfig, err = loadRESTConfig(cfg.Kubeconfig)
+		if err != nil {
+			return fmt.Errorf("build Kubernetes REST config: %w", err)
+		}
+		k8sClient, err = kubernetes.NewForConfig(kubeRESTConfig)
 		if err != nil {
 			return fmt.Errorf("kubernetes client: %w", err)
 		}
-		k8sClient = c
 	}
 
 	// --- Pod-IP cache (optional, KEP-NNNN fast path) ----------------------
 	var podCache *cache.Cache
 	if cfg.CacheEnabled {
 		var err error
+		var previewClient sandboxclient.Interface
+		if cfg.PreviewDomain != "" {
+			previewClient, err = sandboxclient.NewForConfig(kubeRESTConfig)
+			if err != nil {
+				return fmt.Errorf("build preview Sandbox client: %w", err)
+			}
+		}
 		podCache, err = cache.New(cache.Options{
-			Client:    k8sClient,
-			Log:       log.WithName("cache"),
-			Namespace: cfg.CacheNamespace,
+			Client:        k8sClient,
+			Log:           log.WithName("cache"),
+			Namespace:     cfg.CacheNamespace,
+			PreviewClient: previewClient,
 		})
 		if err != nil {
 			return fmt.Errorf("build pod cache: %w", err)
 		}
 		podCache.Start(ctx)
-		// Block readiness on the initial LIST. Use a generous timeout
-		// here so a slow API server doesn't make us flap, but bound it
-		// so a misconfigured RBAC fails fast at startup rather than
-		// silently serving DNS-only.
+		// Wait for ordinary Pod routing. The preview cache syncs independently.
 		syncCtx, syncCancel := context.WithTimeout(ctx, cacheSyncTimeout)
 		ok := podCache.WaitForSync(syncCtx)
 		syncCancel()
 		if !ok {
-			return fmt.Errorf("pod cache failed initial sync (check RBAC for pods get/list/watch)")
+			return fmt.Errorf("router cache failed initial sync (check RBAC for Pod list/watch)")
 		}
-		log.Info("pod cache synced", "entries", podCache.Len(), "namespace", cfg.CacheNamespace)
+		log.Info("router cache synced", "entries", podCache.Len(), "namespace", cfg.CacheNamespace)
 	}
 
 	// --- Authorization -----------------------------------------------------
@@ -253,6 +262,7 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 		CookieName: cfg.AuthzCookieName,
 	}
 	var authorizer authz.Authorizer = authz.AllowAll{}
+	var previewAuthorizer authz.Authorizer
 	if cfg.AuthzMode == config.AuthzTokenReview {
 		tr, err := authz.NewTokenReviewAuthorizer(authz.TokenReviewOptions{
 			Client:         k8sClient,
@@ -309,6 +319,16 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 			return fmt.Errorf("build scoped-token authorizer: %w", err)
 		}
 		authorizer = st
+		if cfg.PreviewDomain != "" {
+			previewAuthorizer, err = authz.NewScopedTokenAuthorizer(authz.ScopedTokenOptions{
+				VerificationKeys: verificationKeys,
+				TokenLocations:   proxy.PreviewTokenLocations(),
+				PreviewOnly:      true,
+			})
+			if err != nil {
+				return fmt.Errorf("build preview authorizer: %w", err)
+			}
+		}
 	}
 
 	// --- Proxy handler -----------------------------------------------------
@@ -321,6 +341,16 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 	}
 	if podCache != nil {
 		proxyOpts.Cache = podCache
+	}
+	if cfg.PreviewDomain != "" {
+		roots, err := tlsutil.LoadCAPool(cfg.PreviewUpstreamCAFile)
+		if err != nil {
+			return fmt.Errorf("load preview upstream CA: %w", err)
+		}
+		proxyOpts.PreviewLookup = podCache.PreviewEntry
+		proxyOpts.PreviewVerify = podCache.ConfirmPreview
+		proxyOpts.PreviewRoots = roots
+		proxyOpts.PreviewAuthorizer = previewAuthorizer
 	}
 	handler := proxy.NewHandler(proxyOpts)
 	defer handler.Close()
@@ -340,6 +370,17 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 	// Access logging skips /healthz, /readyz, /metrics so high-frequency
 	// probes don't drown signal.
 	var rootHandler http.Handler = mux
+	if cfg.PreviewDomain != "" {
+		rootHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Preserve the application's root paths, including /healthz and
+			// paths which ServeMux would redirect to a cleaned spelling.
+			if handler.PreviewHost(r.Host) {
+				handler.ServeHTTP(w, r)
+				return
+			}
+			mux.ServeHTTP(w, r)
+		})
+	}
 	rootHandler = metrics.Middleware(rootHandler)
 	if cfg.AccessLog {
 		rootHandler = observability.AccessLogMiddleware(
@@ -385,6 +426,8 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 		"otelMetrics", cfg.EnableOTelMetrics,
 		"cache", cfg.CacheEnabled,
 		"authz", cfg.AuthzMode,
+		"previewDomain", cfg.PreviewDomain,
+		"previewPort", cfg.PreviewPort,
 		"pathRoutingPrefix", cfg.PathRoutingPrefix,
 		"pathRoutingPreservePrefix", cfg.PathRoutingPreservePrefix,
 		"pathRoutingRewriteResponses", cfg.PathRoutingRewriteResponses,
@@ -392,11 +435,7 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 	return srv.Run(ctx)
 }
 
-// buildKubernetesClient returns a typed client built from kubeconfigPath
-// when non-empty, or the in-cluster config (ServiceAccount token + the
-// kubernetes.default API server) when empty. Mirrors clientcmd's
-// standard precedence so operators can run the router locally with
-// KUBECONFIG and in-cluster without any flag.
+// loadRESTConfig loads the configuration shared by the Kubernetes clients.
 //
 // When kubeconfigPath is empty we try rest.InClusterConfig() FIRST.
 // clientcmd's loading rules don't fall through to in-cluster
@@ -406,16 +445,6 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 // in-cluster mode despite the documented behavior. Only when
 // InClusterConfig fails (we're not running in a Pod) do we fall back
 // to clientcmd so the local-dev path keeps working.
-func buildKubernetesClient(kubeconfigPath string) (kubernetes.Interface, error) {
-	restConfig, err := loadRESTConfig(kubeconfigPath)
-	if err != nil {
-		return nil, fmt.Errorf("build rest config: %w", err)
-	}
-	return kubernetes.NewForConfig(restConfig)
-}
-
-// loadRESTConfig is split out so the precedence logic is testable
-// without spinning up a real client.
 func loadRESTConfig(kubeconfigPath string) (*rest.Config, error) {
 	if kubeconfigPath != "" {
 		// Explicit path overrides everything: respect what the

@@ -1253,12 +1253,13 @@ func TestReconcile(t *testing.T) {
 			},
 		},
 		{
-			name: "sandbox with existing pod propagates PodIPs",
+			name: "sandbox with existing pod propagates PodIPs and PodUID",
 			initialObjs: []runtime.Object{
 				&corev1.Pod{
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      sandboxName,
 						Namespace: sandboxNs,
+						UID:       "existing-pod-uid",
 						Labels: map[string]string{
 							sandboxv1beta1.SandboxNameHashLabel:  nameHash,
 							sandboxv1beta1.SandboxAdoptableLabel: "true",
@@ -1290,6 +1291,7 @@ func TestReconcile(t *testing.T) {
 				ServiceFQDN:   "sandbox-name.sandbox-ns.svc.cluster.local",
 				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
 				PodIPs:        []string{"10.244.0.5", "fd00::5"},
+				PodUID:        "existing-pod-uid",
 				NodeName:      "node-1",
 				Conditions: []metav1.Condition{
 					{
@@ -4261,6 +4263,7 @@ func TestReconcileChildResourcesSurfacesMultipleOwnedPods(t *testing.T) {
 		ClusterDomain: "cluster.local",
 	}
 
+	sandbox.Status.PodUID = "previous-pod"
 	_, err := r.reconcileChildResources(t.Context(), sandbox, nil)
 	require.NoError(t, err)
 	ready := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
@@ -4269,6 +4272,7 @@ func TestReconcileChildResourcesSurfacesMultipleOwnedPods(t *testing.T) {
 	assert.Equal(t, sandboxv1beta1.SandboxReasonMultiplePods, ready.Reason)
 	assert.Contains(t, ready.Message, "multiple Pods (2)")
 	assert.Nil(t, sandbox.Status.PodIPs)
+	assert.Empty(t, sandbox.Status.PodUID)
 	assert.Empty(t, sandbox.Status.NodeName)
 
 	service := &corev1.Service{}

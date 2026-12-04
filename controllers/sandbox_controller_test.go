@@ -187,6 +187,8 @@ func TestRoutingMigrationOrdersWritesAndRetries(t *testing.T) {
 func TestRoutingFailurePreservesPodConditions(t *testing.T) {
 	sb, pod := postAdoptionFixture()
 	delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
+	legacySelector := sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sb.Name)
+	sb.Status.LabelSelector = legacySelector
 	pod.Status.Phase = corev1.PodSucceeded
 	finishedAt := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
 	sb.Status.Conditions = []metav1.Condition{{
@@ -219,6 +221,7 @@ func TestRoutingFailurePreservesPodConditions(t *testing.T) {
 	_, err := r.Reconcile(t.Context(), req)
 	require.ErrorIs(t, err, injected)
 	status := getWbSandbox(t, cl).Status
+	assert.Equal(t, legacySelector, status.LabelSelector)
 	scheduled := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionPodScheduled))
 	require.NotNil(t, scheduled)
 	assert.Equal(t, metav1.ConditionUnknown, scheduled.Status)
@@ -235,6 +238,8 @@ func TestRoutingFailurePreservesPodConditions(t *testing.T) {
 	_, err = r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
 	status = getWbSandbox(t, cl).Status
+	assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), status.LabelSelector)
+	assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
 	finished = meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
 	require.NotNil(t, finished)
 	assert.Equal(t, metav1.ConditionTrue, finished.Status)

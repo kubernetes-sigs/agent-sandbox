@@ -583,7 +583,7 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		podErr = routingErr
 	}
 
-	if sandbox.UID != "" && (pod != nil || sandbox.Status.LabelSelector != "") {
+	if routingErr == nil && sandbox.UID != "" && (pod != nil || sandbox.Status.LabelSelector != "") {
 		sandbox.Status.LabelSelector = sandboxv1beta1.SandboxUIDLabel + "=" + string(sandbox.UID)
 	}
 	if isOwnedBySandbox(pod, sandbox) {

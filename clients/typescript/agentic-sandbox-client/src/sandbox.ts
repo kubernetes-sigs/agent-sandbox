@@ -13,7 +13,7 @@
 // limitations under the License.
 
 import type * as k8s from "@kubernetes/client-node";
-import { CoreV1Api, Watch } from "@kubernetes/client-node";
+import { Watch } from "@kubernetes/client-node";
 import {
   ProcessHandle,
   type ProcessSession,
@@ -1296,8 +1296,8 @@ export class Sandbox {
 
   /**
    * Closes the handle and deletes the SandboxClaim. With
-   * `waitForTermination: true`, requests foreground deletion and waits for
-   * Kubernetes to remove the Claim, Sandbox, and Pod.
+   * `waitForTermination: true`, requests foreground deletion and waits for the
+   * original SandboxClaim to disappear. The wait checks only the SandboxClaim.
    *
    * A missing claim (404) is treated as success. Any other failure — including
    * the cleanup timeout — is re-thrown as a {@link SandboxError} so callers can
@@ -1307,9 +1307,9 @@ export class Sandbox {
   async close(opts?: SandboxCloseOptions): Promise<void> {
     const wait = this.claimName !== "" && opts?.waitForTermination === true;
     const timeoutMs = wait ? lifecycleBudget(opts).timeoutMs : undefined;
-    if (wait && (!this.claimUid || !this.sandboxUid)) {
+    if (wait && !this.claimUid) {
       throw new SandboxError(
-        "Cannot wait for termination without the SandboxClaim and Sandbox UIDs.",
+        "Cannot wait for termination without the SandboxClaim UID.",
       );
     }
     // Prevent new work immediately so the in-flight count stabilises.
@@ -1334,8 +1334,8 @@ export class Sandbox {
 
     await this.releaseLocal();
 
-    if (timeoutMs !== undefined && this.claimUid && this.sandboxUid) {
-      await this.waitForTermination(this.claimUid, this.sandboxUid, timeoutMs);
+    if (timeoutMs !== undefined && this.claimUid) {
+      await this.deleteAndWaitForClaim(this.claimUid, timeoutMs);
     } else if (this.claimName) {
       const attempt = this.requestClaimDeletion();
       await raceWithTimeout(attempt.promise, CLEANUP_TIMEOUT_MS, () => {
@@ -1369,32 +1369,20 @@ export class Sandbox {
     }
   }
 
-  private async waitForTermination(
+  private async deleteAndWaitForClaim(
     claimUid: string,
-    sandboxUid: string,
     timeoutMs: number,
   ): Promise<void> {
     const controller = new AbortController();
     const { signal } = controller;
-    const pods = this.kubeConfig.makeApiClient(CoreV1Api);
     const attempt = this.requestClaimDeletion(claimUid);
 
     const observe = async () => {
       await attempt.promise;
       while (!signal.aborted) {
-        const [claim, sandbox] = await Promise.all([
-          this.readClaim(),
-          this.readSandboxObject(),
-        ]);
+        const claim = await this.readClaim();
         signal.throwIfAborted();
-        const metadata = sandbox?.metadata as k8s.V1ObjectMeta | undefined;
-        if (
-          claim?.metadata?.uid !== claimUid &&
-          metadata?.uid !== sandboxUid &&
-          !(await this.hasOwnedPods(pods, sandboxUid, signal))
-        ) {
-          return;
-        }
+        if (claim?.metadata?.uid !== claimUid) return;
         await this.sleep(LIFECYCLE_POLL_INTERVAL_MS, signal);
       }
     };
@@ -1403,51 +1391,12 @@ export class Sandbox {
       await raceWithTimeout(observe(), timeoutMs, () => {
         this.forgetPendingDeletion(attempt);
         throw new SandboxTimeoutError(
-          `SandboxClaim '${this.claimName}' and its Sandbox and Pod did not finish deleting within ${timeoutMs}ms.`,
+          `SandboxClaim '${this.claimName}' did not finish deleting within ${timeoutMs}ms.`,
         );
       });
     } finally {
       controller.abort();
     }
-  }
-
-  private async hasOwnedPods(
-    pods: k8s.CoreV1Api,
-    sandboxUid: string,
-    signal: AbortSignal,
-  ): Promise<boolean> {
-    // Pod names and labels are not an ownership test. A Pod can outlive
-    // its Sandbox even when the handle never saw that Pod's name.
-    let nextPage: string | undefined;
-    do {
-      signal.throwIfAborted();
-      let page: k8s.V1PodList;
-      try {
-        page = await pods.listNamespacedPod({
-          namespace: this.namespace,
-          limit: 250,
-          _continue: nextPage,
-        });
-      } catch (err) {
-        throw new SandboxError(
-          `Failed to list Pods in namespace '${this.namespace}'.`,
-          {
-            cause: err,
-          },
-        );
-      }
-      if (
-        page.items.some((pod) =>
-          pod.metadata?.ownerReferences?.some(
-            (owner) => owner.uid === sandboxUid,
-          ),
-        )
-      ) {
-        return true;
-      }
-      nextPage = page.metadata?._continue;
-    } while (nextPage);
-    return false;
   }
 
   private requestClaimDeletion(foregroundUid?: string): ClaimDeletion {
@@ -1458,7 +1407,7 @@ export class Sandbox {
     };
     this.claimDeletion = attempt;
     // Share the request, but give each caller its own timeout. Once deletion
-    // is accepted, later callers only need to wait for the resources to go.
+    // is accepted, later callers only need to wait for the claim to go.
     void attempt.promise.then(
       () => {
         attempt.accepted = true;

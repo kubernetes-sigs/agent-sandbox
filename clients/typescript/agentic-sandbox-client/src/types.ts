@@ -171,7 +171,7 @@ export interface SuspendResumeOptions {
 
 /** Options for sandbox.close(). */
 export interface SandboxCloseOptions {
-  /** Wait for the Claim, Sandbox, and Pod to disappear. Defaults to false. */
+  /** Wait for the original SandboxClaim to disappear. Defaults to false. */
   waitForTermination?: boolean;
   /** Bounds Kubernetes deletion and waiting after local cleanup. Defaults to 180,000. */
   timeoutMs?: number;

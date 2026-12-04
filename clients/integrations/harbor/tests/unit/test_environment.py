@@ -268,6 +268,15 @@ def test_preflight_passes_with_the_crds_and_bounds_the_call(monkeypatch):
     assert calls == {"context": "prod", "timeout": 15}
 
 
+def test_preflight_honors_kube_context_from_kwargs(monkeypatch):
+    calls = _patch_kube(monkeypatch, groups=["extensions.agents.x-k8s.io"])
+    monkeypatch.delenv("K8S_SANDBOX_HARBOR_KUBE_CONTEXT", raising=False)
+    kwargs = {"kube_context": "staging"}
+    AgentSandboxEnvironment.preflight(kwargs=kwargs)
+    assert calls["context"] == "staging"
+    assert kwargs == {"kube_context": "staging"}
+
+
 def test_preflight_fails_without_the_crds(monkeypatch):
     _patch_kube(monkeypatch, groups=["apps"])
     with pytest.raises(SystemExit, match="extensions.agents.x-k8s.io"):

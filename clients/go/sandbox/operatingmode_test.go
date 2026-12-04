@@ -17,7 +17,6 @@ package sandbox
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
 	"time"
 
@@ -388,7 +387,7 @@ func TestSandbox_Open_SuspendedSandbox(t *testing.T) {
 
 // newGetSandboxTestClient returns a Client whose fakes hold claim-1 bound to
 // cr, so GetSandbox takes the re-attach path.
-func newGetSandboxTestClient(t *testing.T, cr *sandboxv1beta1.Sandbox) *Client {
+func newGetSandboxTestClient(t *testing.T, cr *sandboxv1beta1.Sandbox) (*Client, *fakeextensions.Clientset) {
 	t.Helper()
 	agentsCS := fakeagents.NewSimpleClientset()
 	if err := agentsCS.Tracker().Create(sandboxGVR, cr, cr.Namespace); err != nil {
@@ -414,7 +413,7 @@ func newGetSandboxTestClient(t *testing.T, cr *sandboxv1beta1.Sandbox) *Client {
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
 	}
-	return c
+	return c, extCS
 }
 
 func TestClient_GetSandbox_Suspended(t *testing.T) {
@@ -433,7 +432,7 @@ func TestClient_GetSandbox_Suspended(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			c := newGetSandboxTestClient(t, tt.cr)
+			c, _ := newGetSandboxTestClient(t, tt.cr)
 			sb, err := c.GetSandbox(context.Background(), "claim-1", "default")
 			if !tt.wantSuspended {
 				if !errors.Is(err, ErrOrphanedClaim) {
@@ -454,28 +453,39 @@ func TestClient_GetSandbox_Suspended(t *testing.T) {
 	}
 }
 
-func TestClient_GetSandbox_Suspended_ConcurrentCallsShareHandle(t *testing.T) {
+// A suspended handle that a concurrent caller registers while this
+// GetSandbox is attaching must be adopted, not replaced.
+func TestClient_GetSandbox_Suspended_AdoptsRacingSuspendedHandle(t *testing.T) {
 	cr := newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeSuspended, suspendedCond(seedGeneration))
-	c := newGetSandboxTestClient(t, cr)
+	c, extCS := newGetSandboxTestClient(t, cr)
+	key := Key{Namespace: "default", ClaimName: "claim-1"}
+	tracked := &Sandbox{log: logr.Discard(), connector: &connector{}, suspended: true}
 
-	handles := make([]*Sandbox, 8)
-	var wg sync.WaitGroup
-	for i := range handles {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sb, err := c.GetSandbox(context.Background(), "claim-1", "default")
-			if err != nil {
-				t.Errorf("GetSandbox: %v", err)
-			}
-			handles[i] = sb
-		}()
-	}
-	wg.Wait()
-	for _, sb := range handles {
-		if sb != handles[0] {
-			t.Fatal("concurrent GetSandbox calls returned different handles")
+	// The second claim get comes from resolveSandboxName, after GetSandbox
+	// checked the registry and before it registers its own handle.
+	var getCalls int
+	extCS.PrependReactor("get", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		getCalls++
+		if getCalls == 2 {
+			c.mu.Lock()
+			c.registry[key] = tracked
+			c.mu.Unlock()
 		}
+		return false, nil, nil
+	})
+
+	got, err := c.GetSandbox(context.Background(), "claim-1", "default")
+	if err != nil {
+		t.Fatalf("GetSandbox: %v", err)
+	}
+	if got != tracked {
+		t.Error("GetSandbox replaced the racing suspended handle instead of adopting it")
+	}
+	c.mu.Lock()
+	registered := c.registry[key]
+	c.mu.Unlock()
+	if registered != tracked {
+		t.Error("registry no longer holds the racing suspended handle")
 	}
 }
 

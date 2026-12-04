@@ -16,11 +16,21 @@
 
 package v1beta1
 
+import (
+	types "k8s.io/apimachinery/pkg/types"
+)
+
 // SandboxStatusApplyConfiguration represents a declarative configuration of the SandboxStatus type for use
 // with apply.
 type SandboxStatusApplyConfiguration struct {
 	// name is the name of the Sandbox created from this claim
 	Name *string `json:"name,omitempty"`
+	// podName is the name of the underlying pod, mirrored from the backing
+	// Sandbox's status. It is cleared whenever the pod is absent.
+	PodName *string `json:"podName,omitempty"`
+	// podUID is the UID of the underlying pod, mirrored from the backing
+	// Sandbox's status. It is cleared together with podName.
+	PodUID *types.UID `json:"podUID,omitempty"`
 	// podIPs are the IP addresses of the underlying pod, mirrored from the backing
 	// Sandbox's status. A pod may have multiple IPs in dual-stack clusters.
 	// This is populated only while the backing Sandbox has a running pod with assigned
@@ -46,6 +56,22 @@ func SandboxStatus() *SandboxStatusApplyConfiguration {
 // If called multiple times, the Name field is set to the value of the last call.
 func (b *SandboxStatusApplyConfiguration) WithName(value string) *SandboxStatusApplyConfiguration {
 	b.Name = &value
+	return b
+}
+
+// WithPodName sets the PodName field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PodName field is set to the value of the last call.
+func (b *SandboxStatusApplyConfiguration) WithPodName(value string) *SandboxStatusApplyConfiguration {
+	b.PodName = &value
+	return b
+}
+
+// WithPodUID sets the PodUID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PodUID field is set to the value of the last call.
+func (b *SandboxStatusApplyConfiguration) WithPodUID(value types.UID) *SandboxStatusApplyConfiguration {
+	b.PodUID = &value
 	return b
 }
 

@@ -2658,6 +2658,12 @@ var schemaYAML = typed.YAMLObject(`types:
           elementType:
             scalar: string
           elementRelationship: atomic
+    - name: podName
+      type:
+        scalar: string
+    - name: podUID
+      type:
+        scalar: string
     - name: serviceFQDN
       type:
         scalar: string

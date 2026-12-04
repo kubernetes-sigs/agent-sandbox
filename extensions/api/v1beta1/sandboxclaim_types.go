@@ -17,6 +17,7 @@ package v1beta1
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 )
 
@@ -162,6 +163,16 @@ type SandboxStatus struct {
 	// name is the name of the Sandbox created from this claim
 	// +optional
 	Name string `json:"name,omitempty"`
+
+	// podName is the name of the underlying pod, mirrored from the backing
+	// Sandbox's status. It is cleared whenever the pod is absent.
+	// +optional
+	PodName string `json:"podName,omitempty"`
+
+	// podUID is the UID of the underlying pod, mirrored from the backing
+	// Sandbox's status. It is cleared together with podName.
+	// +optional
+	PodUID types.UID `json:"podUID,omitempty"`
 
 	// podIPs are the IP addresses of the underlying pod, mirrored from the backing
 	// Sandbox's status. A pod may have multiple IPs in dual-stack clusters.

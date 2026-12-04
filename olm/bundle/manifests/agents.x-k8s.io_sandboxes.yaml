@@ -4150,6 +4150,10 @@ spec:
                 items:
                   type: string
                 type: array
+              podName:
+                type: string
+              podUID:
+                type: string
               selector:
                 type: string
               service:

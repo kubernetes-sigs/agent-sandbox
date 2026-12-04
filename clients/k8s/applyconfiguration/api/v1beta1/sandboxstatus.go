@@ -17,6 +17,7 @@
 package v1beta1
 
 import (
+	types "k8s.io/apimachinery/pkg/types"
 	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
 )
 
@@ -37,6 +38,13 @@ type SandboxStatusApplyConfiguration struct {
 	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
 	// selector is the label selector for pods.
 	LabelSelector *string `json:"selector,omitempty"`
+	// podName is the name of the underlying pod. Together with podUID, it tells
+	// clients which pod incarnation they are talking to, because suspend/resume
+	// and recreation can replace the pod under the same name.
+	// Like podIPs, it is cleared whenever the pod is absent (e.g. while suspended).
+	PodName *string `json:"podName,omitempty"`
+	// podUID is the UID of the underlying pod. It is cleared together with podName.
+	PodUID *types.UID `json:"podUID,omitempty"`
 	// podIPs are the IP addresses of the underlying pod.
 	// A pod may have multiple IPs in dual-stack clusters.
 	// This field is populated only while a backing pod exists. It is cleared whenever
@@ -88,6 +96,22 @@ func (b *SandboxStatusApplyConfiguration) WithConditions(values ...*v1.Condition
 // If called multiple times, the LabelSelector field is set to the value of the last call.
 func (b *SandboxStatusApplyConfiguration) WithLabelSelector(value string) *SandboxStatusApplyConfiguration {
 	b.LabelSelector = &value
+	return b
+}
+
+// WithPodName sets the PodName field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PodName field is set to the value of the last call.
+func (b *SandboxStatusApplyConfiguration) WithPodName(value string) *SandboxStatusApplyConfiguration {
+	b.PodName = &value
+	return b
+}
+
+// WithPodUID sets the PodUID field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the PodUID field is set to the value of the last call.
+func (b *SandboxStatusApplyConfiguration) WithPodUID(value types.UID) *SandboxStatusApplyConfiguration {
+	b.PodUID = &value
 	return b
 }
 

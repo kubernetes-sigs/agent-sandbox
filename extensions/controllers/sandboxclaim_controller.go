@@ -1152,6 +1152,8 @@ func (r *SandboxClaimReconciler) computeAndSetStatus(claim *extensionsv1beta1.Sa
 
 	if sandbox != nil {
 		claim.Status.SandboxStatus.Name = sandbox.Name
+		claim.Status.SandboxStatus.PodName = sandbox.Status.PodName
+		claim.Status.SandboxStatus.PodUID = sandbox.Status.PodUID
 		claim.Status.SandboxStatus.PodIPs = sandbox.Status.PodIPs
 		claim.Status.SandboxStatus.ServiceFQDN = sandbox.Status.ServiceFQDN
 	} else if err == nil || errors.Is(err, ErrSandboxNotOwned) {
@@ -1159,6 +1161,8 @@ func (r *SandboxClaimReconciler) computeAndSetStatus(claim *extensionsv1beta1.Sa
 		// or when ownership verification fails. Never clear on transient lookup or patch errors, as wiping
 		// status.sandbox.name forces a fallback to cold-start on the next reconcile retry.
 		claim.Status.SandboxStatus.Name = ""
+		claim.Status.SandboxStatus.PodName = ""
+		claim.Status.SandboxStatus.PodUID = ""
 		claim.Status.SandboxStatus.PodIPs = nil
 		claim.Status.SandboxStatus.ServiceFQDN = ""
 	}
@@ -2743,7 +2747,7 @@ func sandboxTemplateCreatePredicate() predicate.Funcs {
 
 // sandboxStatusRelevantChange reports whether a Sandbox update changed a field
 // the SandboxClaim reconciler actually consumes: the Ready condition, the
-// Finished condition, PodIPs and ServiceFQDN (mirrored into
+// Finished condition, PodName, PodUID, PodIPs and ServiceFQDN (mirrored into
 // claim.Status.SandboxStatus), or the DeletionTimestamp (the claim must react
 // when its adopted Sandbox starts terminating). Of the condition slice, only
 // the Ready and Finished condition types are compared — each looked up by
@@ -2769,6 +2773,10 @@ func sandboxStatusRelevantChange(oldSb, newSb *v1beta1.Sandbox) bool {
 		return true
 	}
 	if !equality.Semantic.DeepEqual(oldSb.Status.PodIPs, newSb.Status.PodIPs) {
+		return true
+	}
+	// A replacement pod can keep the same IPs, so compare its identity too.
+	if oldSb.Status.PodName != newSb.Status.PodName || oldSb.Status.PodUID != newSb.Status.PodUID {
 		return true
 	}
 	// ServiceFQDN is mirrored into claim.Status.SandboxStatus like PodIPs.

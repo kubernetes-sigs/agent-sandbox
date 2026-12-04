@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // ConditionType is a type of condition for a resource.
@@ -437,6 +438,17 @@ type SandboxStatus struct {
 	// selector is the label selector for pods.
 	// +optional
 	LabelSelector string `json:"selector,omitempty"`
+
+	// podName is the name of the underlying pod. Together with podUID, it tells
+	// clients which pod incarnation they are talking to, because suspend/resume
+	// and recreation can replace the pod under the same name.
+	// Like podIPs, it is cleared whenever the pod is absent (e.g. while suspended).
+	// +optional
+	PodName string `json:"podName,omitempty"`
+
+	// podUID is the UID of the underlying pod. It is cleared together with podName.
+	// +optional
+	PodUID types.UID `json:"podUID,omitempty"`
 
 	// podIPs are the IP addresses of the underlying pod.
 	// A pod may have multiple IPs in dual-stack clusters.

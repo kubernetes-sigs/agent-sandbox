@@ -976,6 +976,7 @@ func TestReconcile(t *testing.T) {
 			// Verify Sandbox status
 			wantStatus: sandboxv1beta1.SandboxStatus{
 				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
+				PodName:       sandboxName,
 				Conditions: []metav1.Condition{
 					{
 						Type:               "Suspended",
@@ -1041,6 +1042,7 @@ func TestReconcile(t *testing.T) {
 				Service:       sandboxName,
 				ServiceFQDN:   "sandbox-name.sandbox-ns.svc.cluster.local",
 				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
+				PodName:       sandboxName,
 				Conditions: []metav1.Condition{
 					{
 						Type:               string(sandboxv1beta1.SandboxConditionSuspended),
@@ -1149,6 +1151,7 @@ func TestReconcile(t *testing.T) {
 				Service:       sandboxName,
 				ServiceFQDN:   "sandbox-name.sandbox-ns.svc.cluster.local",
 				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
+				PodName:       sandboxName,
 				Conditions: []metav1.Condition{
 					{
 						Type:               string(sandboxv1beta1.SandboxConditionSuspended),
@@ -1259,6 +1262,7 @@ func TestReconcile(t *testing.T) {
 					ObjectMeta: metav1.ObjectMeta{
 						Name:      sandboxName,
 						Namespace: sandboxNs,
+						UID:       "pod-uid-1",
 						Labels: map[string]string{
 							sandboxv1beta1.SandboxNameHashLabel:  nameHash,
 							sandboxv1beta1.SandboxAdoptableLabel: "true",
@@ -1289,6 +1293,8 @@ func TestReconcile(t *testing.T) {
 				Service:       sandboxName,
 				ServiceFQDN:   "sandbox-name.sandbox-ns.svc.cluster.local",
 				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
+				PodName:       sandboxName,
+				PodUID:        "pod-uid-1",
 				PodIPs:        []string{"10.244.0.5", "fd00::5"},
 				NodeName:      "node-1",
 				Conditions: []metav1.Condition{
@@ -1370,6 +1376,7 @@ func TestReconcile(t *testing.T) {
 				Service:       sandboxName,
 				ServiceFQDN:   "sandbox-name.sandbox-ns.svc.cluster.local",
 				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
+				PodName:       sandboxName,
 				PodIPs:        []string{"10.244.0.5", "fd00::5"},
 				Conditions: []metav1.Condition{
 					{
@@ -1448,6 +1455,7 @@ func TestReconcile(t *testing.T) {
 			},
 			wantStatus: sandboxv1beta1.SandboxStatus{
 				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
+				PodName:       sandboxName,
 				PodIPs:        []string{"10.244.0.5"},
 				NodeName:      "node-2",
 				Conditions: []metav1.Condition{
@@ -1801,6 +1809,7 @@ func TestReconcile(t *testing.T) {
 			},
 			wantStatus: sandboxv1beta1.SandboxStatus{
 				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
+				PodName:       sandboxName,
 				Conditions: []metav1.Condition{
 					{
 						Type:               "Suspended",
@@ -4268,6 +4277,8 @@ func TestReconcileChildResourcesSurfacesMultipleOwnedPods(t *testing.T) {
 	assert.Equal(t, metav1.ConditionFalse, ready.Status)
 	assert.Equal(t, sandboxv1beta1.SandboxReasonMultiplePods, ready.Reason)
 	assert.Contains(t, ready.Message, "multiple Pods (2)")
+	assert.Empty(t, sandbox.Status.PodName)
+	assert.Empty(t, sandbox.Status.PodUID)
 	assert.Nil(t, sandbox.Status.PodIPs)
 	assert.Empty(t, sandbox.Status.NodeName)
 
@@ -6375,6 +6386,8 @@ func TestReconcileChildResourcesSuspendedForeignPodDoesNotLeakIPOrNodeName(t *te
 	_, err := r.reconcileChildResources(t.Context(), sandboxObj, nil)
 	require.NoError(t, err)
 
+	assert.Empty(t, sandboxObj.Status.PodName, "foreign pod name must NOT leak into sandbox status")
+	assert.Empty(t, sandboxObj.Status.PodUID, "foreign pod UID must NOT leak into sandbox status")
 	assert.Nil(t, sandboxObj.Status.PodIPs, "foreign pod IPs must NOT leak into sandbox status")
 	assert.Empty(t, sandboxObj.Status.NodeName, "foreign pod NodeName must NOT leak into sandbox status")
 	assert.Equal(t, sandboxv1beta1.SandboxNameHashLabel+"="+nameHash, sandboxObj.Status.LabelSelector, "LabelSelector must be set for any non-nil pod (including foreign pods)")

@@ -615,6 +615,47 @@ func TestSandbox_Open_Reconnect_RejectsTerminatingOrReplacedClaim(t *testing.T) 
 	}
 }
 
+// After re-attach finds a replaced claim, Close must not delete the
+// replacement, which now owns the name.
+func TestSandbox_Open_Reconnect_ReplacedClaim_CloseKeepsReplacement(t *testing.T) {
+	agentsCS := fakeagents.NewClientset()
+	extensionsCS := fakeextensions.NewClientset(&extv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-claim", Namespace: "default", UID: "other-uid"},
+	})
+	agentsCS.PrependReactor("get", "sandboxes", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, readySandbox("sb"), nil
+	})
+	opts := Options{
+		Namespace:           "default",
+		APIURL:              "http://localhost:9999",
+		SandboxReadyTimeout: 2 * time.Second,
+		Quiet:               true,
+	}
+	opts.setDefaults()
+	opts.K8sHelper = &K8sHelper{
+		AgentsClient:     agentsCS.AgentsV1beta1(),
+		ExtensionsClient: extensionsCS.ExtensionsV1beta1(),
+		Log:              logr.Discard(),
+	}
+	sb, err := New(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb.claimName = "my-claim"
+	sb.claimUID = testClaimUID("my-claim")
+	sb.sandboxName = "sb"
+
+	if err := sb.Open(context.Background()); !errors.Is(err, ErrSandboxDeleted) {
+		t.Fatalf("expected ErrSandboxDeleted, got: %v", err)
+	}
+	if err := sb.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := extensionsCS.ExtensionsV1beta1().SandboxClaims("default").Get(context.Background(), "my-claim", metav1.GetOptions{}); err != nil {
+		t.Fatalf("replacement claim was deleted: %v", err)
+	}
+}
+
 func TestClient_GetSandbox_ReturnsCached(t *testing.T) {
 	c, _ := newTestClient(t)
 

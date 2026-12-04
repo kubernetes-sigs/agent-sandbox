@@ -430,6 +430,19 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 	wantClaimUID := s.claimUID
 	s.mu.Unlock()
 	if failure := claimIdentityFailure(claim, wantClaimUID); failure != nil {
+		if claim.UID != wantClaimUID {
+			// The name now belongs to another claim. Forget it so a later
+			// Close does not delete the replacement.
+			s.mu.Lock()
+			s.claimName = ""
+			s.claimUID = ""
+			s.sandboxName = ""
+			s.podName = ""
+			s.podIP = ""
+			s.serviceFQDN = ""
+			s.annotations = nil
+			s.mu.Unlock()
+		}
 		recordError(span, failure)
 		return failure
 	}

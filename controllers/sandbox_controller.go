@@ -1682,6 +1682,8 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 		desiredSelector := map[string]string{
 			sandboxv1beta1.SandboxUIDLabel: string(sandbox.UID),
 		}
+		// All owned-Service updates, including ports and labels, require the
+		// resourceVersion to match so changes after the ownership check cause a retry.
 		patch := client.MergeFromWithOptions(service.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		needsUpdate := false
 

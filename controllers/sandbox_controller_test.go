@@ -184,6 +184,63 @@ func TestRoutingMigrationOrdersWritesAndRetries(t *testing.T) {
 	}
 }
 
+func TestRoutingFailurePreservesPodConditions(t *testing.T) {
+	sb, pod := postAdoptionFixture()
+	delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
+	pod.Status.Phase = corev1.PodSucceeded
+	finishedAt := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+	sb.Status.Conditions = []metav1.Condition{{
+		Type:               string(sandboxv1beta1.SandboxConditionFinished),
+		Status:             metav1.ConditionTrue,
+		Reason:             sandboxv1beta1.SandboxReasonPodSucceeded,
+		LastTransitionTime: finishedAt,
+		ObservedGeneration: sb.Generation,
+	}}
+	service := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: sb.Name, Namespace: sb.Namespace,
+			OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sb.Name)},
+		},
+		Spec: corev1.ServiceSpec{Selector: map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)}},
+	}
+	injected := errors.New("injected routing write failure")
+	fail := true
+	cl := newFakeClientWithInterceptor(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, isService := obj.(*corev1.Service); isService && fail {
+				return injected
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}, sb, pod, service)
+	r := newWbReconciler(t, cl, 0)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+
+	_, err := r.Reconcile(t.Context(), req)
+	require.ErrorIs(t, err, injected)
+	status := getWbSandbox(t, cl).Status
+	scheduled := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionPodScheduled))
+	require.NotNil(t, scheduled)
+	assert.Equal(t, metav1.ConditionUnknown, scheduled.Status)
+	finished := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
+	require.NotNil(t, finished)
+	assert.Equal(t, metav1.ConditionTrue, finished.Status)
+	assert.Equal(t, finishedAt, finished.LastTransitionTime)
+	ready := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, ready)
+	assert.Equal(t, "Error seen: failed to patch Service routing: "+injected.Error(), ready.Message)
+	assert.Empty(t, getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
+
+	fail = false
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	status = getWbSandbox(t, cl).Status
+	finished = meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
+	require.NotNil(t, finished)
+	assert.Equal(t, metav1.ConditionTrue, finished.Status)
+	assert.Equal(t, finishedAt, finished.LastTransitionTime, "recovery must not restart the finished TTL")
+}
+
 func TestRoutingMigrationRejectsConcurrentOwnershipChange(t *testing.T) {
 	for _, kind := range []string{"service", "pod"} {
 		t.Run(kind, func(t *testing.T) {

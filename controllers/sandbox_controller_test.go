@@ -118,6 +118,7 @@ func TestRoutingMigrationOrdersWritesAndRetries(t *testing.T) {
 	for _, failKind := range []string{"service", "pod", "none"} {
 		t.Run(failKind, func(t *testing.T) {
 			sb, pod := postAdoptionFixture()
+			pod.UID = "retained-pod-uid"
 			delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
 			sb.Spec.Service = new(true)
 			sb.Status.LabelSelector = sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sb.Name)
@@ -127,7 +128,11 @@ func TestRoutingMigrationOrdersWritesAndRetries(t *testing.T) {
 					Labels:          map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)},
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sb.Name)},
 				},
-				Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)}},
+				Spec: corev1.ServiceSpec{
+					ClusterIP: corev1.ClusterIPNone,
+					Selector:  map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)},
+					Ports:     servicePortsForSandbox(sb),
+				},
 			}
 			injected := errors.New("injected routing write failure")
 			fail := true
@@ -137,6 +142,9 @@ func TestRoutingMigrationOrdersWritesAndRetries(t *testing.T) {
 					switch obj.(type) {
 					case *corev1.Service:
 						writes = append(writes, "service")
+						livePod := &corev1.Pod{}
+						require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pod), livePod))
+						require.Equal(t, string(sb.UID), livePod.Labels[sandboxv1beta1.SandboxUIDLabel], "Pod identity must be persisted before migrating the Service")
 						if fail && failKind == "service" {
 							return injected
 						}
@@ -144,7 +152,7 @@ func TestRoutingMigrationOrdersWritesAndRetries(t *testing.T) {
 						writes = append(writes, "pod")
 						live := &corev1.Service{}
 						require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sb), live))
-						require.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}, live.Spec.Selector, "Service must migrate before publishing Pod identity")
+						require.Equal(t, service.Spec.Selector, live.Spec.Selector, "legacy routing must remain while the Pod is labeled")
 						if fail && failKind == "pod" {
 							return injected
 						}
@@ -156,19 +164,24 @@ func TestRoutingMigrationOrdersWritesAndRetries(t *testing.T) {
 			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
 			if failKind == "none" {
 				require.NoError(t, err)
+				assert.Equal(t, []string{"pod", "service"}, writes)
 			} else {
 				require.ErrorIs(t, err, injected)
-				assert.Empty(t, getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
 				assert.Equal(t, sb.Status.LabelSelector, getWbSandbox(t, cl).Status.LabelSelector, "failed migration must preserve the previous selector")
 				if failKind == "service" {
-					assert.Equal(t, []string{"service"}, writes)
+					assert.Equal(t, []string{"pod", "service"}, writes)
+					assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
 				} else {
-					live := &corev1.Service{}
-					require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(sb), live))
-					selected := &corev1.PodList{}
-					require.NoError(t, cl.List(t.Context(), selected, client.InNamespace(sb.Namespace), client.MatchingLabels(live.Spec.Selector)))
-					assert.Empty(t, selected.Items)
+					assert.Equal(t, []string{"pod"}, writes)
+					assert.Empty(t, getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
 				}
+				live := &corev1.Service{}
+				require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(sb), live))
+				assert.Equal(t, service.Spec.Selector, live.Spec.Selector)
+				selected := &corev1.PodList{}
+				require.NoError(t, cl.List(t.Context(), selected, client.InNamespace(sb.Namespace), client.MatchingLabels(live.Spec.Selector)))
+				require.Len(t, selected.Items, 1, "failed migration must keep selecting the existing Pod")
+				assert.Equal(t, pod.UID, selected.Items[0].UID)
 			}
 			fail = false
 			wbReconcile(t, r)
@@ -178,9 +191,13 @@ func TestRoutingMigrationOrdersWritesAndRetries(t *testing.T) {
 			assert.Equal(t, corev1.ClusterIPNone, live.Spec.ClusterIP)
 			assert.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}, live.Spec.Selector)
 			assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel], "routing metadata cannot be deferred")
+			assert.Equal(t, pod.UID, getWbPod(t, cl).UID, "migration must not recreate the Pod")
 			status := getWbSandbox(t, cl).Status
 			assert.Equal(t, sb.Name+"."+sb.Namespace+".svc.cluster.local", status.ServiceFQDN)
 			assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), status.LabelSelector)
+			writes = nil
+			wbReconcile(t, r)
+			assert.Empty(t, writes, "completed migration must not repeat routing writes")
 		})
 	}
 }
@@ -249,12 +266,13 @@ func TestDisabledServiceDeletionPrecedesPodRouting(t *testing.T) {
 	}
 }
 
-func TestRoutingFailurePreservesPodConditions(t *testing.T) {
+func TestServiceRoutingFailurePreservesObservedPodState(t *testing.T) {
 	sb, pod := postAdoptionFixture()
 	delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
 	legacySelector := sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sb.Name)
 	sb.Status.LabelSelector = legacySelector
 	pod.Status.Phase = corev1.PodSucceeded
+	pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{Type: corev1.PodScheduled, Status: corev1.ConditionTrue})
 	pod.Status.PodIPs = []corev1.PodIP{{IP: "10.244.0.5"}}
 	pod.Spec.NodeName = "node-1"
 	sb.Status.PodIPs = []string{"10.244.0.5"}
@@ -295,7 +313,7 @@ func TestRoutingFailurePreservesPodConditions(t *testing.T) {
 	assert.Equal(t, sb.Status.NodeName, status.NodeName)
 	scheduled := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionPodScheduled))
 	require.NotNil(t, scheduled)
-	assert.Equal(t, metav1.ConditionUnknown, scheduled.Status)
+	assert.Equal(t, metav1.ConditionTrue, scheduled.Status)
 	finished := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
 	require.NotNil(t, finished)
 	assert.Equal(t, metav1.ConditionTrue, finished.Status)
@@ -303,7 +321,7 @@ func TestRoutingFailurePreservesPodConditions(t *testing.T) {
 	ready := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
 	require.NotNil(t, ready)
 	assert.Equal(t, "Error seen: failed to patch Service routing: "+injected.Error(), ready.Message)
-	assert.Empty(t, getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
+	assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
 
 	fail = false
 	_, err = r.Reconcile(t.Context(), req)
@@ -317,6 +335,45 @@ func TestRoutingFailurePreservesPodConditions(t *testing.T) {
 	require.NotNil(t, finished)
 	assert.Equal(t, metav1.ConditionTrue, finished.Status)
 	assert.Equal(t, finishedAt, finished.LastTransitionTime, "recovery must not restart the finished TTL")
+}
+
+func TestPodLifecycleContinuesWithConflictingService(t *testing.T) {
+	for _, mode := range []string{"create", "recreate"} {
+		t.Run(mode, func(t *testing.T) {
+			sb, pod := postAdoptionFixture()
+			sb.Spec.Service = new(true)
+			service := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: sb.Name, Namespace: sb.Namespace,
+					Labels: map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)},
+				},
+				Spec: corev1.ServiceSpec{ClusterIP: "10.96.0.10"},
+			}
+			objects := []runtime.Object{sb, service}
+			if mode == "recreate" {
+				sb.Spec.FailedPodPolicy = sandboxv1beta1.FailedPodPolicyRecreate
+				pod.Status.Phase = corev1.PodFailed
+				objects = append(objects, pod)
+			}
+			cl := newFakeClient(objects...)
+			r := newWbReconciler(t, cl, 0)
+
+			requeueAfter, err := r.reconcileChildResources(t.Context(), sb, nil)
+			require.ErrorContains(t, err, "ClusterIP")
+			if mode == "recreate" {
+				assert.Equal(t, recreateBackoffBase, requeueAfter)
+				assert.True(t, k8serrors.IsNotFound(cl.Get(t.Context(), client.ObjectKeyFromObject(pod), &corev1.Pod{})))
+			} else {
+				livePod := getWbPod(t, cl)
+				assert.True(t, isOwnedBySandbox(livePod, sb))
+				assert.Equal(t, string(sb.UID), livePod.Labels[sandboxv1beta1.SandboxUIDLabel])
+			}
+			liveService := &corev1.Service{}
+			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(service), liveService))
+			assert.Empty(t, liveService.OwnerReferences)
+			assert.Equal(t, service.Spec, liveService.Spec)
+		})
+	}
 }
 
 func TestSuspensionContinuesAfterRoutingFailure(t *testing.T) {

@@ -15,6 +15,11 @@ image:
 imagePullSecrets: []
 replicaCount: 1
 
+# deploymentLabels are added to the controller Deployment, in addition to
+# the chart's labels. Chart labels take precedence on conflict.
+deploymentLabels: {}
+  # team: platform
+
 # podAnnotations are added to the controller pod template.
 # Useful for service-mesh sidecar injection toggles, Prometheus scrape
 # autodiscovery (e.g. Datadog `ad.datadoghq.com/...`), or any platform-

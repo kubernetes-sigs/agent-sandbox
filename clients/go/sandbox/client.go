@@ -128,7 +128,8 @@ func (c *Client) CreateSandbox(ctx context.Context, warmPoolName, namespace stri
 }
 
 // GetSandbox retrieves an existing sandbox by claim name. Returns the
-// cached handle if connected, otherwise re-attaches.
+// cached handle if connected, otherwise re-attaches. Re-attaching returns
+// ErrSandboxDeleted if the claim is being deleted or was replaced.
 func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*Sandbox, error) {
 	if namespace == "" {
 		namespace = defaultNamespace

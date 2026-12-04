@@ -401,7 +401,8 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 	sandboxName := s.SandboxName()
 	s.log.Info("reconnecting transport", "claim", claimName, "sandbox", sandboxName)
 
-	if _, err := s.k8s.verifyClaimExists(reconnCtx, claimName, s.opts.Namespace, s.tracer, s.traceServiceName); err != nil {
+	claim, err := s.k8s.verifyClaimExists(reconnCtx, claimName, s.opts.Namespace, s.tracer, s.traceServiceName)
+	if err != nil {
 		s.mu.Lock()
 		if k8serrors.IsNotFound(err) {
 			s.claimName = ""
@@ -424,6 +425,13 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 		s.mu.Unlock()
 		recordError(span, err)
 		return fmt.Errorf("%w: %w", ErrOrphanedClaim, err)
+	}
+	s.mu.Lock()
+	wantClaimUID := s.claimUID
+	s.mu.Unlock()
+	if failure := claimIdentityFailure(claim, wantClaimUID); failure != nil {
+		recordError(span, failure)
+		return failure
 	}
 
 	state, err := s.k8s.verifySandboxAlive(reconnCtx, sandboxName, s.opts.Namespace, s.tracer, s.traceServiceName)

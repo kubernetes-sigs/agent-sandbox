@@ -564,6 +564,57 @@ func TestClient_GetSandbox_TerminatingClaim(t *testing.T) {
 	}
 }
 
+func TestSandbox_Open_Reconnect_RejectsTerminatingOrReplacedClaim(t *testing.T) {
+	deleting := metav1.Now()
+	tests := []struct {
+		name  string
+		claim extv1beta1.SandboxClaim
+	}{
+		{"terminating", extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{
+			UID: testClaimUID("my-claim"), DeletionTimestamp: &deleting, Finalizers: []string{metav1.FinalizerDeleteDependents},
+		}}},
+		{"replaced", extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{UID: "other-uid"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			agentsCS := fakeagents.NewClientset()
+			extensionsCS := fakeextensions.NewClientset()
+			extensionsCS.PrependReactor("get", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+				ga := action.(ktesting.GetAction)
+				claim := tt.claim.DeepCopy()
+				claim.Name, claim.Namespace = ga.GetName(), ga.GetNamespace()
+				return true, claim, nil
+			})
+			agentsCS.PrependReactor("get", "sandboxes", func(ktesting.Action) (bool, runtime.Object, error) {
+				return true, readySandbox("sb"), nil
+			})
+			opts := Options{
+				Namespace:           "default",
+				APIURL:              "http://localhost:9999",
+				SandboxReadyTimeout: 2 * time.Second,
+				Quiet:               true,
+			}
+			opts.setDefaults()
+			opts.K8sHelper = &K8sHelper{
+				AgentsClient:     agentsCS.AgentsV1beta1(),
+				ExtensionsClient: extensionsCS.ExtensionsV1beta1(),
+				Log:              logr.Discard(),
+			}
+			sb, err := New(context.Background(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sb.claimName = "my-claim"
+			sb.claimUID = testClaimUID("my-claim")
+			sb.sandboxName = "sb"
+
+			if err := sb.Open(context.Background()); !errors.Is(err, ErrSandboxDeleted) {
+				t.Fatalf("expected ErrSandboxDeleted, got: %v", err)
+			}
+		})
+	}
+}
+
 func TestClient_GetSandbox_ReturnsCached(t *testing.T) {
 	c, _ := newTestClient(t)
 

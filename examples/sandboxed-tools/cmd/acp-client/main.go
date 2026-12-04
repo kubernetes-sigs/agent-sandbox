@@ -40,8 +40,8 @@ import (
 	"time"
 
 	"k8s.io/klog/v2"
-	"sigs.k8s.io/agent-sandbox/examples/agentclientprotocol/pkg/acp"
-	"sigs.k8s.io/agent-sandbox/examples/agentclientprotocol/pkg/kubeservice"
+	"sigs.k8s.io/agent-sandbox/examples/sandboxed-tools/pkg/acp"
+	"sigs.k8s.io/agent-sandbox/examples/sandboxed-tools/pkg/kubeservice"
 )
 
 type options struct {

@@ -4,14 +4,10 @@ go 1.26.0
 
 toolchain go1.27.4
 
-// This example is its own module so that its dependencies (including the
-// agentclientprotocol example, from which the ACP server reuses pkg/acp) stay
-// out of the root module. It builds against the in-repo API and generated
-// clients via the replace of sigs.k8s.io/agent-sandbox.
-replace (
-	sigs.k8s.io/agent-sandbox => ../..
-	sigs.k8s.io/agent-sandbox/examples/agentclientprotocol => ../agentclientprotocol
-)
+// This example is its own module so that its dependencies stay out of the
+// root module. It builds against the in-repo API and generated clients via
+// the replace of sigs.k8s.io/agent-sandbox.
+replace sigs.k8s.io/agent-sandbox => ../..
 
 require (
 	github.com/google/go-cmp v0.7.0
@@ -19,8 +15,8 @@ require (
 	k8s.io/apimachinery v0.37.2
 	k8s.io/client-go v0.37.2
 	k8s.io/klog/v2 v2.140.0
+	k8s.io/streaming v0.37.2
 	sigs.k8s.io/agent-sandbox v0.0.0-00010101000000-000000000000
-	sigs.k8s.io/agent-sandbox/examples/agentclientprotocol v0.0.0-00010101000000-000000000000
 )
 
 require (
@@ -64,7 +60,6 @@ require (
 	gopkg.in/evanphx/json-patch.v4 v4.13.0 // indirect
 	gopkg.in/inf.v0 v0.9.1 // indirect
 	k8s.io/kube-openapi v0.0.0-20260721132016-d427ff9ee9ad // indirect
-	k8s.io/streaming v0.37.2 // indirect
 	k8s.io/utils v0.0.0-20260626114624-be93311217bd // indirect
 	sigs.k8s.io/json v0.0.0-20250730193827-2d320260d730 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect

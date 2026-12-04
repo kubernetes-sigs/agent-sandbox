@@ -12,4 +12,4 @@ spec:
       matchExpressions:
       - key: "kubernetes.io/metadata.name"
         operator: NotIn
-        values: ["kube-system", "agents-system"] # Exclude system namespaces if necessary
+        values: ["kube-system"] # Exclude system namespaces if necessary

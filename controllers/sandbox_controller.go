@@ -561,14 +561,15 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	recordChildErr(r.reconcilePVCs(ctx, sandbox, nameHash))
 
 	// Move existing Services off the discovery label before publishing Pod
-	// routing labels. A failed Service write must prevent the Pod write.
+	// routing labels. Suspension only deletes Pods and must not be blocked by
+	// Service routing failures.
 	routingErr := r.reconcileServiceRouting(ctx, sandbox, nameHash)
 	recordChildErr(routingErr)
 	var pod *corev1.Pod
 	var recreateRequeue time.Duration
 	var podErr error
 	podMappingConflict := false
-	if routingErr == nil {
+	if routingErr == nil || sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended {
 		pod, recreateRequeue, podErr = r.reconcilePod(ctx, sandbox, nameHash, wd)
 		podMappingConflict = isMultipleSandboxPodsError(podErr)
 		if podMappingConflict {

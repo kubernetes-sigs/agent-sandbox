@@ -241,6 +241,64 @@ func TestRoutingFailurePreservesPodConditions(t *testing.T) {
 	assert.Equal(t, finishedAt, finished.LastTransitionTime, "recovery must not restart the finished TTL")
 }
 
+func TestSuspensionContinuesAfterRoutingFailure(t *testing.T) {
+	for _, mode := range []string{"service-patch", "service-adoption"} {
+		t.Run(mode, func(t *testing.T) {
+			sb, pod := postAdoptionFixture()
+			delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
+			sb.Spec.Service = new(true)
+			sb.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+			service := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: sb.Name, Namespace: sb.Namespace,
+					Labels:          map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)},
+					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sb.Name)},
+				},
+				Spec: corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)}},
+			}
+			injected := errors.New("injected routing write failure")
+			wantError := injected.Error()
+			if mode == "service-adoption" {
+				service.OwnerReferences = nil
+				service.Spec.ClusterIP = "10.96.0.10"
+				wantError = "ClusterIP"
+			}
+			cl := newFakeClientWithInterceptor(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, isService := obj.(*corev1.Service); isService {
+						return injected
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}, sb, pod, service)
+			r := newWbReconciler(t, cl, 0)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+
+			_, err := r.Reconcile(t.Context(), req)
+			require.ErrorContains(t, err, wantError)
+			assert.True(t, k8serrors.IsNotFound(cl.Get(t.Context(), client.ObjectKeyFromObject(pod), &corev1.Pod{})), "suspension must delete the Pod despite the Service error")
+			status := getWbSandbox(t, cl).Status
+			suspended := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionSuspended))
+			require.NotNil(t, suspended)
+			assert.Equal(t, metav1.ConditionFalse, suspended.Status, "suspension completes only after Pod absence is observed")
+
+			_, err = r.Reconcile(t.Context(), req)
+			require.ErrorContains(t, err, wantError)
+			status = getWbSandbox(t, cl).Status
+			suspended = meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionSuspended))
+			require.NotNil(t, suspended)
+			assert.Equal(t, metav1.ConditionTrue, suspended.Status)
+			ready := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			assert.Equal(t, metav1.ConditionFalse, ready.Status)
+			assert.Contains(t, ready.Message, wantError)
+			live := &corev1.Service{}
+			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(service), live))
+			assert.Equal(t, service.Spec.Selector, live.Spec.Selector)
+		})
+	}
+}
+
 func TestRoutingMigrationRejectsConcurrentOwnershipChange(t *testing.T) {
 	for _, kind := range []string{"service", "pod"} {
 		t.Run(kind, func(t *testing.T) {

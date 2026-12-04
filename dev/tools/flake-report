@@ -24,9 +24,13 @@ vet, mypy, and generated-file gates, or an image build the PR itself broke) are
 reported separately instead of being counted as infra.
 Per-test failures are not counted when the run was aborted, when a whole
 suite failed at once (broken fixture), or when the failing PR modified the
-test's own sources; such PR-local failures are listed but never filed. A test
-whose failures cluster in one breakage window that has since cleared is
-recovered breakage, also listed but never filed.
+test's own sources; such PR-local failures are listed but never filed. The
+last rule has one exception. A test that fails on at least three distinct PRs
+in an unbroken streak, after passing earlier in the window, is broken at head
+whatever those PRs changed. The report lists it as consistently failing while
+the streak lasts.
+A test whose failures cluster in one breakage window that has since cleared
+is recovered breakage, also listed but never filed.
 
 Postsubmit and periodic jobs that write no junit (the image push job, the
 kops benchmark periodics) have no per-test rows, so their health only shows
@@ -35,7 +39,11 @@ the report lists the job as consistently failing and, with --update-issues,
 files a `kind/failing-test` issue that names the first failing commit. A
 presubmit tab whose pre-test gates fail on at least three distinct PRs with no
 passing run in between is listed the same way, because that is a broken main or
-dependency, not one PR's own breakage. When
+dependency, not one PR's own breakage. So is a presubmit tab where a whole
+suite fails on at least three distinct PRs. A few passing runs of a single PR
+that failed the suite earlier do not end a suite outage, because the PR that
+carries the fix passes while main is still broken. A passing run of any other
+PR does. When
 such a job fails intermittently, the report lists it as flaky and files a
 `kind/flake` issue, because a flaky publish job can skip images a release
 promotes. The report skips junit-less presubmit tabs (lint, autogen): a red
@@ -84,6 +92,19 @@ BREAKAGE_FAIL_RATIO = 3
 # Pre-test failures on this many distinct PRs, with no run passing between
 # them, point at a broken main or dependency, not at one PR's own gate.
 PRETEST_OUTAGE_PRS = 3
+
+# A test that fails on this many distinct PRs in an unbroken streak, after
+# passing earlier in the window, is broken at head. A dependency release
+# breaks every PR, including the PRs that touch the test's tree, so the
+# self-regression filter must not thin such a streak down to one PR. The same
+# count applies to runs where a whole suite failed.
+BREAKAGE_AT_HEAD_PRS = 3
+
+# TestGrid reports every pytest test as "pytest.<name>", so the pytest suite
+# has thousands of rows and a quarter of it never fails at once. This many
+# pytest tests failing in one run is a broken suite. Parametrized cases of one
+# test count once.
+PYTEST_MASS_FAILURE_TESTS = 20
 
 # Rows like "<job>.Overall" and "<job>.Pod" describe the prow job itself, not
 # an individual test.
@@ -529,6 +550,144 @@ def find_pretest_outage(cols, passed, col_class, pr_of):
     return None
 
 
+def find_suite_outage(cols, passed, suite_failed, pr_of, suites_ran=lambda i: False):
+    """Returns (cols, prs, cleared) for the newest suite outage, or None.
+
+    cols are run columns, newest first. passed(i) says whether run i passed,
+    and suite_failed(i) says whether a whole suite failed in it. suites_ran(i)
+    says whether run i failed on single tests only while the suite had
+    results in it, which shows that the suite works. An outage is a stretch
+    of suite failures that spans at least BREAKAGE_AT_HEAD_PRS distinct PRs.
+    The function skips other runs, such as aborted ones.
+
+    The PR that carries the fix passes while main is still broken for every
+    other PR. Such a PR failed the suite first and passed after its author
+    pushed the fix. So up to RECENT_RUNS passing runs of one PR neither end
+    the stretch nor clear the outage, when that PR's newest failure of the
+    suite is older than the pass and no other PR passed in between. Any
+    other passing run ends the stretch and clears the outage, including a
+    run whose PR is unknown and a run of a PR that never failed the suite.
+    So does a run whose suites ran.
+    After another PR's pass clears the outage, the function forgets the fix
+    PR, so that an older stretch can have a fix PR of its own.
+    """
+    cols = list(cols)
+    failed = [i for i in cols
+              if not passed(i) and not suites_ran(i) and suite_failed(i)]
+    if len({pr_of(i) for i in failed} - {None}) < BREAKAGE_AT_HEAD_PRS:
+        return None
+    # `newest_failure` maps each PR to the position of its newest failure of
+    # the suite.
+    failed_cols, newest_failure = set(failed), {}
+    for pos, i in enumerate(cols):
+        if i in failed_cols:
+            newest_failure.setdefault(pr_of(i), pos)
+
+    def fix_in_flight(pos, pr):
+        # The PR failed the suite before this pass and not after it, and no
+        # other PR passed between the two runs.
+        return pos < newest_failure.get(pr, -1) and all(
+            pr_of(c) == pr for c in cols[pos + 1:newest_failure[pr]]
+            if passed(c) or suites_ran(c))
+
+    # `fix` is the PR whose passes are tolerated, and `fix_runs` counts them.
+    group, cleared = [], False
+    fix, fix_runs = None, 0
+    for pos, i in enumerate([*cols, None]):
+        if i is not None and (passed(i) or suites_ran(i)):
+            if cleared and not group:
+                continue  # Nothing more to learn, so resolve no more PRs.
+            pr = pr_of(i) if passed(i) else None
+            if (pr is not None and fix in (None, pr)
+                    and fix_runs < RECENT_RUNS and fix_in_flight(pos, pr)):
+                fix, fix_runs = pr, fix_runs + 1
+                continue
+            if not group:
+                # The outage has cleared. An older stretch can still have a
+                # fix PR of its own passing inside it. A PR that has used up
+                # its passes at the head does not get more of them.
+                cleared = True
+                if pr != fix:
+                    fix, fix_runs = None, 0
+                continue
+        elif i is not None:
+            if suite_failed(i):
+                group.append(i)
+            continue
+        # Another PR passed inside the stretch, or the window ended.
+        prs = {pr_of(c) for c in group} - {None}
+        if len(prs) >= BREAKAGE_AT_HEAD_PRS:
+            # The tolerated passes of the fix PR do not clear the outage.
+            # Main stays broken for every other PR until a second PR passes.
+            return group, prs, cleared
+        group, cleared = [], True
+        fix, fix_runs = None, 0
+    return None
+
+
+def breakage_at_head_streak(fail_cols, pass_cols, pr_of, is_own_change):
+    """Returns (streak, ignored_passes) when a test is or was broken at
+    head, or None when it never was.
+
+    Columns are newest first. The streak is also returned after the breakage
+    has cleared, so that the caller lists it as recovered; the newest results
+    tell the two apart. The test is broken at head when its newest failures
+    form one streak on at least BREAKAGE_AT_HEAD_PRS distinct PRs
+    and it passed before the streak began. A test that a stack of PRs adds
+    never passed before, so it does not qualify. A stack of that many PRs
+    that all break an existing test does qualify, because the columns cannot
+    tell it apart from a broken main.
+
+    Up to RECENT_RUNS passes of one PR do not end the streak when
+    is_own_change says that PR changes the test's own tree. Such a pass is a
+    fix in flight, and main is still broken for every other PR. The function
+    returns those passes so that the caller can leave them out when it reads
+    the newest results. A pass of any other PR ends the streak, so an
+    intermittent failure does not qualify.
+    """
+    fails, passes = sorted(fail_cols), sorted(pass_cols)
+    if len({pr_of(i) for i in fails} - {None}) < BREAKAGE_AT_HEAD_PRS:
+        return None
+    fix = []  # The one PR whose passes are tolerated, once it is known.
+    ignored = set()
+
+    def fix_in_flight(col):
+        pr = pr_of(col)
+        if pr is None or len(ignored) >= RECENT_RUNS or not is_own_change(col):
+            return False
+        if not fix:
+            fix.append(pr)
+        return pr == fix[0]
+
+    # Passes newer than the newest failure are a fix in flight only when
+    # they all belong to one PR. Passes of two PRs, or of an unknown PR, mean
+    # that the breakage has cleared. The fix PR is then whichever one passed
+    # inside the streak.
+    head = [p for p in passes if p < fails[0]]
+    head_prs = set()
+    for col in head:
+        head_prs.add(pr_of(col))
+        if len(head_prs) >= 2 or None in head_prs:
+            break
+    if (len(head_prs) == 1 and None not in head_prs
+            and len(head) <= RECENT_RUNS
+            and all(fix_in_flight(col) for col in head)):
+        ignored.update(head)
+    else:
+        fix.clear()
+    streak = [fails[0]]
+    for col in fails[1:]:
+        between = [p for p in passes if streak[-1] < p < col]
+        if not all(fix_in_flight(p) and not ignored.add(p) for p in between):
+            break
+        streak.append(col)
+    if len({pr_of(i) for i in streak} - {None}) < BREAKAGE_AT_HEAD_PRS:
+        return None
+    if not any(p > streak[-1] for p in passes):
+        return None
+    return streak, {p for p in ignored if p < streak[-1]}
+
+
 def is_presubmit_tab(gcs_query, tab):
     """True for tabs whose runs belong to PRs rather than to main.
 
@@ -748,13 +907,13 @@ def analyze_tab(dashboard, tab, window, pr_files=None):
     # error is a harness failure for that suite regardless of count.
     mass_cols = set()
     suite_mass = set()
+    suites = {}
     if test_rows:
         threshold = max(3, len(test_rows) // 4)
         for i in range(ncols):
             failed = sum(1 for s in test_rows.values() if cell(s, i) in FAIL_STATUSES)
             if failed >= threshold:
                 mass_cols.add(i)
-        suites = {}
         for name in test_rows:
             suites.setdefault(suite_of(name), []).append(name)
         for suite, names in suites.items():
@@ -769,11 +928,15 @@ def analyze_tab(dashboard, tab, window, pr_files=None):
                 # for a fixture failure.
                 mass = len(failed) >= max(3, size // 4) or (
                     size < 8 and len(failed) >= 3 and len(failed) == len(ran))
+                if suite == "pytest" and not mass:
+                    tests_failed = {n.split("[", 1)[0] for n in failed}
+                    mass = len(tests_failed) >= PYTEST_MASS_FAILURE_TESTS
                 setup = all((messages[n].get(i) or "").startswith(SETUP_ERROR_PREFIX)
                             for n in failed)
                 if mass or setup:
                     suite_mass.add((suite, i))
 
+    presubmit = is_presubmit_tab(gcs_query, tab)
     flaky, consistent, pr_local, recovered = [], [], [], []
     for name, statuses in test_rows.items():
         suite = suite_of(name)
@@ -787,27 +950,44 @@ def analyze_tab(dashboard, tab, window, pr_files=None):
         pass_cols = [i for i in range(ncols)
                      if cell(statuses, i) in PASS_STATUSES
                      and i not in aborted_cols]
+        # A flaky cell in an excluded column is part of that column's
+        # breakage. Two suites can also hold a test of the same name, and
+        # TestGrid merges a failing copy and a passing copy into one flaky
+        # cell.
         flaky_cells = [i for i in range(ncols)
                        if cell(statuses, i) == FLAKY_STATUS
-                       and i not in aborted_cols]
+                       and not excluded(i)]
         if not fail_cols and not flaky_cells:
             continue
 
         # A failure on a PR that modifies the test's own file or the
         # harness driving its suite is that PR's regression, not a flake;
         # drop those columns and remember how many were dropped.
+        # Breakage at head is the exception. It fails on every PR, so the
+        # filter would drop its columns one PR at a time and report what is
+        # left as one PR's own bug.
         self_regression = 0
-        if pr_files is not None and fail_cols:
+        streak, ignored_passes = (), set()
+        if pr_files is not None and (fail_cols or flaky_cells):
             paths = test_source_paths(name)
-            kept = []
-            for i in fail_cols:
-                pr = pr_of(i)
-                files = pr_files(pr) if pr else None
-                if files and touches(files, paths):
-                    self_regression += 1
-                else:
-                    kept.append(i)
-            fail_cols = kept
+            own = {}
+
+            def own_change(i):
+                if i not in own:
+                    files = changed_files_of(i)
+                    own[i] = bool(files) and touches(files, paths)
+                return own[i]
+
+            at_head = breakage_at_head_streak(
+                fail_cols, pass_cols, pr_of, own_change)
+            streak, ignored_passes = at_head or ((), set())
+            # The filter still applies to failures outside the streak.
+            kept_fails = [i for i in fail_cols
+                          if i in streak or not own_change(i)]
+            kept_flaky = [i for i in flaky_cells if not own_change(i)]
+            self_regression = (len(fail_cols) - len(kept_fails)
+                               + len(flaky_cells) - len(kept_flaky))
+            fail_cols, flaky_cells = kept_fails, kept_flaky
             if not fail_cols and not flaky_cells:
                 pr_local.append({"tab": tab, "test": name,
                                  "reason": "pr-touches-test-sources",
@@ -836,13 +1016,15 @@ def analyze_tab(dashboard, tab, window, pr_files=None):
         # from the run dirs when every failing column has one. Without usable
         # changelists (periodics), every failing run is a distinct commit, so
         # count the runs themselves.
-        fail_prs = {pr_of(i) for i in fail_cols}
-        fail_cls = {changelists[i] for i in fail_cols
+        # A flaky cell is a failure too, so it counts toward the spread.
+        event_cols = fail_cols + flaky_cells
+        fail_prs = {pr_of(i) for i in event_cols}
+        fail_cls = {changelists[i] for i in event_cols
                     if i < len(changelists) and changelists[i]}
-        if fail_cols and None not in fail_prs:
+        if None not in fail_prs:
             distinct_cls = len(fail_prs)
         else:
-            distinct_cls = len(fail_cls) if fail_cls else len(fail_cols)
+            distinct_cls = len(fail_cls) if fail_cls else len(event_cols)
 
         finding = {
             "tab": tab,
@@ -868,26 +1050,52 @@ def analyze_tab(dashboard, tab, window, pr_files=None):
         # more than one PR; a row whose recent failures all come from one
         # PR (several pushes of it, or a test that only exists there) is
         # that PR's own breakage and is reported as PR-local instead.
+        # A column where the suite broke says nothing about this test when
+        # the test failed in it. A pass there is still a pass.
         recent = [cell(statuses, i) for i in range(ncols)
-                  if not excluded(i)
+                  if (not excluded(i) or (cell(statuses, i) in PASS_STATUSES
+                                          and i not in aborted_cols
+                                          and i not in unknown_cols))
+                  and i not in ignored_passes
                   and cell(statuses, i) not in (0, RUNNING_STATUS)][:RECENT_RUNS]
+        # A breakage at head has recovered when the newest result is a pass.
+        # The older failures of one other PR must not change that. They
+        # widen the window that the density check below reads, and the
+        # breakage would become a flake. Failures outside the streak on two
+        # or more PRs get the usual checks. A failure whose PR is unknown
+        # counts as a PR of its own.
+        counted_passes = [i for i in pass_cols if i not in ignored_passes]
+        outside = [pr_of(i) for i in fail_cols if i not in streak]
+        outside_prs = len(set(outside) - {None}) + outside.count(None)
+        streak_recovered = (bool(streak) and outside_prs < 2
+                            and bool(recent) and recent[0] in PASS_STATUSES)
         if recent and all(s in FAIL_STATUSES for s in recent):
             if distinct_cls >= 2:
                 consistent.append(finding)
             else:
                 pr_local.append({"tab": tab, "test": name,
                                  "reason": "failing-only-on-one-pr",
-                                 "runs": len(fail_cols)})
-        elif retest_flips or flaky_cells:
+                                 "runs": len(fail_cols) + len(flaky_cells)})
+        elif retest_flips or (flaky_cells and (
+                distinct_cls >= 2 or not presubmit)):
+            # A flaky cell on one PR alone is that PR's own failure, like a
+            # plain failure on one PR. Periodic and postsubmit runs test
+            # main, and there a flaky cell is a flake of main.
             flaky.append(finding)
-        elif distinct_cls >= 2 and is_recovered_breakage(
-                fail_cols, pass_cols, recent):
+        elif distinct_cls >= 2 and (
+                streak_recovered or is_recovered_breakage(
+                    fail_cols, counted_passes, recent)):
             # A breakage that was fixed leaves failures and later passes, so
             # failures clustered in one window are not a flake, whatever the
             # overall pass count.
             recovered.append(finding)
         elif distinct_cls >= 2 and len(pass_cols) > len(fail_cols):
             flaky.append(finding)
+        elif flaky_cells and distinct_cls < 2:
+            # The report lists a PR's own flaky cells and files nothing.
+            pr_local.append({"tab": tab, "test": name,
+                             "reason": "failing-only-on-one-pr",
+                             "runs": len(fail_cols) + len(flaky_cells)})
 
     # A flaky parent test drags all its failing subtests along; keep only the
     # parent so we file one issue, not one per subtest.
@@ -947,6 +1155,76 @@ def analyze_tab(dashboard, tab, window, pr_files=None):
         }
         (recovered if cleared else consistent).append(finding)
 
+    # A whole suite failing on one PR is that PR's own breakage, and its
+    # columns are excluded from the per-test rules above. The same thing on
+    # several PRs in a row is a broken main or dependency. No per-test rule
+    # can see it, so it is reported like a broken job.
+    # The report judges each suite on its own. Three PRs that each break a
+    # different suite are three PRs' own failures. A lane-wide failure counts
+    # as a suite of its own. Aborted runs and runs that could not be
+    # classified say nothing either way.
+    skipped_cols = aborted_cols | unknown_cols
+    lane_mass = mass_cols - skipped_cols
+    mass_by_suite = {"": set(lane_mass)} if lane_mass else {}
+    for suite, i in suite_mass:
+        if i not in skipped_cols:
+            # A lane-wide failure is a failure of every suite.
+            mass_by_suite.setdefault(suite, set(lane_mass)).add(i)
+    outages = []
+    for suite, cols_of_suite in (
+            mass_by_suite.items() if overall is not None else ()):
+        # A red run shows that the suite works only when the suite has
+        # results in it. A run can fail a test in one suite and stop before
+        # it starts the next one. A lane-wide failure has no suite of its
+        # own, so any run that reached the tests counts for it.
+        names = suites[suite] if suite else ()
+        ran_cols = {
+            i for i in range(ncols)
+            if any(cell(test_rows[n], i) in PASS_STATUSES | FAIL_STATUSES
+                   or cell(test_rows[n], i) == FLAKY_STATUS for n in names)
+        } if suite else range(ncols)
+        outage = find_suite_outage(
+            range(ncols),
+            lambda i: cell(overall, i) in PASS_STATUSES and i not in skipped_cols,
+            lambda i, cols_of_suite=cols_of_suite: i in cols_of_suite, pr_of,
+            # A red run in which this suite ran and did not fail as a whole.
+            lambda i, cols_of_suite=cols_of_suite, ran_cols=ran_cols: (
+                col_class.get(i) == "test_failure" and i in ran_cols
+                and i not in cols_of_suite))
+        if outage:
+            outages.append((*outage, suite))
+    # The tab gets one finding. An open outage comes before a cleared one,
+    # and among those the one that failed last wins.
+    mass_outage = min(outages, key=lambda o: (o[2], o[0][0]), default=None)
+    if mass_outage:
+        group, prs, cleared, suite = mass_outage
+        first, last = group[-1], group[0]
+        finding = {
+            "job": "recovered" if cleared else "breakage",
+            "tab": tab,
+            "test": f"{tab}.Overall",
+            "short": tab,
+            "fails": len(group),
+            "mass_failure_prs": len(prs),
+            # The suite that failed. Empty for a lane-wide failure.
+            "suite": suite,
+            "distinct_changelists": len(prs),
+            "first_failure_ts": timestamps[first] if first < len(timestamps) else 0,
+            "first_failing_commit": "",
+            "last_failure_ts": timestamps[last] if last < len(timestamps) else 0,
+            "job_history": job_history,
+        }
+        # A tab gets one breakage finding, because update_issues keeps one
+        # issue per tab. When a pre-test outage is also open, keep the one
+        # that failed last.
+        open_job = next((f for f in consistent if f.get("job") == "breakage"), None)
+        if cleared:
+            recovered.append(finding)
+        elif open_job is None:
+            consistent.append(finding)
+        elif finding["last_failure_ts"] > open_job["last_failure_ts"]:
+            consistent[consistent.index(open_job)] = finding
+
     # A junit-less postsubmit or periodic job has no test rows for the
     # per-test rules above to see, so the Overall row decides whether it is
     # broken or flaky. Presubmit tabs stay out: a red lint or autogen run is
@@ -1004,6 +1282,12 @@ def render_report(dashboard, flaky, consistent, infra, window, pr_local=(),
                     f"across {f['pretest_prs']} PRs since "
                     f"{fmt_ts(f['first_failure_ts'])}, no run passed in "
                     f"between — see {f['job_history']}")
+            elif f.get("mass_failure_prs"):
+                lines.append(
+                    f"- `{f['tab']}` (job): {failed_suite(f)} failed in "
+                    f"{f['fails']} run(s) across {f['mass_failure_prs']} PRs "
+                    f"since {fmt_ts(f['first_failure_ts'])}, and no PR that had "
+                    f"not failed first passed in between — see {f['job_history']}")
             elif f.get("job"):
                 lines.append(
                     f"- `{f['tab']}` (job): every run since "
@@ -1204,10 +1488,29 @@ or triage manually per [docs/testing.md](https://github.com/kubernetes-sigs/agen
 """
 
 
+def failed_suite(finding):
+    """Names what failed in a suite outage, for the report and the issue."""
+    if finding.get("suite"):
+        return f"the whole `{finding['suite']}` test suite"
+    return "most of the lane's tests"
+
+
 def issue_body_for_job(b, marker, repo):
     """Issue text for a job that is broken on every recent run, or whose
-    pre-test gates failed on several unrelated PRs in a row."""
-    if b.get("pretest_prs"):
+    pre-test gates or whole test suites failed on several unrelated PRs in a
+    row."""
+    headline, runs_label = "Job failing on every recent run", "Consecutive failing runs"
+    if b.get("mass_failure_prs"):
+        headline, runs_label = "Tests failing across unrelated PRs", "Failing runs"
+        first = f"{fmt_ts(b['first_failure_ts'])} ({b['mass_failure_prs']} distinct PRs)"
+        failed = failed_suite(b)
+        why = f"""{failed[0].upper()}{failed[1:]} failed on {b['mass_failure_prs']} unrelated PRs, and no
+PR passed in between except one that had failed first, so `main` or a dependency
+is broken, not one PR. A PR that failed and then passes during the outage
+usually carries the fix. Compare the failing
+tests of two runs in the job history. A shared error across them is the
+cause."""
+    elif b.get("pretest_prs"):
         first = f"{fmt_ts(b['first_failure_ts'])} ({b['pretest_prs']} distinct PRs)"
         why = f"""Pre-test failures (compile, vet, mypy, or collection) hit {b['pretest_prs']}
 unrelated PRs with no passing run in between, so `main` or a dependency is
@@ -1225,12 +1528,12 @@ For the kops benchmark periodics it can also be cluster bring-up or GCP
 quota, so read the newest failed run's build log in the job history before
 bisecting."""
     return f"""{marker}
-**Job failing on every recent run, detected by [`dev/tools/flake-report`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/dev/tools/flake-report).**
+**{headline}, detected by [`dev/tools/flake-report`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/dev/tools/flake-report).**
 
 | | |
 |---|---|
 | Job | `{b['tab']}` |
-| Consecutive failing runs | {b['fails']} |
+| {runs_label} | {b['fails']} |
 | First failing run | {first} |
 | Last failure | {fmt_ts(b['last_failure_ts'])} |
 | Job history | {b['job_history']} |
@@ -1387,7 +1690,9 @@ they changed) are already excluded from this count.
         closed = list_issues(repo, "kind/failing-test", "closed", "number,body,closedAt")
     for b in breakages:
         marker = f"{JOB_MARKER_PREFIX}{b['tab']} -->"
-        title = f"[FAILING] {b['tab']}: job fails on every recent run"
+        title = (f"[FAILING] {b['tab']}: tests fail across unrelated PRs"
+                 if b.get("mass_failure_prs")
+                 else f"[FAILING] {b['tab']}: job fails on every recent run")
         body = (issue_body_for_job(b, marker, repo)
                 + f"\n<!-- last-reported-failure={b['last_failure_ts']} -->\n")
         issue = find_existing_issue(existing, marker)
@@ -1398,7 +1703,8 @@ they changed) are already excluded from this count.
                 continue
             actions.append(f"update #{issue['number']}: job {b['tab']}")
             if not dry_run:
-                gh("issue", "edit", str(issue["number"]), "--repo", repo, "--body", body)
+                gh("issue", "edit", str(issue["number"]), "--repo", repo,
+                   "--title", title, "--body", body)
         else:
             prior = find_closed_issue(closed, marker)
             if prior and should_skip_for_closed(

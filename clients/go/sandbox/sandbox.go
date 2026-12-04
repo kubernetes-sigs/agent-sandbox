@@ -458,10 +458,9 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 				// Suspended, not orphaned: there is no pod to connect to. Keep
 				// the identity so Resume can bring the sandbox back, as after
 				// this handle's own Suspend.
-				suspended := extractState(cr)
-				suspended.PodName, suspended.PodIP, suspended.ServiceFQDN = "", "", ""
-				s.setState(suspended)
+				s.setState(extractState(cr))
 				s.setSuspendedLocally(true)
+				s.teardownAfterSuspend()
 				retErr := fmt.Errorf("%s: %w: sandbox %s is suspended; call Resume", s.errPrefix(), ErrNotReady, sandboxName)
 				recordError(span, retErr)
 				return retErr

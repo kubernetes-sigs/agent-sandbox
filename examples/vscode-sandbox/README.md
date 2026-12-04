@@ -284,4 +284,4 @@ See [Attach to a container in a Kubernetes cluster](https://code.visualstudio.co
 
 ## Use gemini-cli
 
-Gemini cli is preinstalled. Open a teminal in vscode and use Gemini cli.
+Gemini cli is preinstalled. Open a terminal in vscode and use Gemini cli.

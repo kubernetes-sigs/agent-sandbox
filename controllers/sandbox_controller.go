@@ -567,15 +567,19 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	var pod *corev1.Pod
 	var recreateRequeue time.Duration
 	var podErr error
+	podMappingConflict := false
 	if routingErr == nil {
 		pod, recreateRequeue, podErr = r.reconcilePod(ctx, sandbox, nameHash, wd)
-	}
-	podMappingConflict := isMultipleSandboxPodsError(podErr)
-	if podMappingConflict {
-		conditionErrors = errors.Join(conditionErrors, podErr)
-		r.recordMultiplePodsEvent(sandbox, podErr)
+		podMappingConflict = isMultipleSandboxPodsError(podErr)
+		if podMappingConflict {
+			conditionErrors = errors.Join(conditionErrors, podErr)
+			r.recordMultiplePodsEvent(sandbox, podErr)
+		} else {
+			recordChildErr(podErr)
+		}
 	} else {
-		recordChildErr(podErr)
+		// The Pod was not observed, so nil does not mean absent.
+		podErr = routingErr
 	}
 
 	if sandbox.UID != "" && (pod != nil || sandbox.Status.LabelSelector != "") {

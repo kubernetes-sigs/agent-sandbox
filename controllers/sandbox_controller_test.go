@@ -481,8 +481,8 @@ func TestRoutingMigrationRejectsConcurrentOwnershipChange(t *testing.T) {
 	}
 }
 
-func TestRoutingMigrationFencesExistingServiceWithoutUsablePod(t *testing.T) {
-	for _, mode := range []string{"suspended", "multiple-pods", "failed"} {
+func TestRoutingMigrationWithSuspendedOrFailedPod(t *testing.T) {
+	for _, mode := range []string{"suspended", "failed"} {
 		t.Run(mode, func(t *testing.T) {
 			sb, pod := postAdoptionFixture()
 			delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
@@ -501,10 +501,6 @@ func TestRoutingMigrationFencesExistingServiceWithoutUsablePod(t *testing.T) {
 			case "failed":
 				sb.Spec.FailedPodPolicy = sandboxv1beta1.FailedPodPolicyRecreate
 				pod.Status.Phase = corev1.PodFailed
-			case "multiple-pods":
-				second := pod.DeepCopy()
-				second.Name += "-second"
-				objects = append(objects, second)
 			}
 			r := newWbReconciler(t, newFakeClient(objects...), 0)
 			requeueAfter, err := r.reconcileChildResources(t.Context(), sb, nil)
@@ -516,14 +512,79 @@ func TestRoutingMigrationFencesExistingServiceWithoutUsablePod(t *testing.T) {
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sb), live))
 			assert.Equal(t, service.UID, live.UID, "nil service setting must preserve the existing Service")
 			assert.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}, live.Spec.Selector)
-			if mode == "multiple-pods" {
-				assert.Equal(t, sandboxv1beta1.SandboxNameHashLabel+"="+NameHash(sb.Name), sb.Status.LabelSelector, "ambiguous Pod identity must preserve the previous selector")
-			} else {
-				assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), sb.Status.LabelSelector)
-			}
+			assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), sb.Status.LabelSelector)
 			selected := &corev1.PodList{}
 			require.NoError(t, r.List(t.Context(), selected, client.InNamespace(sb.Namespace), client.MatchingLabels(live.Spec.Selector)))
 			assert.Empty(t, selected.Items)
+		})
+	}
+}
+
+func TestRoutingMigrationWaitsForUnambiguousPod(t *testing.T) {
+	for _, serviceState := range []string{"legacy", "uid", "absent"} {
+		t.Run(serviceState, func(t *testing.T) {
+			sb, pod := postAdoptionFixture()
+			sb.Spec.Service = new(true)
+			delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
+			sb.Status.LabelSelector = sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sb.Name)
+			second := pod.DeepCopy()
+			second.Name += "-second"
+			service := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: sb.Name, Namespace: sb.Namespace, UID: "retained-service-uid",
+					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sb.Name)},
+				},
+				Spec: corev1.ServiceSpec{Selector: map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)}},
+			}
+			if serviceState == "uid" {
+				service.Spec.Selector = map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}
+				sb.Status.LabelSelector = sandboxv1beta1.SandboxUIDLabel + "=" + string(sb.UID)
+			}
+			objects := []runtime.Object{sb, pod, second}
+			if serviceState == "absent" {
+				sb.Status.LabelSelector = ""
+			} else {
+				objects = append(objects, service)
+			}
+			cl := newFakeClient(objects...)
+			r := newWbReconciler(t, cl, 0)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+
+			_, err := r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			status := getWbSandbox(t, cl).Status
+			assert.Equal(t, sb.Status.LabelSelector, status.LabelSelector, "ambiguity must preserve the previous status selector")
+			liveService := &corev1.Service{}
+			err = cl.Get(t.Context(), client.ObjectKeyFromObject(service), liveService)
+			if serviceState == "absent" {
+				require.True(t, k8serrors.IsNotFound(err), "ambiguity must not create a Service")
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, service.Spec, liveService.Spec, "ambiguity must leave the existing Service unchanged")
+				assert.Equal(t, service.UID, liveService.UID)
+			}
+			ready := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			assert.Equal(t, metav1.ConditionFalse, ready.Status)
+			assert.Equal(t, sandboxv1beta1.SandboxReasonMultiplePods, ready.Reason)
+			for _, original := range []*corev1.Pod{pod, second} {
+				livePod := &corev1.Pod{}
+				require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(original), livePod))
+				assert.Equal(t, original.Labels, livePod.Labels, "ambiguity must not choose or label a Pod")
+			}
+
+			// Simulate an operator resolving the duplicate ownership.
+			require.NoError(t, cl.Delete(t.Context(), second))
+			_, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(service), liveService))
+			assert.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}, liveService.Spec.Selector)
+			assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
+			status = getWbSandbox(t, cl).Status
+			assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), status.LabelSelector)
+			ready = meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			assert.NotEqual(t, sandboxv1beta1.SandboxReasonMultiplePods, ready.Reason)
 		})
 	}
 }

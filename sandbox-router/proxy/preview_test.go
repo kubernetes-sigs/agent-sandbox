@@ -36,6 +36,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/cert"
+	clocktesting "k8s.io/utils/clock/testing"
 
 	"sigs.k8s.io/agent-sandbox/sandbox-router/authz"
 	"sigs.k8s.io/agent-sandbox/sandbox-router/cache"
@@ -67,6 +68,49 @@ func TestPreviewUID(t *testing.T) {
 	}
 }
 
+func TestRefreshPreviewLease(t *testing.T) {
+	entry := cache.Entry{SandboxUID: "sandbox", PodUID: "pod", PodIP: "10.0.0.1"}
+	current := entry
+	checks := 0
+	leaseClock := clocktesting.NewFakeClock(time.Now())
+	newExpiry := leaseClock.Now().Add(time.Minute)
+	handler := &Handler{
+		previewClock:  leaseClock,
+		previewLookup: func(types.UID) (cache.Entry, bool) { return current, true },
+		previewVerify: func(_ context.Context, checked cache.Entry) (time.Time, error) {
+			require.Equal(t, entry, checked)
+			checks++
+			return newExpiry, nil
+		},
+	}
+
+	expires, err := handler.refreshPreviewLease(t.Context(), entry, leaseClock.Now().Add(-time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, newExpiry, expires)
+	require.Equal(t, 1, checks)
+
+	expires, err = handler.refreshPreviewLease(t.Context(), entry, expires)
+	require.NoError(t, err)
+	require.Equal(t, newExpiry, expires)
+	require.Equal(t, 1, checks)
+
+	current.PodUID = "replacement"
+	_, err = handler.refreshPreviewLease(t.Context(), entry, expires)
+	require.ErrorIs(t, err, errPreviewUnavailable)
+	require.Equal(t, 1, checks)
+}
+
+func TestPreparePreviewResponseScopesBrowserHeaders(t *testing.T) {
+	resp := &http.Response{Header: http.Header{
+		"Clear-Site-Data": {`"cache"`},
+		"Set-Cookie":      {"app=ok; Path=/"},
+	}}
+	require.NoError(t, preparePreviewResponse(resp))
+	require.Empty(t, resp.Header.Get("Clear-Site-Data"))
+	require.Equal(t, "app=ok; Path=/", resp.Header.Get("Set-Cookie"))
+	require.Equal(t, "no-store", resp.Header.Get("Cache-Control"))
+}
+
 func TestPreviewHTTPAndWebSocketRouting(t *testing.T) {
 	const (
 		domain          = "preview.example.test"
@@ -75,6 +119,9 @@ func TestPreviewHTTPAndWebSocketRouting(t *testing.T) {
 		replacementHost = "replacement-a." + domain
 	)
 	var backendRequests atomic.Int32
+	var expireLeaseDuringHandshake atomic.Bool
+	leaseClock := clocktesting.NewFakeClock(time.Now())
+	const leaseDuration = time.Minute
 	roots := x509.NewCertPool()
 	backend := func(label, identity string) *httptest.Server {
 		certPEM, keyPEM, err := cert.GenerateSelfSignedCertKey(identity, nil, nil)
@@ -103,7 +150,15 @@ func TestPreviewHTTPAndWebSocketRouting(t *testing.T) {
 			w.Header().Set("Access-Control-Allow-Credentials", "true")
 			fmt.Fprintf(w, "%s %s %s cookie=%s auth=%s", label, r.URL.RequestURI(), r.Header.Get("X-Forwarded-Proto"), r.Header.Get("Cookie"), r.Header.Get("Authorization"))
 		}))
-		server.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}}
+		server.TLS = &tls.Config{
+			Certificates: []tls.Certificate{certificate},
+			GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+				if expireLeaseDuringHandshake.Swap(false) {
+					leaseClock.Step(leaseDuration)
+				}
+				return &certificate, nil
+			},
+		}
 		server.StartTLS()
 		t.Cleanup(server.Close)
 		return server
@@ -144,7 +199,7 @@ func TestPreviewHTTPAndWebSocketRouting(t *testing.T) {
 		Config: &cfg, PreviewAuthorizer: previewAuth, PreviewRoots: roots, Cache: previewTestCache{invalidations: &invalidations},
 		PreviewVerify: func(context.Context, cache.Entry) (time.Time, error) {
 			checks.Add(1)
-			return time.Now().Add(time.Minute), nil
+			return leaseClock.Now().Add(leaseDuration), nil
 		},
 		PreviewLookup: func(uid types.UID) (cache.Entry, bool) {
 			routesMu.RLock()
@@ -153,6 +208,7 @@ func TestPreviewHTTPAndWebSocketRouting(t *testing.T) {
 			return entry, ok
 		},
 	})
+	handler.previewClock = leaseClock
 	t.Cleanup(handler.Close)
 	dialer := &net.Dialer{}
 	handler.previewHTTPTransport.DialTLSContext = handler.verifiedPreviewDial(roots, func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -244,6 +300,15 @@ func TestPreviewHTTPAndWebSocketRouting(t *testing.T) {
 	response, body = do(http.MethodGet, hostB, "/router/keep-this-path", tokenB, "", nil)
 	require.Equal(t, http.StatusOK, response.StatusCode)
 	require.Equal(t, "second /router/keep-this-path https cookie= auth=", body)
+
+	checksBeforeHandshake := checks.Load()
+	expireLeaseDuringHandshake.Store(true)
+	response, body = do(http.MethodGet, hostA, "/after-handshake", tokenA, "", nil)
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	require.Equal(t, "first /after-handshake https cookie= auth=", body)
+	require.False(t, expireLeaseDuringHandshake.Load(), "the lease must expire during the handshake")
+	require.Equal(t, checksBeforeHandshake+2, checks.Load(), "the same binding must be rechecked after the handshake")
+
 	response, _ = do(http.MethodGet, hostB, "/", tokenA, "", nil)
 	require.Equal(t, http.StatusForbidden, response.StatusCode)
 	wrongPort, err := authz.MintScopedTokenV2Preview(privateKey, "preview", sandboxA.Namespace, sandboxA.SandboxName, string(sandboxA.SandboxUID), 12345, time.Minute)

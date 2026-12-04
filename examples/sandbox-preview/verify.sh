@@ -21,7 +21,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
 run=$PREVIEW_LAB_DIR
 cluster=$PREVIEW_KIND_CLUSTER
-namespace=preview-2471
+namespace=preview-workspaces
 system=agent-sandbox-system
 image_prefix=local/$cluster
 openssl_bin=$(command -v openssl)
@@ -63,7 +63,7 @@ for image in controller router app; do
   cp "$run/$image" "$run/image-$image/service"
   cat > "$run/image-$image/Dockerfile" <<'DOCKER'
 FROM scratch
-COPY service /service
+COPY --chmod=0755 service /service
 USER 65532:65532
 ENTRYPOINT ["/service"]
 DOCKER
@@ -96,64 +96,55 @@ k -n "$system" rollout status deployment/agent-sandbox-controller --timeout=120s
 k apply -f examples/policy/vap/preview-ownership.yaml
 k create namespace "$namespace"
 k label namespace "$namespace" agents.x-k8s.io/preview-isolation=enforced
-k apply -f sandbox-router/deploy/serviceaccount.yaml -f sandbox-router/deploy/rbac.yaml
-k create clusterrole preview-2471-sandbox-reader --verb=get,list,watch --resource=sandboxes.agents.x-k8s.io
-k -n "$namespace" create rolebinding preview-2471-sandbox-reader \
-  --clusterrole=preview-2471-sandbox-reader --serviceaccount="$system:sandbox-router"
-k create clusterrole preview-2471-namespace-reader --verb=get --resource=namespaces --resource-name="$namespace"
-k create clusterrolebinding preview-2471-namespace-reader \
-  --clusterrole=preview-2471-namespace-reader --serviceaccount="$system:sandbox-router"
-k -n "$system" create secret generic preview-router-tls --from-file=tls.crt="$run/edge.crt" \
+k -n "$system" create secret generic sandbox-router-preview --from-file=tls.crt="$run/edge.crt" \
   --from-file=tls.key="$run/edge.key" --from-file=pod-ca.pem="$run/pod-ca.crt" \
   --from-file=verification.json="$run/verification.json"
 
-k -n "$system" apply -f - <<YAML
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: preview-router
-spec:
-  selector:
-    matchLabels:
-      app: preview-router
-  template:
-    metadata:
-      labels:
-        app: preview-router
-    spec:
-      serviceAccountName: sandbox-router
-      automountServiceAccountToken: true
-      containers:
-      - name: router
-        image: $router_image
-        imagePullPolicy: Never
-        args:
-        - --http-bind-address=
-        - --https-bind-address=:8443
-        - --tls-cert-file=/tls/tls.crt
-        - --tls-key-file=/tls/tls.key
-        - --preview-domain=preview.test
-        - --preview-port=8443
-        - --preview-upstream-ca-file=/tls/pod-ca.pem
-        - --cache-enabled
-        - --cache-namespace=$namespace
-        - --authz-mode=scoped-token
-        - --authz-scoped-token-verification-keys-file=/tls/verification.json
-        readinessProbe:
-          httpGet:
-            path: /readyz
-            port: 8081
-        volumeMounts:
-        - name: tls
-          mountPath: /tls
-          readOnly: true
-      volumes:
-      - name: tls
-        secret:
-          secretName: preview-router-tls
+# Exercise the same deployment, Service, NetworkPolicy, and RBAC that operators install.
+mkdir -p "$run/router-overlay"
+ln -sfn "$repo/sandbox-router/examples/preview" "$run/router-overlay/preview"
+cat > "$run/router-overlay/kustomization.yaml" <<YAML
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- preview
+images:
+- name: registry.k8s.io/agent-sandbox/sandbox-router-go
+  newName: $image_prefix-router
+  newTag: dev
+replicas:
+- name: sandbox-router-preview
+  count: 1
 YAML
-k -n "$system" rollout status deployment/preview-router --timeout=120s
-k -n "$system" port-forward --address 127.0.0.1 deployment/preview-router "$port:8443" > "$run/forward.log" 2>&1 &
+k apply -k "$run/router-overlay"
+
+router_identity="system:serviceaccount:$system:sandbox-router-preview"
+check_router_access() {
+  local expected=$1 actual
+  shift
+  actual=$(k auth can-i --as "$router_identity" "$@") || true
+  if [[ "$actual" != "$expected" ]]; then
+    printf 'Preview Router RBAC for %s: expected %s, got %s\n' "$*" "$expected" "${actual:-no answer}" >&2
+    return 1
+  fi
+}
+for verb in get list watch; do
+  check_router_access yes "$verb" pods -n "$namespace"
+  check_router_access no "$verb" pods -n "$system"
+done
+check_router_access no list pods --all-namespaces
+check_router_access no watch pods --all-namespaces
+check_router_access yes get "namespaces/$namespace"
+check_router_access no get "namespaces/$system"
+echo 'Preview Router RBAC is limited to the preview namespace'
+
+k -n "$system" rollout status deployment/sandbox-router-preview --timeout=120s
+legacy_matches=$(k -n "$system" get pods -l 'app=sandbox-router,app.kubernetes.io/name=sandbox-router-preview' -o name)
+if [[ -n "$legacy_matches" ]]; then
+  printf 'The legacy Python Router Service selector matched preview Pods: %s\n' "$legacy_matches" >&2
+  exit 1
+fi
+k -n "$system" port-forward --address 127.0.0.1 service/sandbox-router-svc-preview "$port:proxy-tls" > "$run/forward.log" 2>&1 &
 forward_pid=$!
 trap 'kill "$forward_pid" 2>/dev/null || true' EXIT
 

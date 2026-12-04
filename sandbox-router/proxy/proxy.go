@@ -32,6 +32,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"golang.org/x/net/http/httpguts"
 	"google.golang.org/grpc/codes"
+	"k8s.io/utils/clock"
 
 	"sigs.k8s.io/agent-sandbox/sandbox-router/authz"
 	"sigs.k8s.io/agent-sandbox/sandbox-router/cache"
@@ -54,6 +55,7 @@ type Handler struct {
 	authz                authz.Authorizer
 	previewLookup        PreviewLookup
 	previewVerify        PreviewVerify
+	previewClock         clock.PassiveClock
 	previewAuthz         authz.Authorizer
 	previewTransport     http.RoundTripper
 	previewHTTPTransport *http.Transport
@@ -111,6 +113,7 @@ func NewHandler(o Options) *Handler {
 		authz:           authorizer,
 		previewLookup:   o.PreviewLookup,
 		previewVerify:   o.PreviewVerify,
+		previewClock:    clock.RealClock{},
 		previewAuthz:    o.PreviewAuthorizer,
 		log:             o.Logger,
 	}
@@ -521,9 +524,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Transport:     h.transport,
 		FlushInterval: -1, // immediate flush for SSE / streaming responses
 		ErrorHandler: func(w http.ResponseWriter, errReq *http.Request, err error) {
-			if perr := previewVerificationError(err); preview && perr != nil {
-				writeProxyError(w, errReq, kind, perr)
-				return
+			if preview {
+				w.Header().Set("Cache-Control", "no-store")
+				if perr := previewVerificationError(err); perr != nil {
+					if errors.Is(err, errPreviewVerification) {
+						h.recordUpstreamErrorReason(target0.Namespace, "tls")
+						observability.LoggerFromContext(errReq.Context(), h.log).Error(err,
+							"preview upstream TLS verification failed", "sandbox", target0.ID, "namespace", target0.Namespace)
+					}
+					writeProxyError(w, errReq, kind, perr)
+					return
+				}
 			}
 			var bodyLimit *http.MaxBytesError
 			if grpcRequest && errors.As(err, &bodyLimit) {

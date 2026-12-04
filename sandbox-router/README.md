@@ -394,9 +394,46 @@ The router reloads keys on restart. `authz.MintScopedTokenV2` is available to co
 
 ### Sandbox preview hostnames
 
-The [Kind preview example](../examples/sandbox-preview/README.md) exercises
-two preview origins in Chrome and checks that a preview survives Pod
-replacement.
+The [preview deployment overlay](examples/preview/) creates a dedicated
+`sandbox-router-preview` Deployment with its own Service and ServiceAccount.
+Existing router clients can keep using `sandbox-router-svc` with their configured
+authentication. The preview router uses scoped tokens. Its ServiceAccount can
+read Pods and Sandboxes in the preview namespace and read that Namespace object.
+The example configures `preview.test`, the `preview-workspaces` namespace, and
+upstream TLS port `8443`. The [Kind preview example](../examples/sandbox-preview/README.md)
+uses this overlay to exercise two preview origins in Chrome and verify that a
+preview survives Pod replacement.
+
+For an operator-managed install, create the router namespace and the preview
+namespace, then enable the ownership policy as described below. Create a
+Secret named `sandbox-router-preview` in `agent-sandbox-system` with `tls.crt`,
+`tls.key`, `pod-ca.pem`, and `verification.json`. The first two files serve the
+wildcard hostname. The last two supply the upstream Pod CA and scoped-token public
+keys. Customize the preview domain, upstream port, and namespace consistently in
+the overlay and its RBAC.
+
+From the repository root, create a Kustomization that selects an image built
+with preview support. Replace `newName` and `newTag` with your published image
+repository and tag before applying it.
+
+```sh
+preview_install="$(mktemp -d)"
+ln -s "$PWD/sandbox-router/examples/preview" "$preview_install/preview"
+cat > "$preview_install/kustomization.yaml" <<'YAML'
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- preview
+images:
+- name: registry.k8s.io/agent-sandbox/sandbox-router-go
+  newName: registry.example.com/sandbox-router-go
+  newTag: preview-enabled
+YAML
+kubectl apply -k "$preview_install"
+```
+
+Point wildcard DNS at an ingress that forwards TLS to
+`sandbox-router-svc-preview` on port `8443`.
 
 Opt in with `--preview-domain=preview.example.com`,
 `--preview-port=8443`, and
@@ -415,9 +452,12 @@ account `get`, `list`, and `watch` permissions on `agents.x-k8s.io/sandboxes`
 in the cache's scope, plus `get` on the Namespaces that serve previews.
 The Pod cache already requires `get`, `list`, and `watch` on Pods.
 Install a Sandbox CRD and controller that publish
-`status.podUID`. The router requires the selected Pod's UID and IP to match
-the controller's observed status and the Pod to be ready. Limit write
-access to the `sandboxes/status` subresource to trusted controllers.
+`status.podUID`. The default SandboxTemplate ingress policy allows both routers
+in `agent-sandbox-system`. If you manage Sandbox ingress policies yourself, allow
+Pods labeled `app=sandbox-router-preview` in that namespace on the selected
+upstream port. The router requires the selected Pod to be ready and its UID and IP
+to match the controller's observed status. Limit write access to the
+`sandboxes/status` subresource to trusted controllers.
 
 Install and verify the [preview ownership admission policy](../examples/policy/vap/preview-ownership.yaml)
 before creating preview namespaces. Set the policy's trusted user to the

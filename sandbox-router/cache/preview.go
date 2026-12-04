@@ -17,9 +17,11 @@ package cache
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
+	"github.com/go-logr/logr"
 	"golang.org/x/sync/semaphore"
 	"golang.org/x/sync/singleflight"
 	corev1 "k8s.io/api/core/v1"
@@ -53,6 +55,7 @@ var (
 )
 
 type previewCache struct {
+	log        logr.Logger
 	factory    sandboxinformers.SharedInformerFactory
 	sandboxes  sandboxinformer.SandboxInformer
 	podClient  kubernetes.Interface
@@ -81,14 +84,24 @@ func newPreviewCache(o Options, pods cache.SharedIndexInformer) (*previewCache, 
 		o.PreviewClient, o.Resync, sandboxinformers.WithNamespace(o.Namespace),
 	)
 	sandboxes := factory.Agents().V1beta1().Sandboxes()
-	if err := sandboxes.Informer().AddIndexers(indexers); err != nil {
+	informer := sandboxes.Informer()
+	if err := informer.AddIndexers(indexers); err != nil {
+		return nil, err
+	}
+	if err := informer.SetWatchErrorHandlerWithContext(func(ctx context.Context, reflector *cache.Reflector, err error) {
+		if !informer.HasSynced() || apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			o.Log.Error(err, "preview Sandbox informer could not list or watch Sandboxes", "namespace", o.Namespace)
+			return
+		}
+		cache.DefaultWatchErrorHandler(ctx, reflector, err)
+	}); err != nil {
 		return nil, err
 	}
 	if err := pods.AddIndexers(indexers); err != nil {
 		return nil, err
 	}
 	return &previewCache{
-		factory: factory, sandboxes: sandboxes, podClient: o.Client, client: o.PreviewClient,
+		log: o.Log, factory: factory, sandboxes: sandboxes, podClient: o.Client, client: o.PreviewClient,
 		clock: clock.RealClock{}, bindings: expiringcache.NewExpiring(),
 		checkSlots: semaphore.NewWeighted(previewVerifyLimit),
 	}, nil
@@ -199,6 +212,9 @@ func (p *previewCache) checkBinding(ctx context.Context, route previewRoute) (pr
 	}
 	lease := previewCheck{err: err}
 	if err != nil {
+		if apierrors.IsForbidden(err) || apierrors.IsUnauthorized(err) {
+			p.log.Error(err, "preview binding check lacks Kubernetes access", "namespace", route.Namespace, "sandbox", route.SandboxName)
+		}
 		p.bindings.Set(route, lease, previewRetryDelay)
 		return lease, nil
 	}
@@ -236,5 +252,5 @@ func previewReadError(err error) error {
 	if apierrors.IsNotFound(err) {
 		return ErrPreviewBindingChanged
 	}
-	return ErrPreviewCheckFailed
+	return fmt.Errorf("%w: %w", ErrPreviewCheckFailed, err)
 }

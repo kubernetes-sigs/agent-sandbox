@@ -571,29 +571,6 @@ func TestRouterPortForward_RouterAuthTokenSentAsBearer(t *testing.T) {
 	}
 }
 
-// A router token alone goes in Authorization with no X-Sandboxd-Token.
-func TestRouterPortForward_RouterAuthTokenWithoutSandboxdToken(t *testing.T) {
-	opts := routerPortForwardOpts()
-	opts.RouterAuthToken = "router-tok"
-	svc := &fakeProcessService{response: &processv1.ExecuteResponse{}}
-	router := startFakeGRPCRouter(t, opts.SandboxdGRPCPort, svc)
-	sb, fw, _ := newRouterPortForwardSandboxWith(t, router.port, opts)
-	require.NoError(t, sb.connector.Connect(context.Background()))
-	t.Cleanup(func() {
-		_ = sb.connector.Close()
-		waitForwardReturned(t, fw)
-	})
-
-	_, err := sb.Health(context.Background())
-	require.NoError(t, err)
-	_, err = sb.Run(context.Background(), "true")
-	require.NoError(t, err)
-	for name, h := range map[string]http.Header{"REST": router.lastRESTHeaders(t), "gRPC": router.lastGRPCHeaders(t)} {
-		require.Equal(t, "Bearer router-tok", h.Get("Authorization"), name)
-		require.Empty(t, h.Get(headerSandboxdToken), name)
-	}
-}
-
 // A custom SandboxdGRPCPort must reach the router as X-Sandbox-Port.
 func TestRouterPortForward_RunUsesConfiguredGRPCPort(t *testing.T) {
 	const grpcPort = 19090

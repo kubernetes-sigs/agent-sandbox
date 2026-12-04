@@ -560,9 +560,9 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	// Reconcile PVCs from volumeClaimTemplates
 	recordChildErr(r.reconcilePVCs(ctx, sandbox, nameHash))
 
-	// Move existing Services off the discovery label before publishing Pod
-	// routing labels. Suspension only deletes Pods and must not be blocked by
-	// Service routing failures.
+	// Delete disabled Services or move existing Services off the discovery
+	// label before publishing Pod routing labels. Suspension only deletes
+	// Pods and must not be blocked by Service routing failures.
 	routingErr := r.reconcileServiceRouting(ctx, sandbox, nameHash)
 	recordChildErr(routingErr)
 	var pod *corev1.Pod
@@ -1505,6 +1505,10 @@ func generatedServicePortName(port int32, protocol corev1.Protocol, reservedName
 func (r *SandboxReconciler) reconcileServiceRouting(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) error {
 	if sandbox.UID == "" {
 		return fmt.Errorf("cannot reconcile routing for Sandbox %q without a UID", sandbox.Name)
+	}
+	if sandbox.Spec.Service != nil && !*sandbox.Spec.Service {
+		_, err := r.reconcileService(ctx, sandbox, nameHash)
+		return err
 	}
 	service := &corev1.Service{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(sandbox), service); err != nil {

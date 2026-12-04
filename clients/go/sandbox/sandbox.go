@@ -48,7 +48,7 @@ type Sandbox struct {
 	claimUID    k8stypes.UID
 	sandboxName string
 	sandboxUID  k8stypes.UID
-	suspended   bool // set by Suspend, cleared by Resume, Open, and Close
+	suspended   bool // set by Suspend or by Open on a suspended sandbox, cleared by Resume, a successful Open, and Close
 	podName     string
 	podIP       string
 	serviceFQDN string
@@ -259,6 +259,8 @@ func New(_ context.Context, opts Options) (*Sandbox, error) {
 // On failure after claim creation, a claim with a generated name is
 // automatically deleted; if deletion also fails, call Close() to retry.
 // A claim named by ClaimName is caller-owned and is left in place.
+// Re-opening a handle whose sandbox is suspended returns ErrNotReady and
+// keeps the handle, so Resume can bring the sandbox back.
 func (s *Sandbox) Open(ctx context.Context) (retErr error) {
 	select {
 	case s.lifecycleSem <- struct{}{}:
@@ -428,6 +430,20 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 
 	state, err := s.k8s.verifySandboxAlive(reconnCtx, sandboxName, s.opts.Namespace, s.tracer, s.traceServiceName)
 	if err != nil {
+		if !k8serrors.IsNotFound(err) {
+			if cr := s.suspendedSandboxCR(reconnCtx, sandboxName); cr != nil {
+				// Suspended, not orphaned: there is no pod to connect to. Keep
+				// the identity so Resume can bring the sandbox back, as after
+				// this handle's own Suspend.
+				suspended := extractState(cr)
+				suspended.PodName, suspended.PodIP, suspended.ServiceFQDN = "", "", ""
+				s.setState(suspended)
+				s.setSuspendedLocally(true)
+				retErr := fmt.Errorf("%s: %w: sandbox %s is suspended; call Resume", s.errPrefix(), ErrNotReady, sandboxName)
+				recordError(span, retErr)
+				return retErr
+			}
+		}
 		s.mu.Lock()
 		if k8serrors.IsNotFound(err) {
 			s.sandboxName = ""

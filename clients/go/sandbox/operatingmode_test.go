@@ -17,6 +17,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +32,8 @@ import (
 
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	fakeagents "sigs.k8s.io/agent-sandbox/clients/k8s/clientset/versioned/fake"
+	fakeextensions "sigs.k8s.io/agent-sandbox/clients/k8s/extensions/clientset/versioned/fake"
+	extv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 )
 
 // seedGeneration is the metadata.generation the test CRs are seeded with.
@@ -357,6 +360,144 @@ func TestSandbox_Suspend_CanceledContextIsNotErrTimeout(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Suspend did not return after cancellation")
+	}
+}
+
+func TestSandbox_Open_SuspendedSandbox_ThenResume(t *testing.T) {
+	cr := newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeSuspended, suspendedCond(seedGeneration))
+	sb, cs := newSuspendTestSandbox(t, cr, false)
+	sb.k8s.ExtensionsClient = fakeextensions.NewClientset(&extv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: "default"},
+	}).ExtensionsV1beta1()
+	sb.claimName = "claim-1"
+	sb.sandboxUID = ""
+	sb.podName = ""
+
+	err := sb.Open(context.Background())
+	if !errors.Is(err, ErrNotReady) || errors.Is(err, ErrOrphanedClaim) {
+		t.Fatalf("Open on a suspended sandbox = %v, want ErrNotReady and not ErrOrphanedClaim", err)
+	}
+	if !sb.suspendedLocally() {
+		t.Error("handle not marked suspended")
+	}
+	if sb.SandboxName() != "sbx-1" || sb.sandboxUID != cr.UID {
+		t.Errorf("identity = %q/%q, want sbx-1/%q", sb.SandboxName(), sb.sandboxUID, cr.UID)
+	}
+	if sb.PodName() != "" {
+		t.Errorf("PodName = %q, want empty while suspended", sb.PodName())
+	}
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- sb.Resume(context.Background()) }()
+	waitForPatchAction(t, cs)
+	simulateController(cs, cr.Name, func(cr *sandboxv1beta1.Sandbox) {
+		cr.Status.Conditions = []metav1.Condition{readyCond(cr.Generation)}
+		cr.Status.PodIPs = []string{"10.0.0.5"}
+	}, controllerStop(t))
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("Resume: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Resume did not return after the sandbox became ready")
+	}
+	if !sb.IsReady() || sb.suspendedLocally() {
+		t.Errorf("after Resume: IsReady=%v suspended=%v, want true/false", sb.IsReady(), sb.suspendedLocally())
+	}
+}
+
+// newGetSandboxTestClient returns a Client whose fakes hold claim-1 bound to
+// cr, so GetSandbox takes the re-attach path.
+func newGetSandboxTestClient(t *testing.T, cr *sandboxv1beta1.Sandbox) *Client {
+	t.Helper()
+	agentsCS := fakeagents.NewSimpleClientset()
+	if err := agentsCS.Tracker().Create(sandboxGVR, cr, cr.Namespace); err != nil {
+		t.Fatalf("seed sandbox CR: %v", err)
+	}
+	extCS := fakeextensions.NewClientset(&extv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: "default", UID: testClaimUID("claim-1")},
+		Status:     extv1beta1.SandboxClaimStatus{SandboxStatus: extv1beta1.SandboxStatus{Name: cr.Name}},
+	})
+	opts := Options{
+		Namespace:           "default",
+		APIURL:              "http://localhost:9999",
+		SandboxReadyTimeout: 3 * time.Second,
+		Quiet:               true,
+	}
+	opts.setDefaults()
+	opts.K8sHelper = &K8sHelper{
+		AgentsClient:     agentsCS.AgentsV1beta1(),
+		ExtensionsClient: extCS.ExtensionsV1beta1(),
+		Log:              logr.Discard(),
+	}
+	c, err := NewClient(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	return c
+}
+
+func TestClient_GetSandbox_Suspended(t *testing.T) {
+	terminating := newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeSuspended, suspendedCond(seedGeneration))
+	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	terminating.Finalizers = []string{"test"}
+
+	tests := []struct {
+		name          string
+		cr            *sandboxv1beta1.Sandbox
+		wantSuspended bool
+	}{
+		{"suspended", newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeSuspended, suspendedCond(seedGeneration)), true},
+		{"suspended and terminating", terminating, false},
+		{"running but not ready", newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeRunning), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := newGetSandboxTestClient(t, tt.cr)
+			sb, err := c.GetSandbox(context.Background(), "claim-1", "default")
+			if !tt.wantSuspended {
+				if !errors.Is(err, ErrOrphanedClaim) {
+					t.Fatalf("GetSandbox = %v, want ErrOrphanedClaim", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GetSandbox: %v", err)
+			}
+			if !sb.suspendedLocally() || sb.IsReady() {
+				t.Errorf("suspended=%v IsReady=%v, want true/false", sb.suspendedLocally(), sb.IsReady())
+			}
+			if keys := c.ListActiveSandboxes(); len(keys) != 1 {
+				t.Errorf("ListActiveSandboxes = %v, want the suspended claim tracked", keys)
+			}
+		})
+	}
+}
+
+func TestClient_GetSandbox_Suspended_ConcurrentCallsShareHandle(t *testing.T) {
+	cr := newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeSuspended, suspendedCond(seedGeneration))
+	c := newGetSandboxTestClient(t, cr)
+
+	handles := make([]*Sandbox, 8)
+	var wg sync.WaitGroup
+	for i := range handles {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sb, err := c.GetSandbox(context.Background(), "claim-1", "default")
+			if err != nil {
+				t.Errorf("GetSandbox: %v", err)
+			}
+			handles[i] = sb
+		}()
+	}
+	wg.Wait()
+	for _, sb := range handles {
+		if sb != handles[0] {
+			t.Fatal("concurrent GetSandbox calls returned different handles")
+		}
 	}
 }
 

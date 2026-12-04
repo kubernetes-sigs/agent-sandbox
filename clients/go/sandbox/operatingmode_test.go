@@ -370,8 +370,6 @@ func TestSandbox_Open_SuspendedSandbox_ThenResume(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: "default"},
 	}).ExtensionsV1beta1()
 	sb.claimName = "claim-1"
-	sb.sandboxUID = ""
-	sb.podName = ""
 
 	err := sb.Open(context.Background())
 	if !errors.Is(err, ErrNotReady) || errors.Is(err, ErrOrphanedClaim) {

@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"net"
@@ -74,10 +75,10 @@ type connector struct {
 	// for sandboxd and for any in-cluster dial, which address the pod and so
 	// have nothing to consume them.
 	routerHeaders bool
-	// authHeader and authValue carry the sandboxd token on every REST request
-	// and gRPC call. Both are empty when no token is set.
-	authHeader string
-	authValue  string
+	// authHeaders carries the sandboxd and router tokens on every REST
+	// request and gRPC call. Keys are lowercase for gRPC metadata. It is
+	// empty when no token is set.
+	authHeaders map[string]string
 	// grpcTarget is the dial address for sandboxd's gRPC services. The pod
 	// tunnel and in-cluster strategies publish it, and Connect publishes it
 	// for the router port-forward.
@@ -104,6 +105,7 @@ type connectorConfig struct {
 	SandboxdGRPCPort    int
 	RouterHeaders       bool
 	SandboxdAuthToken   string
+	RouterAuthToken     string
 	RequestTimeout      time.Duration
 	PerAttemptTimeout   time.Duration
 	HTTPTransport       http.RoundTripper
@@ -129,17 +131,19 @@ func newConnector(cfg connectorConfig) *connector {
 	}
 	// The router consumes Authorization for its own credential and does not
 	// forward it, so the sandboxd token travels in its own header there.
-	var authHeader, authValue string
-	switch {
-	case cfg.SandboxdAuthToken == "":
-	case cfg.RouterHeaders:
-		authHeader, authValue = headerSandboxdToken, cfg.SandboxdAuthToken
-	default:
-		authHeader, authValue = "Authorization", "Bearer "+cfg.SandboxdAuthToken
+	authHeaders := map[string]string{}
+	if cfg.RouterHeaders {
+		if cfg.SandboxdAuthToken != "" {
+			authHeaders[strings.ToLower(headerSandboxdToken)] = cfg.SandboxdAuthToken
+		}
+		if cfg.RouterAuthToken != "" {
+			authHeaders["authorization"] = "Bearer " + cfg.RouterAuthToken
+		}
+	} else if cfg.SandboxdAuthToken != "" {
+		authHeaders["authorization"] = "Bearer " + cfg.SandboxdAuthToken
 	}
 	return &connector{
-		authHeader:          authHeader,
-		authValue:           authValue,
+		authHeaders:         authHeaders,
 		strategy:            cfg.Strategy,
 		namespace:           cfg.Namespace,
 		serverPort:          cfg.ServerPort,
@@ -256,8 +260,8 @@ func (c *connector) GRPCConn() (*grpc.ClientConn, error) {
 	if ts, ok := c.strategy.(*tunnelStrategy); ok && ts.routerREST {
 		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(routerRouting{c: c}))
 	}
-	if c.authHeader != "" {
-		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(sandboxdAuth{key: strings.ToLower(c.authHeader), value: c.authValue}))
+	if len(c.authHeaders) > 0 {
+		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(tokenAuth(c.authHeaders)))
 	}
 	conn, err := grpc.NewClient(c.grpcTarget, dialOpts...)
 	if err != nil {
@@ -290,17 +294,16 @@ func (r routerRouting) GetRequestMetadata(context.Context, ...string) (map[strin
 // RequireTransportSecurity returns false because GRPCConn dials without TLS.
 func (routerRouting) RequireTransportSecurity() bool { return false }
 
-// sandboxdAuth sends the sandboxd token as metadata on every gRPC call.
-type sandboxdAuth struct {
-	key, value string
-}
+// tokenAuth sends the sandboxd and router tokens as metadata on every gRPC
+// call.
+type tokenAuth map[string]string
 
-func (a sandboxdAuth) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
-	return map[string]string{a.key: a.value}, nil
+func (a tokenAuth) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	return maps.Clone(a), nil
 }
 
 // RequireTransportSecurity returns false because GRPCConn dials without TLS.
-func (sandboxdAuth) RequireTransportSecurity() bool { return false }
+func (tokenAuth) RequireTransportSecurity() bool { return false }
 
 // Close clears state (so concurrent SendRequests see ErrNotReady
 // immediately) then tears down the strategy.
@@ -472,8 +475,8 @@ func (c *connector) SendRequestWithHeaders(ctx context.Context, method, endpoint
 				req.Header.Set(headerSandboxPodIP, podIP)
 			}
 		}
-		if c.authHeader != "" {
-			req.Header.Set(c.authHeader, c.authValue)
+		for k, v := range c.authHeaders {
+			req.Header.Set(k, v)
 		}
 		req.Header.Set(headerRequestID, reqID)
 		if contentType != "" {

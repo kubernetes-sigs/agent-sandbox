@@ -189,6 +189,15 @@ type Options struct {
 	// wire. Default: none.
 	SandboxdAuthToken string
 
+	// RouterAuthToken is the sandbox-router's own credential, for a router
+	// started with --authz-mode=tokenreview or scoped-token. The SDK sends it
+	// as "Authorization: Bearer <token>" on every REST request and gRPC call,
+	// and the router strips it before forwarding. With scoped-token, also set
+	// DisablePodIPRouting because the router rejects X-Sandbox-Pod-IP. Requires
+	// ConnectivityRouterPortForward. Must be printable ASCII with no spaces.
+	// The SDK never logs it. It is not encrypted on the wire. Default: none.
+	RouterAuthToken string
+
 	// Namespace where the SandboxClaim will be created. Default: "default".
 	// Must be a valid Kubernetes DNS label (lowercase, [a-z0-9-]).
 	Namespace string
@@ -600,11 +609,16 @@ func (o *Options) validateCommon() error {
 		if o.Runtime != RuntimeSandboxd {
 			return fmt.Errorf("sandbox: SandboxdAuthToken requires %s", RuntimeSandboxd)
 		}
-		// The error omits the token so a mistyped secret never reaches a log.
-		for i := range len(o.SandboxdAuthToken) {
-			if c := o.SandboxdAuthToken[i]; c <= ' ' || c > '~' {
-				return fmt.Errorf("sandbox: SandboxdAuthToken must be printable ASCII with no spaces")
-			}
+		if !validToken(o.SandboxdAuthToken) {
+			return fmt.Errorf("sandbox: SandboxdAuthToken must be printable ASCII with no spaces")
+		}
+	}
+	if o.RouterAuthToken != "" {
+		if o.Connectivity != ConnectivityRouterPortForward {
+			return fmt.Errorf("sandbox: RouterAuthToken requires %s", ConnectivityRouterPortForward)
+		}
+		if !validToken(o.RouterAuthToken) {
+			return fmt.Errorf("sandbox: RouterAuthToken must be printable ASCII with no spaces")
 		}
 	}
 	if o.SandboxReadyTimeout <= 0 {
@@ -632,4 +646,16 @@ func (o *Options) validateCommon() error {
 		return fmt.Errorf("sandbox: MaxUploadSize must be positive")
 	}
 	return nil
+}
+
+// validToken reports whether a token is printable ASCII with no spaces.
+// Callers omit the token from their error so a mistyped secret never reaches
+// a log.
+func validToken(token string) bool {
+	for i := range len(token) {
+		if c := token[i]; c <= ' ' || c > '~' {
+			return false
+		}
+	}
+	return true
 }

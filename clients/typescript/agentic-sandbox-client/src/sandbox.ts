@@ -679,6 +679,7 @@ export class Sandbox {
   private invalidationPromise: Promise<void> | null = null;
   private releaseLocalPromise: Promise<void> | null = null;
   private claimDeletion?: ClaimDeletion;
+  private claimDeletionMode?: "plain" | "foreground";
   private readonly claimUid?: string;
   private readonly sandboxUid?: string;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
@@ -1297,7 +1298,8 @@ export class Sandbox {
   /**
    * Closes the handle and deletes the SandboxClaim. With
    * `waitForTermination: true`, requests foreground deletion and waits for the
-   * original SandboxClaim to disappear. The wait checks only the SandboxClaim.
+   * original SandboxClaim to disappear. Set the option on the first close.
+   * A prior plain close can already have started background deletion.
    *
    * A missing claim (404) is treated as success. Any other failure — including
    * the cleanup timeout — is re-thrown as a {@link SandboxError} so callers can
@@ -1400,9 +1402,20 @@ export class Sandbox {
   }
 
   private requestClaimDeletion(foregroundUid?: string): ClaimDeletion {
+    const mode = foregroundUid === undefined ? "plain" : "foreground";
+    // A failed or timed-out request may already have reached Kubernetes.
+    this.claimDeletionMode ??= mode;
+    const originalMode = this.claimDeletionMode;
+    if (originalMode === "plain" && mode === "foreground") {
+      throw new SandboxError(
+        "Foreground deletion requires waitForTermination on the first close.",
+      );
+    }
     if (this.claimDeletion) return this.claimDeletion;
     const attempt = {
-      promise: this.deleteClaim(foregroundUid),
+      promise: this.deleteClaim(
+        originalMode === "foreground" ? this.claimUid : undefined,
+      ),
       accepted: false,
     };
     this.claimDeletion = attempt;

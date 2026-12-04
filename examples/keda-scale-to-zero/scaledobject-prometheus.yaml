@@ -22,7 +22,7 @@ spec:
   # True scale-to-zero. Native HPA cannot do this (it enforces minReplicas >= 1);
   # KEDA performs the 0 -> 1 activation itself and hands 1 -> N to an HPA it manages.
   minReplicaCount: 0
-  maxReplicaCount: 100 # Hard budget ceiling (matches the HPA example).
+  maxReplicaCount: 100 # Hard budget ceiling (matches hpa.yaml).
   pollingInterval: 15 # Align with the 15s GMP scrape interval.
   cooldownPeriod: 300 # Seconds at/under the activation threshold before scaling back to 0.
   triggers:

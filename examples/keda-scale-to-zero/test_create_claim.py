@@ -93,6 +93,16 @@ class CreateClaimTest(unittest.TestCase):
         self.assertEqual(kwargs["namespace"], "custom-ns")
         self.assertEqual(kwargs["body"]["spec"]["warmPoolRef"]["name"], "custom-pool")
 
+    def test_load_settings_read_from_env(self):
+        module = _load_create_claim(
+            mock.MagicMock(),
+            env={"RATE_PER_SECOND": "1", "TEST_DURATION_MINUTES": "10", "CLAIM_TTL_SECONDS": "60"},
+        )
+
+        self.assertEqual(module.RATE_PER_SECOND, 1)
+        self.assertEqual(module.TEST_DURATION_MINUTES, 10)
+        self.assertEqual(module.CLAIM_TTL_SECONDS, 60)
+
 
 if __name__ == "__main__":
     unittest.main()

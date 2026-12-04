@@ -41,10 +41,10 @@ import (
 	extv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 )
 
-func newTestClient(t *testing.T) (*Client, *fakeextensions.Clientset) {
+func newTestClient(t *testing.T, claims ...runtime.Object) (*Client, *fakeextensions.Clientset) {
 	t.Helper()
 	agentsCS := fakeagents.NewClientset()
-	extensionsCS := fakeextensions.NewClientset()
+	extensionsCS := fakeextensions.NewClientset(claims...)
 	opts := Options{
 		WarmPoolName:        "test-warmpool",
 		Namespace:           "default",
@@ -112,14 +112,22 @@ func TestClient_Registry(t *testing.T) {
 }
 
 func TestClient_DeleteAll(t *testing.T) {
-	c, extensionsCS := newTestClient(t)
+	names := []string{"claim-a", "claim-b"}
+	var claims []runtime.Object
+	for _, name := range names {
+		claims = append(claims, &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}})
+	}
+	c, extensionsCS := newTestClient(t, claims...)
+	c.opts.WaitForTermination = true
+	c.opts.CleanupTimeout = 500 * time.Millisecond
 
+	// Deletes are accepted but never remove the claim, so every wait times out.
 	extensionsCS.PrependReactor("delete", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, nil
 	})
+	deletes := recordClaimDeletes(extensionsCS)
 
-	// Track two fake sandboxes with claim names.
-	for _, name := range []string{"claim-a", "claim-b"} {
+	for _, name := range names {
 		sb := &Sandbox{
 			k8s:  c.k8s,
 			log:  logr.Discard(),
@@ -143,6 +151,7 @@ func TestClient_DeleteAll(t *testing.T) {
 		c.mu.Unlock()
 	}
 
+	start := time.Now()
 	c.DeleteAll(context.Background())
 
 	c.mu.Lock()
@@ -150,6 +159,18 @@ func TestClient_DeleteAll(t *testing.T) {
 	c.mu.Unlock()
 	if remaining != 0 {
 		t.Errorf("expected empty registry after DeleteAll, got %d", remaining)
+	}
+	got := deletes()
+	if len(got) != len(names) {
+		t.Fatalf("expected %d deletes, got %d", len(names), len(got))
+	}
+	// Closing one handle at a time would send the second delete only
+	// after the first wait timed out.
+	firstWaitTimesOut := start.Add(c.opts.CleanupTimeout)
+	for _, d := range got {
+		if !d.at.Before(firstWaitTimesOut) {
+			t.Errorf("delete of %s was sent %v after DeleteAll started, after the first wait timed out", d.name, d.at.Sub(start))
+		}
 	}
 }
 
@@ -457,7 +478,7 @@ func TestClient_GetSandbox_Reattach_WithoutClientWarmPoolName(t *testing.T) {
 	extensionsCS.PrependReactor("get", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
 		ga := action.(ktesting.GetAction)
 		return true, &extv1beta1.SandboxClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: ga.GetName(), Namespace: ga.GetNamespace()},
+			ObjectMeta: metav1.ObjectMeta{Name: ga.GetName(), Namespace: ga.GetNamespace(), UID: testClaimUID(ga.GetName())},
 			Status: extv1beta1.SandboxClaimStatus{
 				SandboxStatus: extv1beta1.SandboxStatus{Name: sandboxName},
 			},
@@ -497,6 +518,9 @@ func TestClient_GetSandbox_Reattach_WithoutClientWarmPoolName(t *testing.T) {
 	}
 	if sb.SandboxName() != sandboxName {
 		t.Errorf("expected sandbox %q, got %q", sandboxName, sb.SandboxName())
+	}
+	if sb.claimUID != testClaimUID(claimName) {
+		t.Errorf("expected claim UID %q, got %q", testClaimUID(claimName), sb.claimUID)
 	}
 }
 
@@ -909,7 +933,7 @@ func TestResolveSandboxName_FromClaimStatus(t *testing.T) {
 // claimNotReady returns a claim whose Ready condition is False for reason.
 func claimNotReady(name, reason string) *extv1beta1.SandboxClaim {
 	return &extv1beta1.SandboxClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: testClaimUID(name)},
 		Status: extv1beta1.SandboxClaimStatus{
 			Conditions: []metav1.Condition{{
 				Type:    string(sandboxv1beta1.SandboxConditionReady),

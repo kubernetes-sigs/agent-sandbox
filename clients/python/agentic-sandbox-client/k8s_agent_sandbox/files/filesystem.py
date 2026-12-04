@@ -252,15 +252,14 @@ def _list_endpoint(
             "recursive listing is only supported by the sandboxd runtime; the "
             "legacy python-runtime lists a single directory level"
         )
-    endpoint = _sandboxd_files_endpoint(path)
-    query = {}
+    # type=directory makes sandboxd answer 409 for a file instead of
+    # returning its contents.
+    query = {"type": "directory"}
     if recursive:
         query["recursive"] = "true"
         if max_depth is not None:
             query["max_depth"] = str(max_depth)
-    if query:
-        endpoint += "?" + urllib.parse.urlencode(query)
-    return endpoint
+    return _sandboxd_files_endpoint(path) + "?" + urllib.parse.urlencode(query)
 
 
 def _mkdir_endpoint(connector: _RuntimeProbe, path: str, parents: bool) -> str:

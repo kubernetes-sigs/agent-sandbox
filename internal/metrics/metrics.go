@@ -78,6 +78,10 @@ const (
 	WebhookAnnotation = "agents.x-k8s.io/webhook-first-observed-at"
 )
 
+// claimLatencyBuckets covers 10ms to 4 minutes. The sub-100ms buckets keep fast
+// warm-pool claims from collapsing into the first bucket.
+var claimLatencyBuckets = []float64{10, 25, 50, 100, 250, 500, 750, 1000, 1250, 1500, 2000, 2500, 5000, 10000, 30000, 60000, 120000, 240000}
+
 var (
 	// ClaimStartupLatency measures the time from the webhook first observing the SandboxClaim to SandboxClaim Ready state.
 	// Labels:
@@ -90,8 +94,7 @@ var (
 			Help: "End-to-end latency from a mutating admission webhook first observing the SandboxClaim (the " +
 				"agents.x-k8s.io/webhook-first-observed-at annotation) to the claim reaching Ready in milliseconds. " +
 				"Note: Only recorded for claims carrying that annotation.",
-			// Buckets for latency from 100ms to 4 minutes
-			Buckets: []float64{100, 250, 500, 750, 1000, 1250, 1500, 2000, 2500, 5000, 10000, 30000, 60000, 120000, 240000},
+			Buckets: claimLatencyBuckets,
 		},
 		[]string{"launch_type", "sandbox_template"},
 	)
@@ -103,10 +106,9 @@ var (
 	//   when the Sandbox carries no template annotation, or when no Sandbox was resolved at all.
 	ClaimControllerStartupLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{
-			Name: "agent_sandbox_claim_controller_startup_latency_ms",
-			Help: "Latency from the controller first observing the SandboxClaim to the claim reaching Ready in milliseconds.",
-			// Buckets for latency from 100ms to 4 minutes
-			Buckets: []float64{100, 250, 500, 750, 1000, 1250, 1500, 2000, 2500, 5000, 10000, 30000, 60000, 120000, 240000},
+			Name:    "agent_sandbox_claim_controller_startup_latency_ms",
+			Help:    "Latency from the controller first observing the SandboxClaim to the claim reaching Ready in milliseconds.",
+			Buckets: claimLatencyBuckets,
 		},
 		[]string{"launch_type", "sandbox_template"},
 	)
@@ -123,8 +125,7 @@ var (
 				"agents.x-k8s.io/client-first-requested-at annotation) to the claim reaching Ready in milliseconds. " +
 				"Note: Only recorded for claims carrying that annotation, and may be affected by clock skew " +
 				"between the client and controller.",
-			// Buckets for latency from 100ms to 4 minutes
-			Buckets: []float64{100, 250, 500, 750, 1000, 1250, 1500, 2000, 2500, 5000, 10000, 30000, 60000, 120000, 240000},
+			Buckets: claimLatencyBuckets,
 		},
 		[]string{"launch_type", "sandbox_template"},
 	)

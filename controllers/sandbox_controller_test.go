@@ -159,6 +159,7 @@ func TestRoutingMigrationOrdersWritesAndRetries(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, injected)
 				assert.Empty(t, getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
+				assert.Equal(t, sb.Status.LabelSelector, getWbSandbox(t, cl).Status.LabelSelector, "failed migration must preserve the previous selector")
 				if failKind == "service" {
 					assert.Equal(t, []string{"service"}, writes)
 				} else {
@@ -190,6 +191,10 @@ func TestRoutingFailurePreservesPodConditions(t *testing.T) {
 	legacySelector := sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sb.Name)
 	sb.Status.LabelSelector = legacySelector
 	pod.Status.Phase = corev1.PodSucceeded
+	pod.Status.PodIPs = []corev1.PodIP{{IP: "10.244.0.5"}}
+	pod.Spec.NodeName = "node-1"
+	sb.Status.PodIPs = []string{"10.244.0.5"}
+	sb.Status.NodeName = pod.Spec.NodeName
 	finishedAt := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
 	sb.Status.Conditions = []metav1.Condition{{
 		Type:               string(sandboxv1beta1.SandboxConditionFinished),
@@ -222,6 +227,8 @@ func TestRoutingFailurePreservesPodConditions(t *testing.T) {
 	require.ErrorIs(t, err, injected)
 	status := getWbSandbox(t, cl).Status
 	assert.Equal(t, legacySelector, status.LabelSelector)
+	assert.Equal(t, sb.Status.PodIPs, status.PodIPs)
+	assert.Equal(t, sb.Status.NodeName, status.NodeName)
 	scheduled := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionPodScheduled))
 	require.NotNil(t, scheduled)
 	assert.Equal(t, metav1.ConditionUnknown, scheduled.Status)
@@ -240,6 +247,8 @@ func TestRoutingFailurePreservesPodConditions(t *testing.T) {
 	status = getWbSandbox(t, cl).Status
 	assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), status.LabelSelector)
 	assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
+	assert.Equal(t, sb.Status.PodIPs, status.PodIPs)
+	assert.Equal(t, sb.Status.NodeName, status.NodeName)
 	finished = meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
 	require.NotNil(t, finished)
 	assert.Equal(t, metav1.ConditionTrue, finished.Status)
@@ -253,6 +262,10 @@ func TestSuspensionContinuesAfterRoutingFailure(t *testing.T) {
 			delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
 			sb.Spec.Service = new(true)
 			sb.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+			pod.Status.PodIPs = []corev1.PodIP{{IP: "10.244.0.5"}}
+			pod.Spec.NodeName = "node-1"
+			sb.Status.PodIPs = []string{"10.244.0.5"}
+			sb.Status.NodeName = pod.Spec.NodeName
 			service := &corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: sb.Name, Namespace: sb.Namespace,
@@ -283,6 +296,8 @@ func TestSuspensionContinuesAfterRoutingFailure(t *testing.T) {
 			require.ErrorContains(t, err, wantError)
 			assert.True(t, k8serrors.IsNotFound(cl.Get(t.Context(), client.ObjectKeyFromObject(pod), &corev1.Pod{})), "suspension must delete the Pod despite the Service error")
 			status := getWbSandbox(t, cl).Status
+			assert.Equal(t, sb.Status.PodIPs, status.PodIPs)
+			assert.Equal(t, sb.Status.NodeName, status.NodeName)
 			suspended := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionSuspended))
 			require.NotNil(t, suspended)
 			assert.Equal(t, metav1.ConditionFalse, suspended.Status, "suspension completes only after Pod absence is observed")
@@ -290,6 +305,8 @@ func TestSuspensionContinuesAfterRoutingFailure(t *testing.T) {
 			_, err = r.Reconcile(t.Context(), req)
 			require.ErrorContains(t, err, wantError)
 			status = getWbSandbox(t, cl).Status
+			assert.Empty(t, status.PodIPs)
+			assert.Empty(t, status.NodeName)
 			suspended = meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionSuspended))
 			require.NotNil(t, suspended)
 			assert.Equal(t, metav1.ConditionTrue, suspended.Status)
@@ -378,7 +395,11 @@ func TestRoutingMigrationFencesExistingServiceWithoutUsablePod(t *testing.T) {
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sb), live))
 			assert.Equal(t, service.UID, live.UID, "nil service setting must preserve the existing Service")
 			assert.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}, live.Spec.Selector)
-			assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), sb.Status.LabelSelector)
+			if mode == "multiple-pods" {
+				assert.Equal(t, sandboxv1beta1.SandboxNameHashLabel+"="+NameHash(sb.Name), sb.Status.LabelSelector, "ambiguous Pod identity must preserve the previous selector")
+			} else {
+				assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), sb.Status.LabelSelector)
+			}
 			selected := &corev1.PodList{}
 			require.NoError(t, r.List(t.Context(), selected, client.InNamespace(sb.Namespace), client.MatchingLabels(live.Spec.Selector)))
 			assert.Empty(t, selected.Items)
@@ -4633,6 +4654,8 @@ func TestReconcileChildResourcesSurfacesMultipleOwnedPods(t *testing.T) {
 		}
 	}
 	recorder := events.NewFakeRecorder(2)
+	sandbox.Status.PodIPs = []string{"10.244.0.5"}
+	sandbox.Status.NodeName = "old-node"
 	r := &SandboxReconciler{
 		Client:        newFakeClient(sandbox, ownedPod("owned-pod-a"), ownedPod("owned-pod-b")),
 		Scheme:        Scheme,
@@ -6731,6 +6754,9 @@ func TestReconcileChildResourcesSuspendedForeignPodDoesNotLeakIPOrNodeName(t *te
 			},
 		},
 	}
+
+	sandboxObj.Status.PodIPs = []string{"10.244.0.5"}
+	sandboxObj.Status.NodeName = "old-node"
 
 	foreignPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{

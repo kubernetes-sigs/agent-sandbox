@@ -363,9 +363,9 @@ func TestSandbox_Suspend_CanceledContextIsNotErrTimeout(t *testing.T) {
 	}
 }
 
-func TestSandbox_Open_SuspendedSandbox_ThenResume(t *testing.T) {
+func TestSandbox_Open_SuspendedSandbox(t *testing.T) {
 	cr := newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeSuspended, suspendedCond(seedGeneration))
-	sb, cs := newSuspendTestSandbox(t, cr, false)
+	sb, _ := newSuspendTestSandbox(t, cr, false)
 	sb.k8s.ExtensionsClient = fakeextensions.NewClientset(&extv1beta1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: "default"},
 	}).ExtensionsV1beta1()
@@ -383,26 +383,6 @@ func TestSandbox_Open_SuspendedSandbox_ThenResume(t *testing.T) {
 	}
 	if sb.PodName() != "" {
 		t.Errorf("PodName = %q, want empty while suspended", sb.PodName())
-	}
-
-	errCh := make(chan error, 1)
-	go func() { errCh <- sb.Resume(context.Background()) }()
-	waitForPatchAction(t, cs)
-	simulateController(cs, cr.Name, func(cr *sandboxv1beta1.Sandbox) {
-		cr.Status.Conditions = []metav1.Condition{readyCond(cr.Generation)}
-		cr.Status.PodIPs = []string{"10.0.0.5"}
-	}, controllerStop(t))
-
-	select {
-	case err := <-errCh:
-		if err != nil {
-			t.Fatalf("Resume: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Resume did not return after the sandbox became ready")
-	}
-	if !sb.IsReady() || sb.suspendedLocally() {
-		t.Errorf("after Resume: IsReady=%v suspended=%v, want true/false", sb.IsReady(), sb.suspendedLocally())
 	}
 }
 

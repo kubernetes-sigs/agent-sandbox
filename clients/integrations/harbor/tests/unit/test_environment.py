@@ -72,6 +72,18 @@ async def test_ip_allowlist_becomes_ipblock_egress_and_hostnames_are_rejected(
             network_mode=NetworkMode.ALLOWLIST, allowed_hosts=["pypi.org"]))
 
 
+async def test_no_network_task_gets_a_template_with_no_egress(
+        task_dir, trial_paths, env_config, fake_clients):
+    from harbor.models.task.config import NetworkMode, NetworkPolicy
+
+    policy = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
+    env = make_env(task_dir, trial_paths, env_config, network_policy=policy)
+    assert env.capabilities.disable_internet is True
+    await env.start(force_build=False)
+    template = fake_clients["custom"].objects[(TEMPLATES, env._pool)]
+    assert template["spec"]["networkPolicy"] == {"ingress": [], "egress": []}
+
+
 def test_validate_definition_rejects_compose_and_imageless_tasks(task_dir, trial_paths, env_config):
     env_dir = task_dir / "task" / "environment"
     (env_dir / "docker-compose.yaml").write_text("services: {}")

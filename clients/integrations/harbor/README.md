@@ -98,9 +98,11 @@ Both select only objects labelled `harbor.io/managed-by=k8s-agent-sandbox-harbor
 
 ## Limits
 
-- Harbor's stream mode, Docker Compose tasks, GPU and TPU tasks, `no-network`
-  and hostname allowlists are not supported; Harbor or `_validate_definition`
-  rejects them before a claim is created.
+- Harbor's stream mode, Docker Compose tasks, GPU and TPU tasks and hostname
+  allowlists are not supported; Harbor or `_validate_definition` rejects them
+  before a claim is created.
+- A `no-network` task gets a template with no egress rules, so the pod reaches
+  nothing, DNS included.
 - A task's IP address and CIDR allowlist becomes the template's only egress, as
   `ipBlock` rules. It carries no DNS rule and replaces the `network` option.
   Entries that reach link-local addresses, or private addresses outside

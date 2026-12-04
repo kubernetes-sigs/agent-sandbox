@@ -138,7 +138,8 @@ class AgentSandboxEnvironment(BaseEnvironment):
         # no accelerators in this version, no hostname allowlists (a
         # NetworkPolicy cannot express hostnames), no compose, no host mounts.
         return EnvironmentCapabilities(
-            network_allowlist=True, network_allowlist_ipv4_addresses=True,
+            disable_internet=True, network_allowlist=True,
+            network_allowlist_ipv4_addresses=True,
             network_allowlist_ipv6_addresses=True, network_allowlist_ipv4_cidrs=True,
             network_allowlist_ipv6_cidrs=True)
 
@@ -263,6 +264,8 @@ class AgentSandboxEnvironment(BaseEnvironment):
         return self._transport
 
     def _allowed_hosts(self) -> tuple[str, ...] | None:
+        if self._network_disabled:
+            return ()  # An empty allowlist denies all egress.
         if not self._network_is_allowlist:
             return None
         return tuple(sorted(set(self.network_policy.allowed_hosts)))

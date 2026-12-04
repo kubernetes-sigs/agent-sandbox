@@ -20,8 +20,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
+	asmetrics "sigs.k8s.io/agent-sandbox/internal/metrics"
 )
 
 func expKey(name string) types.NamespacedName {
@@ -141,7 +143,7 @@ func TestWarmPoolExpectations_Timeout(t *testing.T) {
 	require.True(t, e.TryExpectCreations(key, 1), "new raises are allowed after expiry")
 }
 
-func TestWarmPoolExpectations_TimeoutRefreshedByNewRaises(t *testing.T) {
+func TestWarmPoolExpectations_DeletionDoesNotExtendRecord(t *testing.T) {
 	e := newWarmPoolExpectations()
 	key := expKey("pool-a")
 
@@ -149,11 +151,45 @@ func TestWarmPoolExpectations_TimeoutRefreshedByNewRaises(t *testing.T) {
 	e.now = func() time.Time { return now }
 
 	require.True(t, e.TryExpectCreations(key, 1))
+	raisedAt := now
 	now = now.Add(expectationsTimeout - time.Minute)
-	// A new deletion raise refreshes the record's timestamp.
 	e.ExpectDeletion(key, "uid-1")
+	require.Equal(t, raisedAt, e.Snapshot()[0].RaisedAt, "adding a deletion must not restart the record's age")
 	now = now.Add(2 * time.Minute) // creation raise is now past its original window
-	require.False(t, e.SatisfiedExpectations(key), "record must live expectationsTimeout past the LAST raise")
+	require.True(t, e.SatisfiedExpectations(key), "deletion raises must not postpone the timeout fallback")
+}
+
+func TestWarmPoolExpectations_DeletionOnExpiredRecordStartsFresh(t *testing.T) {
+	asmetrics.WarmPoolExpectationsTimeoutTotal.Reset()
+	e := newWarmPoolExpectations()
+	key := expKey("pool-a")
+
+	now := time.Now()
+	e.now = func() time.Time { return now }
+
+	require.True(t, e.TryExpectCreations(key, 1))
+	now = now.Add(expectationsTimeout + time.Second)
+	// The stuck and stale delete paths record deletions before the gate. A
+	// deletion landing on an expired record must count that record's timeout
+	// and start a fresh record, not be discarded untracked.
+	e.ExpectDeletion(key, "uid-1")
+	require.InDelta(t, float64(1), testutil.ToFloat64(
+		asmetrics.WarmPoolExpectationsTimeoutTotal.WithLabelValues("default", "pool-a")), 1e-9)
+	require.True(t, e.IsPendingDeletion(key, "uid-1"))
+	require.False(t, e.SatisfiedExpectations(key))
+	snap := e.Snapshot()
+	require.Len(t, snap, 1)
+	require.Equal(t, now, snap[0].RaisedAt)
+	require.Equal(t, 0, snap[0].PendingCreations)
+	require.Equal(t, 1, snap[0].PendingDeletions)
+
+	// The fresh record lives a full window from its own raise.
+	now = now.Add(expectationsTimeout)
+	require.False(t, e.SatisfiedExpectations(key))
+	now = now.Add(time.Second)
+	require.True(t, e.SatisfiedExpectations(key))
+	require.InDelta(t, float64(2), testutil.ToFloat64(
+		asmetrics.WarmPoolExpectationsTimeoutTotal.WithLabelValues("default", "pool-a")), 1e-9)
 }
 
 func TestWarmPoolExpectations_Forget(t *testing.T) {
@@ -233,4 +269,92 @@ func TestWarmPoolExpectations_ConcurrentMixedOps(t *testing.T) {
 		e.Forget(key)
 		require.True(t, e.SatisfiedExpectations(key))
 	}
+}
+
+func TestWarmPoolExpectations_Snapshot(t *testing.T) {
+	e := newWarmPoolExpectations()
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	key := expKey("pool-a")
+
+	require.Empty(t, e.Snapshot())
+
+	require.True(t, e.TryExpectCreations(key, 2))
+	e.ExpectDeletion(key, "uid-1")
+	snap := e.Snapshot()
+	require.Len(t, snap, 1)
+	require.Equal(t, "default", snap[0].Namespace)
+	require.Equal(t, "pool-a", snap[0].WarmPoolName)
+	require.Equal(t, 2, snap[0].PendingCreations)
+	require.Equal(t, 1, snap[0].PendingDeletions)
+	require.Equal(t, now, snap[0].RaisedAt)
+
+	e.CreationObserved(key)
+	require.Equal(t, 1, e.Snapshot()[0].PendingCreations)
+
+	e.DeletionObserved(key, "uid-1")
+	e.CreationObserved(key)
+	require.Empty(t, e.Snapshot(), "satisfied records must not export series")
+}
+
+func TestWarmPoolExpectations_SnapshotForget(t *testing.T) {
+	e := newWarmPoolExpectations()
+	key := expKey("pool-a")
+	require.True(t, e.TryExpectCreations(key, 1))
+	e.Forget(key)
+	require.Empty(t, e.Snapshot())
+}
+
+func TestWarmPoolExpectations_SnapshotExcludesExpired(t *testing.T) {
+	e := newWarmPoolExpectations()
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	key := expKey("pool-a")
+	require.True(t, e.TryExpectCreations(key, 1))
+
+	now = now.Add(expectationsTimeout + time.Second)
+	// The gate already treats expired records as satisfied; the snapshot
+	// must agree without waiting for a reconcile to garbage collect them.
+	require.Empty(t, e.Snapshot())
+}
+
+func TestWarmPoolExpectations_ForgetDropsTimeoutSeries(t *testing.T) {
+	asmetrics.WarmPoolExpectationsTimeoutTotal.Reset()
+	e := newWarmPoolExpectations()
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	key, other := expKey("pool-a"), expKey("pool-b")
+
+	require.True(t, e.TryExpectCreations(key, 1))
+	require.True(t, e.TryExpectCreations(other, 1))
+	now = now.Add(expectationsTimeout + time.Second)
+	require.True(t, e.SatisfiedExpectations(key))
+	require.True(t, e.SatisfiedExpectations(other))
+	require.Equal(t, 2, testutil.CollectAndCount(asmetrics.WarmPoolExpectationsTimeoutTotal))
+
+	// Forgetting one pool drops only its series; the other pool's counter
+	// must survive until that pool is forgotten too.
+	e.Forget(key)
+	require.Equal(t, 1, testutil.CollectAndCount(asmetrics.WarmPoolExpectationsTimeoutTotal))
+	e.Forget(other)
+	require.Equal(t, 0, testutil.CollectAndCount(asmetrics.WarmPoolExpectationsTimeoutTotal))
+}
+
+func TestWarmPoolExpectations_TimeoutIncrementsCounter(t *testing.T) {
+	asmetrics.WarmPoolExpectationsTimeoutTotal.Reset()
+	e := newWarmPoolExpectations()
+	now := time.Now()
+	e.now = func() time.Time { return now }
+	key := expKey("pool-a")
+
+	require.True(t, e.TryExpectCreations(key, 1))
+	now = now.Add(expectationsTimeout + time.Second)
+	require.True(t, e.SatisfiedExpectations(key))
+	require.InDelta(t, float64(1), testutil.ToFloat64(
+		asmetrics.WarmPoolExpectationsTimeoutTotal.WithLabelValues("default", "pool-a")), 1e-9)
+
+	// The record is gone; further checks must not count the unlock again.
+	require.True(t, e.SatisfiedExpectations(key))
+	require.InDelta(t, float64(1), testutil.ToFloat64(
+		asmetrics.WarmPoolExpectationsTimeoutTotal.WithLabelValues("default", "pool-a")), 1e-9)
 }

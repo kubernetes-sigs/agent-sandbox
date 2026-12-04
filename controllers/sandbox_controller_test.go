@@ -185,6 +185,70 @@ func TestRoutingMigrationOrdersWritesAndRetries(t *testing.T) {
 	}
 }
 
+func TestDisabledServiceDeletionPrecedesPodRouting(t *testing.T) {
+	for _, failDelete := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail-delete=%t", failDelete), func(t *testing.T) {
+			sb, pod := postAdoptionFixture()
+			sb.Spec.Service = new(false)
+			sb.Status.Service = sb.Name
+			sb.Status.ServiceFQDN = sb.Name + "." + sb.Namespace + ".svc.cluster.local"
+			delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
+			service := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: sb.Name, Namespace: sb.Namespace,
+					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sb.Name)},
+				},
+				Spec: corev1.ServiceSpec{Selector: map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)}},
+			}
+			deleteErr := errors.New("injected Service deletion failure")
+			var writes []string
+			cl := newFakeClientWithInterceptor(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					switch obj.(type) {
+					case *corev1.Service:
+						writes = append(writes, "patch-service")
+						return errors.New("Service patches are not permitted")
+					case *corev1.Pod:
+						writes = append(writes, "patch-pod")
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, isService := obj.(*corev1.Service); isService {
+						writes = append(writes, "delete-service")
+						if failDelete {
+							return deleteErr
+						}
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}, sb, pod, service)
+			r := newWbReconciler(t, cl, time.Second)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+
+			_, err := r.Reconcile(t.Context(), req)
+			if failDelete {
+				require.ErrorIs(t, err, deleteErr)
+				assert.Equal(t, []string{"delete-service"}, writes)
+				assert.Empty(t, getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
+				live := &corev1.Service{}
+				require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(service), live))
+				assert.Equal(t, service.Spec.Selector, live.Spec.Selector)
+				failDelete = false
+				writes = nil
+				_, err = r.Reconcile(t.Context(), req)
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{"delete-service", "patch-pod"}, writes)
+			assert.True(t, k8serrors.IsNotFound(cl.Get(t.Context(), client.ObjectKeyFromObject(service), &corev1.Service{})))
+			assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
+			status := getWbSandbox(t, cl).Status
+			assert.Empty(t, status.Service)
+			assert.Empty(t, status.ServiceFQDN)
+		})
+	}
+}
+
 func TestRoutingFailurePreservesPodConditions(t *testing.T) {
 	sb, pod := postAdoptionFixture()
 	delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)

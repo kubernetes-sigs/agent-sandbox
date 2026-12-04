@@ -33,8 +33,7 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 - [**hermes-agents-as-a-service**](./hermes-agents-as-a-service): The multi-user platform pattern distilled from a real agents-as-a-service product: per-user claims over a warm pool, suspend/resume as the cost dial, PVC state survival, and injection-policy enforcement.
 - [**hyperlight-sandbox**](./hyperlight-sandbox): An example of running the python runtime sandbox in a Hyperlight micro-VM, with a Unikraft guest kernel and no guest agent, in an ordinary pod that gets `/dev/kvm` from a device plugin, resumed from a saved snapshot in tens of milliseconds so warm pools refill quickly.
 - [**irsa-simulation-localstack**](./irsa-simulation-localstack): Simulating IAM Roles for Service Accounts (IRSA) credential flows for sandboxes using LocalStack.
-- [**jupyterlab**](./jupyterlab): An example of running JupyterLab on Agent-Sandbox.
-- [**jupyterlab-base-path**](./jupyterlab-base-path): An example of serving JupyterLab through the sandbox-router under a browser path prefix, so the browser needs no wildcard host or custom headers.
+- [**jupyterlab**](./jupyterlab): An example of running JupyterLab on Agent-Sandbox. It includes a variant that serves JupyterLab through the sandbox-router under a browser path prefix, so the browser needs no wildcard host or custom headers.
 - [**kata-aks**](./kata-aks): Full end-to-end example — Python agent, Go client, and sandbox-router — on AKS with Kata Containers (Hyper-V) VM isolation and the warm-pool/claim pattern.
 - [**kata-aks-sandbox**](./kata-aks-sandbox): An example of running a sandbox with Kata Containers hardware-virtualized isolation on AKS, using the built-in Pod Sandboxing feature.
 - [**kata-gke-sandbox**](./kata-gke-sandbox): An example of running a sandbox with Kata Containers hardware-virtualized isolation on GKE.

@@ -570,6 +570,7 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		recordChildErr(podErr)
 	}
 
+	sandbox.Status.PodUID = ""
 	if pod == nil {
 		sandbox.Status.PodIPs = nil
 		sandbox.Status.NodeName = ""
@@ -578,6 +579,9 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		if isOwnedBySandbox(pod, sandbox) {
 			sandbox.Status.PodIPs = podIPsFromStatus(pod.Status.PodIPs)
 			sandbox.Status.NodeName = pod.Spec.NodeName
+			if pod.DeletionTimestamp.IsZero() && len(sandbox.Status.PodIPs) > 0 {
+				sandbox.Status.PodUID = pod.UID
+			}
 		} else {
 			sandbox.Status.PodIPs = nil
 			sandbox.Status.NodeName = ""

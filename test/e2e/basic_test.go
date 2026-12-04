@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	"sigs.k8s.io/agent-sandbox/test/e2e/framework"
 	"sigs.k8s.io/agent-sandbox/test/e2e/framework/predicates"
@@ -135,6 +136,14 @@ func TestSimpleSandbox(t *testing.T) {
 	pod.Name = "my-sandbox"
 	pod.Namespace = ns.Name
 	tc.MustMatchPredicates(pod, p...)
+
+	// The preview router uses the observed Pod UID to bind the upstream TLS identity.
+	key := types.NamespacedName{Namespace: ns.Name, Name: sandboxObj.Name}
+	require.NoError(t, tc.Get(t.Context(), key, pod))
+	require.NoError(t, tc.Get(t.Context(), key, sandboxObj))
+	require.NotEmpty(t, sandboxObj.Status.PodUID)
+	require.Equal(t, pod.UID, sandboxObj.Status.PodUID)
+
 	// Assert Service object exists with expected fields
 	p = []predicates.ObjectPredicate{
 		predicates.HasOwnerReferences([]metav1.OwnerReference{

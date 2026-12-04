@@ -42,6 +42,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
+	sandboxclient "sigs.k8s.io/agent-sandbox/clients/k8s/clientset/versioned"
 )
 
 const (
@@ -107,11 +108,12 @@ const (
 // background Pod informer. Lookups are O(1) and lock-free for the common
 // path (RLock + map read).
 type Cache struct {
-	log      logr.Logger
-	informer cache.SharedIndexInformer
-	factory  informers.SharedInformerFactory
-	stopOnce sync.Once
-	stopCh   chan struct{}
+	log       logr.Logger
+	informer  cache.SharedIndexInformer
+	factory   informers.SharedInformerFactory
+	startOnce sync.Once
+	stopOnce  sync.Once
+	stopCh    chan struct{}
 
 	mu      sync.RWMutex
 	entries map[types.UID]Entry
@@ -120,7 +122,8 @@ type Cache struct {
 	// only X-Sandbox-Id (no UID), and warm-pool sandboxes have no
 	// per-sandbox Service, so without a name-keyed lookup those requests
 	// fall through to a DNS form that can never resolve (issue #883).
-	byName map[string]types.UID
+	byName  map[string]types.UID
+	preview *previewCache
 }
 
 // Options configure the cache. Namespace is empty for cluster-wide
@@ -130,6 +133,8 @@ type Options struct {
 	Log       logr.Logger
 	Namespace string
 	Resync    time.Duration
+	// PreviewClient enables the Sandbox informer for browser previews.
+	PreviewClient sandboxclient.Interface
 }
 
 // New constructs a Cache backed by a filtered Pod SharedInformer. The
@@ -172,6 +177,12 @@ func New(o Options) (*Cache, error) {
 		byName:   make(map[string]types.UID),
 	}
 
+	if o.PreviewClient != nil {
+		c.preview, err = newPreviewCache(o, podInformer)
+		if err != nil {
+			return nil, err
+		}
+	}
 	if _, err := podInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    c.onAddOrUpdate,
 		UpdateFunc: c.onUpdate,
@@ -185,11 +196,16 @@ func New(o Options) (*Cache, error) {
 // Start launches the informer goroutines. Safe to call once; subsequent
 // calls are no-ops.
 func (c *Cache) Start(ctx context.Context) {
-	go func() {
-		<-ctx.Done()
-		c.stop()
-	}()
-	c.factory.Start(c.stopCh)
+	c.startOnce.Do(func() {
+		go func() {
+			<-ctx.Done()
+			c.stop()
+		}()
+		c.factory.Start(c.stopCh)
+		if c.preview != nil {
+			c.preview.factory.Start(c.stopCh)
+		}
+	})
 }
 
 // WaitForSync blocks until the informer's initial LIST has been
@@ -314,12 +330,10 @@ func (c *Cache) onUpdate(oldObj, newObj any) {
 	}
 	oldUID, oldOwned := sandboxUIDOf(oldPod)
 	newUID, newOwned := sandboxUIDOf(newPod)
-	if oldOwned && (!newOwned || oldUID != newUID) {
-		// Publish the new owner first, then remove the old UID. The guarded
-		// name-index delete keeps the new owner canonical in either event
-		// order while preventing the old UID entry from leaking. The Pod
-		// UID fence leaves the old owner's entry alone when a different
-		// Pod already supplies it.
+	if oldOwned && (!newOwned || oldUID != newUID || oldPod.UID != newPod.UID) {
+		// A relist may deliver a same-name replacement as an update. Remove
+		// the old Pod even if its replacement kept the same Sandbox owner.
+		// The Pod UID check keeps any new ready mapping we just published.
 		c.removePod(oldUID, oldPod.UID)
 	}
 }

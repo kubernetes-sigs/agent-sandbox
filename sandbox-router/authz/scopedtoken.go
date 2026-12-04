@@ -172,6 +172,8 @@ type ScopedTokenOptions struct {
 	// value keeps this authorizer's behavior exactly as it was before
 	// this field existed: Authorization header only.
 	TokenLocations TokenLocations
+	// PreviewOnly accepts only v2 credentials issued for a preview port.
+	PreviewOnly bool
 }
 
 // ScopedTokenAuthorizer authenticates and authorizes a request in one
@@ -193,6 +195,7 @@ type ScopedTokenAuthorizer struct {
 	v1AcceptUntil    time.Time
 	clock            func() time.Time
 	locs             TokenLocations
+	previewOnly      bool
 }
 
 // NewScopedTokenAuthorizer builds an authorizer from o.
@@ -215,6 +218,9 @@ func NewScopedTokenAuthorizer(o ScopedTokenOptions) (*ScopedTokenAuthorizer, err
 		}
 		verificationKeys[keyID] = append(ed25519.PublicKey(nil), key...)
 	}
+	if o.PreviewOnly && (len(verificationKeys) == 0 || len(secret) != 0) {
+		return nil, errors.New("scopedtoken: preview authorization requires v2 verification keys and no v1 secret")
+	}
 	if len(secret) == 0 && len(verificationKeys) == 0 {
 		return nil, errors.New("scopedtoken: a v1 secret or v2 verification key is required")
 	}
@@ -234,6 +240,7 @@ func NewScopedTokenAuthorizer(o ScopedTokenOptions) (*ScopedTokenAuthorizer, err
 		v1AcceptUntil:    o.V1AcceptUntil,
 		clock:            clock,
 		locs:             o.TokenLocations,
+		previewOnly:      o.PreviewOnly,
 	}, nil
 }
 
@@ -278,6 +285,12 @@ func (a *ScopedTokenAuthorizer) Authorize(_ context.Context, r *http.Request, ta
 			claims.SandboxName != normalized.SandboxName ||
 			claims.SandboxUID != normalized.SandboxUID {
 			return ErrForbidden
+		}
+		if a.previewOnly || claims.Scope == scopedTokenV2ScopePreview {
+			if !a.previewOnly || claims.Scope != scopedTokenV2ScopePreview || claims.Port != normalized.Port {
+				return ErrForbidden
+			}
+			return nil
 		}
 		if claims.Scope == scopedTokenV2ScopeSandbox {
 			return nil
@@ -366,6 +379,10 @@ func (a *ScopedTokenAuthorizer) verifyV2(token string) (*scopedTokenV2Claims, er
 	case scopedTokenV2ScopeSandbox:
 		if claims.Port != 0 || claims.Method != "" || claims.Path != "" {
 			return nil, errors.New("scopedtoken: v2 sandbox scope must not bind a port, method, or path")
+		}
+	case scopedTokenV2ScopePreview:
+		if claims.Port < 1 || claims.Port > 65535 || claims.Method != "" || claims.Path != "" {
+			return nil, errors.New("scopedtoken: v2 preview scope requires one port and no method or path")
 		}
 	default:
 		return nil, fmt.Errorf("scopedtoken: unknown v2 scope %q", claims.Scope)

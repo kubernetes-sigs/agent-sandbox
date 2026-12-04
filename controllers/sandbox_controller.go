@@ -560,11 +560,14 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	// Reconcile PVCs from volumeClaimTemplates
 	recordChildErr(r.reconcilePVCs(ctx, sandbox, nameHash))
 
-	// Delete disabled Services or move existing Services off the discovery
-	// label before publishing Pod routing labels. Suspension only deletes
-	// Pods and must not be blocked by Service routing failures.
-	routingErr := r.reconcileServiceRouting(ctx, sandbox, nameHash)
-	recordChildErr(routingErr)
+	// Honor explicit Service removal before Pod changes. Suspension must
+	// still be able to delete Pods if Service deletion fails.
+	serviceDisabled := sandbox.Spec.Service != nil && !*sandbox.Spec.Service
+	var routingErr error
+	if serviceDisabled {
+		routingErr = r.reconcileServiceRouting(ctx, sandbox, nameHash)
+		recordChildErr(routingErr)
+	}
 	var pod *corev1.Pod
 	var recreateRequeue time.Duration
 	var podErr error
@@ -584,6 +587,13 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		podErr = routingErr
 	}
 
+	// Keep legacy routing until the Pod update succeeds. An ambiguous Pod
+	// mapping still fences the existing Service without labeling any Pod.
+	if !serviceDisabled && (podErr == nil || podMappingConflict) {
+		routingErr = r.reconcileServiceRouting(ctx, sandbox, nameHash)
+		recordChildErr(routingErr)
+	}
+
 	if routingErr == nil && podErr == nil && sandbox.UID != "" && (pod != nil || sandbox.Status.LabelSelector != "") {
 		sandbox.Status.LabelSelector = sandboxv1beta1.SandboxUIDLabel + "=" + string(sandbox.UID)
 	}
@@ -598,7 +608,7 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	// Do not create a Service while the Pod mapping is ambiguous. Existing
 	// owned Services have already switched to the Sandbox UID selector.
 	var svc *corev1.Service
-	if routingErr == nil && !podMappingConflict {
+	if routingErr == nil && podErr == nil {
 		var svcErr error
 		svc, svcErr = r.reconcileService(ctx, sandbox, nameHash)
 		recordChildErr(svcErr)

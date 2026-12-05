@@ -128,7 +128,8 @@ func (c *Client) CreateSandbox(ctx context.Context, warmPoolName, namespace stri
 }
 
 // GetSandbox retrieves an existing sandbox by claim name. Returns the
-// cached handle if connected, otherwise re-attaches.
+// cached handle if connected, otherwise re-attaches. Re-attaching returns
+// ErrSandboxDeleted if the claim is being deleted or was replaced.
 func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*Sandbox, error) {
 	if namespace == "" {
 		namespace = defaultNamespace
@@ -160,7 +161,7 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: failed to verify claim %q in %q: %w", claimName, namespace, err)
 	}
-	sandboxName, err := c.k8s.resolveSandboxName(ctx, claimName, namespace, "", sandboxOpts.SandboxReadyTimeout, c.tracer, c.svcName)
+	sandboxName, err := c.k8s.resolveSandboxName(ctx, claimName, namespace, claim.UID, sandboxOpts.SandboxReadyTimeout, c.tracer, c.svcName)
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: failed to resolve sandbox for claim %q: %w", claimName, err)
 	}

@@ -158,7 +158,7 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 	// Verify claim exists and resolve sandbox name before constructing handle.
 	claim, err := c.k8s.verifyClaimExists(ctx, claimName, namespace, c.tracer, c.svcName)
 	if err != nil {
-		return nil, fmt.Errorf("sandbox: claim %q not found in %q: %w", claimName, namespace, err)
+		return nil, fmt.Errorf("sandbox: failed to verify claim %q in %q: %w", claimName, namespace, err)
 	}
 	sandboxName, err := c.k8s.resolveSandboxName(ctx, claimName, namespace, "", sandboxOpts.SandboxReadyTimeout, c.tracer, c.svcName)
 	if err != nil {

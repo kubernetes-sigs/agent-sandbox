@@ -1234,3 +1234,22 @@ func TestStampClientRequestTime(t *testing.T) {
 		}
 	})
 }
+
+func TestClient_GetSandbox_ForbiddenIsNotNotFound(t *testing.T) {
+	c, extensionsCS := newTestClient(t)
+	forbidden := k8serrors.NewForbidden(schema.GroupResource{Group: "extensions.agents.x-k8s.io", Resource: "sandboxclaims"}, "my-claim", errors.New("no RBAC"))
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, forbidden
+	})
+
+	_, err := c.GetSandbox(context.Background(), "my-claim", "default")
+	if err == nil {
+		t.Fatal("GetSandbox() succeeded, want error")
+	}
+	if strings.Contains(err.Error(), "not found") {
+		t.Errorf("error says not found for a Forbidden lookup: %v", err)
+	}
+	if !k8serrors.IsForbidden(err) {
+		t.Errorf("error does not wrap the Forbidden error: %v", err)
+	}
+}

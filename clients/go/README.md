@@ -82,7 +82,9 @@ Use this for local development or CI. If you omit `GatewayName` and `APIURL`, th
 automatically establishes an SPDY port-forward tunnel to the Router Service.
 
 ```go
-client, err := sandbox.NewClient(ctx, sandbox.Options{})
+client, err := sandbox.NewClient(ctx, sandbox.Options{
+    RouterNamespace: "agent-sandbox-system",
+})
 if err != nil { log.Fatal(err) }
 defer client.DeleteAll(ctx)
 
@@ -124,7 +126,8 @@ If your sandbox runtime listens on a port other than 8888, specify `ServerPort`.
 
 ```go
 client, err := sandbox.NewClient(ctx, sandbox.Options{
-    ServerPort: 3000,
+    ServerPort:      3000,
+    RouterNamespace: "agent-sandbox-system",
 })
 ```
 
@@ -324,7 +327,9 @@ client, err := sandbox.NewClient(ctx, sandbox.Options{
 ### Multi-Sandbox Management
 
 ```go
-client, err := sandbox.NewClient(ctx, sandbox.Options{})
+client, err := sandbox.NewClient(ctx, sandbox.Options{
+    RouterNamespace: "agent-sandbox-system",
+})
 stop := client.EnableAutoCleanup() // cleanup on SIGINT/SIGTERM
 defer stop()
 defer client.DeleteAll(ctx)
@@ -341,7 +346,7 @@ for _, key := range client.ListActiveSandboxes() {
 sb, _ := client.GetSandbox(ctx, sb1.ClaimName(), "default")
 
 // Label the claims a client creates (Options.Labels), then list by label
-labeled, err := sandbox.NewClient(ctx, sandbox.Options{Labels: map[string]string{"app": "agent"}})
+labeled, err := sandbox.NewClient(ctx, sandbox.Options{Labels: map[string]string{"app": "agent"}, RouterNamespace: "agent-sandbox-system"})
 if err != nil { log.Fatal(err) }
 defer labeled.DeleteAll(ctx)
 
@@ -353,7 +358,7 @@ if err != nil { log.Fatal(err) }
 fmt.Println(names) // includes sb3.ClaimName()
 
 // Expire claims on their own (Options.ShutdownAfter)
-ttl, err := sandbox.NewClient(ctx, sandbox.Options{ShutdownAfter: time.Hour})
+ttl, err := sandbox.NewClient(ctx, sandbox.Options{ShutdownAfter: time.Hour, RouterNamespace: "agent-sandbox-system"})
 if err != nil { log.Fatal(err) }
 defer ttl.DeleteAll(ctx)
 
@@ -362,8 +367,9 @@ defer ttl.DeleteAll(ctx)
 // extv1beta1 is imported as:
 //   extv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 keep, err := sandbox.NewClient(ctx, sandbox.Options{
-    ShutdownAfter:  time.Hour,
-    ShutdownPolicy: extv1beta1.ShutdownPolicyRetain,
+    ShutdownAfter:   time.Hour,
+    ShutdownPolicy:  extv1beta1.ShutdownPolicyRetain,
+    RouterNamespace: "agent-sandbox-system",
 })
 if err != nil { log.Fatal(err) }
 defer keep.DeleteAll(ctx)

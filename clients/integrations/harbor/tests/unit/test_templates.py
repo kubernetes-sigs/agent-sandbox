@@ -19,7 +19,8 @@ import pytest
 from k8s_agent_sandbox_harbor.labels import LABEL_MANAGED_BY, MANAGED_BY_VALUE
 from k8s_agent_sandbox_harbor.options import EnvironmentOptions
 from k8s_agent_sandbox_harbor.templates import (CLAIMS, POOLS, TEMPLATES, ResourceSpec,
-                                                TemplateStore, cpu_quantity, render_pool,
+                                                TemplateStore, allowlist_egress, cpu_quantity,
+                                                render_pool,
                                                 render_template, template_name_for)
 
 from .fake_k8s import FakeCustomObjects
@@ -77,6 +78,47 @@ def test_template_name_tracks_the_rendered_spec():
     # A different replica count or label set is a different pair, not a silent reuse.
     assert a != template_name_for(EnvironmentOptions(warm_replicas=2), "img:1", RES, "/app")
     assert a != template_name_for(EnvironmentOptions(extra_labels={"team": "x"}), "img:1", RES, "/app")
+
+
+def test_allowlist_replaces_the_network_option_and_changes_the_name():
+    opts = EnvironmentOptions(network="managed-default", allowed_cidrs="10.0.0.0/24")
+    t = render_template(name="n", namespace="ns", image="i", resources=ResourceSpec(), options=opts,
+                        workdir=None, environment_name="x", environment_id="e",
+                        allowed_hosts=("10.0.0.5",))
+    assert t["spec"]["networkPolicy"]["egress"] == [{"to": [{"ipBlock": {"cidr": "10.0.0.5/32"}}]}]
+    # An empty allowlist denies all egress rather than falling back to the option.
+    t = render_template(name="n", namespace="ns", image="i", resources=ResourceSpec(), options=opts,
+                        workdir=None, environment_name="x", environment_id="e", allowed_hosts=())
+    assert t["spec"]["networkPolicy"] == {"ingress": [], "egress": []}
+    a = template_name_for(opts, "img:1", RES, "/app")
+    # Tasks without an allowlist keep the name they had before allowlists existed.
+    assert a == template_name_for(opts, "img:1", RES, "/app", None)
+    assert a != template_name_for(opts, "img:1", RES, "/app", ("10.0.0.5",))
+    assert template_name_for(opts, "img:1", RES, "/app", ("10.0.0.5",)) != \
+        template_name_for(opts, "img:1", RES, "/app", ("10.0.0.6",))
+
+
+@pytest.mark.parametrize("entry", ["0.0.0.0/0", "::/0", "169.254.169.254", "169.254.0.0/16", "fe80::1",
+                                   "10.0.0.0/8", "10.1.2.3", "172.20.0.0/16", "100.64.0.0/10",
+                                   "8.0.0.0/5", "fd00::/8", "::ffff:169.254.169.254", "::ffff:10.0.0.1",
+                                   "::ffff:0:0/96", "64:ff9b::a00:1", "64:ff9b::/96"])
+def test_allowlist_rejects_unbounded_or_private_entries(entry):
+    with pytest.raises(ValueError, match="reaches"):
+        allowlist_egress((entry,))
+
+
+def test_allowlist_permits_private_ranges_only_inside_operator_cidrs():
+    assert allowlist_egress(("10.1.2.3", "8.8.8.8"), ("10.1.0.0/16",)) == [{"to": [
+        {"ipBlock": {"cidr": "10.1.2.3/32"}}, {"ipBlock": {"cidr": "8.8.8.8/32"}}]}]
+    with pytest.raises(ValueError, match="reaches private"):
+        allowlist_egress(("10.2.0.1",), ("10.1.0.0/16",))
+    with pytest.raises(ValueError, match="reaches private"):
+        allowlist_egress(("10.0.0.0/8",), ("10.1.0.0/16",))
+    # The operator cannot open link-local addresses either.
+    with pytest.raises(ValueError, match="link-local"):
+        allowlist_egress(("169.254.169.254",), ("169.254.0.0/16",))
+    with pytest.raises(ValueError, match="IPv4-translated"):
+        allowlist_egress(("::ffff:10.0.0.1",), ("::ffff:0:0/96",))
 
 
 def test_render_pool():

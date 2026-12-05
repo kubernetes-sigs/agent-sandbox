@@ -71,6 +71,7 @@ own egress rule (`--ek network=managed-default` keeps the controller default).
 | `cpu_limit_multiplier` | `1.0` | CPU limit as a multiple of the request; `0` sets none. |
 | `memory_limit_multiplier` | `1.0` | Memory limit as a multiple of the request; `0` sets none. |
 | `network` | `dns-public` | `dns-public` or `managed-default`. |
+| `allowed_cidrs` | none | Comma-separated CIDRs inside the private ranges that a task's IP allowlist may use. |
 | `claim_ttl_s` | `21600` | Shutdown time of each claim, a safety net when `harbor` dies; `0` sets none. |
 | `max_output_bytes` | `0` | Truncate exec output beyond this size; `0` keeps everything. |
 | `exec_threads` | `64` | Threads for the blocking exec websockets per process. |
@@ -97,9 +98,15 @@ Both select only objects labelled `harbor.io/managed-by=k8s-agent-sandbox-harbor
 
 ## Limits
 
-- Harbor's stream mode, Docker Compose tasks, GPU and TPU tasks and network
-  allowlists are not supported; `_validate_definition` rejects them before a
-  claim is created.
+- Harbor's stream mode, Docker Compose tasks, GPU and TPU tasks and hostname
+  allowlists are not supported; Harbor or `_validate_definition` rejects them
+  before a claim is created.
+- A `no-network` task gets a template with no egress rules, so the pod reaches
+  nothing, DNS included.
+- A task's IP address and CIDR allowlist becomes the template's only egress, as
+  `ipBlock` rules. It carries no DNS rule and replaces the `network` option.
+  Entries that reach link-local addresses, or private addresses outside
+  `allowed_cidrs`, fail the task before a claim is created.
 - Images are not built. A task that ships only a Dockerfile needs an
   `image_map` entry built elsewhere.
 - Harbor's pod labels are not forwarded to the pod: the controller admits pod

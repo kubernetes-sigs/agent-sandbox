@@ -432,7 +432,8 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 	if failure := claimIdentityFailure(claim, wantClaimUID); failure != nil {
 		if claim.UID != wantClaimUID {
 			// The name now belongs to another claim. Forget it so a later
-			// Close does not delete the replacement.
+			// Close does not delete the replacement and GetSandbox does not
+			// return this handle as suspended.
 			s.mu.Lock()
 			s.claimName = ""
 			s.claimUID = ""
@@ -441,6 +442,7 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 			s.podIP = ""
 			s.serviceFQDN = ""
 			s.annotations = nil
+			s.suspended = false
 			s.mu.Unlock()
 		}
 		recordError(span, failure)

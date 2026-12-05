@@ -615,9 +615,10 @@ func TestSandbox_Open_Reconnect_RejectsTerminatingOrReplacedClaim(t *testing.T) 
 	}
 }
 
-// After re-attach finds a replaced claim, Close must not delete the
-// replacement, which now owns the name.
-func TestSandbox_Open_Reconnect_ReplacedClaim_CloseKeepsReplacement(t *testing.T) {
+// After re-attach finds a replaced claim, the handle must forget it. It must
+// not report itself as suspended, and Close must not delete the replacement,
+// which now owns the name.
+func TestSandbox_Open_Reconnect_ReplacedClaim_ForgetsClaim(t *testing.T) {
 	agentsCS := fakeagents.NewClientset()
 	extensionsCS := fakeextensions.NewClientset(&extv1beta1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "my-claim", Namespace: "default", UID: "other-uid"},
@@ -644,9 +645,13 @@ func TestSandbox_Open_Reconnect_ReplacedClaim_CloseKeepsReplacement(t *testing.T
 	sb.claimName = "my-claim"
 	sb.claimUID = testClaimUID("my-claim")
 	sb.sandboxName = "sb"
+	sb.setSuspendedLocally(true)
 
 	if err := sb.Open(context.Background()); !errors.Is(err, ErrSandboxDeleted) {
 		t.Fatalf("expected ErrSandboxDeleted, got: %v", err)
+	}
+	if sb.suspendedLocally() {
+		t.Error("handle is still tracked as suspended after its claim was replaced")
 	}
 	if err := sb.Close(context.Background()); err != nil {
 		t.Fatalf("Close: %v", err)

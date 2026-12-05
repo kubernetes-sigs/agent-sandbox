@@ -19,6 +19,7 @@ try {
   console.log(result.stdout, result.exitCode);
 
   // No shell is involved; invoke one explicitly for pipes, redirects, etc.
+  await sandbox.files.mkdir("work", { parents: true });
   await sandbox.commands.run("sh", ["-c", "ls | wc -l"], {
     env: { LC_ALL: "C" },
     cwd: "work",
@@ -395,7 +396,7 @@ await sandbox.resume({ timeoutMs: 60_000 });
 console.log((await sandbox.commands.run("cat", ["/workspace/note.txt"])).stdout);
 ```
 
-Data on a persistent volume survives. Processes, memory, and `emptyDir` volumes do not. Both methods reject on failure and take `timeoutMs` (180000 by default) and `signal`. A call that times out or is aborted stops waiting at once, but a Kubernetes request already sent is not cancelled, so a late `patch` can still take effect. The next call waits for that `patch` to settle before it reads the Sandbox. They poll the Sandbox, so the credentials need `get` and `patch` on `sandboxes`. They match the Go and Python clients.
+Data on a persistent volume survives. Processes, memory, and `emptyDir` volumes do not. Both methods reject on failure and take `timeoutMs` (180000 by default) and `signal`. A call that times out or is aborted stops waiting at once, but a Kubernetes request already sent is not cancelled, so a late `patch` can still take effect. The next call waits for that `patch` to settle before it reads the Sandbox. `suspend()` and `resume()` watch the Sandbox and need `get`, `patch`, and `watch` on `sandboxes`.
 
 ### Metrics
 

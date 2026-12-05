@@ -420,7 +420,7 @@ func (r *fakeGRPCRouter) lastGRPCHeaders(t *testing.T) http.Header {
 	return r.grpcHeaders[len(r.grpcHeaders)-1]
 }
 
-// lastRESTHeaders returns the headers of the most recent REST request.
+// lastRESTHeaders returns the headers of the most recent /v1/health request.
 func (r *fakeGRPCRouter) lastRESTHeaders(t *testing.T) http.Header {
 	t.Helper()
 	r.mu.Lock()
@@ -546,8 +546,8 @@ func TestRouterPortForward_SandboxdTokenUsesOwnHeader(t *testing.T) {
 	require.Empty(t, h.Get("Authorization"))
 }
 
-// The router token travels in Authorization, the router's own header, while
-// the sandboxd token keeps X-Sandboxd-Token, on both REST and gRPC.
+// With both tokens set, the router token travels in Authorization and the
+// sandboxd token in X-Sandboxd-Token, on both REST and gRPC.
 func TestRouterPortForward_RouterAuthTokenSentAsBearer(t *testing.T) {
 	opts := routerPortForwardOpts()
 	opts.SandboxdAuthToken = "sandboxd-tok"

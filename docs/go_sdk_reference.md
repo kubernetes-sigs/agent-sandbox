@@ -1089,13 +1089,13 @@ type Options struct {
     // wire. Default: none.
     SandboxdAuthToken string
 
-    // RouterAuthToken is the sandbox-router's own credential, for a router
-    // started with --authz-mode=tokenreview or scoped-token. The SDK sends it
-    // as "Authorization: Bearer <token>" on every REST request and gRPC call,
-    // and the router strips it before forwarding. With scoped-token, also set
+    // RouterAuthToken is the sandbox-router's own token, for a router started
+    // with --authz-mode=tokenreview or scoped-token. The SDK sends it as
+    // "Authorization: Bearer <token>" on every REST request and gRPC call, and
+    // the router strips it before forwarding. With scoped-token, also set
     // DisablePodIPRouting because the router rejects X-Sandbox-Pod-IP. Requires
     // ConnectivityRouterPortForward. Must be printable ASCII with no spaces.
-    // The SDK never logs it. It is not encrypted on the wire. Default: none.
+    // The SDK never logs it. Default: none.
     RouterAuthToken string
 
     // Namespace where the SandboxClaim will be created. Default: "default".

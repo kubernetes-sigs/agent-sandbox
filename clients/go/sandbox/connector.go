@@ -78,8 +78,9 @@ type connector struct {
 	// and gRPC call. Both are empty when no token is set.
 	authHeader string
 	authValue  string
-	// routerAuth is the router's own credential, sent as Authorization on
-	// every REST request and gRPC call through the router. Empty when unset.
+	// routerAuth is the Authorization value ("Bearer <token>") for the
+	// sandbox-router, sent on every REST request and gRPC call. Empty when
+	// no token is set.
 	routerAuth string
 	// grpcTarget is the dial address for sandboxd's gRPC services. The pod
 	// tunnel and in-cluster strategies publish it, and Connect publishes it
@@ -302,7 +303,7 @@ func (r routerRouting) GetRequestMetadata(context.Context, ...string) (map[strin
 // RequireTransportSecurity returns false because GRPCConn dials without TLS.
 func (routerRouting) RequireTransportSecurity() bool { return false }
 
-// tokenAuth sends one token as metadata on every gRPC call.
+// tokenAuth sends a token as one metadata entry on every gRPC call.
 type tokenAuth struct {
 	key, value string
 }

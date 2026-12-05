@@ -117,8 +117,9 @@ class K8sSandboxClient(BaseSandboxClient[K8sSandboxClientOptions]):
                 exc_info=True,
             )
 
-        # delete_sandbox() logs a failed deletion and returns normally, reporting a leaked
-        # pod and PVC as a clean delete. terminate() does the same work and raises.
+        # With k8s-agent-sandbox<=1.0.12, delete_sandbox() logs a failed deletion and returns
+        # normally, reporting a leaked pod and PVC as a clean delete. terminate() does the
+        # same work and raises.
         await inner._sandbox.terminate()
         return session
 

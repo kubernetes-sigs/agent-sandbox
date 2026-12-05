@@ -41,7 +41,10 @@ def make_env(task_dir: Path, trial_paths, env_config, **kwargs) -> AgentSandboxE
 def test_is_a_harbor_environment_with_static_capabilities(task_dir, trial_paths, env_config):
     env = make_env(task_dir, trial_paths, env_config, namespace="harbor")
     assert isinstance(env, BaseEnvironment) and env.type() == "agent-sandbox"
-    assert env.capabilities == EnvironmentCapabilities()
+    assert env.capabilities == EnvironmentCapabilities(
+        disable_internet=True, network_allowlist=True, network_allowlist_ipv4_addresses=True,
+        network_allowlist_ipv6_addresses=True, network_allowlist_ipv4_cidrs=True,
+        network_allowlist_ipv6_cidrs=True)
     assert env.resource_capabilities().fractional_cpus is True
     assert env.options.namespace == "harbor"
     assert env.image == "alexgshaw/hello-world:v1"

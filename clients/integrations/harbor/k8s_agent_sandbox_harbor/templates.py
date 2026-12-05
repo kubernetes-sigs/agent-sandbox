@@ -49,8 +49,10 @@ CONTAINER = "main"
 _PRIVATE_V4 = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
                "100.64.0.0/10"]
 _PRIVATE_V6 = ["fc00::/7", "fe80::/10"]
-# Never reachable from an allowlist, whatever the operator permits.
-_LINK_LOCAL = [ipaddress.ip_network(c) for c in ("169.254.0.0/16", "fe80::/10")]
+# Never reachable from an allowlist, whatever the operator permits. The
+# IPv4-mapped and NAT64 ranges can smuggle an IPv4 address past the checks.
+_NEVER = [ipaddress.ip_network(c) for c in ("169.254.0.0/16", "fe80::/10", "::ffff:0:0/96",
+                                            "64:ff9b::/96")]
 _PRIVATE = [ipaddress.ip_network(c) for c in (*_PRIVATE_V4, *_PRIVATE_V6)]
 
 
@@ -105,7 +107,8 @@ def allowlist_networks(allowed_hosts: tuple[str, ...], permitted: tuple[str, ...
                        ) -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
     """Parse a task allowlist, rejecting entries that reach beyond public addresses.
 
-    Link-local entries, and any range that overlaps one, are always rejected. So
+    Link-local, IPv4-mapped and NAT64 entries, and any range that overlaps one,
+    are always rejected. So
     is a private range or a range that overlaps one (``0.0.0.0/0`` included),
     unless it lies inside a CIDR the operator listed in ``permitted``. The task
     author must not be able to set the sandbox's egress ceiling.
@@ -114,8 +117,8 @@ def allowlist_networks(allowed_hosts: tuple[str, ...], permitted: tuple[str, ...
     nets = []
     for entry in allowed_hosts:
         net = ipaddress.ip_network(entry, strict=True)
-        if any(net.overlaps(blocked) for blocked in _LINK_LOCAL):
-            raise ValueError(f"allowlist entry {entry!r} reaches link-local addresses")
+        if any(net.overlaps(blocked) for blocked in _NEVER):
+            raise ValueError(f"allowlist entry {entry!r} reaches link-local or IPv4-translated addresses")
         if any(net.overlaps(private) for private in _PRIVATE) and not any(
                 net.version == ok.version and net.subnet_of(ok) for ok in allowed):
             raise ValueError(f"allowlist entry {entry!r} reaches private addresses; "

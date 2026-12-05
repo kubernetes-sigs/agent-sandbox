@@ -671,6 +671,13 @@ func (r *SandboxClaimReconciler) reconcileActive(ctx context.Context, claim *ext
 		return sandbox, nil
 	}
 
+	// A finished claim gets no new Sandbox. The workload would run again, and
+	// the new Sandbox would reset Finished and stop ttlSecondsAfterFinished.
+	if claimFinished(claim) {
+		logger.V(1).Info("Sandbox of a finished claim is gone; not creating a replacement", "claim", claim.Name)
+		return nil, nil
+	}
+
 	// Cold path: no existing sandbox or warm pool candidate.
 	// Need template to create from scratch.
 	logger.V(1).Info("Cold path: no sandbox found, creating from template", "claim", claim.Name)
@@ -1102,6 +1109,16 @@ func (r *SandboxClaimReconciler) computeReadyCondition(claim *extensionsv1beta1.
 	}
 
 	if sandbox == nil {
+		// A finished claim gets no new Sandbox, so keep its terminal reason.
+		if finished := lifecycle.FinishedCondition(claim.Status.Conditions, string(v1beta1.SandboxConditionFinished)); finished != nil {
+			return metav1.Condition{
+				Type:               string(v1beta1.SandboxConditionReady),
+				Status:             metav1.ConditionFalse,
+				Reason:             finished.Reason,
+				Message:            "Sandbox finished and was deleted. A finished claim does not get a new Sandbox.",
+				ObservedGeneration: claim.Generation,
+			}
+		}
 		// Only handle genuine missing sandbox here (expired case is handled above)
 		return metav1.Condition{
 			Type:               string(v1beta1.SandboxConditionReady),
@@ -2299,6 +2316,11 @@ func claimForcesColdStart(claim *extensionsv1beta1.SandboxClaim) bool {
 	return len(claim.Spec.Env) > 0 || len(claim.Spec.VolumeClaimTemplates) > 0
 }
 
+// claimFinished reports whether the claim's workload finished (Finished=True).
+func claimFinished(claim *extensionsv1beta1.SandboxClaim) bool {
+	return lifecycle.FinishedCondition(claim.Status.Conditions, string(v1beta1.SandboxConditionFinished)) != nil
+}
+
 func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, _ *extensionsv1beta1.SandboxTemplate) (*v1beta1.Sandbox, error) {
 	logger := log.FromContext(ctx)
 	logger.V(4).Info("Executing getOrCreateSandbox", "claim", claim.Name)
@@ -2480,6 +2502,11 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 			return nil, fmt.Errorf("failed to initialize launch type label on sandbox %q: %w", sandbox.Name, err)
 		}
 		return sandbox, nil
+	}
+
+	// A finished claim never adopts, and the caller doesn't cold-create either.
+	if claimFinished(claim) {
+		return nil, nil
 	}
 
 	// Implicit Cold Start Detection (Bypassing the Queue):

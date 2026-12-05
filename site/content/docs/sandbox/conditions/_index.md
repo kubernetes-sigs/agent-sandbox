@@ -53,7 +53,7 @@ Reports progress of a suspension. It is never removed: a running Sandbox reports
 
 ### Finished
 
-Reports whether the backing Pod reached a terminal phase. It is absent until a Pod owned by the Sandbox first has `Succeeded` or `Failed`, and is never removed once set. While a Sandbox is suspended, `Finished` keeps its last value, so a SandboxClaim's `ttlSecondsAfterFinished` keeps running for a finished Sandbox and can delete it while suspended. `Finished` becomes `False` again when the Sandbox resumes. It also keeps its last value while its Pod is terminating, so deleting a running Pod or evicting it through the API (for example, `kubectl drain`) doesn't mark the Sandbox finished. Expiry keeps the last value when `shutdownPolicy: Retain` keeps the Sandbox. `Delete` removes the Sandbox.
+Reports whether the backing Pod reached a terminal phase. It is absent until a Pod owned by the Sandbox first has `Succeeded` or `Failed`, and is never removed once set. While a Sandbox is suspended, `Finished` keeps its last value, so a SandboxClaim's `ttlSecondsAfterFinished` keeps running for a finished Sandbox and can delete it while suspended. `Finished` becomes `False` again when the Sandbox resumes. It also keeps its last value while its Pod is terminating, so deleting a running Pod or evicting it through the API (for example, `kubectl drain`) doesn't mark the Sandbox finished. Expiry keeps the last value when `shutdownPolicy: Retain` keeps the Sandbox. `Delete` removes the Sandbox. If the Sandbox of a finished SandboxClaim is deleted, the claim keeps `Finished` and does not create or adopt another Sandbox.
 
 | Status | Reason | Meaning |
 | --- | --- | --- |

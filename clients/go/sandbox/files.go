@@ -574,7 +574,9 @@ func isNilWriter(writer io.Writer) bool {
 
 // List returns the contents of a directory in the sandbox. WithRecursive
 // includes nested entries, and WithMaxDepth limits how deep it goes. Both
-// need the sandboxd runtime.
+// need the sandboxd runtime. On sandboxd, a path that names a file fails with
+// a 409 HTTPError rather than returning the file's contents. The legacy
+// python-runtime answers a file path with 404.
 func (f *Files) List(ctx context.Context, path string, opts ...CallOption) ([]FileEntry, error) {
 	defer f.trackOp()()
 	co := resolveCallOpts(opts)
@@ -597,13 +599,16 @@ func (f *Files) List(ctx context.Context, path string, opts ...CallOption) ([]Fi
 			return nil, fmt.Errorf("%s: list(%q): %w", f.errPrefix(), path, err)
 		}
 		endpoint = ep
+		// Without type=directory, sandboxd answers a file path with the file's
+		// contents, which List would then try to decode as a listing.
+		query := url.Values{"type": {"directory"}}
 		if co.recursive {
-			query := url.Values{"recursive": {"true"}}
+			query.Set("recursive", "true")
 			if co.maxDepth > 0 {
 				query.Set("max_depth", strconv.Itoa(co.maxDepth))
 			}
-			endpoint += "?" + query.Encode()
 		}
+		endpoint += "?" + query.Encode()
 	} else if co.recursive {
 		err := fmt.Errorf("%s: list(%q): %w: the legacy python-runtime cannot list recursively", f.errPrefix(), path, ErrUnsupportedByRuntime)
 		recordError(span, err)

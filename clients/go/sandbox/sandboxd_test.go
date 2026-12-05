@@ -406,10 +406,10 @@ func TestSandboxdList_RecursiveQuery(t *testing.T) {
 		opts []CallOption
 		want string
 	}{
-		{"flat", nil, ""},
-		{"recursive", []CallOption{WithRecursive()}, "recursive=true"},
-		{"max depth", []CallOption{WithRecursive(), WithMaxDepth(2)}, "max_depth=2&recursive=true"},
-		{"max depth alone", []CallOption{WithMaxDepth(2)}, ""},
+		{"flat", nil, "type=directory"},
+		{"recursive", []CallOption{WithRecursive()}, "recursive=true&type=directory"},
+		{"max depth", []CallOption{WithRecursive(), WithMaxDepth(2)}, "max_depth=2&recursive=true&type=directory"},
+		{"max depth alone", []CallOption{WithMaxDepth(2)}, "type=directory"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got string
@@ -434,6 +434,24 @@ func TestSandboxdList_RecursiveQuery(t *testing.T) {
 				t.Errorf("unexpected entries: %+v", entries)
 			}
 		})
+	}
+}
+
+func TestSandboxdList_FileReturnsConflict(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.URL.Query().Get("type"); got != "directory" {
+			t.Errorf("query type = %q, want %q", got, "directory")
+		}
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"code":"CONFLICT","message":"path is a file, not a directory"}`))
+	}))
+	defer server.Close()
+
+	c := newReadySandboxdTestSandbox(server.URL)
+	_, err := c.List(context.Background(), "notes.txt")
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusConflict {
+		t.Fatalf("List() error = %v, want 409 HTTPError", err)
 	}
 }
 

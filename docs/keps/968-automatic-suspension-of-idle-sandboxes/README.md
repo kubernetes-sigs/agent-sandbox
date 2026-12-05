@@ -25,7 +25,7 @@ This KEP covers the idleness portion of [#968](https://github.com/kubernetes-sig
 
 A `Running` Sandbox keeps its Pod until a user suspends it ([KEP-694](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/docs/keps/694-kep-for-suspend-and-resume-for-beta/README.md)) or `spec.shutdownTime` passes. No component decides that a Sandbox is idle, so a Sandbox that nobody is using holds its resources. The [roadmap](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/roadmap.md) plans to "Automatically suspend inactive sandboxes and resume them upon traffic or API invocation".
 
-The review of [#1160](https://github.com/kubernetes-sigs/agent-sandbox/pull/1160) asked for "a short KEP" that covers "the activity signal, who updates it, how often it's written, and how long-running work with no inbound traffic counts as activity". The design below marks where it answers each. The review of [#1296](https://github.com/kubernetes-sigs/agent-sandbox/pull/1296) sketched a reconciler that decides from `spec.operatingMode` and `status.lastActivityTime` "without mutating spec". This KEP builds on that sketch and on #1296's activity endpoint, and adds authentication to the endpoint.
+The review of [#1160](https://github.com/kubernetes-sigs/agent-sandbox/pull/1160) asked for "a short KEP" that covers "the activity signal, who updates it, how often it's written, and how long-running work with no inbound traffic counts as activity". The review of [#1296](https://github.com/kubernetes-sigs/agent-sandbox/pull/1296) sketched a reconciler that decides from `spec.operatingMode` and `status.lastActivityTime` "without mutating spec". This KEP builds on that sketch and on #1296's activity endpoint, and adds authentication to the endpoint.
 
 ### Goals
 
@@ -49,28 +49,57 @@ The review of [#1160](https://github.com/kubernetes-sigs/agent-sandbox/pull/1160
 
 ```text
 router: sees activity for Sandbox S (a request, an open connection, or a busy answer)
-  → reports S to the controller's activity endpoint
-controller: checks the caller, then records status.lastActivityTime
-  → no new activity for the timeout: records the suspension in status, deletes the Pod, keeps the volumes
-router: request for suspended S → 503 with Retry-After, reports S
-controller: sees the new activity → creates the Pod again
+  → adds S to its list of unconfirmed Sandboxes
+  → sends the list to each controller Pod in turn until the leader accepts it
+leader: checks the caller, records the time for S, and confirms S in its response
+router: keeps any activity for S newer than the confirmed report
+leader: no new activity for the timeout, and every Ready router Pod is reporting
+  → records the suspension in status, deletes the Pod, keeps the volumes
+router: request for automatically suspended S → 503 with Retry-After, reports S
+leader: sees the new activity → creates the Pod again
 ```
 
-This KEP prefers to leave an idle Sandbox running rather than suspend one that someone is using, arguing that there is greater harm in suspending in-progress work. Where the controller's record of activity is missing, it leaves the Sandbox running.
+This KEP prefers to leave an idle Sandbox running rather than suspend one that someone is using, arguing that there is greater harm in suspending in-progress work. The controller leaves the Sandbox running when router reports are missing. A workload can answer a probe to say it is busy. A busy limit bounds how long those answers alone can postpone suspension.
 
-**The controller decides from status.** `spec.operatingMode` records what the user asked for, so it stays `Running` through an automatic suspension. The Sandbox reports `Ready=False` with reason `SandboxAutoSuspended`, and the `Suspended` condition follows the same sequence as for `operatingMode: Suspended`, so `kubectl wait --for=condition=Suspended` works for both. For an automatic suspension the `Suspended` condition has the reason `AutoSuspended`. `spec.shutdownTime` still expires an automatically suspended Sandbox. Setting `operatingMode: Suspended` turns an automatic suspension into a manual one, and setting it back to `Running` resumes the Sandbox. The controller does not set `Finished` while a Sandbox is automatically suspended, because that would start a SandboxClaim's `ttlSecondsAfterFinished`.
+**The controller decides from status.** `spec.operatingMode` records what the user asked for, so it stays `Running` through an automatic suspension. The Sandbox reports `Ready=False` with reason `SandboxAutoSuspended`, and the `Suspended` condition follows the same sequence as for `operatingMode: Suspended`, so `kubectl wait --for=condition=Suspended` works for both. For an automatic suspension the `Suspended` condition has the reason `AutoSuspended`. `spec.shutdownTime` still expires an automatically suspended Sandbox. Setting `operatingMode: Suspended` turns an automatic suspension into a manual one, and setting it back to `Running` resumes the Sandbox. The controller does not set `Finished` to `True` when it automatically suspends a Sandbox, because that would start a SandboxClaim's `ttlSecondsAfterFinished`. The controller does not automatically suspend a Sandbox whose `Finished` condition is `True`, so a Pod kept by `failedPodPolicy: Retain` stays.
 
-**The router observes activity** (#1160: "the activity signal"). `sandbox-router` counts a request that passed its authorization check, and a request or connection that is still open. This traffic already passes through the router, so counting it changes no client, SDK or workload. Traffic that bypasses the router, such as a port-forward to the Pod, does not count. The controller suspends a Sandbox that is used only that way, unless its workload answers the busy probe. `sandboxd` answers busy while a client is connected to it. The SDKs set `busyProbe` to that endpoint on a new claim that sets `autoSuspension`.
+**The router observes activity** (#1160: "the activity signal"). `sandbox-router` counts a request that passed its authorization check, and a request or connection that is still open. This traffic already passes through the router, so counting it changes no client, SDK or workload.
 
-**The router reports, and only the controller writes** (#1160: "who updates it"). The router sends reports to an endpoint on the controller, and the controller writes `status.lastActivityTime`. The router gets no write access to Sandboxes, and a report can only refresh that time. The router does gain a read-only watch on Sandboxes, to learn each Sandbox's `busyProbe` and whether the Sandbox is suspended. Today the router reads only Pods. The endpoint is off by default. Where the CNI does not enforce NetworkPolicies, a NetworkPolicy alone would let any Pod send reports. The router presents a ServiceAccount token that names the controller as its audience and lasts 10 minutes. The controller checks it with a TokenReview and then a SubjectAccessReview for `create` on `sandboxes/activity` in the Sandbox's namespace. Only the router's ServiceAccount gets that permission. The endpoint requires TLS.
+**The router's `--authz-mode` decides which requests count as activity.** The default mode, `allow-all`, allows every request. Anyone who can reach the router can then keep a Sandbox running, or resume it after an automatic suspension. Operators can restrict who reaches the router or use `scoped-token`. A request for an automatically suspended Sandbox resumes it, so that request has to pass the same check. The Sandbox has no Pod for the router to look up, so the router takes the UID from the Sandbox it watches instead. It returns 503 with `Retry-After` and sends a report only if the check passes.
 
-**The controller writes at most once per half of the timeout** (#1160: "how often it's written"). Updating status on every request would send one API server write per request. The controller keeps the newest activity time from reports in memory and counts the deadline from it. It writes that time to status only when it is at least half a timeout newer than the stored one, so the probe rate does not change the number of writes. The controller suspends a Sandbox one timeout after that time. After a controller restart it has only the stored time, which can be up to half a timeout old. Until a new report arrives for the Sandbox, the controller waits the timeout plus a half from the stored time.
+**Traffic that bypasses the router does not count as activity.** A port-forward to the Pod is one example. The controller suspends a Sandbox that is used only that way, unless its workload answers the busy probe. Busy answers postpone suspension only up to the busy limit, if one is set. The proposed `sandboxd` endpoint answers busy while a client is connected to its gRPC port. When a new claim supplies its own timeout and omits the probe, the SDKs default the probe to that endpoint.
 
-**The controller keeps the idle timer.** The timer starts when a new Pod for the Sandbox becomes Ready, or, for a Sandbox taken from a warm pool, when the SandboxClaim controller sets `autoSuspension` on it. The controller sets a new condition, `AutoSuspensionActive`, on each Sandbox that sets `autoSuspension`. It is `True` while the router reports. While no router is reporting, it is `False` and the controller suspends nothing.
+**The router reports, and only the controller writes** (#1160: "who updates it"). The router sends reports to an endpoint on the controller, and the controller writes `status.lastActivityTime`. The router has no write access to Sandboxes. The router has to know each Sandbox's `busyProbe` and whether the Sandbox is suspended. Today it watches Pods but not Sandboxes, so it gains a read-only watch on Sandboxes. The endpoint is off by default. Where the CNI does not enforce NetworkPolicies, a NetworkPolicy alone would let any Pod send reports. The router presents a ServiceAccount token that names the controller as its audience and lasts 10 minutes. The controller checks it with a TokenReview and then a SubjectAccessReview for `create` on `sandboxes/activity` in the Sandbox's namespace. Only the router's ServiceAccount gets that permission. The endpoint requires TLS.
 
-**A busy probe covers work with no traffic** (#1160: "long-running work with no inbound traffic"). An agent can keep working after its user disconnects, and without a signal from the workload the controller would suspend the Sandbox mid-task. A Sandbox can name a port and path. The router sends an HTTP GET there. A 200 response means the workload is busy, and any other response or a failed request means it is not. The controller does not suspend the Sandbox while the workload answers busy. A busy answer counts as activity, so the timeout runs from the last busy answer. This KEP sets no limit on how long a workload can report busy, so a workload that keeps reporting busy is never suspended. The router sends the busy probe because it already has a network path to the Pod.
+**Only the leader accepts activity reports.** The leader decides when to suspend using the newest activity it holds between status writes. A dedicated headless Service gives each router Pod the address of every controller Pod, and the router Pod tries them in turn until the leader accepts its report. Each report includes that Pod's list of Sandboxes with activity the leader has not yet confirmed. The router clears only the activity the leader confirms. It includes newer or unconfirmed activity in its next report.
 
-**The controller records the suspension, then deletes the Pod.** A request can arrive just as the timer runs out, and a delete with no check would remove the Pod under it. The controller first copies `status.lastActivityTime` to `status.autoSuspendedActivityTime`, with a write that fails if the Sandbox has changed, and deletes the Pod only if that write succeeded. The router reports a request at once when it has not recently reported that Sandbox. A report recorded before that write cancels the suspension, and a later one resumes the Sandbox. A user can also resume a Sandbox by raising `resumeRequests` on its `SandboxClaim`, and the SDKs' resume call does this. Removing `autoSuspension` from the Sandbox resumes it. If status is wiped, the Sandbox resumes, and the controller treats the missing time as "now".
+**The controller limits how often it writes activity** (#1160: "how often it's written"). Status writes are this feature's load on the API server and etcd, and a write for every request or busy answer would grow with traffic. The controller therefore writes the activity time to status only when it is at least half a timeout newer than the stored one. The number of writes is then limited by how many Sandboxes are in use, however many requests or probes arrive. The controller suspends a Sandbox one timeout after the newest reported activity time.
+
+**The controller runs the idle timer.** The idle timer starts when a new Pod for the Sandbox becomes Ready, and each reported activity restarts it. Enabling `autoSuspension` on a Sandbox whose Pod is already Ready starts the timer then, including when a claim takes the Sandbox from a warm pool. Changing the timeout of an enabled policy does not restart the timer, so lowering it can suspend the Sandbox at once.
+
+**The controller puts automatic suspension on hold while any Ready router Pod is not reporting.** A router Pod that cannot report may be the only one that saw a Sandbox in use. The ServiceAccount token sent with each report names the router Pod that sent it. The leader compares those names with the router's Ready Pods to see which ones are reporting. Automatic suspension is also on hold when no router Pod is Ready, or while a newly Ready router Pod has yet to report. The controller sets a new condition, `AutoSuspensionActive`, on each Sandbox that sets `autoSuspension`. While automatic suspension is on hold, a Sandbox whose idle timer runs out keeps its Pod, and the controller sets its condition to `False` so that a user can see why it is still running. The condition stays `True` on every other Sandbox, so a hold does not cause a status write for each one.
+
+**After a restart or a leader change, the controller waits before it suspends anything.** A restart or a leader change loses the activity that the leader had not yet written to status. The new leader cannot tell which Sandboxes that activity belonged to, so the stored times alone are not enough to suspend from. It waits for a report from every Ready router Pod. After that, it suspends no Sandbox until that Sandbox's own timeout has passed. It does the same after a gap in reporting.
+
+**A busy probe covers work with no traffic** (#1160: "long-running work with no inbound traffic"). An agent can keep working after its user disconnects, and without a signal from the workload the controller would suspend the Sandbox mid-task. A Sandbox can name a port and path. The router sends an HTTP GET there. A 200 response means the workload is busy, and any other response or a failed request means it is not. The router does not follow a redirect. A busy answer counts as activity, but it cannot resume a suspended Sandbox. The router sends the busy probe because it already has a network path to the Pod.
+
+**A SandboxTemplate can set a busy limit for its claims.** Without one, a workload that keeps answering busy is never suspended. With `busyProbe.maxBusySeconds` set, busy answers alone keep a Sandbox running until at most one timeout plus `maxBusySeconds` after its last request, open connection or `resumeRequests` increase. If there has been none, the limit runs from the start of the idle timer. For example, with a timeout of 10 minutes and a limit of 30 minutes, a Sandbox whose last request came at 12:00 is suspended by 12:40, unless automatic suspension is on hold. The controller suspends it then even if work is still in progress or a client that bypasses the router is still connected. A new request through the router or a `resumeRequests` increase restarts the limit.
+
+**A controller restart does not reset the busy limit.** The leader holds the time that the limit runs from in memory. A restart or leader change would lose it, and a workload that keeps answering busy would then get a new limit each time. The controller therefore needs that time in status. `status.lastActivityTime` cannot serve, because a busy answer moves it too. The controller stores the time in a separate field, `status.lastRoutedActivityTime`. For each Sandbox in a report, the router says whether it saw a request or an open connection, or only busy answers, so the controller knows when to update the field. It writes the field under the same rule as `lastActivityTime`, so the stored time can be up to half a timeout older than the last request. A new leader has only the stored time, so after a restart or leader change the limit can end that much early.
+
+**The controller records the suspension, then deletes the Pod.** A request can arrive just as the timer runs out, and a delete with no check would remove the Pod under it. The controller first copies `status.lastActivityTime` to `status.autoSuspendedActivityTime`, with a write that fails if the Sandbox has changed, and deletes the Pod only if that write succeeded. The router reports a request at once when it has not recently reported that Sandbox. A report of a request or an open connection recorded before that write cancels the suspension, and a later one resumes the Sandbox. A user can also resume a Sandbox by raising `resumeRequests` on its `SandboxClaim`, and the SDKs' resume call does this. Removing `autoSuspension` from the Sandbox resumes it. A user who sets `operatingMode: Suspended` wants the Sandbox to stay suspended, so no request resumes it, and a client should not keep retrying. If that Sandbox sets `autoSuspension`, the router runs the same authorization check. After the request passes authorization, the router returns HTTP 409 with the reason and without `Retry-After`, or `FAILED_PRECONDITION` for gRPC, and sends no report. The controller rejects a report for it. If an automatically suspended Sandbox loses its status, the controller resumes it and starts its idle timer again.
+
+**Suspension ends running work.** The controller deletes the Pod the same way as for `operatingMode: Suspended`. The Sandbox keeps the persistent volume claims created from `volumeClaimTemplates`. The workload loses its processes, memory and files stored only in the Pod. Its only chance to save anything is the Pod's termination grace period, including any `preStop` hook. Data can be lost if the workload needs longer, or if another component has to save data or unmount storage first. A template's `autoSuspension` applies to every SandboxClaim that uses it, with no separate opt-in.
+
+**Metrics.** Names are proposals. The controller excludes automatic suspensions and resumes from the existing suspend and resume metrics.
+
+| Metric | What it records | Label |
+| --- | --- | --- |
+| `agent_sandbox_auto_suspend_total` | Completed idle suspensions | None |
+| `agent_sandbox_auto_resume_total` | Resumes from an automatic suspension | `trigger`: `request`, `resume_requests`, `spec_change` (`autoSuspension` removed), `other` |
+| `agent_sandbox_auto_resume_latency_ms` | Time from the first accepted resume trigger to Sandbox Ready | None |
+| `agent_sandbox_activity_reports_rejected_total` | Rejected reports | `reason`: `unauthenticated`, `forbidden`, `invalid`, `suspended` |
+| `agent_sandbox_auto_suspend_on_hold` | 1 while the controller suspends no Sandbox because a Ready router Pod is not reporting, no router Pod is Ready, or the wait after a restart or leader change is running. Otherwise 0 | None |
 
 #### API Changes
 
@@ -94,6 +123,12 @@ type BusyProbe struct {
 	Port int32 `json:"port"`
 	// +required
 	Path string `json:"path"`
+
+	// maxBusySeconds is the longest that busy answers alone postpone suspension.
+	// Unset means no limit.
+	// +kubebuilder:validation:Minimum=300
+	// +optional
+	MaxBusySeconds *int32 `json:"maxBusySeconds,omitempty"`
 }
 
 // AutoSuspension configures automatic suspension of an idle Sandbox.
@@ -110,7 +145,14 @@ type AutoSuspension struct {
 	BusyProbe *BusyProbe `json:"busyProbe,omitempty"`
 
 	// resumeRequests is a number that a user increases to resume an automatically
-	// suspended Sandbox, or to restart the idle timer of a running one.
+	// suspended Sandbox, or to restart the idle timer of a running one. The
+	// controller treats an absent value as zero. It acts once on an increase that
+	// it observes above status.observedResumeRequests. A lower value, or removing
+	// the field, only updates status.observedResumeRequests. While operatingMode
+	// is Suspended, the controller records the value without restarting the timer
+	// or queuing a resume.
+	// Setting resumeRequests alone does not enable automatic suspension.
+	// +kubebuilder:validation:Minimum=0
 	// +optional
 	ResumeRequests *int32 `json:"resumeRequests,omitempty"`
 }
@@ -134,27 +176,31 @@ LastActivityTime *metav1.Time `json:"lastActivityTime,omitempty"`
 // +optional
 AutoSuspendedActivityTime *metav1.Time `json:"autoSuspendedActivityTime,omitempty"`
 // +optional
+LastRoutedActivityTime *metav1.Time `json:"lastRoutedActivityTime,omitempty"`
+// +optional
 ObservedResumeRequests *int32 `json:"observedResumeRequests,omitempty"`
 ```
 
-`autoSuspension` sits with the other lifecycle fields, as the #1160 review asked. The SandboxClaim controller copies the claim's `autoSuspension` to the Sandbox. After creating a claim, a user can add or change only `resumeRequests`. A `SandboxTemplate` can also set the timeout and `busyProbe` for every Sandbox claimed from it. The SandboxClaim controller then refuses a claim that sets its own, so the timeout is optional on a claim. The API refuses `busyProbe` on a Sandbox that uses `hostNetwork`, because the probe would reach node ports.
+`autoSuspension` sits with the other lifecycle fields, as the #1160 review asked. The SandboxClaim controller copies the claim's `autoSuspension` to the Sandbox. After creating a claim, a user can add, change or remove only `resumeRequests`. A `SandboxTemplate` can also set the timeout and `busyProbe` for every Sandbox claimed from it. The SandboxClaim controller then refuses a claim that sets its own timeout or `busyProbe`. Such a claim can still set `resumeRequests`, so the timeout is optional on a claim. The SandboxClaim controller copies the template's policy when it creates the Sandbox or takes it from a warm pool. Later template edits apply only to future bindings. A user with permission to edit the bound Sandbox can change its policy directly. The SandboxClaim controller copies `resumeRequests` only when the Sandbox has an `autoSuspension` policy. The API refuses `busyProbe` on a Sandbox that uses `hostNetwork`, because the probe would reach node ports.
 
 ## Scalability
 
-Status writes reach the API server and etcd. Busy probes go from the router to Pods and never reach the API server. At the minimum timeout of 300 seconds:
+Status writes reach the API server and etcd. Routers send probe GETs directly to Pods. The table shows separate, rounded ceilings for sustained rates at the minimum 300-second timeout.
 
-| Sandboxes | Status writes per second | Sent to etcd per minute | GETs per second per router replica | GETs per second, 2 router replicas |
-| --- | --- | --- | --- | --- |
-| 10,000 | 67 | 40 MB | 133 | 267 |
-| 15,000 | 100 | 60 MB | 200 | 400 |
+| Sandboxes in use | Sandboxes with a busy limit | Activity writes per second | Sent to etcd per minute | GETs per second per router replica | GETs per second, 2 router replicas |
+| --- | --- | --- | --- | --- | --- |
+| 10,000 | None | 67 | 40 MB | 133 | 267 |
+| 10,000 | All | 133 | 80 MB | 133 | 267 |
+| 15,000 | None | 100 | 60 MB | 200 | 400 |
+| 15,000 | All | 200 | 120 MB | 200 | 400 |
 
-Status writes are about 2 × Sandboxes ÷ timeout per second, and GETs about 4 × Sandboxes ÷ timeout per router replica. Both halve when the timeout doubles, so a longer timeout raises each row in proportion.
+Per timeout, count two activity writes per Sandbox in use and two more for each of those with a busy limit. The GET columns assume each router replica probes every Sandbox four times per timeout. Divide each total by the timeout in seconds to get rates per second. Both halve when the timeout doubles. For example, at a timeout of 600 seconds, 30,000 Sandboxes produce the same load as 15,000 do in the table.
 
-**Status writes.** The controller writes `lastActivityTime` at most twice per timeout for each Sandbox in use, plus once per resume, and never for an idle Sandbox. Each write stores the whole Sandbox, which the [tuning guide](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/docs/performance-tuning.md#managed-kubernetes-control-plane-checklist) puts at about 10 KB. The same guide says the control plane can become the bottleneck at about 100 `Sandbox` writes per second alongside `Pod` writes. The controller writes at most once per half of the timeout, and the minimum timeout is 300 seconds, to keep this load low. The writes reach that figure at about 15,000 Sandboxes in use. Between the API server's compactions, etcd keeps the last 5 to 10 minutes of these writes, about 200 to 400 MB at 10,000 Sandboxes in use.
+**Status writes.** The rows marked All assume that `status.lastActivityTime` and `status.lastRoutedActivityTime` trigger writes separately as often as possible. The controller writes both fields together when both are due. The table excludes writes solely for resumes, `resumeRequests` changes or condition transitions. Each write stores the whole Sandbox, about 10 KB in the [tuning guide](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/docs/performance-tuning.md#managed-kubernetes-control-plane-checklist). During sustained claim creation, the tuning guide identifies a possible control-plane bottleneck around 100 Sandbox writes per second alongside Pod writes. The tuning guide gives no measured limit for activity writes.
 
-**Busy probes.** Each router replica probes each Sandbox that sets `busyProbe` once per quarter of the timeout. It skips a Sandbox while it has an open request or connection to that Sandbox, because that already counts as activity. A busy answer from any replica keeps the Sandbox running, so one replica that cannot reach a Pod cannot get a busy Sandbox suspended. Adding a replica does not raise any replica's rate. It adds that replica's probes to the total, and one more network path to each Pod.
+**Busy probes.** Each router replica probes each Sandbox that sets `busyProbe` once per quarter of the timeout. It skips a Sandbox while it has an open request or connection to that Sandbox, because that already counts as activity. A busy answer from any replica restarts the idle timer, subject to the busy limit, so one replica that cannot reach a Pod cannot get a busy Sandbox suspended. Adding a replica does not raise any replica's rate. It adds that replica's probes to the total, and one more network path to each Pod.
 
-**Reports and watches.** When reporting is on, each router replica sends one report to the controller every 5 seconds and holds one watch on Sandboxes.
+**Reports and watches.** When reporting is on, each router replica sends at least one report to the controller every 5 seconds and holds one watch on Sandboxes.
 
 ## Alternatives
 

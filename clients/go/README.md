@@ -403,6 +403,11 @@ All options are documented on the `Options` struct in
   or `--auth-token-file` (`RuntimeSandboxd` only). The SDK sends it as
   `Authorization: Bearer`, or as `X-Sandboxd-Token` with `router-port-forward`
   because the router strips `Authorization`. It is not encrypted on the wire.
+- `RouterAuthToken`: the sandbox-router's own token, for a router started with
+  `--authz-mode=tokenreview` or `scoped-token`. Requires `router-port-forward`.
+  The SDK sends it as `Authorization: Bearer`, and the router strips it before
+  forwarding. With `scoped-token`, also set `DisablePodIPRouting: true` because
+  the router rejects `X-Sandbox-Pod-IP`.
 - `RouterNamespace`: namespace of `sandbox-router-svc` for the port-forward
   modes that go through the router. Defaults to the claim namespace. Set it to
   `agent-sandbox-system` when using the shipped router manifests, which deploy

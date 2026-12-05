@@ -1089,6 +1089,15 @@ type Options struct {
     // wire. Default: none.
     SandboxdAuthToken string
 
+    // RouterAuthToken is the sandbox-router's own token, for a router started
+    // with --authz-mode=tokenreview or scoped-token. The SDK sends it as
+    // "Authorization: Bearer <token>" on every REST request and gRPC call, and
+    // the router strips it before forwarding. With scoped-token, also set
+    // DisablePodIPRouting because the router rejects X-Sandbox-Pod-IP. Requires
+    // ConnectivityRouterPortForward. Must be printable ASCII with no spaces.
+    // The SDK never logs it. Default: none.
+    RouterAuthToken string
+
     // Namespace where the SandboxClaim will be created. Default: "default".
     // Must be a valid Kubernetes DNS label (lowercase, [a-z0-9-]).
     Namespace string

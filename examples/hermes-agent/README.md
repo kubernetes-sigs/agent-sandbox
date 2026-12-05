@@ -41,7 +41,7 @@ kubectl apply -f sandbox.yaml
 Run the provided test script. It will automatically find the pod, set up port-forwarding, and query the API:
 
 ```bash
-python3 test_hermes.py
+python3 tester.py
 ```
 
 #### Manual Verification

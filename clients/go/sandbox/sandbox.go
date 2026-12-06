@@ -596,8 +596,15 @@ func (s *Sandbox) Close(ctx context.Context) error {
 		// The delete above ignores ctx so a cancelled caller still cleans
 		// up. Only the wait stops when ctx is done.
 		waitCtx, cancelWait := context.WithCancel(cleanupCtx)
+		if d, ok := ctx.Deadline(); ok {
+			waitCtx, cancelWait = context.WithDeadline(cleanupCtx, d)
+		}
 		defer cancelWait()
-		defer context.AfterFunc(ctx, cancelWait)()
+		defer context.AfterFunc(ctx, func() {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				cancelWait()
+			}
+		})()
 		for _, c := range []claimRef{{name, uid}, terminating} {
 			if err = s.k8s.waitForClaimDeleted(waitCtx, c.name, s.opts.Namespace, c.uid); err != nil {
 				break

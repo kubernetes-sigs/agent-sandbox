@@ -96,6 +96,12 @@ docker push ${IMAGE_TAG}
 kind load docker-image ${IMAGE_TAG} --name agent-sandbox
 ```
 
+Then move to the webhook directory for the manifest steps:
+
+```bash
+cd dev/load-test/webhook-inject-timestamp
+```
+
 ---
 
 ## Steps 3 & 4: TLS Certificates with cert-manager

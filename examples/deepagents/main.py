@@ -122,9 +122,7 @@ def main() -> None:
         )
     finally:
         # terminate() closes the client-side connection and deletes the
-        # SandboxClaim, which tears down the sandbox pod. Unlike
-        # client.delete_sandbox(), it propagates deletion failures instead of
-        # logging and swallowing them, and it is idempotent.
+        # SandboxClaim, which tears down the sandbox pod. It is idempotent.
         sandbox.terminate()
 
 

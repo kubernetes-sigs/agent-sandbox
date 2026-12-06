@@ -737,6 +737,12 @@ class SandboxConnector:
             backoff_factor=0.5,
             status_forcelist=[500, 502, 503, 504],
             allowed_methods=RETRYABLE_METHODS,
+            # Ignore Retry-After, as the async connector does. Otherwise the
+            # header sets the sleep between retries (a GET that keeps getting
+            # 503 with Retry-After: 3600 waits five hours), and a 413 or 429
+            # with the header is retried although neither is in
+            # status_forcelist.
+            respect_retry_after_header=False,
             # Return the final 5xx response instead of raising RetryError (which
             # carries no response): send_request's raise_for_status then sees the
             # status, so a stale-Pod-IP 5xx keeps the tunnel instead of closing.

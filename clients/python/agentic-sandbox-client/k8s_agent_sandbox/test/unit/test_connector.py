@@ -1099,6 +1099,61 @@ class TestSandboxConnectorRetryExhaustion(unittest.TestCase):
         self.assertFalse(connector._pod_ip_resolved)
         close_spy.assert_not_called()
 
+    def _serve_status(self, status, headers):
+        attempts = []
+
+        class _H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                attempts.append(self.path)
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), _H)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_address[1]}", attempts
+
+    def test_retry_after_header_does_not_set_the_backoff(self):
+        from k8s_agent_sandbox.connector import SandboxRequestError
+        url, attempts = self._serve_status(503, {"Retry-After": "3600"})
+        connector = SandboxConnector(
+            sandbox_id="sb",
+            namespace="ns",
+            connection_config=SandboxDirectConnectionConfig(api_url=url),
+            k8s_helper=MagicMock(),
+        )
+
+        with patch("time.sleep") as sleep:
+            with self.assertRaises(SandboxRequestError):
+                connector.send_request("GET", "run", timeout=5)
+
+        # urllib3's own backoff (backoff_factor=0.5) never exceeds 8 s here.
+        self.assertEqual(len(attempts), 6)
+        self.assertLessEqual(max(c.args[0] for c in sleep.call_args_list), 8)
+
+    def test_429_is_not_retried(self):
+        from k8s_agent_sandbox.connector import SandboxRequestError
+        url, attempts = self._serve_status(429, {"Retry-After": "1"})
+        connector = SandboxConnector(
+            sandbox_id="sb",
+            namespace="ns",
+            connection_config=SandboxDirectConnectionConfig(api_url=url),
+            k8s_helper=MagicMock(),
+        )
+
+        with patch("time.sleep"):
+            with self.assertRaises(SandboxRequestError) as ctx:
+                connector.send_request("GET", "run")
+
+        self.assertEqual(ctx.exception.status_code, 429)
+        self.assertEqual(len(attempts), 1)
+
     def test_in_cluster_5xx_reresolves_pod_ip(self):
         from k8s_agent_sandbox.connector import SandboxRequestError
         api = self._serve_503()

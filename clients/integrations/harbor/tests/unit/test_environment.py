@@ -268,6 +268,15 @@ def test_preflight_passes_with_the_crds_and_bounds_the_call(monkeypatch):
     assert calls == {"context": "prod", "timeout": 15}
 
 
+def test_preflight_honors_kube_context_from_kwargs(monkeypatch):
+    calls = _patch_kube(monkeypatch, groups=["extensions.agents.x-k8s.io"])
+    monkeypatch.delenv("K8S_SANDBOX_HARBOR_KUBE_CONTEXT", raising=False)
+    kwargs = {"kube_context": "staging"}
+    AgentSandboxEnvironment.preflight(kwargs=kwargs)
+    assert calls["context"] == "staging"
+    assert kwargs == {"kube_context": "staging"}
+
+
 def test_preflight_fails_without_the_crds(monkeypatch):
     _patch_kube(monkeypatch, groups=["apps"])
     with pytest.raises(SystemExit, match="extensions.agents.x-k8s.io"):
@@ -283,6 +292,12 @@ def test_preflight_unreachable_named_context_fails_but_current_context_only_warn
     monkeypatch.setenv("K8S_SANDBOX_HARBOR_KUBE_CONTEXT", "prod")
     with pytest.raises(SystemExit, match="cannot reach the API server of prod"):
         AgentSandboxEnvironment.preflight()
+
+
+def test_preflight_in_cluster_error_names_the_in_cluster_server(monkeypatch):
+    _patch_kube(monkeypatch, error=TimeoutError("connect timeout"), incluster=True)
+    with pytest.raises(SystemExit, match="cannot reach the in-cluster API server"):
+        AgentSandboxEnvironment.preflight(kwargs={"kube_context": "staging"})
 
 
 async def test_root_session_skips_su_for_root_requests(task_dir, trial_paths, env_config, fake_clients):

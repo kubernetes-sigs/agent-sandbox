@@ -71,11 +71,7 @@ You can build the webhook server using the provided `Dockerfile`.
 
 ### Build Image
 
-Navigate to the webhook directory:
-
-```bash
-cd examples/webhook-inject-timestamp
-```
+Build from the repository root, because the webhook is part of the root Go module:
 
 Set the image tag and build the image:
 
@@ -87,7 +83,7 @@ export IMAGE_TAG="us-docker.pkg.dev/<project-id>/<repo-name>/webhook-image:lates
 # OR for Kind:
 # export IMAGE_TAG="kind.local/webhook-image:latest"
 
-docker build -t ${IMAGE_TAG} .
+docker build -f dev/load-test/webhook-inject-timestamp/Dockerfile -t ${IMAGE_TAG} .
 ```
 
 Then either push or load the image depending on your cluster:

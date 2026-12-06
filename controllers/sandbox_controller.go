@@ -570,18 +570,19 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		recordChildErr(podErr)
 	}
 
-	if pod == nil {
+	if pod != nil {
+		sandbox.Status.LabelSelector = sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash
+	}
+	if pod != nil && isOwnedBySandbox(pod, sandbox) {
+		sandbox.Status.PodName = pod.Name
+		sandbox.Status.PodUID = pod.UID
+		sandbox.Status.PodIPs = podIPsFromStatus(pod.Status.PodIPs)
+		sandbox.Status.NodeName = pod.Spec.NodeName
+	} else {
+		sandbox.Status.PodName = ""
+		sandbox.Status.PodUID = ""
 		sandbox.Status.PodIPs = nil
 		sandbox.Status.NodeName = ""
-	} else {
-		sandbox.Status.LabelSelector = sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash
-		if isOwnedBySandbox(pod, sandbox) {
-			sandbox.Status.PodIPs = podIPsFromStatus(pod.Status.PodIPs)
-			sandbox.Status.NodeName = pod.Spec.NodeName
-		} else {
-			sandbox.Status.PodIPs = nil
-			sandbox.Status.NodeName = ""
-		}
 	}
 
 	// Do not create or modify a routing Service while the backing Pod mapping is

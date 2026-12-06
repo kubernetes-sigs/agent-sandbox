@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sync/singleflight"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -97,6 +98,7 @@ type TokenReviewAuthorizer struct {
 	client    kubernetes.Interface
 	log       logr.Logger
 	cache     *cache.LRUExpireCache
+	reviews   singleflight.Group
 	ttl       time.Duration
 	timeout   time.Duration
 	require   bool
@@ -181,8 +183,25 @@ func (a *TokenReviewAuthorizer) Authorize(ctx context.Context, r *http.Request, 
 		return a.decide(d, target.SandboxName, target.Namespace, true)
 	}
 
-	// Bound the TokenReview RPC; the proxy's per-request deadline still
-	// applies on top.
+	// Callers with the same token share one review. The review outlives
+	// any single caller, so a canceled request neither aborts it nor
+	// poisons the cache for the others.
+	ch := a.reviews.DoChan(key, func() (any, error) {
+		if v, hit := a.cache.Get(key); hit {
+			return v, nil
+		}
+		return a.review(context.WithoutCancel(ctx), key, token, target), nil
+	})
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("tokenreview: %w", ctx.Err())
+	case res := <-ch:
+		return a.decide(res.Val.(*tokenDecision), target.SandboxName, target.Namespace, false)
+	}
+}
+
+// review calls the TokenReview API, caches the result, and returns it.
+func (a *TokenReviewAuthorizer) review(ctx context.Context, key, token string, target AuthorizationTarget) *tokenDecision {
 	reqCtx, cancel := context.WithTimeout(ctx, a.timeout)
 	defer cancel()
 
@@ -203,7 +222,7 @@ func (a *TokenReviewAuthorizer) Authorize(ctx context.Context, r *http.Request, 
 		a.cache.Add(key, d, ttl)
 		a.log.Error(err, "tokenreview API call failed",
 			"sandbox", target.SandboxName, "namespace", target.Namespace)
-		return fmt.Errorf("tokenreview: %w", err)
+		return d
 	}
 	d.authenticated = out.Status.Authenticated
 	d.user = out.Status.User
@@ -223,14 +242,17 @@ func (a *TokenReviewAuthorizer) Authorize(ctx context.Context, r *http.Request, 
 			"ttl", a.ttl,
 		)
 	}
-	return a.decide(d, target.SandboxName, target.Namespace, false)
+	return d
 }
 
 // decide converts a tokenDecision into an authz error or nil. Logs at
 // V(1) so the chatter only shows up when the operator opts in.
 func (a *TokenReviewAuthorizer) decide(d *tokenDecision, sandbox, namespace string, fromCache bool) error {
 	if d.err != nil {
-		return fmt.Errorf("tokenreview (cached): %w", d.err)
+		if fromCache {
+			return fmt.Errorf("tokenreview (cached): %w", d.err)
+		}
+		return fmt.Errorf("tokenreview: %w", d.err)
 	}
 	if !d.authenticated {
 		a.log.V(1).Info("authz deny: token not authenticated",

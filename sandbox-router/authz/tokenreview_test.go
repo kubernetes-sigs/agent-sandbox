@@ -268,3 +268,75 @@ func TestHashTokenStable(t *testing.T) {
 		t.Fatalf("sha256 hex should be 64 chars, got %d", len(a))
 	}
 }
+
+func authenticatedReview(a clienttesting.Action) (bool, runtime.Object, error) {
+	tr := a.(clienttesting.CreateAction).GetObject().(*authenticationv1.TokenReview).DeepCopy()
+	tr.Status.Authenticated = true
+	return true, tr, nil
+}
+
+func TestTokenReview_CanceledCallerDoesNotPoisonCache(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	cs, calls := withReactor(t, func(a clienttesting.Action) (bool, runtime.Object, error) {
+		close(started)
+		<-release
+		return authenticatedReview(a)
+	})
+	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{Client: cs, Log: logr.Discard()})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- auth.Authorize(ctx, reqWithBearer("t1"), testAuthorizationTarget("ns", "s"))
+	}()
+	<-started
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	close(release)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if err := auth.Authorize(context.Background(), reqWithBearer("t1"), testAuthorizationTarget("ns", "s")); err == nil {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("expected allow after cancellation, got %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 API call, got %d", calls.Load())
+	}
+}
+
+func TestTokenReview_ConcurrentMissesShareOneCall(t *testing.T) {
+	release := make(chan struct{})
+	cs, calls := withReactor(t, func(a clienttesting.Action) (bool, runtime.Object, error) {
+		<-release
+		return authenticatedReview(a)
+	})
+	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{Client: cs, Log: logr.Discard()})
+
+	const n = 8
+	errs := make(chan error, n)
+	for range n {
+		go func() {
+			errs <- auth.Authorize(context.Background(), reqWithBearer("t1"), testAuthorizationTarget("ns", "s"))
+		}()
+	}
+	for calls.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	for range n {
+		if err := <-errs; err != nil {
+			t.Fatalf("expected allow, got %v", err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 API call, got %d", calls.Load())
+	}
+}

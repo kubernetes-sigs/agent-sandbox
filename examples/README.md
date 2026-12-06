@@ -4,7 +4,6 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 
 - [**agent-sandbox-gymnasium**](./agent-sandbox-gymnasium): A Gymnasium environment backed by Agent Sandbox warm pools for RL agent training and evaluation.
 - [**agent-sandbox-rl**](./agent-sandbox-rl): Generic, multi-cluster batch orchestration for running SWE-bench-style RL/eval workloads on Agent Sandbox warm pools. Includes a namespace-wide `NetworkPolicy` example for fleets with many templates.
-- [**agentclientprotocol**](./agentclientprotocol): A simple Agent Client Protocol (ACP) client that drives an agent running inside a sandbox.
 - [**aider-sandbox**](./aider-sandbox): An example of running the Aider coding agent in a sandbox using the template/claim pattern.
 - [**aio-sandbox**](./aio-sandbox): An example of running All-in-One (AIO) Sandbox using agent-sandbox.
 - [**analytics-tool**](./analytics-tool): An example of running an analytics workload in a sandbox with a companion service.
@@ -69,7 +68,7 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 - [**sandbox-router-grpc**](./sandbox-router-grpc): An example of calling sandboxd's gRPC API through the sandbox-router with sandboxd's generated Go client, over plaintext h2c or over TLS through Envoy Gateway.
 - [**sandbox-tilt-demo**](./sandbox-tilt-demo): A Tilt configuration that builds the controller from source, installs the Sandbox CRD and controller on a kind cluster, and runs a demo Sandbox to watch a pod be created and torn down.
 - [**sandboxd-sandbox**](./sandboxd-sandbox): An example of running the sandboxd runtime daemon inside a sandbox for command execution and file I/O.
-- [**sandboxed-tools**](./sandboxed-tools): An example of an agent that keeps its loop outside the sandbox and executes its tools inside a `Sandbox` pod through the Kubernetes `pods/exec` API.
+- [**sandboxed-tools**](./sandboxed-tools): An example of an agent that keeps its loop outside the sandbox and executes its tools inside a `Sandbox` pod through the Kubernetes `pods/exec` API. Includes an ACP server and a terminal ACP client.
 - [**urunc-sandbox**](./urunc-sandbox): An example of running a sandbox on urunc, an OCI runtime for unikernels and single-application kernels, enabling extremely small sandboxes with various guest kernels.
 - [**vscode-sandbox**](./vscode-sandbox): An example of running VSCode in a sandbox.
 - [**warmpool-quickstart**](./warmpool-quickstart): Reference YAML for the three extension CRDs — SandboxTemplate, SandboxWarmPool, and SandboxClaim — including a secure template and an LLM-scoped network policy example.

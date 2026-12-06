@@ -958,6 +958,56 @@ func TestSandboxdRun_GRPCErrorSurfacesCode(t *testing.T) {
 	}
 }
 
+// Run documents a 16 MB output limit, which is above grpc-go's default 4 MiB
+// receive limit.
+func TestSandboxdRun_AcceptsOutputNear16MB(t *testing.T) {
+	c := newReadySandboxdTestSandbox("http://unused.invalid")
+	out := bytes.Repeat([]byte("x"), 15<<20)
+	startFakeProcessServer(t, c, &fakeProcessService{response: &processv1.ExecuteResponse{Stdout: out}})
+
+	result, err := c.Run(context.Background(), "head -c 15728640 /dev/zero")
+	if err != nil {
+		t.Fatalf("Run() error: %v", err)
+	}
+	if len(result.Stdout) != len(out) {
+		t.Errorf("stdout length = %d, want %d", len(result.Stdout), len(out))
+	}
+}
+
+func TestSandboxdRun_OutputOver16MBIsErrResponseTooLarge(t *testing.T) {
+	c := newReadySandboxdTestSandbox("http://unused.invalid")
+	out := bytes.Repeat([]byte("x"), 17<<20)
+	startFakeProcessServer(t, c, &fakeProcessService{response: &processv1.ExecuteResponse{Stdout: out}})
+
+	_, err := c.Run(context.Background(), "head -c 17825792 /dev/zero")
+	if !errors.Is(err, ErrResponseTooLarge) {
+		t.Fatalf("Run() error = %v, want ErrResponseTooLarge", err)
+	}
+}
+
+// Other ResourceExhausted errors from sandboxd are not about Run's output
+// limit: its execution limits, and its gRPC server rejecting a request over
+// its own 4 MiB limit, which uses the same text as the client-side error.
+func TestSandboxdRun_OtherResourceExhaustedIsNotErrResponseTooLarge(t *testing.T) {
+	for _, msg := range []string{
+		"Execute output was truncated by deployment policy",
+		"grpc: received message larger than max (5242923 vs. 4194304)",
+	} {
+		t.Run(msg, func(t *testing.T) {
+			c := newReadySandboxdTestSandbox("http://unused.invalid")
+			startFakeProcessServer(t, c, &fakeProcessService{err: status.Error(codes.ResourceExhausted, msg)})
+
+			_, err := c.Run(context.Background(), "true")
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if errors.Is(err, ErrResponseTooLarge) {
+				t.Errorf("Run() error = %v, want it not to match ErrResponseTooLarge", err)
+			}
+		})
+	}
+}
+
 // hangingProcessService never answers Execute until the call is cancelled.
 type hangingProcessService struct {
 	processv1.UnimplementedProcessServiceServer

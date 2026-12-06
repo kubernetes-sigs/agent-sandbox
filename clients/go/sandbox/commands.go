@@ -47,8 +47,11 @@ type Commands struct {
 }
 
 // Run executes a command in the sandbox and returns the result.
-// The combined JSON response (stdout + stderr + metadata) is limited to 16 MB;
-// commands producing more output will fail with ErrResponseTooLarge.
+// The encoded response (stdout, stderr and metadata, as JSON on the legacy
+// runtime or protobuf on sandboxd) is limited to 16 MiB; Run fails with
+// ErrResponseTooLarge when it receives a larger response. A sandboxd execution
+// policy can stop a command at its time limit or truncate its captured output
+// at a byte limit; Run then returns the policy's own error.
 //
 // Because command execution is not idempotent, Run defaults to a single
 // attempt (no retries). For idempotent commands that should retry on
@@ -151,9 +154,14 @@ func (c *Commands) runSandboxd(ctx context.Context, span trace.Span, command str
 	}
 	client := processv1.NewProcessServiceClient(conn)
 
-	resp, err := client.Execute(ctx, &processv1.ExecuteRequest{Config: config})
+	// grpc-go rejects responses over 4 MiB by default; raise that to the
+	// 16 MB limit Run documents for both runtimes.
+	resp, err := client.Execute(ctx, &processv1.ExecuteRequest{Config: config},
+		grpc.MaxCallRecvMsgSize(maxExecutionResponseSize))
 	if err != nil {
-		if st, ok := status.FromError(err); ok {
+		if st, ok := status.FromError(err); ok && isRecvMsgTooLarge(st) {
+			err = fmt.Errorf("%s: run: %w: command output too large: %w", c.errPrefix(), ErrResponseTooLarge, err)
+		} else if ok {
 			err = fmt.Errorf("%s: run: process service returned %s: %s: %w", c.errPrefix(), st.Code(), st.Message(), err)
 		} else {
 			err = fmt.Errorf("%s: run failed: %w", c.errPrefix(), err)
@@ -170,6 +178,16 @@ func (c *Commands) runSandboxd(ctx context.Context, span trace.Span, command str
 	span.SetAttributes(AttrExitCode.Int(result.ExitCode))
 	c.log.V(1).Info("run completed", "exitCode", result.ExitCode)
 	return result, nil
+}
+
+// isRecvMsgTooLarge reports whether st is grpc-go's error for an Execute
+// response over Run's receive limit. sandboxd also returns ResourceExhausted
+// for its execution limits, and its gRPC server rejects a request over its own
+// 4 MiB limit with the same text, so match the limit value as well.
+func isRecvMsgTooLarge(st *status.Status) bool {
+	return st.Code() == codes.ResourceExhausted &&
+		strings.HasPrefix(st.Message(), "grpc: received message larger than max") &&
+		strings.HasSuffix(st.Message(), fmt.Sprintf(" vs. %d)", maxExecutionResponseSize))
 }
 
 // Start starts a sandboxd command and returns after receiving its process ID.

@@ -398,7 +398,7 @@ type Commands struct {
 func (c *Commands) Run(ctx context.Context, command string, opts ...CallOption) (*ExecutionResult, error)
 ```
 
-Run executes a command in the sandbox and returns the result. The combined JSON response \(stdout \+ stderr \+ metadata\) is limited to 16 MB; commands producing more output will fail with ErrResponseTooLarge.
+Run executes a command in the sandbox and returns the result. The encoded response \(stdout, stderr and metadata, as JSON on the legacy runtime or protobuf on sandboxd\) is limited to 16 MiB; Run fails with ErrResponseTooLarge when it receives a larger response. A sandboxd execution policy can stop a command at its time limit or truncate its captured output at a byte limit; Run then returns the policy's own error.
 
 Because command execution is not idempotent, Run defaults to a single attempt \(no retries\). For idempotent commands that should retry on transient server errors \(502, 503, etc.\), use WithMaxAttempts:
 

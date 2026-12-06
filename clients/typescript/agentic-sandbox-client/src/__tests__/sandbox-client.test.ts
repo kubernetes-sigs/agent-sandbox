@@ -1469,7 +1469,10 @@ describe("SandboxClient (registry)", () => {
           annotations: { [POD_NAME_ANNOTATION]: podAnnotation },
         },
         status: {
-          conditions: [{ type: "Ready", status: "False" }],
+          // A terminal reason must not fail a call that does not wait for Ready.
+          conditions: [
+            { type: "Ready", status: "False", reason: "PodSucceeded" },
+          ],
           podIPs: ["10.0.0.7"],
         },
       });
@@ -1711,8 +1714,11 @@ describe("SandboxClient (registry)", () => {
     });
 
     it("with waitForReady false, returns without waiting for Ready", async () => {
+      // A terminal reason must not fail a call that does not wait for Ready.
       mockGetNamespacedCustomObject.mockResolvedValue(
-        sandboxObj("sb-pending", false),
+        sandboxObj("sb-pending", false, {
+          conditions: [{ type: "Ready", status: "False", reason: "PodFailed" }],
+        }),
       );
 
       const sandbox = await new SandboxClient().getSandboxByName(
@@ -3473,6 +3479,236 @@ describe("SandboxClient (registry)", () => {
       const client = new SandboxClient();
       const sandbox = await client.createSandbox("warmpool-ok");
       expect(sandbox.sandboxName).toBe("sandbox-transient");
+    });
+  });
+
+  // ===== Claim failures reported for an older generation =====
+  // The current claim spec may already fix a failure the controller reported
+  // for an older generation, so only a current-generation failure ends the wait.
+
+  describe("claim condition generation check", () => {
+    type WatchCb = (type: string, obj: Record<string, unknown>) => void;
+
+    // A claim at generation 2 whose Ready is False with `reason`, observed at
+    // `observed` (left out when undefined), optionally naming its Sandbox.
+    const claim = (
+      reason: string,
+      observed?: number,
+      sandboxName?: string,
+    ) => ({
+      metadata: { name: "c", generation: 2, resourceVersion: "c-rv" },
+      status: {
+        conditions: [
+          {
+            type: "Ready",
+            status: "False",
+            reason,
+            message: `${reason} msg`,
+            ...(observed === undefined ? {} : { observedGeneration: observed }),
+          },
+        ],
+        ...(sandboxName ? { sandbox: { name: sandboxName } } : {}),
+      },
+    });
+    const readySandbox = {
+      metadata: { name: "sb-gen", generation: 1 },
+      status: { conditions: [{ type: "Ready", status: "True" }] },
+    };
+
+    // Claim GETs return `claimObj`; Sandbox GETs return a Ready Sandbox.
+    const mockGets = (claimObj: Record<string, unknown>) => {
+      mockGetNamespacedCustomObject.mockImplementation(({ plural }) =>
+        Promise.resolve(plural === CLAIM_PLURAL_NAME ? claimObj : readySandbox),
+      );
+    };
+
+    // One claim watch pass that delivers `events` as MODIFIED and stays open.
+    const claimWatch = (...events: Array<Record<string, unknown>>) => {
+      mockWatchFn.mockImplementationOnce(
+        (_p: string, _q: unknown, cb: WatchCb) => {
+          for (const obj of events) cb("MODIFIED", obj);
+          return Promise.resolve(new AbortController());
+        },
+      );
+    };
+
+    const cases = [
+      ["TemplateNotFound", SandboxTemplateNotFoundError],
+      ["WarmPoolNotFound", SandboxWarmPoolNotFoundError],
+      ["InvalidMetadata", SandboxClaimFailedError],
+    ] as const;
+
+    beforeEach(() => {
+      mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
+    });
+
+    it.each(
+      cases,
+    )("GET path: ignores %s observed for an older generation", async (reason) => {
+      mockGets(claim(reason, 1));
+      claimWatch({ status: { sandbox: { name: "sb-gen" } } });
+      const sandbox = await new SandboxClient().createSandbox("tpl");
+      expect(sandbox.sandboxName).toBe("sb-gen");
+    });
+
+    it.each(
+      cases,
+    )("watch path: ignores %s observed for an older generation", async (reason) => {
+      mockGets({ status: {} });
+      claimWatch(claim(reason, 1), claim(reason, 1, "sb-gen"));
+      const sandbox = await new SandboxClient().createSandbox("tpl");
+      expect(sandbox.sandboxName).toBe("sb-gen");
+    });
+
+    it.each(
+      cases.flatMap(([reason, error]) => [
+        [reason, 2, error],
+        [reason, undefined, error],
+      ]),
+    )("GET path: rejects on %s with observedGeneration %s", async (reason, observed, error) => {
+      mockGets(claim(reason, observed));
+      await expect(
+        new SandboxClient().createSandbox("tpl"),
+      ).rejects.toBeInstanceOf(error);
+      expect(mockWatchFn).not.toHaveBeenCalled();
+    });
+
+    it.each(
+      cases.flatMap(([reason, error]) => [
+        [reason, 2, error],
+        [reason, undefined, error],
+      ]),
+    )("watch path: rejects on %s with observedGeneration %s", async (reason, observed, error) => {
+      mockGets({ status: {} });
+      claimWatch(claim(reason, observed));
+      await expect(
+        new SandboxClient().createSandbox("tpl"),
+      ).rejects.toBeInstanceOf(error);
+    });
+
+    it("rejects when the watch reports a current failure after a stale one on the GET", async () => {
+      mockGets(claim("TemplateNotFound", 1));
+      claimWatch(claim("InvalidMetadata", 2));
+      const err = await new SandboxClient()
+        .createSandbox("tpl")
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(SandboxClaimFailedError);
+      expect(err.message).toContain("InvalidMetadata: InvalidMetadata msg");
+      expect(mockWatchFn).toHaveBeenCalledTimes(1);
+    });
+
+    it("times out when no event follows a stale failure", async () => {
+      mockGets(claim("InvalidMetadata", 1));
+      mockWatchFn.mockResolvedValue(new AbortController());
+      await expect(
+        new SandboxClient({ sandboxReadyTimeout: 0.05 }).createSandbox("tpl"),
+      ).rejects.toBeInstanceOf(SandboxTimeoutError);
+    }, 3_000);
+  });
+
+  // ===== Sandbox Ready=False terminal reason detection =====
+  // A run-to-completion Pod can exit after the claim names its Sandbox.
+
+  describe("sandbox condition error detection", () => {
+    type WatchCb = (type: string, obj: Record<string, unknown>) => void;
+
+    // A Sandbox whose Ready is True, or False with `reason`.
+    const sb = (reason?: string, generation = 1, observed = generation) => {
+      const ready = { type: "Ready", observedGeneration: observed };
+      return {
+        metadata: { name: "sb-run", generation, resourceVersion: "sb-rv" },
+        status: {
+          conditions: [
+            reason
+              ? { ...ready, status: "False", reason, message: `${reason} msg` }
+              : { ...ready, status: "True" },
+          ],
+        },
+      };
+    };
+
+    // The claim GET names the Sandbox. Sandbox GETs return `sandboxes` in
+    // order and then keep returning the last one. Watches stay silent.
+    const mockSandboxGets = (...sandboxes: Array<Record<string, unknown>>) => {
+      const next = () =>
+        sandboxes.length > 1 ? sandboxes.shift() : sandboxes[0];
+      mockGetNamespacedCustomObject.mockImplementation(({ plural }) =>
+        Promise.resolve(
+          plural === CLAIM_PLURAL_NAME
+            ? { status: { sandbox: { name: "sb-run" } } }
+            : next(),
+        ),
+      );
+      mockWatchFn.mockResolvedValue(new AbortController());
+    };
+
+    // One Sandbox watch pass: delivers `events` as MODIFIED, then closes cleanly.
+    const sandboxWatch = (...events: Array<Record<string, unknown>>) => {
+      const ac = new AbortController();
+      mockWatchFn.mockImplementationOnce(
+        (_p: string, _q: unknown, cb: WatchCb, done: (e: null) => void) => {
+          for (const obj of events) cb("MODIFIED", obj);
+          done(null);
+          return Promise.resolve(ac);
+        },
+      );
+      return ac;
+    };
+
+    // A short budget, so a wait that misses the terminal reason ends in
+    // SandboxTimeoutError instead of running into vitest's test timeout.
+    const client = (sandboxReadyTimeout = 1) =>
+      new SandboxClient({ sandboxReadyTimeout });
+    const rejectsTerminal = (p: Promise<unknown>) =>
+      expect(p).rejects.toBeInstanceOf(SandboxClaimFailedError);
+
+    beforeEach(() => {
+      mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
+    });
+
+    it.each([
+      "PodSucceeded",
+      "PodFailed",
+      "SandboxExpired",
+      "InvalidConfiguration",
+    ])("rejects on %s from the GET without watching", async (reason) => {
+      mockSandboxGets(sb(reason));
+      const err = await client()
+        .createSandbox("tpl")
+        .catch((e) => e);
+      expect(err).toBeInstanceOf(SandboxClaimFailedError);
+      expect(err.message).toContain(`${reason}: ${reason} msg`);
+      expect(mockWatchFn).not.toHaveBeenCalled();
+    });
+
+    it("getSandboxByName() rejects on a watch event and closes the watch", async () => {
+      mockSandboxGets(sb("DependenciesNotReady"));
+      const watch = sandboxWatch(sb("PodFailed"));
+      await rejectsTerminal(client().getSandboxByName("sb-run"));
+      expect(watch.signal.aborted).toBe(true);
+    });
+
+    it("rejects on the re-GET when the watch closes without delivering the event", async () => {
+      mockSandboxGets(sb("DependenciesNotReady"), sb("PodSucceeded"));
+      sandboxWatch();
+      await rejectsTerminal(client().createSandbox("tpl"));
+      expect(mockWatchFn).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      "DependenciesNotReady",
+      "PodTerminating",
+      "ReconcilerError",
+    ])("keeps waiting on transient reason %s until Ready=True", async (reason) => {
+      mockSandboxGets(sb(reason));
+      sandboxWatch(sb(reason), sb());
+      expect((await client(2).createSandbox("tpl")).sandboxName).toBe("sb-run");
+    });
+
+    it("ignores a terminal reason observed for an older generation", async () => {
+      mockSandboxGets(sb("PodFailed", 2, 1));
+      sandboxWatch(sb("PodFailed", 2, 1), sb(undefined, 2));
+      expect((await client(2).createSandbox("tpl")).sandboxName).toBe("sb-run");
     });
   });
 

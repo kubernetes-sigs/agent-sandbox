@@ -45,7 +45,6 @@ import {
   isWatchCleanClose,
   normalizeSandboxdOptions,
   raceWithTimeout,
-  readConditions,
   Sandbox,
   watchSandboxOnce,
 } from "./sandbox.js";
@@ -276,34 +275,71 @@ function buildClaimSpecExtras(
 }
 
 /**
- * Inspects SandboxClaim status conditions and throws a typed error when the
- * controller has signalled a failure it will not recover from on its own
+ * Returns the object's Ready condition when it is False and describes the
+ * current spec. Returns undefined if Ready is absent or not False, or if its
+ * observedGeneration is older than metadata.generation, because the current
+ * spec may already fix a failure reported for an older one. This matches the
+ * Go SDK's currentNotReady. Like Go, it cannot see a Pod replaced within the
+ * same generation, so until the controller reconciles the replacement, Ready
+ * still carries the exited Pod's reason.
+ */
+function currentNotReady(
+  obj: Record<string, unknown> | undefined,
+): Record<string, string> | undefined {
+  const ready = findReadyCondition(obj);
+  if (ready?.status !== "False") return undefined;
+  const generation = (obj?.metadata as Record<string, unknown>)?.generation;
+  const observed = Number(ready.observedGeneration ?? 0);
+  if (observed && typeof generation === "number" && observed < generation) {
+    return undefined;
+  }
+  return ready;
+}
+
+/**
+ * Throws a typed error when the SandboxClaim reports, for its current
+ * generation, a failure the controller will not recover from on its own
  * (TemplateNotFound, WarmPoolNotFound, or any TERMINAL_CLAIM_READY_REASONS
  * reason). Waiting out the timeout on any of these cannot succeed.
  */
-function inspectClaimConditions(
-  conditions: Array<Record<string, string>>,
-): void {
-  for (const cond of conditions) {
-    if (cond.type !== "Ready" || cond.status !== "False") {
-      continue;
-    }
-    if (cond.reason === "TemplateNotFound") {
-      throw new SandboxTemplateNotFoundError(
-        `SandboxTemplate requested does not exist: ${cond.message ?? "Template not found"}`,
-      );
-    }
-    if (cond.reason === "WarmPoolNotFound") {
-      throw new SandboxWarmPoolNotFoundError(
-        `SandboxWarmPool requested does not exist: ${cond.message ?? "WarmPool not found"}`,
-      );
-    }
-    if (cond.reason && TERMINAL_CLAIM_READY_REASONS.has(cond.reason)) {
-      throw new SandboxClaimFailedError(
-        `SandboxClaim failed with terminal reason ${cond.reason}: ${cond.message ?? ""}`,
-      );
-    }
+function inspectClaimConditions(claim: Record<string, unknown>): void {
+  const cond = currentNotReady(claim);
+  if (!cond) return;
+  if (cond.reason === "TemplateNotFound") {
+    throw new SandboxTemplateNotFoundError(
+      `SandboxTemplate requested does not exist: ${cond.message ?? "Template not found"}`,
+    );
   }
+  if (cond.reason === "WarmPoolNotFound") {
+    throw new SandboxWarmPoolNotFoundError(
+      `SandboxWarmPool requested does not exist: ${cond.message ?? "WarmPool not found"}`,
+    );
+  }
+  if (cond.reason && TERMINAL_CLAIM_READY_REASONS.has(cond.reason)) {
+    throw new SandboxClaimFailedError(
+      `SandboxClaim failed with terminal reason ${cond.reason}: ${cond.message ?? ""}`,
+    );
+  }
+}
+
+/**
+ * Returns a SandboxClaimFailedError when the Sandbox's current Ready condition
+ * is False with a TERMINAL_CLAIM_READY_REASONS reason, such as PodSucceeded or
+ * PodFailed after a run-to-completion Pod exits. The claim wait stops as soon
+ * as the claim names its Sandbox, which can be before the claim forwards these
+ * reasons, so the Sandbox ready-wait checks them itself.
+ */
+function sandboxTerminalFailure(
+  obj: Record<string, unknown> | undefined,
+  sandboxName: string,
+): SandboxClaimFailedError | undefined {
+  const ready = currentNotReady(obj);
+  if (!ready || !TERMINAL_CLAIM_READY_REASONS.has(ready.reason)) {
+    return undefined;
+  }
+  return new SandboxClaimFailedError(
+    `Sandbox '${sandboxName}' failed with terminal reason ${ready.reason}: ${ready.message ?? ""}`,
+  );
 }
 
 function isValidDNSLabel(s: string): boolean {
@@ -1574,7 +1610,7 @@ export class SandboxClient {
               const status = (obj.status as Record<string, unknown>) ?? {};
               try {
                 assertClaimUid(obj, claimName, expectedUid);
-                inspectClaimConditions(readConditions(obj));
+                inspectClaimConditions(obj);
               } catch (err) {
                 settle({
                   type: "error",
@@ -1677,7 +1713,7 @@ export class SandboxClient {
         const metadata = (claimObj?.metadata as Record<string, unknown>) ?? {};
         resourceVersion = metadata.resourceVersion as string | undefined;
         const status = (claimObj?.status as Record<string, unknown>) ?? {};
-        inspectClaimConditions(readConditions(claimObj)); // throws SandboxTemplateNotFoundError / SandboxWarmPoolNotFoundError / SandboxClaimFailedError
+        inspectClaimConditions(claimObj); // throws SandboxTemplateNotFoundError / SandboxWarmPoolNotFoundError / SandboxClaimFailedError
         const sandboxStatus = (status.sandbox as Record<string, unknown>) ?? {};
         const name = sandboxStatus.name as string | undefined;
         if (name) {
@@ -1771,6 +1807,8 @@ export class SandboxClient {
             this.logPodNameSource(ready);
             return { type: "resolved", value: ready };
           }
+          const failure = sandboxTerminalFailure(obj, sandboxName);
+          if (failure) return { type: "error", error: failure };
         } else if (type === "DELETED") {
           return {
             type: "error",
@@ -1858,6 +1896,8 @@ export class SandboxClient {
     let resourceVersion: string | undefined;
     while (true) {
       // Re-list: check if sandbox is already Ready (initial GET or re-list after clean close).
+      // Thrown after the try so the catch below does not swallow it.
+      let failure: SandboxClaimFailedError | undefined;
       try {
         const existing = await this.customObjectsApi.getNamespacedCustomObject({
           group: SANDBOX_API_GROUP,
@@ -1877,9 +1917,11 @@ export class SandboxClient {
           this.logPodNameSource(ready);
           return ready;
         }
+        failure = sandboxTerminalFailure(obj, sandboxName);
       } catch {
         // Sandbox may not exist yet or transient error — fall through to watch.
       }
+      if (failure) throw failure;
 
       const remaining = deadline - Date.now();
       if (remaining <= 0) {

@@ -1349,6 +1349,40 @@ func TestOptions_SandboxdAuthTokenValidation(t *testing.T) {
 	}
 }
 
+func TestOptions_RouterAuthTokenValidation(t *testing.T) {
+	tests := []struct {
+		name         string
+		connectivity Connectivity
+		token        string
+		wantErr      string
+	}{
+		{name: "valid", connectivity: ConnectivityRouterPortForward, token: "s3cret-Tok_en.1~"},
+		{name: "pod port-forward", connectivity: ConnectivityPortForward, token: "tok", wantErr: "requires router-port-forward"},
+		{name: "in-cluster", connectivity: ConnectivityInClusterService, token: "tok", wantErr: "requires router-port-forward"},
+		{name: "space", connectivity: ConnectivityRouterPortForward, token: "a b", wantErr: "printable ASCII"},
+		{name: "non-ASCII", connectivity: ConnectivityRouterPortForward, token: "tök", wantErr: "printable ASCII"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := Options{WarmPoolName: "wp", Runtime: RuntimeSandboxd, Connectivity: tt.connectivity, RouterAuthToken: tt.token}
+			opts.setDefaults()
+			err := opts.validateCommon()
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validateCommon() error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tt.wantErr, err)
+			}
+			if strings.Contains(err.Error(), tt.token) {
+				t.Errorf("error leaks the token: %v", err)
+			}
+		})
+	}
+}
+
 func TestSandboxdAuthToken_SentAsBearerOnREST(t *testing.T) {
 	var gotAuth, gotToken string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

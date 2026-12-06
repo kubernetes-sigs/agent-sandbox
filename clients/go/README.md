@@ -259,6 +259,12 @@ not an SDK error. Continue reading **after the exit event to `io.EOF`** to check
 the final RPC status. Missing required events are protocol errors, and wrapped
 gRPC errors retain their status code.
 
+To get only the exit code, call `handle.Wait()`. It discards the remaining
+output, reads through to `io.EOF`, and returns the exit code or the error `Recv`
+would return. It picks up where `Recv` left off, so a caller can read the first
+events itself and then wait for the rest. Do not call `Wait` while another
+goroutine reads with `Recv`, as the two compete for events.
+
 The caller context and a positive `WithTimeout` bound the **whole stream**,
 including startup. `Start` does not apply the default `RequestTimeout` and does
 not have a separate startup-only timeout. Close the handle or cancel its context

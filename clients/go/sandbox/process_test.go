@@ -334,6 +334,55 @@ func TestProcessHandle_RawOutputChunks(t *testing.T) {
 	require.ErrorIs(t, err, io.EOF)
 }
 
+func TestProcessHandle_Wait(t *testing.T) {
+	stdout := &processv1.StartResponse{Event: &processv1.StartResponse_Stdout{Stdout: []byte("out")}}
+	stderr := &processv1.StartResponse{Event: &processv1.StartResponse_Stderr{Stderr: []byte("err")}}
+	tests := []struct {
+		name      string
+		events    []*processv1.StartResponse
+		err       error
+		recvFirst int
+		wantCode  int
+		wantErr   error
+		wantGRPC  codes.Code
+	}{
+		{name: "discards output", events: []*processv1.StartResponse{stdout, stderr, processExit(7)}, wantCode: 7},
+		{name: "after Recv saw Exit", events: []*processv1.StartResponse{stdout, processExit(3)}, recvFirst: 2, wantCode: 3},
+		{name: "after Recv reached EOF", events: []*processv1.StartResponse{processExit(5)}, recvFirst: 2, wantCode: 5},
+		{name: "missing Exit", events: []*processv1.StartResponse{stdout}, wantErr: io.ErrUnexpectedEOF},
+		{name: "error after Exit", events: []*processv1.StartResponse{processExit(7)}, err: status.Error(codes.PermissionDenied, "terminal failure"), wantGRPC: codes.PermissionDenied},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sb := newStreamingSandbox(t, scriptedProcessService(append([]*processv1.StartResponse{processInit()}, tt.events...), tt.err))
+			handle, err := sb.Commands().Start(processTestContext(t), "example")
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, handle.Close()) })
+			for i := range tt.recvFirst {
+				event, err := handle.Recv()
+				if i < len(tt.events) {
+					require.NoError(t, err)
+					require.Equal(t, tt.events[i].GetExit() != nil, event.Type == ProcessEventExit)
+				} else {
+					require.ErrorIs(t, err, io.EOF)
+				}
+			}
+			code, err := handle.Wait()
+			switch {
+			case tt.wantErr != nil:
+				require.ErrorIs(t, err, tt.wantErr)
+				require.Zero(t, code)
+			case tt.wantGRPC != codes.OK:
+				require.Equal(t, tt.wantGRPC, status.Code(err))
+				require.Zero(t, code)
+			default:
+				require.NoError(t, err)
+				require.Equal(t, tt.wantCode, code)
+			}
+		})
+	}
+}
+
 func TestCommandsStart_RuntimeAndConnectionGuards(t *testing.T) {
 	legacy := newReadyTestSandbox("http://unused")
 	_, err := legacy.Commands().Start(processTestContext(t), "example")

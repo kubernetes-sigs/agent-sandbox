@@ -44,6 +44,7 @@ type ProcessHandle struct {
 	mu        sync.Mutex
 	receiving bool
 	exitSeen  bool
+	exitCode  int
 	terminal  error
 	cleanup   func()
 	once      sync.Once
@@ -227,6 +228,7 @@ func (h *ProcessHandle) Recv() (*ProcessEvent, error) {
 			} else {
 				h.exitSeen = true
 				event = &ProcessEvent{Type: ProcessEventExit, ExitCode: int(ev.Exit.GetExitCode())}
+				h.exitCode = event.ExitCode
 				h.span.SetAttributes(AttrExitCode.Int(event.ExitCode))
 			}
 		default:
@@ -243,6 +245,26 @@ func (h *ProcessHandle) Recv() (*ProcessEvent, error) {
 		h.observeCompletion()
 	}
 	return event, err
+}
+
+// Wait reads the remaining events, discarding output, and returns the exit
+// code once the stream ends with io.EOF. It picks up where Recv left off, and
+// returns at once if Recv already reached io.EOF. A nonzero exit code is a
+// result, not an error. Any error Recv would return is returned instead. Do
+// not call Wait while another goroutine reads with Recv, as the two compete
+// for events.
+func (h *ProcessHandle) Wait() (int, error) {
+	for {
+		_, err := h.Recv()
+		if err == io.EOF {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			return h.exitCode, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
 }
 
 // Close cancels only this session and is idempotent. A nil error acknowledges

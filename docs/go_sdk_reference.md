@@ -89,6 +89,7 @@ import "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
   - [func \(h \*ProcessHandle\) Recv\(\) \(\*ProcessEvent, error\)](<#ProcessHandle.Recv>)
   - [func \(h \*ProcessHandle\) ResizeTTY\(ctx context.Context, cols, rows uint32\) error](<#ProcessHandle.ResizeTTY>)
   - [func \(h \*ProcessHandle\) SendSignal\(ctx context.Context, signal ProcessSignal\) error](<#ProcessHandle.SendSignal>)
+  - [func \(h \*ProcessHandle\) Wait\(\) \(int, error\)](<#ProcessHandle.Wait>)
   - [func \(h \*ProcessHandle\) WriteStdin\(ctx context.Context, data \[\]byte\) error](<#ProcessHandle.WriteStdin>)
 - [type ProcessSignal](<#ProcessSignal>)
 - [type Runtime](<#Runtime>)
@@ -1350,6 +1351,15 @@ func (h *ProcessHandle) SendSignal(ctx context.Context, signal ProcessSignal) er
 ```
 
 SendSignal sends SIGINT, SIGTERM or SIGKILL to this process group using its original connection. Success means the signal was sent, not that the process exited. Its context controls only this RPC; failure does not cancel Start. Keep receiving events to observe the exit and the final RPC status.
+
+<a name="ProcessHandle.Wait"></a>
+#### func \(\*ProcessHandle\) [Wait](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/process.go>)
+
+```go
+func (h *ProcessHandle) Wait() (int, error)
+```
+
+Wait reads the remaining events, discarding output, and returns the exit code once the stream ends with io.EOF. It picks up where Recv left off, and returns at once if Recv already reached io.EOF. A nonzero exit code is a result, not an error. Any error Recv would return is returned instead. Do not call Wait while another goroutine reads with Recv, as the two compete for events.
 
 <a name="ProcessHandle.WriteStdin"></a>
 #### func \(\*ProcessHandle\) [WriteStdin](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/process.go>)

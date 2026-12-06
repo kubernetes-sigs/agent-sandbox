@@ -3129,6 +3129,30 @@ func TestTakeRefillTokens(t *testing.T) {
 	})
 }
 
+func TestReconcilePoolRefundsRefillTokensOnSandboxBuildError(t *testing.T) {
+	warmPool, template := newOverCreationFixture(2)
+	// The client can read the fixtures, but the reconciler cannot set an owner reference.
+	clientScheme := newTestScheme()
+	reconcilerScheme := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(reconcilerScheme))
+	now := time.Unix(0, 0).UTC()
+	r := SandboxWarmPoolReconciler{
+		Client:        newFakeClient(clientScheme, template, warmPool),
+		Scheme:        reconcilerScheme,
+		MaxBatchSize:  sandboxCreateDeleteMaxBatchSize,
+		MaxRefillRate: 2,
+		now:           func() time.Time { return now },
+	}
+
+	_, err := r.reconcilePool(t.Context(), warmPool)
+	require.ErrorContains(t, err, "SetControllerReference for Sandbox failed")
+
+	key := client.ObjectKeyFromObject(warmPool)
+	granted, wait := r.takeRefillTokens(key, 2, now)
+	require.Equal(t, int32(2), granted)
+	require.Zero(t, wait)
+}
+
 func TestReconcilePoolMaxRefillRate(t *testing.T) {
 	poolNamespace := "default"
 	poolNameHash := sandboxcontrollers.NameHash("test-pool")

@@ -112,9 +112,9 @@ create sessions, approve its own tool calls (including `run_command`), run comma
 Sandboxes under the server's RBAC, and spend the API key in the Secret. For that reason the
 manifest deliberately creates no Service: you reach the server with `kubectl port-forward` to
 the Deployment, so access is gated by your kubeconfig. The pod is still reachable by pod IP
-from inside the cluster network, so use a NetworkPolicy if that matters in your cluster. Do
-not add a Service, Ingress or Gateway in front of it without an authenticating proxy. Adding
-ACP authentication to the server itself is future work.
+from inside the cluster network, so restrict ingress to it with a NetworkPolicy or equivalent
+isolation. Do not add a Service, Ingress or Gateway in front of it without an authenticating
+proxy as well. Adding ACP authentication to the server itself is future work.
 
 The walkthrough below deploys to the `default` namespace, which is what the manifest
 hard-codes, so every `kubectl` command passes `-n default` explicitly rather than relying on
@@ -263,7 +263,7 @@ The client loads your kubeconfig and opens a port-forward stream to a Pod behind
 
 `<context>` is a kubeconfig context name, taken verbatim, so names with `:`, `/` or `@` work, such as EKS's `arn:aws:eks:us-west-2:123456789012:cluster/prod`. Leave it empty (`kubeservice:///<namespace>/<service>`) for the current context. `<port>` is a Service port number or name. You can omit it when the Service has a single port.
 
-The client uses only the Service's selector and port mapping, so a headless Service (`clusterIP: None`) is enough. It has no virtual IP, but its DNS name returns the pod IPs, so any workload in the cluster can reach the unauthenticated server through it. The manifest deliberately ships no Service (see the security notes above). Create this one only in a cluster where a NetworkPolicy limits access to the pod, or put an authenticating proxy in front:
+The client uses only the Service's selector and port mapping, so a headless Service (`clusterIP: None`) is enough. It has no virtual IP, but its DNS name returns the pod IPs, so any workload in the cluster can reach the unauthenticated server through it. The manifest deliberately ships no Service (see the security notes above). Create this one only when a NetworkPolicy, or equivalent isolation, restricts ingress to the server pod. That is required in every case. An authenticating proxy is an additional layer, not a replacement. If you use one, expose the proxy pod through a Service and do not expose the server Deployment through a Service.
 
 ```bash
 kubectl -n default expose deployment sandboxed-tools-acp-server --cluster-ip=None --port=8090

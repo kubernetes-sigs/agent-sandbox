@@ -21,6 +21,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -428,4 +429,63 @@ func decodeScopedTokenV2Claims(t *testing.T, token string) scopedTokenV2Claims {
 		t.Fatalf("unmarshal claims: %v", err)
 	}
 	return claims
+}
+
+func TestScopedTokenV2PreviewScope(t *testing.T) {
+	publicKey, privateKey := newScopedTokenV2Key(t)
+	keys := map[string]ed25519.PublicKey{"test": publicKey}
+	preview, err := NewScopedTokenAuthorizer(ScopedTokenOptions{VerificationKeys: keys, PreviewOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ordinary, err := NewScopedTokenAuthorizer(ScopedTokenOptions{VerificationKeys: keys})
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := scopedTokenV2Target()
+	mint := func(port int) string {
+		t.Helper()
+		token, err := MintScopedTokenV2Preview(privateKey, "test", target.Namespace, target.SandboxName, target.SandboxUID, port, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+	previewToken := mint(target.Port)
+	wideToken, err := MintScopedTokenV2Sandbox(privateKey, "test", target.Namespace, target.SandboxName, target.SandboxUID, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validRequest := target
+	validRequest.Method, validRequest.Path = "POST", "/workspace/write"
+	otherPort := target
+	otherPort.Port++
+	otherUID := target
+	otherUID.SandboxUID = "different-sandbox"
+	for _, tc := range []struct {
+		name       string
+		authorizer *ScopedTokenAuthorizer
+		token      string
+		request    AuthorizationTarget
+		want       error
+	}{
+		{"preview GET", preview, previewToken, target, nil},
+		{"preview method and path", preview, previewToken, validRequest, nil},
+		{"different preview UID", preview, previewToken, otherUID, ErrForbidden},
+		{"different preview port", preview, previewToken, otherPort, ErrForbidden},
+		{"preview token at ordinary endpoint", ordinary, previewToken, target, ErrForbidden},
+		{"sandbox-wide token at preview endpoint", preview, wideToken, target, ErrForbidden},
+		{"sandbox-wide token keeps its ordinary scope", ordinary, wideToken, otherPort, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(tc.request.Method, "https://preview.example.test"+tc.request.Path, nil)
+			r.Header.Set("Authorization", "Bearer "+tc.token)
+			if err := tc.authorizer.Authorize(t.Context(), r, tc.request); !errors.Is(err, tc.want) {
+				t.Fatalf("authorize returned %v, want %v", err, tc.want)
+			}
+		})
+	}
+	if _, err := MintScopedTokenV2Preview(privateKey, "test", target.Namespace, target.SandboxName, target.SandboxUID, 0, time.Minute); err == nil {
+		t.Fatal("minting a preview token with port 0 should fail")
+	}
 }

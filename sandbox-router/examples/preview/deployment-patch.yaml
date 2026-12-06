@@ -1,0 +1,45 @@
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --https-bind-address=:8443
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --tls-cert-file=/tls/tls.crt
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --tls-key-file=/tls/tls.key
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --cache-namespace=preview-workspaces
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --authz-mode=scoped-token
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --authz-scoped-token-verification-keys-file=/tls/verification.json
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --preview-domain=preview.test
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --preview-port=8443
+- op: add
+  path: /spec/template/spec/containers/0/args/-
+  value: --preview-upstream-ca-file=/tls/pod-ca.pem
+- op: add
+  path: /spec/template/spec/containers/0/ports/-
+  value:
+    name: proxy-tls
+    containerPort: 8443
+    protocol: TCP
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts/-
+  value:
+    name: preview-tls
+    mountPath: /tls
+    readOnly: true
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: preview-tls
+    secret:
+      secretName: sandbox-router-preview

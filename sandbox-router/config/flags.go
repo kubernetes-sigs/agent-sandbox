@@ -114,6 +114,12 @@ func RegisterFlags(fs *flag.FlagSet, c *Config, lookup LookupEnvFunc) {
 			"deployments where the sandbox shares a Pod with the router, or for "+
 			"integration tests using a localhost backend. Link-local, multicast, "+
 			"and unspecified addresses stay rejected regardless of this flag.")
+	fs.StringVar(&c.PreviewDomain, "preview-domain", c.PreviewDomain,
+		"Optional HTTPS preview DNS suffix. Hosts have the form <sandbox-uid>.<preview-domain>.")
+	fs.IntVar(&c.PreviewPort, "preview-port", c.PreviewPort,
+		"The upstream TLS port approved for all preview hosts. Required when --preview-domain is set.")
+	fs.StringVar(&c.PreviewUpstreamCAFile, "preview-upstream-ca-file", c.PreviewUpstreamCAFile,
+		"Path to the PEM CA bundle that authenticates preview Pod certificates.")
 	fs.StringVar(&c.PathRoutingPrefix, "path-routing-prefix", c.PathRoutingPrefix,
 		"Optional URL path prefix that additionally lets a caller address a "+
 			"sandbox via <prefix>/<namespace>/<id>/<port>/<rest...>, instead of "+

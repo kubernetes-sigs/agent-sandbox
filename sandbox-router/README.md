@@ -22,7 +22,11 @@ Agent Sandbox splits creation from routing. The router only handles the **data p
 
 The SDKs (Go and Python) hard-code `sandbox-router-svc` as their routing target and set the `X-Sandbox-*` headers automatically. A user calling `sb.Run(...)` never sees the router. A raw HTTP client (`curl`, your own code) needs to know the contract below.
 
-The router **never** creates or looks up Sandbox resources. If the target sandbox doesn't exist, the request fails with 502 (after a short retry window — see [Behavior on missing sandboxes](#behavior-on-missing-sandboxes)).
+Header and path routing use Pod or Service endpoints. A missing upstream
+typically returns 502 after a short retry window
+([behavior on missing sandboxes](#behavior-on-missing-sandboxes)).
+[Sandbox preview hostnames](#sandbox-preview-hostnames) also check the live
+Sandbox UID before proxying.
 
 ## Request contract
 
@@ -388,6 +392,117 @@ An exact v2 token authorizes the bound Sandbox UID, method, port, and path until
 
 The router reloads keys on restart. `authz.MintScopedTokenV2` is available to controller-side issuers, but the router never mints tokens itself.
 
+### Sandbox preview hostnames
+
+The [preview deployment overlay](examples/preview/) creates a dedicated
+`sandbox-router-preview` Deployment with its own Service and ServiceAccount.
+Existing router clients can keep using `sandbox-router-svc` with their configured
+authentication. The preview router uses scoped tokens. Its ServiceAccount can
+read Pods and Sandboxes in the preview namespace and read that Namespace object.
+The example configures `preview.test`, the `preview-workspaces` namespace, and
+upstream TLS port `8443`. The [Kind preview example](../examples/sandbox-preview/README.md)
+uses this overlay to exercise two preview origins in Chrome and verify that a
+preview survives Pod replacement.
+
+For an operator-managed install, create the router namespace and the preview
+namespace, then enable the ownership policy as described below. Create a
+Secret named `sandbox-router-preview` in `agent-sandbox-system` with `tls.crt`,
+`tls.key`, `pod-ca.pem`, and `verification.json`. The first two files serve the
+wildcard hostname. The last two supply the upstream Pod CA and scoped-token public
+keys. Customize the preview domain, upstream port, and namespace consistently in
+the overlay and its RBAC.
+
+From the repository root, create a Kustomization that selects an image built
+with preview support. Replace `newName` and `newTag` with your published image
+repository and tag before applying it.
+
+```sh
+preview_install="$(mktemp -d)"
+ln -s "$PWD/sandbox-router/examples/preview" "$preview_install/preview"
+cat > "$preview_install/kustomization.yaml" <<'YAML'
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- preview
+images:
+- name: registry.k8s.io/agent-sandbox/sandbox-router-go
+  newName: registry.example.com/sandbox-router-go
+  newTag: preview-enabled
+YAML
+kubectl apply -k "$preview_install"
+```
+
+Point wildcard DNS at an ingress that forwards TLS to
+`sandbox-router-svc-preview` on port `8443`.
+
+Opt in with `--preview-domain=preview.example.com`,
+`--preview-port=8443`, and
+`--preview-upstream-ca-file=/etc/router/preview-ca.pem`.
+Point `*.preview.example.com` at the router and
+serve a wildcard TLS certificate at the router or a trusted edge that
+preserves the request host. If the edge terminates TLS, configure the
+edge to replace any client-supplied `X-Forwarded-Proto` header with the
+original scheme. Keep the router reachable only through that edge and
+enable `--authz-trust-forwarded-proto`.
+
+Enable the Pod cache with `--cache-enabled` and configure
+`--authz-mode=scoped-token` with
+`--authz-scoped-token-verification-keys-file`. Give the router's service
+account `get`, `list`, and `watch` permissions on `agents.x-k8s.io/sandboxes`
+in the cache's scope, plus `get` on the Namespaces that serve previews.
+The Pod cache already requires `get`, `list`, and `watch` on Pods.
+Install a Sandbox CRD and controller that publish
+`status.podUID`. The default SandboxTemplate ingress policy allows both routers
+in `agent-sandbox-system`. If you manage Sandbox ingress policies yourself, allow
+Pods labeled `app=sandbox-router-preview` in that namespace on the selected
+upstream port. The router requires the selected Pod to be ready and its UID and IP
+to match the controller's observed status. Limit write access to the
+`sandboxes/status` subresource to trusted controllers.
+
+Install and verify the [preview ownership admission policy](../examples/policy/vap/preview-ownership.yaml)
+before creating preview namespaces. Set the policy's trusted user to the
+controller ServiceAccount in your deployment. Create a fresh namespace with
+the label `agents.x-k8s.io/preview-isolation=enforced` to activate the policy
+and allow previews. Keep that label under administrator control. Enable it
+on an existing namespace only after verifying the ownership of its existing
+Pods. The label tells the router that the administrator has enabled this
+policy for the namespace.
+
+After authorizing a preview request, the router confirms the Namespace,
+Sandbox and Pod with individual API reads. Concurrent requests for the
+same binding share the check. The result is reusable for up to 45 seconds,
+and a watch update can invalidate it immediately. A request for an expired
+binding must confirm it again. An API error affects that check and is not
+cached as a valid binding. Preview discovery and verification do not
+gate ordinary router startup.
+
+The approved port on each Pod must speak TLS. Provision a server certificate
+whose DNS SAN is exactly `<pod-uid>.sandbox-preview.internal`, signed by
+the dedicated CA in `--preview-upstream-ca-file`. Your certificate issuer
+must bind the identity to the actual Pod UID and issue a new certificate
+when the Pod is replaced. The router sends this name as SNI and checks both
+the certificate chain and the exact SAN on each connection. This rejects a
+different Pod even if it takes over a cached IP before the watch updates.
+For a plain HTTP application, run a TLS reverse proxy in the same Pod on
+the approved port and forward HTTP and WebSocket traffic to the app on
+loopback, for example `127.0.0.1:8080`.
+
+Get the Sandbox UID with `kubectl -n team get sandbox workspace -o
+jsonpath='{.metadata.uid}'`. An authorized token issuer can call
+`authz.MintScopedTokenV2Preview` with that namespace, name, UID, and
+the approved port. This token grants access through the preview hostname
+only. Open
+`https://<sandbox-uid>.preview.example.com/?sandbox_preview_token=<token>`
+in the browser. The router establishes a host-only session, then
+redirects to the same path without the credential. Root-relative HTTP
+and WebSocket URLs stay on that hostname. Cookie-authenticated WebSocket
+and state-changing requests require the preview's own origin.
+
+A Pod replacement keeps the same preview URL. A same-name Sandbox
+replacement has a new UID and a new URL. Preview responses accept
+host-only application cookies and keep the router's session cookie
+separate from upstream traffic.
+
 ### Browser-session credentials
 
 Both authorizers above check `Authorization: Bearer <token>` by default (via `authz.TokenFromRequest`, which checks that header first) — which is exactly the gap [Browser-facing traffic: path-based routing](#browser-facing-traffic-path-based-routing) already documents for routing, applied to authorization instead. A top-level navigation, an `<iframe src>`, and a WebSocket handshake have no API for setting *any* request header — this isn't specific to `Authorization` being unusual; `fetch`/`XMLHttpRequest` can set it freely, but none of the three request types a browser actually needs for this router (opening an editor tab, embedding a dev-server preview, opening a terminal WebSocket) go through `fetch`. So `--path-routing-prefix` alone gets a browser to the right sandbox, but leaves it unable to present a `tokenreview` or `scoped-token` credential at all — the deployment is stuck on `allow-all` for that traffic.
@@ -419,7 +534,12 @@ A missing or invalid credential on the bootstrap request behaves exactly like a 
 
 **The Origin allowlist is not optional in this mode — and it does not cover everything.** A cookie is an ambient credential: unlike a header or a query parameter, the browser attaches it to a request that any page — including one an attacker controls — initiated, and this is *not* hypothetical for a WebSocket handshake specifically, which the Same-Origin Policy does not cover the way it covers `fetch` (this is the well-known Cross-Site WebSocket Hijacking class of bug). The router cannot lean on the upstream sandbox to catch a bad `Origin` either, since it strips `Origin` on upgrade requests for code-server's benefit (see [WebSockets and other protocol upgrades](#websockets-and-other-protocol-upgrades) above). So whenever the credential that authorized a request came from the cookie, the router separately checks the request's `Origin` against `--authz-cookie-allowed-origins` — *before* calling into the `Authorizer` at all — and rejects with 403 if it isn't allowed. A same-origin request (scheme AND host both matching the router's own) is always allowed regardless of the list; a request with no `Origin` header at all is let through this specific check, since browsers reliably send `Origin` on exactly the requests it exists to gate (every WebSocket handshake, every genuinely cross-site request) and there is nothing here to inspect otherwise. Header- and query-sourced credentials are exempt from this check entirely — a third-party page cannot forge either.
 
-But **every sandbox behind this router shares the same origin** — they differ only by path, and `Origin` cannot see path. So the allowlist protects against a page on a *different* origin, not against a page served *by one of your own sandboxes*: JavaScript running inside sandbox A can `fetch()`/open a WebSocket to sandbox B's path from the same browser, the request is same-origin by definition, and if that browser also holds a still-valid cookie for sandbox B (the same person has both open), the browser attaches it — cookie `Path` matching is about the request's target URL, not the initiating page's. Nothing in this design closes that gap; the real fix is giving each sandbox its own origin (a distinct hostname or subdomain), which is a bigger architectural change than this opt-in feature makes. Treat every sandbox behind a shared-origin router as at least as trusted as the browser session itself, same as you would for any other same-origin multi-tenant page.
+With path routing on one hostname, **Sandboxes share a browser origin**.
+Cookie paths govern which requests carry a cookie, and the browser
+compares origins using scheme, host, and port. Operators serving
+independent Sandboxes can enable
+[Sandbox preview hostnames](#sandbox-preview-hostnames) to put each
+Sandbox on its own browser origin.
 
 **Same-origin detection needs `--authz-trust-forwarded-proto` behind a TLS-terminating proxy.** The "same-origin request... is always allowed" claim above compares the browser's `Origin` against `scheme://host` derived from the request as *this process* sees it — and the scheme half defaults to `r.TLS != nil`, true only when TLS terminates in the router itself. Any load balancer or Gateway that terminates TLS and forwards plain HTTP to the backend (the standard shape on every major cloud) makes `r.TLS` always nil, so the router always computes its own origin as `http://<host>` while a browser loading the page over HTTPS sends `Origin: https://<host>` — a same-origin request misclassified as cross-origin, rejected unless it also happens to appear in `--authz-cookie-allowed-origins`. Set `--authz-trust-forwarded-proto` to read the scheme from `X-Forwarded-Proto` instead in that case — but only when the router is reachable exclusively through a proxy that sets this header itself and strips any client-supplied one first, since trusting it otherwise lets a client with direct network access forge its own scheme.
 

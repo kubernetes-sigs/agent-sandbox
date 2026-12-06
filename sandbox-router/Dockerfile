@@ -18,12 +18,11 @@ WORKDIR /workspace
 COPY go.mod go.sum ./
 RUN go mod download
 
-# Copy the code the binary needs. Top-level sandbox-router/ for the
-# router itself, internal/ for version stamping and OTel setup, and
-# api/ + extensions/api/ because internal/metrics references the CRD
-# types for sandbox-resource-shaped span attributes.
+# Copy the router and its local Go packages. The router watches Sandbox
+# resources through the generated clients and informers in clients/k8s/.
 COPY sandbox-router/ ./sandbox-router/
 COPY api/ ./api/
+COPY clients/k8s/ ./clients/k8s/
 COPY extensions/api/ ./extensions/api/
 COPY internal/ ./internal/
 

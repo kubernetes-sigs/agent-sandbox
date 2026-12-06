@@ -710,6 +710,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 			sandboxCR, err := r.buildSandboxCR(warmPool, poolNameHash, template, currentPodTemplateHash, currentSandboxBlueprintHash)
 			switch {
 			case err != nil:
+				r.refundRefillTokens(poolKey, sandboxesToCreate)
 				logger.Error(err, "Failed to build sandbox CR blueprint")
 				allErrors = errors.Join(allErrors, err)
 			// TryExpectCreations atomically checks that every create and delete

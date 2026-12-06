@@ -2129,7 +2129,9 @@ func (r *SandboxReconciler) updatePodMetadata(ctx context.Context, pod *corev1.P
 			logger.V(1).Info("Ignoring system-reserved label in Sandbox PodTemplate", "pod", pod.Name, "key", k)
 			continue
 		}
-		if pod.Labels[k] != v {
+		// Check presence too: a missing key reads as "", which would hide an
+		// empty-valued template label.
+		if cur, ok := pod.Labels[k]; !ok || cur != v {
 			pod.Labels[k] = v
 			updated = true
 		}
@@ -2195,7 +2197,7 @@ func (r *SandboxReconciler) updatePodMetadata(ctx context.Context, pod *corev1.P
 				logger.V(1).Info("Ignoring system-reserved annotation in Sandbox PodTemplate", "pod", pod.Name, "key", k)
 				continue
 			}
-			if pod.Annotations[k] != v {
+			if cur, ok := pod.Annotations[k]; !ok || cur != v {
 				pod.Annotations[k] = v
 				updated = true
 			}

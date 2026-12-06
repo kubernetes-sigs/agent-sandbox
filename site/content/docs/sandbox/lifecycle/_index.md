@@ -148,6 +148,7 @@ func main() {
 
 	client, err := sandbox.NewClient(ctx, sandbox.Options{
 		Namespace:           namespace,
+		RouterNamespace:     "agent-sandbox-system",
 		K8sHelper:           helper,
 		SandboxReadyTimeout: 15 * time.Second,
 	})

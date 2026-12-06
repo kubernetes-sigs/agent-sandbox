@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 from harbor.environments.base import BaseEnvironment
+from harbor.environments.capabilities import EnvironmentCapabilities
 from harbor.models.task.config import EnvironmentConfig
 from harbor.models.trial.config import ResourceMode
 
@@ -40,7 +41,7 @@ def make_env(task_dir: Path, trial_paths, env_config, **kwargs) -> AgentSandboxE
 def test_is_a_harbor_environment_with_static_capabilities(task_dir, trial_paths, env_config):
     env = make_env(task_dir, trial_paths, env_config, namespace="harbor")
     assert isinstance(env, BaseEnvironment) and env.type() == "agent-sandbox"
-    assert env.capabilities.stream is False and env.capabilities.docker_compose is False
+    assert env.capabilities == EnvironmentCapabilities()
     assert env.resource_capabilities().fractional_cpus is True
     assert env.options.namespace == "harbor"
     assert env.image == "alexgshaw/hello-world:v1"

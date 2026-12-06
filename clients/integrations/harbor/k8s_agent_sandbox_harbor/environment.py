@@ -163,9 +163,11 @@ class AgentSandboxEnvironment(BaseEnvironment):
         options = EnvironmentOptions.from_kwargs(dict(kwargs or {}))
         named = options.kube_context is not None
         configuration = sync_client.Configuration()
+        target = f"the API server of {options.kube_context or 'the current context'}"
         try:
             try:
                 sync_config.load_incluster_config(client_configuration=configuration)
+                target = "the in-cluster API server"
             except sync_config.ConfigException:
                 sync_config.load_kube_config(context=options.kube_context,
                                              client_configuration=configuration)
@@ -175,8 +177,8 @@ class AgentSandboxEnvironment(BaseEnvironment):
         try:
             groups = {g.name for g in api.get_api_versions(_request_timeout=_PREFLIGHT_TIMEOUT_S).groups}
         except Exception as exc:  # noqa: BLE001
-            message = (f"agent-sandbox environment: cannot reach the API server of "
-                       f"{options.kube_context or 'the current context'} ({configuration.host}): "
+            message = (f"agent-sandbox environment: cannot reach {target} "
+                       f"({configuration.host}): "
                        f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}")
             if named:
                 raise SystemExit(message) from exc

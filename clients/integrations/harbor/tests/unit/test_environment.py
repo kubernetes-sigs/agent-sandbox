@@ -294,6 +294,12 @@ def test_preflight_unreachable_named_context_fails_but_current_context_only_warn
         AgentSandboxEnvironment.preflight()
 
 
+def test_preflight_in_cluster_error_names_the_in_cluster_server(monkeypatch):
+    _patch_kube(monkeypatch, error=TimeoutError("connect timeout"), incluster=True)
+    with pytest.raises(SystemExit, match="cannot reach the in-cluster API server"):
+        AgentSandboxEnvironment.preflight(kwargs={"kube_context": "staging"})
+
+
 async def test_root_session_skips_su_for_root_requests(task_dir, trial_paths, env_config, fake_clients):
     env = make_env(task_dir, trial_paths, env_config)
     await env.start(force_build=False)

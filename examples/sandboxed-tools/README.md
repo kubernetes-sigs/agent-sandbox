@@ -263,7 +263,7 @@ The client loads your kubeconfig and opens a port-forward stream to a Pod behind
 
 `<context>` is a kubeconfig context name, taken verbatim, so names with `:`, `/` or `@` work, such as EKS's `arn:aws:eks:us-west-2:123456789012:cluster/prod`. Leave it empty (`kubeservice:///<namespace>/<service>`) for the current context. `<port>` is a Service port number or name. You can omit it when the Service has a single port.
 
-The client uses only the Service's selector and port mapping, so a headless Service (`clusterIP: None`) is enough. It gives the client a stable name with no routable in-cluster address. The ACP server manifest deliberately ships no Service (see the security notes above), so create a headless one next to the Deployment:
+The client uses only the Service's selector and port mapping, so a headless Service (`clusterIP: None`) is enough. It has no virtual IP, but its DNS name returns the pod IPs, so any workload in the cluster can reach the unauthenticated server through it. The manifest deliberately ships no Service (see the security notes above). Create this one only in a cluster where a NetworkPolicy limits access to the pod, or put an authenticating proxy in front:
 
 ```bash
 kubectl -n default expose deployment sandboxed-tools-acp-server --cluster-ip=None --port=8090

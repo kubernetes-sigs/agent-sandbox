@@ -128,7 +128,8 @@ func (c *Client) CreateSandbox(ctx context.Context, warmPoolName, namespace stri
 }
 
 // GetSandbox retrieves an existing sandbox by claim name. Returns the
-// cached handle if connected, otherwise re-attaches.
+// cached handle if connected, otherwise re-attaches. A suspended sandbox
+// returns a handle that is not ready; call Resume on it.
 func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*Sandbox, error) {
 	if namespace == "" {
 		namespace = defaultNamespace
@@ -176,19 +177,20 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 	sb.sandboxName = sandboxName
 	sb.mu.Unlock()
 
-	if err := sb.Open(ctx); err != nil {
+	if err := sb.Open(ctx); err != nil && !sb.suspendedLocally() {
 		return nil, fmt.Errorf("sandbox: failed to re-attach to claim %q in %q: %w", claimName, namespace, err)
 	}
 
 	// A concurrent GetSandbox/CreateSandbox for the same key may have installed
-	// a ready handle while we were attaching; adopt it if so.
+	// a handle while we were attaching; adopt it if so.
 	return c.trackOrAdoptRace(key, sb), nil
 }
 
 // trackOrAdoptRace resolves the registry race that both CreateSandbox and
-// GetSandbox can hit: another goroutine may have installed a ready handle for
-// key while sb was being opened/attached. Under the lock it re-checks for a
-// tracked ready handle; if one exists it adopts that handle and tears down only
+// GetSandbox can hit: another goroutine may have installed a handle for key
+// while sb was being opened/attached. Under the lock it re-checks for a tracked
+// handle that is ready, or suspended while sb is not ready; if one exists it
+// adopts that handle and tears down only
 // sb's redundant transport (Disconnect), returning the tracked handle.
 // Otherwise it registers sb and returns it.
 //
@@ -200,7 +202,7 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 // discard.
 func (c *Client) trackOrAdoptRace(key Key, sb *Sandbox) *Sandbox {
 	c.mu.Lock()
-	if tracked := c.registry[key]; tracked != nil && tracked.IsReady() {
+	if tracked := c.registry[key]; tracked != nil && (tracked.IsReady() || (tracked.suspendedLocally() && !sb.IsReady())) {
 		c.mu.Unlock()
 		if derr := sb.Disconnect(context.Background()); derr != nil {
 			c.log.Error(derr, "disconnecting redundant handle after registry race", "claim", key.ClaimName, "namespace", key.Namespace)

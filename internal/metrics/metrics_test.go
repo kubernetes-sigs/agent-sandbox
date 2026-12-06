@@ -30,6 +30,11 @@ import (
 	"sigs.k8s.io/agent-sandbox/internal/version"
 )
 
+func TestClaimLatencyBucketsResolveFastClaims(t *testing.T) {
+	require.Less(t, claimLatencyBuckets[0], float64(100))
+	require.IsIncreasing(t, claimLatencyBuckets)
+}
+
 func TestClaimLatencyRecording(t *testing.T) {
 	testCases := []struct {
 		name       string

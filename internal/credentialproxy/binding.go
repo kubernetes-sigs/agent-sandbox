@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/http"
 	"net/textproto"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -33,6 +34,7 @@ const (
 	defaultHTTPPort        int32  = 80
 	defaultGitUsername     string = "x-access-token"
 	authorizationHeaderKey string = "Authorization"
+	redactedPlaceholder    string = "[REDACTED]"
 )
 
 // AuthScheme defines how a secret value is formatted into an outbound HTTP request header.
@@ -55,22 +57,37 @@ var (
 	ErrInvalidBinding = errors.New("invalid credential binding")
 	// ErrStaleRevision indicates a proposed revision is not strictly newer than the active revision.
 	ErrStaleRevision = errors.New("stale credential binding revision")
-	// ErrAmbiguousBinding indicates more than one binding matched the same outbound request.
-	ErrAmbiguousBinding = errors.New("ambiguous credential bindings matched request")
+	// ErrAmbiguousBinding indicates two or more bindings overlap on the same request scope.
+	ErrAmbiguousBinding = errors.New("ambiguous credential bindings")
 )
+
+// Headers forbidden as credential injection targets to prevent HTTP framing or routing smuggling.
+var forbiddenTargetHeaders = map[string]struct{}{
+	"Host":                {},
+	"Content-Length":      {},
+	"Transfer-Encoding":   {},
+	"Connection":          {},
+	"Proxy-Connection":    {},
+	"Keep-Alive":          {},
+	"Proxy-Authenticate":  {},
+	"Proxy-Authorization": {},
+	"Te":                  {},
+	"Trailer":             {},
+	"Upgrade":             {},
+}
 
 // Binding maps an outbound HTTP/HTTPS destination scope to an injected credential header.
 type Binding struct {
-	Name       string
-	Scheme     string
-	Host       string
-	Port       int32
-	PathPrefix string
-	Methods    []string
-	AuthScheme AuthScheme
-	HeaderName string
-	Username   string
-	Secret     string
+	Name       string     `json:"name"`
+	Scheme     string     `json:"scheme,omitempty"`
+	Host       string     `json:"host"`
+	Port       int32      `json:"port,omitempty"`
+	PathPrefix string     `json:"pathPrefix,omitempty"`
+	Methods    []string   `json:"methods,omitempty"`
+	AuthScheme AuthScheme `json:"authScheme"`
+	HeaderName string     `json:"headerName,omitempty"`
+	Username   string     `json:"username,omitempty"`
+	Secret     string     `json:"secret"`
 }
 
 type compiledBinding struct {
@@ -83,15 +100,17 @@ type compiledBinding struct {
 	methods       []string
 	headerKey     string
 	renderedValue string
+	rawSecret     string
 }
 
 // MatchTarget carries the normalized attributes of an outbound HTTP request evaluated against bindings.
 type MatchTarget struct {
-	Scheme string
-	Host   string
-	Port   int32
-	Method string
-	Path   string
+	Scheme  string
+	Host    string
+	Port    int32
+	Method  string
+	Path    string
+	RawPath string
 }
 
 // MatchResult contains the non-sensitive binding name and pre-rendered header to inject.
@@ -106,17 +125,34 @@ type Snapshot struct {
 	revision   int64
 	exactHosts map[string][]*compiledBinding
 	wildcards  []*compiledBinding
+	secrets    []string
+}
+
+// StoreOption configures validation policy on a Store.
+type StoreOption func(*Store)
+
+// WithAllowPlaintextHTTP permits bindings with scheme "http" (disallowed by default).
+func WithAllowPlaintextHTTP() StoreOption {
+	return func(s *Store) {
+		s.allowPlaintextHTTP = true
+	}
 }
 
 // Store manages atomic, fail-closed transitions between immutable binding snapshots.
 type Store struct {
-	writeMu sync.Mutex
-	active  atomic.Pointer[Snapshot]
+	allowPlaintextHTTP bool
+	writeMu            sync.Mutex
+	active             atomic.Pointer[Snapshot]
 }
 
 // NewStore creates a Store initialized at revision 0 with zero active bindings.
-func NewStore() *Store {
+func NewStore(opts ...StoreOption) *Store {
 	s := &Store{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 	s.active.Store(&Snapshot{
 		revision:   0,
 		exactHosts: make(map[string][]*compiledBinding),
@@ -134,13 +170,13 @@ func (s *Store) Load() *Snapshot {
 	return s.active.Load()
 }
 
-// ApplyRevision validates bindings and atomically installs them if revision exceeds ActiveRevision.
-// On any validation error, the existing snapshot remains active unchanged (fail-closed).
+// ApplyRevision validates bindings (including pairwise overlap checks) and atomically installs them
+// if revision exceeds ActiveRevision. On any validation error, the existing snapshot stays active.
 func (s *Store) ApplyRevision(revision int64, bindings []Binding) error {
 	if revision <= 0 {
 		return fmt.Errorf("%w: revision %d must be positive", ErrStaleRevision, revision)
 	}
-	snap, err := compileSnapshot(revision, bindings)
+	snap, err := compileSnapshot(revision, bindings, s.allowPlaintextHTTP)
 	if err != nil {
 		return err
 	}
@@ -168,7 +204,6 @@ func (s *Store) RevokeAll() {
 }
 
 // HasHostBinding reports whether any active binding covers (scheme, host, port).
-// Used by the CONNECT handler to splice unbound HTTPS traffic without TLS termination.
 func (sn *Snapshot) HasHostBinding(scheme, host string, port int32) bool {
 	normScheme := strings.ToLower(strings.TrimSpace(scheme))
 	normHost := normalizeHost(host)
@@ -188,19 +223,38 @@ func (sn *Snapshot) HasHostBinding(scheme, host string, port int32) bool {
 	return false
 }
 
+// RedactResponseHeaders scrubs any known raw or rendered credential values echoed in upstream response headers.
+func (sn *Snapshot) RedactResponseHeaders(h http.Header) {
+	if len(sn.secrets) == 0 || len(h) == 0 {
+		return
+	}
+	for key, vals := range h {
+		for i, v := range vals {
+			redacted := v
+			for _, secret := range sn.secrets {
+				if strings.Contains(redacted, secret) {
+					redacted = strings.ReplaceAll(redacted, secret, redactedPlaceholder)
+				}
+			}
+			vals[i] = redacted
+		}
+		h[key] = vals
+	}
+}
+
 // Match evaluates target against the snapshot and returns at most one matching binding.
-// If multiple bindings match the same request, ErrAmbiguousBinding is returned (fail-closed).
+// Requests carrying encoded path separators or dot-segment traversal escape attempts do not match.
 func (sn *Snapshot) Match(target MatchTarget) (MatchResult, bool, error) {
 	normScheme := strings.ToLower(strings.TrimSpace(target.Scheme))
 	normHost := normalizeHost(target.Host)
 	if normHost == "" {
 		return MatchResult{}, false, nil
 	}
-	method := strings.ToUpper(strings.TrimSpace(target.Method))
-	reqPath := target.Path
-	if reqPath == "" {
-		reqPath = "/"
+	reqPath, ok := canonicalizeRequestPath(target.Path, target.RawPath)
+	if !ok {
+		return MatchResult{}, false, nil
 	}
+	method := strings.ToUpper(strings.TrimSpace(target.Method))
 
 	var matched []*compiledBinding
 	for _, b := range sn.exactHosts[normHost] {
@@ -243,14 +297,37 @@ func (b *compiledBinding) matchesRequest(scheme string, port int32, method, reqP
 	return hasPathBoundaryPrefix(reqPath, b.pathPrefix)
 }
 
-func compileSnapshot(revision int64, bindings []Binding) (*Snapshot, error) {
+func canonicalizeRequestPath(decodedPath, rawPath string) (string, bool) {
+	if hasAmbiguousEncodedSeparators(rawPath) || strings.Contains(decodedPath, "\\") {
+		return "", false
+	}
+	if decodedPath == "" {
+		return "/", true
+	}
+	if !strings.HasPrefix(decodedPath, "/") {
+		return "", false
+	}
+	return path.Clean(decodedPath), true
+}
+
+func hasAmbiguousEncodedSeparators(rawPath string) bool {
+	if rawPath == "" {
+		return false
+	}
+	lower := strings.ToLower(rawPath)
+	return strings.Contains(lower, "%2f") || strings.Contains(lower, "%5c") || strings.Contains(lower, "%00")
+}
+
+func compileSnapshot(revision int64, bindings []Binding, allowHTTP bool) (*Snapshot, error) {
 	snap := &Snapshot{
 		revision:   revision,
 		exactHosts: make(map[string][]*compiledBinding),
 	}
 	seenNames := make(map[string]struct{}, len(bindings))
+	compiled := make([]*compiledBinding, 0, len(bindings))
+
 	for i := range bindings {
-		cb, err := compileBinding(bindings[i])
+		cb, err := compileBinding(bindings[i], allowHTTP)
 		if err != nil {
 			return nil, err
 		}
@@ -258,16 +335,72 @@ func compileSnapshot(revision int64, bindings []Binding) (*Snapshot, error) {
 			return nil, fmt.Errorf("%w: duplicate binding name %q", ErrInvalidBinding, cb.name)
 		}
 		seenNames[cb.name] = struct{}{}
+		compiled = append(compiled, cb)
+	}
+
+	for i := range compiled {
+		for j := i + 1; j < len(compiled); j++ {
+			if bindingsOverlap(compiled[i], compiled[j]) {
+				return nil, fmt.Errorf("%w: %q overlaps with %q", ErrAmbiguousBinding, compiled[i].name, compiled[j].name)
+			}
+		}
+	}
+
+	for _, cb := range compiled {
 		if cb.exactHost != "" {
 			snap.exactHosts[cb.exactHost] = append(snap.exactHosts[cb.exactHost], cb)
 		} else {
 			snap.wildcards = append(snap.wildcards, cb)
 		}
+		snap.secrets = appendUniqueSecret(snap.secrets, cb.renderedValue)
+		snap.secrets = appendUniqueSecret(snap.secrets, cb.rawSecret)
 	}
 	return snap, nil
 }
 
-func compileBinding(in Binding) (*compiledBinding, error) {
+func appendUniqueSecret(list []string, val string) []string {
+	if val == "" || slices.Contains(list, val) {
+		return list
+	}
+	return append(list, val)
+}
+
+func bindingsOverlap(a, b *compiledBinding) bool {
+	if a.scheme != b.scheme || a.port != b.port {
+		return false
+	}
+	if !hostsOverlap(a, b) || !methodsOverlap(a.methods, b.methods) {
+		return false
+	}
+	return hasPathBoundaryPrefix(a.pathPrefix, b.pathPrefix) || hasPathBoundaryPrefix(b.pathPrefix, a.pathPrefix)
+}
+
+func hostsOverlap(a, b *compiledBinding) bool {
+	switch {
+	case a.exactHost != "" && b.exactHost != "":
+		return a.exactHost == b.exactHost
+	case a.exactHost != "" && b.wildcardSuf != "":
+		return matchesWildcardSuffix(a.exactHost, b.wildcardSuf)
+	case a.wildcardSuf != "" && b.exactHost != "":
+		return matchesWildcardSuffix(b.exactHost, a.wildcardSuf)
+	default:
+		return a.wildcardSuf == b.wildcardSuf
+	}
+}
+
+func methodsOverlap(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return true
+	}
+	for _, m := range a {
+		if slices.Contains(b, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func compileBinding(in Binding, allowHTTP bool) (*compiledBinding, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" || len(name) > 63 {
 		return nil, fmt.Errorf("%w: binding name must be 1..63 characters", ErrInvalidBinding)
@@ -282,6 +415,9 @@ func compileBinding(in Binding) (*compiledBinding, error) {
 	}
 	if scheme != "https" && scheme != "http" {
 		return nil, fmt.Errorf("%w: binding %q unsupported scheme %q", ErrInvalidBinding, name, in.Scheme)
+	}
+	if scheme == "http" && !allowHTTP {
+		return nil, fmt.Errorf("%w: binding %q plaintext http injection is disabled by policy", ErrInvalidBinding, name)
 	}
 
 	port := in.Port
@@ -302,11 +438,15 @@ func compileBinding(in Binding) (*compiledBinding, error) {
 	}
 
 	pathPrefix := strings.TrimSpace(in.PathPrefix)
-	if pathPrefix != "" && !strings.HasPrefix(pathPrefix, "/") {
-		return nil, fmt.Errorf("%w: binding %q pathPrefix must start with '/'", ErrInvalidBinding, name)
-	}
-	if len(pathPrefix) > 1 {
-		pathPrefix = strings.TrimSuffix(pathPrefix, "/")
+	if pathPrefix != "" {
+		if !strings.HasPrefix(pathPrefix, "/") || strings.Contains(pathPrefix, "\\") {
+			return nil, fmt.Errorf("%w: binding %q pathPrefix must start with '/'", ErrInvalidBinding, name)
+		}
+		cleaned := path.Clean(pathPrefix)
+		if cleaned != strings.TrimSuffix(pathPrefix, "/") && pathPrefix != "/" {
+			return nil, fmt.Errorf("%w: binding %q pathPrefix %q must be canonical without dot segments", ErrInvalidBinding, name, in.PathPrefix)
+		}
+		pathPrefix = cleaned
 	}
 
 	methods := make([]string, 0, len(in.Methods))
@@ -324,6 +464,9 @@ func compileBinding(in Binding) (*compiledBinding, error) {
 	if err != nil {
 		return nil, err
 	}
+	if isForbiddenTargetHeader(headerKey) {
+		return nil, fmt.Errorf("%w: binding %q cannot target restricted protocol header %q", ErrInvalidBinding, name, headerKey)
+	}
 
 	return &compiledBinding{
 		name:          name,
@@ -335,13 +478,24 @@ func compileBinding(in Binding) (*compiledBinding, error) {
 		methods:       methods,
 		headerKey:     headerKey,
 		renderedValue: renderedValue,
+		rawSecret:     in.Secret,
 	}, nil
+}
+
+func isForbiddenTargetHeader(canonicalKey string) bool {
+	if _, blocked := forbiddenTargetHeaders[canonicalKey]; blocked {
+		return true
+	}
+	return strings.HasPrefix(canonicalKey, "Proxy-")
 }
 
 func renderHeader(name string, in Binding) (string, string, error) {
 	switch in.AuthScheme {
 	case AuthSchemeBearer:
-		headerKey := canonicalHeaderOrDefault(in.HeaderName, authorizationHeaderKey)
+		headerKey, err := validateOptionalHeaderName(name, in.HeaderName, authorizationHeaderKey)
+		if err != nil {
+			return "", "", err
+		}
 		return headerKey, "Bearer " + in.Secret, nil
 	case AuthSchemeBasic:
 		user := strings.TrimSpace(in.Username)
@@ -352,14 +506,17 @@ func renderHeader(name string, in Binding) (string, string, error) {
 			return "", "", fmt.Errorf("%w: binding %q invalid basic-auth username", ErrInvalidBinding, name)
 		}
 		encoded := base64.StdEncoding.EncodeToString([]byte(user + ":" + in.Secret))
-		headerKey := canonicalHeaderOrDefault(in.HeaderName, authorizationHeaderKey)
+		headerKey, err := validateOptionalHeaderName(name, in.HeaderName, authorizationHeaderKey)
+		if err != nil {
+			return "", "", err
+		}
 		return headerKey, "Basic " + encoded, nil
 	case AuthSchemeHeader:
-		trimmed := strings.TrimSpace(in.HeaderName)
-		if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n:") {
-			return "", "", fmt.Errorf("%w: binding %q requires a valid headerName for AuthSchemeHeader", ErrInvalidBinding, name)
+		headerKey, err := validateRequiredHeaderName(name, in.HeaderName)
+		if err != nil {
+			return "", "", err
 		}
-		return textproto.CanonicalMIMEHeaderKey(trimmed), in.Secret, nil
+		return headerKey, in.Secret, nil
 	case AuthSchemeUnspecified:
 		return "", "", fmt.Errorf("%w: binding %q authScheme must be specified", ErrInvalidBinding, name)
 	default:
@@ -367,12 +524,31 @@ func renderHeader(name string, in Binding) (string, string, error) {
 	}
 }
 
-func canonicalHeaderOrDefault(raw, fallback string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return fallback
+func validateOptionalHeaderName(bindingName, raw, fallback string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return fallback, nil
 	}
-	return textproto.CanonicalMIMEHeaderKey(trimmed)
+	return validateRequiredHeaderName(bindingName, raw)
+}
+
+func validateRequiredHeaderName(bindingName, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !isValidHTTPToken(trimmed) {
+		return "", fmt.Errorf("%w: binding %q invalid HTTP header name %q", ErrInvalidBinding, bindingName, raw)
+	}
+	return textproto.CanonicalMIMEHeaderKey(trimmed), nil
+}
+
+func isValidHTTPToken(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		isSymbol := strings.ContainsRune("!#$%&'*+-.^_`|~", rune(c))
+		if !isAlphaNum && !isSymbol {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 func parseHostPattern(raw string) (string, string, error) {
@@ -413,8 +589,7 @@ func hasPathBoundaryPrefix(reqPath, prefix string) bool {
 	if len(reqPath) == len(prefix) {
 		return true
 	}
-	next := reqPath[len(prefix)]
-	return next == '/'
+	return reqPath[len(prefix)] == '/'
 }
 
 func normalizeHost(hostPort string) string {

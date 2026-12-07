@@ -16,8 +16,10 @@ package credentialproxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,12 +39,13 @@ const (
 	defaultResponseHeaderTimeout = 30 * time.Second
 	defaultIdleConnTimeout       = 30 * time.Second
 	readHeaderMaxTimeout         = 15 * time.Second
+	maxTLSClientHelloRecordBytes = 16384
 )
 
 var (
 	// ErrBlockedAddress indicates the resolved upstream IP falls in a non-public or metadata range.
 	ErrBlockedAddress = errors.New("upstream address blocked by egress SSRF policy")
-	// ErrHostMismatch indicates a TLS SNI or inner HTTP Host did not match the CONNECT authority.
+	// ErrHostMismatch indicates a TLS SNI or inner HTTP Host did not match the tunnel authority.
 	ErrHostMismatch = errors.New("request host does not match tunnel authority")
 )
 
@@ -111,8 +115,9 @@ func WithAuditHook(hook func(AuditEvent)) Option {
 	}
 }
 
-// Proxy is an HTTP forward and HTTPS CONNECT egress proxy that selectively terminates TLS
-// for credential-bound hosts, splices unbound HTTPS streams without MITM, and injects headers.
+// Proxy is an HTTP forward, HTTPS CONNECT, and transparent TLS SNI egress proxy that selectively
+// terminates TLS for credential-bound hosts, splices unbound HTTPS streams without MITM,
+// injects scoped credential headers, and redacts echoed credentials from upstream response headers.
 type Proxy struct {
 	store       *Store
 	ca          *CA
@@ -177,6 +182,40 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.handleForwardHTTP(w, r)
 }
 
+// HandleTransparentTLS inspects the initial TLS ClientHello SNI on an intercepted TCP connection
+// (e.g. redirected via iptables/netns on port 443 without HTTPS_PROXY configuration).
+// Bound hosts undergo TLS termination and header injection; unbound hosts are spliced directly via TCP.
+func (p *Proxy) HandleTransparentTLS(ctx context.Context, clientConn net.Conn, targetPort int32) {
+	defer func() { _ = clientConn.Close() }()
+	if targetPort <= 0 || targetPort > 65535 {
+		targetPort = defaultHTTPSPort
+	}
+
+	_ = clientConn.SetReadDeadline(time.Now().Add(defaultTLSHandshakeTimeout))
+	sni, replayedConn, err := peekTLSClientHelloSNI(clientConn)
+	_ = clientConn.SetReadDeadline(time.Time{})
+	if err != nil || sni == "" {
+		return
+	}
+
+	host := normalizeHost(sni)
+	if host == "" {
+		return
+	}
+	targetAddr := net.JoinHostPort(host, strconv.Itoa(int(targetPort)))
+
+	if !p.store.Load().HasHostBinding("https", host, targetPort) {
+		upConn, dialErr := p.dialContext(ctx, "tcp", targetAddr)
+		if dialErr != nil {
+			return
+		}
+		spliceConns(replayedConn, upConn)
+		return
+	}
+
+	p.serveTLSStream(ctx, replayedConn, host, targetPort, targetAddr)
+}
+
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	host, port, err := extractHostAndPort(r, "https")
 	if err != nil || host == "" {
@@ -185,16 +224,21 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	targetAddr := net.JoinHostPort(host, strconv.Itoa(int(port)))
 
-	snap := p.store.Load()
-	if !snap.HasHostBinding("https", host, port) {
-		p.spliceTunnel(w, r, targetAddr)
+	if !p.store.Load().HasHostBinding("https", host, port) {
+		p.spliceConnectTunnel(w, r, targetAddr)
 		return
 	}
 
-	p.interceptTLS(w, r, host, port, targetAddr)
+	rawConn, err := hijackTunnel(w)
+	if err != nil {
+		return
+	}
+	defer func() { _ = rawConn.Close() }()
+
+	p.serveTLSStream(r.Context(), rawConn, host, port, targetAddr)
 }
 
-func (p *Proxy) spliceTunnel(w http.ResponseWriter, r *http.Request, targetAddr string) {
+func (p *Proxy) spliceConnectTunnel(w http.ResponseWriter, r *http.Request, targetAddr string) {
 	upConn, err := p.dialContext(r.Context(), "tcp", targetAddr)
 	if err != nil {
 		status := http.StatusBadGateway
@@ -210,7 +254,10 @@ func (p *Proxy) spliceTunnel(w http.ResponseWriter, r *http.Request, targetAddr 
 		_ = upConn.Close()
 		return
 	}
+	spliceConns(clientConn, upConn)
+}
 
+func spliceConns(clientConn, upConn net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -228,24 +275,17 @@ func (p *Proxy) spliceTunnel(w http.ResponseWriter, r *http.Request, targetAddr 
 	_ = upConn.Close()
 }
 
-func (p *Proxy) interceptTLS(w http.ResponseWriter, r *http.Request, tunnelHost string, tunnelPort int32, tunnelAddr string) {
+func (p *Proxy) serveTLSStream(ctx context.Context, rawConn net.Conn, tunnelHost string, tunnelPort int32, tunnelAddr string) {
 	leafCert, err := p.ca.CertificateForHost(tunnelHost)
 	if err != nil {
-		http.Error(w, "cannot issue tunnel certificate", http.StatusBadGateway)
 		return
 	}
-
-	rawConn, err := hijackTunnel(w)
-	if err != nil {
-		return
-	}
-	defer func() { _ = rawConn.Close() }()
 
 	tlsCfg := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			if hello.ServerName != "" && normalizeHost(hello.ServerName) != tunnelHost {
-				return nil, fmt.Errorf("%w: SNI %q != CONNECT host %q", ErrHostMismatch, hello.ServerName, tunnelHost)
+				return nil, fmt.Errorf("%w: SNI %q != tunnel host %q", ErrHostMismatch, hello.ServerName, tunnelHost)
 			}
 			return leafCert, nil
 		},
@@ -254,7 +294,7 @@ func (p *Proxy) interceptTLS(w http.ResponseWriter, r *http.Request, tunnelHost 
 	tlsConn := tls.Server(rawConn, tlsCfg)
 	defer func() { _ = tlsConn.Close() }()
 
-	handshakeCtx, cancel := context.WithTimeout(r.Context(), defaultTLSHandshakeTimeout)
+	handshakeCtx, cancel := context.WithTimeout(ctx, defaultTLSHandshakeTimeout)
 	err = tlsConn.HandshakeContext(handshakeCtx)
 	cancel()
 	if err != nil {
@@ -270,7 +310,9 @@ func (p *Proxy) interceptTLS(w http.ResponseWriter, r *http.Request, tunnelHost 
 		}
 		_ = tlsConn.SetReadDeadline(time.Time{})
 
-		shouldClose := p.serveInterceptedRequest(r.Context(), tlsConn, innerReq, tunnelHost, tunnelPort, tunnelAddr)
+		// If the host lost all active bindings while this decrypted connection was open,
+		// close the connection when idle or ensure no retired credentials can be injected.
+		shouldClose := p.serveInterceptedRequest(ctx, tlsConn, innerReq, tunnelHost, tunnelPort, tunnelAddr)
 		_ = innerReq.Body.Close()
 		if shouldClose {
 			return
@@ -286,15 +328,21 @@ func (p *Proxy) serveInterceptedRequest(
 	tunnelPort int32,
 	tunnelAddr string,
 ) bool {
+	if strings.TrimSpace(innerReq.Host) == "" && innerReq.ProtoAtLeast(1, 1) {
+		writeSimpleError(tlsConn, innerReq.ProtoMajor, innerReq.ProtoMinor, http.StatusBadRequest, "missing Host header")
+		return true
+	}
 	if innerReq.Host != "" {
 		reqHost, reqPort, err := parseAuthorityHostAndPort(innerReq.Host, "https")
-		if err != nil || reqHost != tunnelHost || (strings.Contains(innerReq.Host, ":") && reqPort != tunnelPort) {
-			writeSimpleError(tlsConn, innerReq.ProtoMajor, innerReq.ProtoMinor, http.StatusMisdirectedRequest, "inner Host header does not match CONNECT tunnel")
+		if err != nil || reqHost != tunnelHost || reqPort != tunnelPort {
+			writeSimpleError(tlsConn, innerReq.ProtoMajor, innerReq.ProtoMinor, http.StatusMisdirectedRequest, "inner Host header does not match tunnel authority")
 			return true
 		}
 	}
 
+	bodyTracker := trackBodyEOF(innerReq.Body)
 	outReq := innerReq.Clone(parentCtx)
+	outReq.Body = bodyTracker
 	outReq.RequestURI = ""
 	outReq.URL.Scheme = "https"
 	if tunnelPort == defaultHTTPSPort {
@@ -306,7 +354,8 @@ func (p *Proxy) serveInterceptedRequest(
 	}
 	stripHopByHopHeaders(outReq.Header)
 
-	if status, msg := p.applyBindingToRequest(outReq, "https", tunnelHost, tunnelPort); status != 0 {
+	snap := p.store.Load()
+	if status, msg := p.applyBindingToRequest(snap, outReq, "https", tunnelHost, tunnelPort); status != 0 {
 		writeSimpleError(tlsConn, innerReq.ProtoMajor, innerReq.ProtoMinor, status, msg)
 		return true
 	}
@@ -322,10 +371,18 @@ func (p *Proxy) serveInterceptedRequest(
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	snap.RedactResponseHeaders(resp.Header)
+
+	// Close the tunnel if the request body was not fully drained (e.g. early upstream 302/401)
+	// to prevent remaining body bytes from desynchronizing the next keep-alive request.
+	unconsumedBody := innerReq.ContentLength != 0 && !bodyTracker.sawEOF.Load()
+	if unconsumedBody {
+		resp.Close = true
+	}
 	if err := resp.Write(tlsConn); err != nil {
 		return true
 	}
-	return innerReq.Close || resp.Close
+	return innerReq.Close || resp.Close || unconsumedBody
 }
 
 func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
@@ -343,7 +400,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	outReq.RequestURI = ""
 	stripHopByHopHeaders(outReq.Header)
 
-	if status, msg := p.applyBindingToRequest(outReq, "http", host, port); status != 0 {
+	snap := p.store.Load()
+	if status, msg := p.applyBindingToRequest(snap, outReq, "http", host, port); status != 0 {
 		http.Error(w, msg, status)
 		return
 	}
@@ -360,19 +418,20 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = resp.Body.Close() }()
 
 	stripHopByHopHeaders(resp.Header)
+	snap.RedactResponseHeaders(resp.Header)
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)
 }
 
-func (p *Proxy) applyBindingToRequest(outReq *http.Request, scheme, host string, port int32) (int, string) {
-	snap := p.store.Load()
+func (p *Proxy) applyBindingToRequest(snap *Snapshot, outReq *http.Request, scheme, host string, port int32) (int, string) {
 	res, matched, err := snap.Match(MatchTarget{
-		Scheme: scheme,
-		Host:   host,
-		Port:   port,
-		Method: outReq.Method,
-		Path:   outReq.URL.Path,
+		Scheme:  scheme,
+		Host:    host,
+		Port:    port,
+		Method:  outReq.Method,
+		Path:    outReq.URL.Path,
+		RawPath: outReq.URL.RawPath,
 	})
 	if err != nil {
 		return http.StatusBadGateway, "ambiguous credential binding configuration"
@@ -438,6 +497,140 @@ func IsBlockedTargetIP(ip net.IP) bool {
 		return true
 	}
 	return false
+}
+
+// peekTLSClientHelloSNI reads the initial TLS handshake record without consuming it from the returned net.Conn,
+// extracting the server_name extension (RFC 6066) if present.
+func peekTLSClientHelloSNI(conn net.Conn) (string, net.Conn, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		return "", nil, err
+	}
+	// TLS record type 0x16 == Handshake.
+	if hdr[0] != 0x16 {
+		return "", nil, errors.New("not a TLS handshake record")
+	}
+	recLen := int(binary.BigEndian.Uint16(hdr[3:5]))
+	if recLen <= 0 || recLen > maxTLSClientHelloRecordBytes {
+		return "", nil, errors.New("invalid TLS ClientHello record length")
+	}
+	payload := make([]byte, recLen)
+	if _, err := io.ReadFull(conn, payload); err != nil {
+		return "", nil, err
+	}
+
+	raw := make([]byte, 5+recLen)
+	copy(raw[:5], hdr[:])
+	copy(raw[5:], payload)
+	replayed := &prefixedConn{
+		Conn:   conn,
+		reader: io.MultiReader(bytes.NewReader(raw), conn),
+	}
+
+	sni := parseClientHelloSNI(payload)
+	return sni, replayed, nil
+}
+
+func parseClientHelloSNI(b []byte) string {
+	// Handshake message: type (1, ClientHello == 0x01) + uint24 length + version (2) + random (32).
+	if len(b) < 4+2+32 || b[0] != 0x01 {
+		return ""
+	}
+	msgLen := int(b[1])<<16 | int(b[2])<<8 | int(b[3])
+	if msgLen+4 > len(b) {
+		return ""
+	}
+	b = b[4 : 4+msgLen]
+	pos := 2 + 32
+
+	// Session ID (1-byte length).
+	if pos+1 > len(b) {
+		return ""
+	}
+	sidLen := int(b[pos])
+	pos += 1 + sidLen
+
+	// Cipher Suites (2-byte length).
+	if pos+2 > len(b) {
+		return ""
+	}
+	csLen := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+	pos += 2 + csLen
+
+	// Compression Methods (1-byte length).
+	if pos+1 > len(b) {
+		return ""
+	}
+	compLen := int(b[pos])
+	pos += 1 + compLen
+
+	// Extensions (2-byte total length).
+	if pos+2 > len(b) {
+		return ""
+	}
+	extTotal := int(binary.BigEndian.Uint16(b[pos : pos+2]))
+	pos += 2
+	if pos+extTotal > len(b) {
+		return ""
+	}
+	exts := b[pos : pos+extTotal]
+
+	for len(exts) >= 4 {
+		extType := binary.BigEndian.Uint16(exts[0:2])
+		extLen := int(binary.BigEndian.Uint16(exts[2:4]))
+		exts = exts[4:]
+		if extLen > len(exts) {
+			return ""
+		}
+		extData := exts[:extLen]
+		exts = exts[extLen:]
+
+		// Extension 0x0000 == server_name.
+		if extType != 0x0000 || len(extData) < 2 {
+			continue
+		}
+		listLen := int(binary.BigEndian.Uint16(extData[0:2]))
+		extData = extData[2:]
+		if listLen > len(extData) {
+			return ""
+		}
+		names := extData[:listLen]
+		for len(names) >= 3 {
+			nameType := names[0]
+			nameLen := int(binary.BigEndian.Uint16(names[1:3]))
+			names = names[3:]
+			if nameLen > len(names) {
+				return ""
+			}
+			if nameType == 0x00 {
+				return string(names[:nameLen])
+			}
+			names = names[nameLen:]
+		}
+	}
+	return ""
+}
+
+type eofTrackingReadCloser struct {
+	io.ReadCloser
+	sawEOF atomic.Bool
+}
+
+func trackBodyEOF(rc io.ReadCloser) *eofTrackingReadCloser {
+	if rc == nil || rc == http.NoBody {
+		t := &eofTrackingReadCloser{ReadCloser: http.NoBody}
+		t.sawEOF.Store(true)
+		return t
+	}
+	return &eofTrackingReadCloser{ReadCloser: rc}
+}
+
+func (t *eofTrackingReadCloser) Read(p []byte) (int, error) {
+	n, err := t.ReadCloser.Read(p)
+	if errors.Is(err, io.EOF) {
+		t.sawEOF.Store(true)
+	}
+	return n, err
 }
 
 type prefixedConn struct {

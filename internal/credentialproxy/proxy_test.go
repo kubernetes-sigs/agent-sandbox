@@ -15,6 +15,7 @@
 package credentialproxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -23,6 +24,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"math/big"
 	"net"
@@ -154,12 +156,15 @@ func combinedPool(proxyRoot *x509.Certificate, base *x509.CertPool) *x509.CertPo
 	return clone
 }
 
-func TestProxy_SelectiveHTTPSInterceptionAndPassthrough(t *testing.T) {
+func TestProxy_SelectiveHTTPSInterceptionAndResponseRedaction(t *testing.T) {
 	h := newUpstreamHarness(t)
 
 	var seenAPIAuth atomic.Value
 	h.startTLSServer(t, "api.service.example", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seenAPIAuth.Store(r.Header.Get("Authorization"))
+		// Upstream accidentally echoes both rendered Authorization and raw secret in debug response headers.
+		w.Header().Set("X-Debug-Echo-Auth", r.Header.Get("Authorization"))
+		w.Header().Set("X-Debug-Raw", "token=s3cr3t-api-token")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "authenticated-ok")
 	}))
@@ -189,7 +194,7 @@ func TestProxy_SelectiveHTTPSInterceptionAndPassthrough(t *testing.T) {
 		eventsMu.Unlock()
 	}))
 
-	// 1. Credential-bound host undergoes TLS termination and receives Bearer token.
+	// 1. Credential-bound host undergoes TLS termination, receives Bearer token, and redacts echoed response headers.
 	resp, err := client.Get("https://api.service.example/v1/repos")
 	require.NoError(t, err)
 	body, err := io.ReadAll(resp.Body)
@@ -198,6 +203,8 @@ func TestProxy_SelectiveHTTPSInterceptionAndPassthrough(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, "authenticated-ok", string(body))
 	assert.Equal(t, "Bearer s3cr3t-api-token", seenAPIAuth.Load())
+	assert.Equal(t, "[REDACTED]", resp.Header.Get("X-Debug-Echo-Auth"))
+	assert.Equal(t, "token=[REDACTED]", resp.Header.Get("X-Debug-Raw"))
 	require.NotNil(t, resp.TLS)
 	require.NotEmpty(t, resp.TLS.PeerCertificates)
 	assert.Equal(t, ca.rootCert.Subject.CommonName, resp.TLS.PeerCertificates[0].Issuer.CommonName)
@@ -223,14 +230,16 @@ func TestProxy_SelectiveHTTPSInterceptionAndPassthrough(t *testing.T) {
 	eventsMu.Unlock()
 }
 
-func TestProxy_GitSmartHTTPSPathScopedInjection(t *testing.T) {
+func TestProxy_GitSmartHTTPSAndPathTraversalProtection(t *testing.T) {
 	h := newUpstreamHarness(t)
 
 	var mu sync.Mutex
-	seenByPath := make(map[string]string)
+	seenByURI := make(map[string]string)
 	h.startTLSServer(t, "git.hosting.example", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bodyBytes, _ := io.ReadAll(r.Body)
 		mu.Lock()
-		seenByPath[r.URL.Path] = r.Header.Get("Authorization")
+		seenByURI[r.Method+" "+r.URL.RequestURI()+" len="+string(rune('0'+len(bodyBytes)))] = r.Header.Get("Authorization")
+		seenByURI[r.URL.RequestURI()] = r.Header.Get("Authorization")
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -248,27 +257,155 @@ func TestProxy_GitSmartHTTPSPathScopedInjection(t *testing.T) {
 	require.NoError(t, err)
 	client := startTestProxy(t, store, ca, h)
 
-	// Matching repository smart-HTTP endpoint receives Basic x-access-token:<pat>.
-	resp1, err := client.Get("https://git.hosting.example/tenant-a/project.git/info/refs?service=git-upload-pack")
+	// 1. Git clone discovery & git push (POST git-receive-pack) receive Basic auth.
+	resp1, err := client.Get("https://git.hosting.example/tenant-a/project.git/info/refs?service=git-receive-pack")
 	require.NoError(t, err)
 	require.NoError(t, resp1.Body.Close())
 	assert.Equal(t, http.StatusOK, resp1.StatusCode)
 
-	// Sibling prefix "/tenant-a/project.git-other" and different org must NOT receive credentials.
+	pushResp, err := client.Post(
+		"https://git.hosting.example/tenant-a/project.git/git-receive-pack",
+		"application/x-git-receive-pack-request",
+		strings.NewReader("packfile"),
+	)
+	require.NoError(t, err)
+	require.NoError(t, pushResp.Body.Close())
+	assert.Equal(t, http.StatusOK, pushResp.StatusCode)
+
+	// 2. Sibling prefix and different org do NOT receive credentials.
 	resp2, err := client.Get("https://git.hosting.example/tenant-a/project.git-other/info/refs")
 	require.NoError(t, err)
 	require.NoError(t, resp2.Body.Close())
 
-	resp3, err := client.Get("https://git.hosting.example/tenant-b/other.git/info/refs")
+	// 3. Dot-segment path traversal (`curl --path-as-is`) and encoded `%2f` separator attacks MUST NOT receive credentials.
+	traversalReq := &http.Request{
+		Method: http.MethodGet,
+		URL: &url.URL{
+			Scheme: "https",
+			Host:   "git.hosting.example",
+			Path:   "/tenant-a/project.git/../../tenant-b/secret.git/info/refs",
+		},
+		Header: make(http.Header),
+	}
+	travResp, err := client.Do(traversalReq)
 	require.NoError(t, err)
-	require.NoError(t, resp3.Body.Close())
+	require.NoError(t, travResp.Body.Close())
+
+	encodedSlashReq := &http.Request{
+		Method: http.MethodGet,
+		URL: &url.URL{
+			Scheme:  "https",
+			Host:    "git.hosting.example",
+			Path:    "/tenant-a/project.git/../../tenant-b/secret.git",
+			RawPath: "/tenant-a/project.git/..%2f..%2ftenant-b/secret.git",
+		},
+		Header: make(http.Header),
+	}
+	encResp, err := client.Do(encodedSlashReq)
+	require.NoError(t, err)
+	require.NoError(t, encResp.Body.Close())
 
 	expectedBasic := "Basic " + base64.StdEncoding.EncodeToString([]byte("x-access-token:ghp_super_secret_pat"))
 	mu.Lock()
 	defer mu.Unlock()
-	assert.Equal(t, expectedBasic, seenByPath["/tenant-a/project.git/info/refs"])
-	assert.Empty(t, seenByPath["/tenant-a/project.git-other/info/refs"])
-	assert.Empty(t, seenByPath["/tenant-b/other.git/info/refs"])
+	assert.Equal(t, expectedBasic, seenByURI["/tenant-a/project.git/info/refs?service=git-receive-pack"])
+	assert.Equal(t, expectedBasic, seenByURI["/tenant-a/project.git/git-receive-pack"])
+	assert.Empty(t, seenByURI["/tenant-a/project.git-other/info/refs"])
+	assert.Empty(t, seenByURI["/tenant-a/project.git/../../tenant-b/secret.git/info/refs"])
+	assert.Empty(t, seenByURI["/tenant-a/project.git/..%2f..%2ftenant-b/secret.git"])
+}
+
+func TestProxy_TransparentTLSSNIInterceptionAndPassthrough(t *testing.T) {
+	h := newUpstreamHarness(t)
+
+	var seenCurlAuth atomic.Value
+	h.startTLSServer(t, "api.transparent.example", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenCurlAuth.Store(r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "transparent-injected")
+	}))
+
+	pubSrv := h.startTLSServer(t, "passthrough.transparent.example", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Empty(t, r.Header.Get("Authorization"))
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "transparent-spliced")
+	}))
+
+	store := NewStore()
+	require.NoError(t, store.ApplyRevision(1, []Binding{{
+		Name:       "transparent-bearer",
+		Host:       "api.transparent.example",
+		AuthScheme: AuthSchemeBearer,
+		Secret:     "transparent-token-xyz",
+	}}))
+
+	ca, err := NewEphemeralCA()
+	require.NoError(t, err)
+
+	proxy, err := NewProxy(
+		store,
+		ca,
+		WithDialContext(h.dialContext),
+		WithUpstreamTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12, RootCAs: h.rootPool}),
+	)
+	require.NoError(t, err)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	var acceptWG sync.WaitGroup
+	acceptWG.Go(func() {
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			acceptWG.Add(1)
+			go func(c net.Conn) {
+				defer acceptWG.Done()
+				proxy.HandleTransparentTLS(ctx, c, 443)
+			}(conn)
+		}
+	})
+
+	// Client dials WITHOUT HTTP_PROXY/HTTPS_PROXY; TCP 443 is transparently redirected to ln.Addr().
+	transparentTr := &http.Transport{
+		DialContext: func(dCtx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dCtx, network, ln.Addr().String())
+		},
+		TLSClientConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    combinedPool(ca.rootCert, h.rootPool),
+		},
+		ForceAttemptHTTP2: false,
+	}
+	transparentClient := &http.Client{Transport: transparentTr}
+
+	t.Cleanup(func() {
+		transparentTr.CloseIdleConnections()
+		cancel()
+		_ = ln.Close()
+		acceptWG.Wait()
+		_ = proxy.Close()
+	})
+
+	// 1. Bound SNI is decrypted via ClientHello SNI peek and receives Authorization header.
+	r1, err := transparentClient.Get("https://api.transparent.example/v1/whoami")
+	require.NoError(t, err)
+	b1, _ := io.ReadAll(r1.Body)
+	require.NoError(t, r1.Body.Close())
+	assert.Equal(t, "transparent-injected", string(b1))
+	assert.Equal(t, "Bearer transparent-token-xyz", seenCurlAuth.Load())
+
+	// 2. Unbound SNI replays the peeked ClientHello and splices directly to upstream TLS without MITM.
+	r2, err := transparentClient.Get("https://passthrough.transparent.example/health")
+	require.NoError(t, err)
+	b2, _ := io.ReadAll(r2.Body)
+	require.NoError(t, r2.Body.Close())
+	assert.Equal(t, "transparent-spliced", string(b2))
+	require.NotNil(t, r2.TLS)
+	assert.Equal(t, pubSrv.TLS.Certificates[0].Leaf.Raw, r2.TLS.PeerCertificates[0].Raw)
 }
 
 func TestProxy_CrossOriginRedirectNeverLeaksCredentials(t *testing.T) {
@@ -307,7 +444,7 @@ func TestProxy_CrossOriginRedirectNeverLeaksCredentials(t *testing.T) {
 	assert.Empty(t, redirectTargetAuth.Load())
 }
 
-func TestProxy_WarmPoolLifecycleAndFailClosedRevisions(t *testing.T) {
+func TestControlHandlerAndWarmPoolLifecycle(t *testing.T) {
 	h := newUpstreamHarness(t)
 
 	var lastHeader atomic.Value
@@ -321,54 +458,146 @@ func TestProxy_WarmPoolLifecycleAndFailClosedRevisions(t *testing.T) {
 	require.NoError(t, err)
 	client := startTestProxy(t, store, ca, h)
 
-	// Phase 1: Idle in WarmPool (revision 0) — request passes without secret.
-	assert.Equal(t, int64(0), store.ActiveRevision())
+	const adminToken = "ctrl-plane-secret-token-012345"
+	ctrlHandler, err := NewControlHandler(store, adminToken)
+	require.NoError(t, err)
+	ctrlSrv := httptest.NewServer(ctrlHandler)
+	t.Cleanup(func() {
+		ctrlSrv.CloseClientConnections()
+		ctrlSrv.Close()
+	})
+
+	// Unauthorized control request is rejected with 401.
+	unauthResp, err := http.Get(ctrlSrv.URL + "/v1/bindings")
+	require.NoError(t, err)
+	require.NoError(t, unauthResp.Body.Close())
+	assert.Equal(t, http.StatusUnauthorized, unauthResp.StatusCode)
+
+	// Phase 1: Idle in WarmPool (revision 0).
 	r0, err := client.Get("https://vault-target.example/ping")
 	require.NoError(t, err)
 	require.NoError(t, r0.Body.Close())
 	assert.Empty(t, lastHeader.Load())
 	client.CloseIdleConnections()
 
-	// Phase 2: SandboxClaim binds revision 1 — credential injection becomes active.
-	require.NoError(t, store.ApplyRevision(1, []Binding{{
-		Name:       "claim-api-key",
-		Host:       "vault-target.example",
-		AuthScheme: AuthSchemeHeader,
-		HeaderName: "X-Api-Key",
-		Secret:     "claim-1-key",
-	}}))
-	assert.Equal(t, int64(1), store.ActiveRevision())
+	// Phase 2: Control plane installs revision 1 via PUT /v1/bindings and verifies acknowledged revision.
+	payload, err := json.Marshal(ApplyRevisionRequest{
+		Revision: 1,
+		Bindings: []Binding{{
+			Name:       "claim-api-key",
+			Host:       "vault-target.example",
+			AuthScheme: AuthSchemeHeader,
+			HeaderName: "X-Api-Key",
+			Secret:     "claim-1-key",
+		}},
+	})
+	require.NoError(t, err)
+
+	putReq, err := http.NewRequest(http.MethodPut, ctrlSrv.URL+"/v1/bindings", bytes.NewReader(payload))
+	require.NoError(t, err)
+	putReq.Header.Set("Authorization", "Bearer "+adminToken)
+	putResp, err := http.DefaultClient.Do(putReq)
+	require.NoError(t, err)
+	var ack RevisionResponse
+	require.NoError(t, json.NewDecoder(putResp.Body).Decode(&ack))
+	require.NoError(t, putResp.Body.Close())
+	assert.Equal(t, http.StatusOK, putResp.StatusCode)
+	assert.Equal(t, int64(1), ack.ActiveRevision)
 
 	r1, err := client.Get("https://vault-target.example/ping")
 	require.NoError(t, err)
 	require.NoError(t, r1.Body.Close())
 	assert.Equal(t, "claim-1-key", lastHeader.Load())
 
-	// Phase 3: Invalid revision 2 fails closed; revision 1 remains intact.
-	err = store.ApplyRevision(2, []Binding{{
-		Name:       "broken",
-		Host:       "vault-target.example",
-		AuthScheme: AuthSchemeUnspecified,
-		Secret:     "bad",
-	}})
-	require.ErrorIs(t, err, ErrInvalidBinding)
-	assert.Equal(t, int64(1), store.ActiveRevision())
-
-	// Stale revision is also rejected.
-	err = store.ApplyRevision(1, nil)
-	require.ErrorIs(t, err, ErrStaleRevision)
-
-	// Phase 4: Claim expires -> RevokeAll immediately stops injecting even on an existing keep-alive connection.
-	store.RevokeAll()
-	assert.Equal(t, int64(0), store.ActiveRevision())
+	// Phase 3: Claim teardown -> DELETE /v1/bindings revokes immediately on keep-alive connection.
+	delReq, err := http.NewRequest(http.MethodDelete, ctrlSrv.URL+"/v1/bindings", nil)
+	require.NoError(t, err)
+	delReq.Header.Set("Authorization", "Bearer "+adminToken)
+	delResp, err := http.DefaultClient.Do(delReq)
+	require.NoError(t, err)
+	require.NoError(t, delResp.Body.Close())
+	assert.Equal(t, http.StatusOK, delResp.StatusCode)
 
 	r2, err := client.Get("https://vault-target.example/ping")
 	require.NoError(t, err)
 	require.NoError(t, r2.Body.Close())
 	assert.Empty(t, lastHeader.Load())
+	http.DefaultClient.CloseIdleConnections()
 }
 
-func TestIsBlockedTargetIP_BlocksPrivateAndMetadataRanges(t *testing.T) {
+func TestValidation_CompileTimeOverlapForbiddenHeadersAndPlaintextHTTP(t *testing.T) {
+	store := NewStore()
+
+	// 1. Overlapping exact + wildcard bindings are rejected at ApplyRevision time (fail-closed).
+	err := store.ApplyRevision(1, []Binding{
+		{
+			Name:       "exact-rule",
+			Host:       "sub.multi.example",
+			AuthScheme: AuthSchemeBearer,
+			Secret:     "tok-1",
+		},
+		{
+			Name:       "wildcard-rule",
+			Host:       "*.multi.example",
+			AuthScheme: AuthSchemeBearer,
+			Secret:     "tok-2",
+		},
+	})
+	require.ErrorIs(t, err, ErrAmbiguousBinding)
+	assert.Equal(t, int64(0), store.ActiveRevision())
+
+	// 2. Disjoint path prefixes on the same host are accepted cleanly.
+	require.NoError(t, store.ApplyRevision(1, []Binding{
+		{
+			Name:       "repo-a",
+			Host:       "git.multi.example",
+			PathPrefix: "/org-a/repo.git",
+			AuthScheme: AuthSchemeBasic,
+			Secret:     "tok-a",
+		},
+		{
+			Name:       "repo-b",
+			Host:       "git.multi.example",
+			PathPrefix: "/org-b/repo.git",
+			AuthScheme: AuthSchemeBasic,
+			Secret:     "tok-b",
+		},
+	}))
+
+	// 3. Forbidden framing/routing target headers (Host, Content-Length, Proxy-*) are rejected.
+	for _, badHeader := range []string{"Host", "Content-Length", "Transfer-Encoding", "Proxy-Authorization"} {
+		err = store.ApplyRevision(2, []Binding{{
+			Name:       "bad-hdr",
+			Host:       "api.example.com",
+			AuthScheme: AuthSchemeHeader,
+			HeaderName: badHeader,
+			Secret:     "val",
+		}})
+		require.ErrorIs(t, err, ErrInvalidBinding, badHeader)
+	}
+
+	// 4. Plaintext HTTP binding is rejected by default unless WithAllowPlaintextHTTP is enabled.
+	err = store.ApplyRevision(2, []Binding{{
+		Name:       "plain-http",
+		Scheme:     "http",
+		Host:       "plain.example.com",
+		AuthScheme: AuthSchemeBearer,
+		Secret:     "tok",
+	}})
+	require.ErrorIs(t, err, ErrInvalidBinding)
+	assert.Equal(t, int64(1), store.ActiveRevision())
+
+	httpAllowedStore := NewStore(WithAllowPlaintextHTTP())
+	require.NoError(t, httpAllowedStore.ApplyRevision(1, []Binding{{
+		Name:       "plain-http-optin",
+		Scheme:     "http",
+		Host:       "plain.example.com",
+		AuthScheme: AuthSchemeBearer,
+		Secret:     "tok",
+	}}))
+}
+
+func TestIsBlockedTargetIPAndHostSmugglingRejection(t *testing.T) {
 	blocked := []string{
 		"127.0.0.1",
 		"169.254.169.254",
@@ -398,7 +627,7 @@ func TestIsBlockedTargetIP_BlocksPrivateAndMetadataRanges(t *testing.T) {
 	}
 
 	// Default proxy dialer rejects loopback SSRF with 403 Forbidden.
-	store := NewStore()
+	store := NewStore(WithAllowPlaintextHTTP())
 	ca, err := NewEphemeralCA()
 	require.NoError(t, err)
 	proxy, err := NewProxy(store, ca)
@@ -409,53 +638,19 @@ func TestIsBlockedTargetIP_BlocksPrivateAndMetadataRanges(t *testing.T) {
 	rec := httptest.NewRecorder()
 	proxy.ServeHTTP(rec, req)
 	assert.Equal(t, http.StatusForbidden, rec.Code)
-}
-
-func TestProxy_AmbiguousBindingsFailClosedAndHostMismatchRejected(t *testing.T) {
-	h := newUpstreamHarness(t)
-	var upstreamHit atomic.Bool
-	h.startTLSServer(t, "sub.multi.example", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		upstreamHit.Store(true)
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	store := NewStore()
-	// Exact host and wildcard host both matching the same request must fail closed with 502.
-	require.NoError(t, store.ApplyRevision(1, []Binding{
-		{
-			Name:       "exact-rule",
-			Host:       "sub.multi.example",
-			AuthScheme: AuthSchemeBearer,
-			Secret:     "tok-1",
-		},
-		{
-			Name:       "wildcard-rule",
-			Host:       "*.multi.example",
-			AuthScheme: AuthSchemeBearer,
-			Secret:     "tok-2",
-		},
-	}))
-
-	ca, err := NewEphemeralCA()
-	require.NoError(t, err)
-	client := startTestProxy(t, store, ca, h)
-
-	resp, err := client.Get("https://sub.multi.example/v1/check")
-	require.NoError(t, err)
-	body, _ := io.ReadAll(resp.Body)
-	require.NoError(t, resp.Body.Close())
-	assert.Equal(t, http.StatusBadGateway, resp.StatusCode)
-	assert.False(t, upstreamHit.Load())
-	assert.NotContains(t, string(body), "tok-1")
-	assert.NotContains(t, string(body), "tok-2")
 
 	// Inner Host header smuggling inside an established TLS tunnel is rejected with 421.
-	require.NoError(t, store.ApplyRevision(2, []Binding{{
+	h := newUpstreamHarness(t)
+	h.startTLSServer(t, "sub.multi.example", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	require.NoError(t, store.ApplyRevision(1, []Binding{{
 		Name:       "exact-only",
 		Host:       "sub.multi.example",
 		AuthScheme: AuthSchemeBearer,
 		Secret:     "tok-clean",
 	}}))
+	client := startTestProxy(t, store, ca, h)
 	smuggleReq, err := http.NewRequest(http.MethodGet, "https://sub.multi.example/v1/check", nil)
 	require.NoError(t, err)
 	smuggleReq.Host = "smuggled.other.example"

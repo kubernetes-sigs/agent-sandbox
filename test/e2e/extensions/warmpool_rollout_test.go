@@ -24,6 +24,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 	"sigs.k8s.io/agent-sandbox/test/e2e/framework"
@@ -168,4 +169,65 @@ func TestWarmPoolRollout(t *testing.T) {
 	require.NoError(t, tc.Update(t.Context(), template))
 
 	verifySandboxRecreated(t, tc, ns, poolSandboxName, sandboxWarmpoolID)
+}
+
+// TestWarmPoolRollingUpdate verifies that a RollingUpdate pool incrementally
+// replaces stale sandboxes while keeping warm readyReplicas >= spec.replicas
+// (with maxUnavailable=0) and updating status.updatedReplicas /
+// status.updatedReadyReplicas.
+func TestWarmPoolRollingUpdate(t *testing.T) {
+	tc := framework.NewTestContext(t)
+
+	ns := &corev1.Namespace{}
+	ns.Name = fmt.Sprintf("warmpool-rolling-%d", time.Now().UnixNano())
+	require.NoError(t, tc.CreateWithCleanup(t.Context(), ns))
+
+	template := createSandboxTemplate(ns, "test-template")
+	require.NoError(t, tc.CreateWithCleanup(t.Context(), template))
+
+	warmPool := createSandboxWarmPool(ns, template, &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
+		Type: extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType,
+		RollingUpdate: &extensionsv1beta1.RollingUpdateSandboxWarmPool{
+			MaxSurge:       new(intstr.FromInt32(1)),
+			MaxUnavailable: new(intstr.FromInt32(0)),
+		},
+	})
+	replicas := int32(2)
+	warmPool.Spec.Replicas = &replicas
+	require.NoError(t, tc.CreateWithCleanup(t.Context(), warmPool))
+
+	sandboxWarmpoolID := types.NamespacedName{
+		Namespace: ns.Name,
+		Name:      warmPool.Name,
+	}
+	require.NoError(t, tc.WaitForWarmPoolReady(t.Context(), sandboxWarmpoolID))
+
+	// Wait for initial updatedReadyReplicas == 2.
+	require.Eventually(t, func() bool {
+		wp := &extensionsv1beta1.SandboxWarmPool{}
+		if err := tc.Get(t.Context(), sandboxWarmpoolID, wp); err != nil {
+			return false
+		}
+		return wp.Status.UpdatedReadyReplicas != nil && *wp.Status.UpdatedReadyReplicas == replicas
+	}, defaultTestTimeout, defaultPollingInterval, "expected initial updatedReadyReplicas == 2")
+
+	// Update template spec to trigger a rolling update.
+	require.NoError(t, tc.Get(t.Context(), types.NamespacedName{Name: template.Name, Namespace: template.Namespace}, template))
+	updateSandboxTemplateSpec(template)
+	require.NoError(t, tc.Update(t.Context(), template))
+
+	// Poll until all 2 members are updated and Ready, verifying readyReplicas
+	// never drops below spec.replicas while maxUnavailable is 0.
+	require.Eventually(t, func() bool {
+		wp := &extensionsv1beta1.SandboxWarmPool{}
+		if err := tc.Get(t.Context(), sandboxWarmpoolID, wp); err != nil {
+			return false
+		}
+		require.GreaterOrEqual(t, wp.Status.ReadyReplicas, replicas,
+			"readyReplicas must not drop below spec.replicas during RollingUpdate with maxUnavailable=0")
+		return wp.Status.Replicas == replicas &&
+			wp.Status.ReadyReplicas == replicas &&
+			wp.Status.UpdatedReplicas != nil && *wp.Status.UpdatedReplicas == replicas &&
+			wp.Status.UpdatedReadyReplicas != nil && *wp.Status.UpdatedReadyReplicas == replicas
+	}, 2*time.Minute, defaultPollingInterval, "expected RollingUpdate to converge to 2 updated Ready sandboxes")
 }

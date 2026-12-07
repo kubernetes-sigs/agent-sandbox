@@ -42,6 +42,10 @@ spec:
             type: object
           spec:
             properties:
+              minReadySeconds:
+                format: int32
+                minimum: 0
+                type: integer
               readinessGracePeriodSeconds:
                 format: int32
                 minimum: 30
@@ -60,13 +64,44 @@ spec:
                 type: object
               updateStrategy:
                 properties:
+                  rollingUpdate:
+                    properties:
+                      maxSurge:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        x-kubernetes-int-or-string: true
+                        x-kubernetes-validations:
+                        - message: maxSurge must be a non-negative integer or a non-negative
+                            percentage
+                          rule: 'type(self) == int ? self >= 0 : self.matches(''^(0|[1-9][0-9]*)%$'')'
+                      maxUnavailable:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        x-kubernetes-int-or-string: true
+                        x-kubernetes-validations:
+                        - message: maxUnavailable must be a non-negative integer or
+                            a percentage between 0% and 100%
+                          rule: 'type(self) == int ? self >= 0 : self.matches(''^(100|[1-9]?[0-9])%$'')'
+                    type: object
+                    x-kubernetes-validations:
+                    - message: maxUnavailable and maxSurge cannot both be 0
+                      rule: '!((!has(self.maxUnavailable) || (type(self.maxUnavailable)
+                        == int ? self.maxUnavailable == 0 : self.maxUnavailable ==
+                        ''0%'')) && (has(self.maxSurge) && (type(self.maxSurge) ==
+                        int ? self.maxSurge == 0 : self.maxSurge == ''0%'')))'
                   type:
                     default: OnReplenish
                     enum:
                     - Recreate
                     - OnReplenish
+                    - RollingUpdate
                     type: string
                 type: object
+                x-kubernetes-validations:
+                - message: rollingUpdate may only be specified when type is RollingUpdate
+                  rule: (has(self.type) && self.type == 'RollingUpdate') || !has(self.rollingUpdate)
             required:
             - sandboxTemplateRef
             type: object
@@ -84,6 +119,14 @@ spec:
                 type: integer
               selector:
                 type: string
+              updatedReadyReplicas:
+                format: int32
+                minimum: 0
+                type: integer
+              updatedReplicas:
+                format: int32
+                minimum: 0
+                type: integer
             type: object
         required:
         - spec

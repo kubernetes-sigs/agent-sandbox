@@ -2592,6 +2592,15 @@ var schemaYAML = typed.YAMLObject(`types:
           elementType:
             namedType: NetworkPolicyIngressRule.v1.networking.api.k8s.io
           elementRelationship: atomic
+- name: io.k8s.sigs.agent-sandbox.extensions.api.v1beta1.RollingUpdateSandboxWarmPool
+  map:
+    fields:
+    - name: maxSurge
+      type:
+        namedType: IntOrString.intstr.util.pkg.apimachinery.k8s.io
+    - name: maxUnavailable
+      type:
+        namedType: IntOrString.intstr.util.pkg.apimachinery.k8s.io
 - name: io.k8s.sigs.agent-sandbox.extensions.api.v1beta1.SandboxClaim
   map:
     fields:
@@ -2756,6 +2765,9 @@ var schemaYAML = typed.YAMLObject(`types:
 - name: io.k8s.sigs.agent-sandbox.extensions.api.v1beta1.SandboxWarmPoolSpec
   map:
     fields:
+    - name: minReadySeconds
+      type:
+        scalar: numeric
     - name: readinessGracePeriodSeconds
       type:
         scalar: numeric
@@ -2784,9 +2796,18 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: selector
       type:
         scalar: string
+    - name: updatedReadyReplicas
+      type:
+        scalar: numeric
+    - name: updatedReplicas
+      type:
+        scalar: numeric
 - name: io.k8s.sigs.agent-sandbox.extensions.api.v1beta1.SandboxWarmPoolUpdateStrategy
   map:
     fields:
+    - name: rollingUpdate
+      type:
+        namedType: io.k8s.sigs.agent-sandbox.extensions.api.v1beta1.RollingUpdateSandboxWarmPool
     - name: type
       type:
         scalar: string

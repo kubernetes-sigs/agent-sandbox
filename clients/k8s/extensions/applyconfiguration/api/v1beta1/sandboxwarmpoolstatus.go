@@ -25,6 +25,19 @@ type SandboxWarmPoolStatusApplyConfiguration struct {
 	Replicas *int32 `json:"replicas,omitempty"`
 	// readyReplicas is the total number of sandboxes in the pool that are in a ready state.
 	ReadyReplicas *int32 `json:"readyReplicas,omitempty"`
+	// updatedReplicas is the total number of active, pool-owned sandboxes that
+	// match the referenced SandboxTemplate (both template reference identity and
+	// effective SandboxBlueprint, i.e., non-stale per isSandboxStale).
+	// Nil when member listing or effective template resolution fails (unknown);
+	// explicit 0 when resolved and no active members match.
+	UpdatedReplicas *int32 `json:"updatedReplicas,omitempty"`
+	// updatedReadyReplicas is the total number of active, pool-owned sandboxes
+	// that match the referenced SandboxTemplate (both template reference identity
+	// and effective SandboxBlueprint, i.e., non-stale per isSandboxStale) and are
+	// in a ready state.
+	// Nil when member listing or effective template resolution fails (unknown);
+	// explicit 0 when resolved and no active ready members match.
+	UpdatedReadyReplicas *int32 `json:"updatedReadyReplicas,omitempty"`
 	// selector is the label selector used to find the pods in the pool.
 	Selector *string `json:"selector,omitempty"`
 	// observedGeneration is the most recent generation observed by the controller.
@@ -54,6 +67,22 @@ func (b *SandboxWarmPoolStatusApplyConfiguration) WithReplicas(value int32) *San
 // If called multiple times, the ReadyReplicas field is set to the value of the last call.
 func (b *SandboxWarmPoolStatusApplyConfiguration) WithReadyReplicas(value int32) *SandboxWarmPoolStatusApplyConfiguration {
 	b.ReadyReplicas = &value
+	return b
+}
+
+// WithUpdatedReplicas sets the UpdatedReplicas field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the UpdatedReplicas field is set to the value of the last call.
+func (b *SandboxWarmPoolStatusApplyConfiguration) WithUpdatedReplicas(value int32) *SandboxWarmPoolStatusApplyConfiguration {
+	b.UpdatedReplicas = &value
+	return b
+}
+
+// WithUpdatedReadyReplicas sets the UpdatedReadyReplicas field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the UpdatedReadyReplicas field is set to the value of the last call.
+func (b *SandboxWarmPoolStatusApplyConfiguration) WithUpdatedReadyReplicas(value int32) *SandboxWarmPoolStatusApplyConfiguration {
+	b.UpdatedReadyReplicas = &value
 	return b
 }
 

@@ -36,6 +36,8 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1beta1.LifecycleApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("NetworkPolicySpec"):
 		return &apiv1beta1.NetworkPolicySpecApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("RollingUpdateSandboxWarmPool"):
+		return &apiv1beta1.RollingUpdateSandboxWarmPoolApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("SandboxClaim"):
 		return &apiv1beta1.SandboxClaimApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("SandboxClaimSpec"):

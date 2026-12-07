@@ -28,6 +28,9 @@ type SandboxWarmPoolUpdateStrategyApplyConfiguration struct {
 	// type indicates the type of the SandboxWarmPoolUpdateStrategy.
 	// Default is OnReplenish.
 	Type *apiv1beta1.SandboxWarmPoolUpdateStrategyType `json:"type,omitempty"`
+	// rollingUpdate specifies parameters used to control the desired behavior
+	// of a rolling update. Only valid when type is RollingUpdate.
+	RollingUpdate *RollingUpdateSandboxWarmPoolApplyConfiguration `json:"rollingUpdate,omitempty"`
 }
 
 // SandboxWarmPoolUpdateStrategyApplyConfiguration constructs a declarative configuration of the SandboxWarmPoolUpdateStrategy type for use with
@@ -41,5 +44,13 @@ func SandboxWarmPoolUpdateStrategy() *SandboxWarmPoolUpdateStrategyApplyConfigur
 // If called multiple times, the Type field is set to the value of the last call.
 func (b *SandboxWarmPoolUpdateStrategyApplyConfiguration) WithType(value apiv1beta1.SandboxWarmPoolUpdateStrategyType) *SandboxWarmPoolUpdateStrategyApplyConfiguration {
 	b.Type = &value
+	return b
+}
+
+// WithRollingUpdate sets the RollingUpdate field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the RollingUpdate field is set to the value of the last call.
+func (b *SandboxWarmPoolUpdateStrategyApplyConfiguration) WithRollingUpdate(value *RollingUpdateSandboxWarmPoolApplyConfiguration) *SandboxWarmPoolUpdateStrategyApplyConfiguration {
+	b.RollingUpdate = value
 	return b
 }

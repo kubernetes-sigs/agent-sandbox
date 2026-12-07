@@ -16,13 +16,19 @@ package queue
 
 import (
 	"sync"
+	"time"
 )
 
 // SandboxKey uniquely identifies a sandbox in the queue.
 type SandboxKey struct {
-	Namespace string
-	Name      string
-	NodeName  string
+	Namespace       string
+	Name            string
+	ResourceVersion uint64
+	NodeName        string
+	TemplateRefHash string
+	TemplateHash    string
+	Ready           bool
+	ReadySince      time.Time
 }
 
 // SandboxQueue defines the interface for managing a thread-safe,
@@ -127,10 +133,22 @@ func (q *synchronizedQueue) Push(key SandboxKey) {
 		q.set[uniqueID] = struct{}{}
 		q.items = append(q.items, key)
 	} else {
-		// Key already exists. Always update the NodeName to reflect latest placement state.
+		// Key already exists. Update placement, readiness, and template hash
+		// metadata unless the incoming snapshot has a strictly older
+		// ResourceVersion than what is already queued.
 		for i := range q.items {
 			if q.items[i].Namespace == key.Namespace && q.items[i].Name == key.Name {
+				if key.ResourceVersion != 0 && q.items[i].ResourceVersion != 0 && key.ResourceVersion < q.items[i].ResourceVersion {
+					break
+				}
+				if key.ResourceVersion != 0 {
+					q.items[i].ResourceVersion = key.ResourceVersion
+				}
 				q.items[i].NodeName = key.NodeName
+				q.items[i].TemplateRefHash = key.TemplateRefHash
+				q.items[i].TemplateHash = key.TemplateHash
+				q.items[i].Ready = key.Ready
+				q.items[i].ReadySince = key.ReadySince
 				break
 			}
 		}

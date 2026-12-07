@@ -16,6 +16,7 @@ package queue
 
 import (
 	"testing"
+	"time"
 )
 
 func TestSimpleSandboxQueue_BasicOperations(t *testing.T) {
@@ -232,5 +233,28 @@ func TestSimpleSandboxQueue_NoLegacyFallback(t *testing.T) {
 	_, ok = q.Get(namespacedName)
 	if !ok {
 		t.Errorf("Expected queue to still exist after RemoveQueue with namespace-agnostic name")
+	}
+}
+
+func TestSimpleSandboxQueue_PushUpdatesMetadata(t *testing.T) {
+	q := NewSimpleSandboxQueue()
+	pool := GetNamespacedWarmPoolName("default", "wp")
+	readySince := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	q.Add(pool, SandboxKey{Namespace: "default", Name: "sb-1", ResourceVersion: 1, NodeName: "", TemplateRefHash: "r1", TemplateHash: "h1", Ready: false})
+	q.Add(pool, SandboxKey{Namespace: "default", Name: "sb-1", ResourceVersion: 2, NodeName: "node-1", TemplateRefHash: "r2", TemplateHash: "h2", Ready: true, ReadySince: readySince})
+	// Older ResourceVersion snapshot (e.g., requeued by getCandidate) must not overwrite newer metadata.
+	q.Add(pool, SandboxKey{Namespace: "default", Name: "sb-1", ResourceVersion: 1, NodeName: "", TemplateRefHash: "r1", TemplateHash: "h1", Ready: false})
+
+	got, ok := q.Get(pool)
+	if !ok {
+		t.Fatalf("expected item in queue")
+	}
+	want := SandboxKey{Namespace: "default", Name: "sb-1", ResourceVersion: 2, NodeName: "node-1", TemplateRefHash: "r2", TemplateHash: "h2", Ready: true, ReadySince: readySince}
+	if got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+	if _, ok := q.Get(pool); ok {
+		t.Errorf("expected deduplicated queue to now be empty")
 	}
 }

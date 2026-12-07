@@ -277,7 +277,7 @@ class AsyncK8sHelper:
                         metadata = claim_object.get("metadata") or {}
                         if expected_uid is not None and metadata.get("uid") != expected_uid:
                             raise SandboxNotFoundError(
-                                f"SandboxClaim '{claim_name}' was replaced while waiting for readiness."
+                                f"SandboxClaim '{claim_name}' was replaced while waiting for {wait_target}."
                             )
                         if expected_uid is not None and metadata.get("deletionTimestamp"):
                             raise SandboxNotFoundError(f"SandboxClaim '{claim_name}' is terminating.")

@@ -1,0 +1,65 @@
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: ray-proxy
+  namespace: agent-sandbox-system
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        type: ClusterIP
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: ray-envoy
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: ray-router
+  namespace: agent-sandbox-system
+spec:
+  gatewayClassName: ray-envoy
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: ray-proxy
+  listeners:
+  - name: https
+    protocol: HTTPS
+    port: 443
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - name: ray-router-tls
+    allowedRoutes:
+      namespaces:
+        from: Same
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: ray-router-jwt
+  namespace: agent-sandbox-system
+spec:
+  targetRefs:
+  - group: gateway.networking.k8s.io
+    kind: Gateway
+    name: ray-router
+  jwt:
+    providers:
+    - name: ray
+      issuer: https://issuer.example.com
+      audiences:
+      - ray-router
+      localJWKS:
+        type: ValueRef
+        valueRef:
+          group: ""
+          kind: ConfigMap
+          name: ray-router-jwks

@@ -1692,11 +1692,8 @@ func TestSandboxClaimExpiredCleanupFailureBacksOff(t *testing.T) {
 	denied := k8errors.NewForbidden(schema.GroupResource{Resource: "sandboxes"}, sandbox.Name, errors.New("denied"))
 	c := interceptor.NewClient(
 		fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim, sandbox).WithStatusSubresource(claim).Build(),
-		interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-			if _, ok := obj.(*sandboxv1beta1.Sandbox); ok {
-				return denied
-			}
-			return c.Delete(ctx, obj, opts...)
+		interceptor.Funcs{Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+			return denied
 		}},
 	)
 	recorder := events.NewFakeRecorder(10)

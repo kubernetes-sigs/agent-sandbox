@@ -12,25 +12,30 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+
 import ray
 from k8s_agent_sandbox import SandboxClient
+from k8s_agent_sandbox.models import SandboxDirectConnectionConfig
 
 @ray.remote
 class RLEnvironmentWorker:
     def __init__(self, pool_name: str):
         print("Initializing RL Environment Worker...")
         
-        # --- THE PRODUCTION-GRADE EXTERNAL CONFIG ---
-        # Instead of port-forwarding, the SDK will automatically query the K8s API 
-        # for the 'external-http-gateway' IP and route all HTTP traffic through it.
-        from k8s_agent_sandbox.models import SandboxGatewayConnectionConfig
-        
-        config = SandboxGatewayConnectionConfig(
-            gateway_name="external-http-gateway",
-            gateway_namespace="default",
-            server_port=8888
+        router_url = os.environ["RAY_SANDBOX_ROUTER_URL"]
+        if not router_url.lower().startswith("https://"):
+            raise ValueError("RAY_SANDBOX_ROUTER_URL must use HTTPS.")
+        router_token = os.environ["RAY_SANDBOX_ROUTER_TOKEN"].strip()
+        if not router_token:
+            raise ValueError("RAY_SANDBOX_ROUTER_TOKEN must contain a Bearer credential.")
+
+        config = SandboxDirectConnectionConfig(
+            api_url=router_url,
+            server_port=8888,
+            extra_headers={"Authorization": f"Bearer {router_token}"},
         )
-        
+
         self.client = SandboxClient(connection_config=config, cleanup=True)
         
         # The rest of your claiming logic remains identical

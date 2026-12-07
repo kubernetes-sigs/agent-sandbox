@@ -471,11 +471,13 @@ class AsyncSandboxClient(Generic[T]):
                         f"warmpool '{existing_warmpool}', not '{warmpool_name}'. Refusing "
                         f"to reattach."
                     )
-            # The claim's UID makes the lookup reject a terminating claim.
-            claim_uid = (claim_object.get("metadata") or {}).get("uid")
+            # The claim's UID makes the lookup reject a terminating claim. Its
+            # resourceVersion keeps the watch from replaying an older claim.
+            claim_metadata = claim_object.get("metadata") or {}
             sandbox_id = await self.k8s_helper.resolve_sandbox_name(
                 claim_name, namespace, timeout=resolve_timeout,
-                expected_uid=claim_uid, initial_claim=claim_object,
+                resource_version=claim_metadata.get("resourceVersion"),
+                expected_uid=claim_metadata.get("uid"), initial_claim=claim_object,
             )
             sandbox_object = await self.k8s_helper.get_sandbox(sandbox_id, namespace)
             if not sandbox_object:

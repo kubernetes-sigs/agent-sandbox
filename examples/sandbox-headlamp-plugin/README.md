@@ -14,4 +14,5 @@ each resource is available in every selected cluster.
 3. In the Headlamp sidebar, select **Agent Sandbox** and open **Sandboxes**.
 
 To try the views with sample resources, use the [Sandbox quickstart](../quickstart/)
-or the [WarmPool quickstart](../warmpool-quickstart/).
+or the [WarmPool quickstart](../warmpool-quickstart/). In the Sandbox quickstart,
+inspect the WarmPool and Claim resources before the cleanup step.

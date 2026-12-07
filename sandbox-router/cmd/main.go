@@ -63,12 +63,17 @@ func main() {
 	// Apply config-file values BEFORE flag.Parse so CLI flags take precedence.
 	// The file path is pulled from --config / SANDBOX_ROUTER_CONFIG without
 	// touching flag.Parse, so the rest of the args are still available below.
+	//
+	// Keep the selected path in a local: the file can itself contain a
+	// "config" key, which LoadFromFile applies to cfg.ConfigFile, and the log
+	// line must still name the file the router actually read.
+	configPath := config.FileFromArgsAndEnv(os.Args[1:], os.Getenv)
 	var fileChanges []config.Change
 	var configFileMissing bool
-	if path := config.FileFromArgsAndEnv(os.Args[1:], os.Getenv); path != "" {
-		cfg.ConfigFile = path
+	if configPath != "" {
+		cfg.ConfigFile = configPath
 		var err error
-		fileChanges, configFileMissing, err = loadOptionalConfig(path, flag.CommandLine)
+		fileChanges, configFileMissing, err = loadOptionalConfig(configPath, flag.CommandLine)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "config: %v\n", err)
 			os.Exit(2)
@@ -95,18 +100,18 @@ func main() {
 	// one line confirming the file (usually a mounted ConfigMap) was honored,
 	// listing only the settings it actually changed. Values it restates are
 	// not changes; CLI flags parsed above may still override what follows.
-	if cfg.ConfigFile != "" {
+	if configPath != "" {
 		switch {
 		case configFileMissing:
-			log.Info("config file not found; continuing without it", "path", cfg.ConfigFile)
+			log.Info("config file not found; continuing without it", "path", configPath)
 		case len(fileChanges) == 0:
-			log.Info("config file loaded; no settings changed", "path", cfg.ConfigFile)
+			log.Info("config file loaded; no settings changed", "path", configPath)
 		default:
 			changes := make([]string, 0, len(fileChanges))
 			for _, ch := range fileChanges {
 				changes = append(changes, ch.String())
 			}
-			log.Info("config file loaded", "path", cfg.ConfigFile, "changes", changes)
+			log.Info("config file loaded", "path", configPath, "changes", changes)
 		}
 	}
 

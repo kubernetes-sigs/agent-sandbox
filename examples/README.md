@@ -57,7 +57,7 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 - [**pi-code-agent**](./pi-code-agent): An example of running the pi code agent inside a sandbox.
 - [**playwright-sandbox**](./playwright-sandbox): An example of running Playwright with Chromium in a sandbox for web scraping and screenshots.
 - [**podsnapshot-golden-warmpool**](./podsnapshot-golden-warmpool): Golden-snapshot warm pools on GKE — snapshot one primed sandbox (memory + filesystem) and every pool member pre-warmed afterward boots already restored from it, so claims adopt pre-initialized sandboxes.
-- [**policy**](./policy): Examples of using different policies with sandboxes.
+- [**policy**](./policy): Examples of restricting sandboxes with admission policies (`ValidatingAdmissionPolicy`, Kyverno, OPA Gatekeeper), template-managed network policies, and client-side command governance.
 - [**python-runtime-sandbox**](./python-runtime-sandbox): An example of a Python runtime sandbox.
 - [**router-scoped-mcp-sandbox**](./router-scoped-mcp-sandbox): An MCP server reached through sandbox-router's scoped-token authorizer — the agent holds a token bound to one sandbox, never a K8s credential or a third-party gateway.
 - [**python-sdk-quickstart**](./python-sdk-quickstart): A quickstart for the Python SDK: create a sandbox, run commands, and manage files without Kubernetes primitives.

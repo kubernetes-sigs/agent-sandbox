@@ -189,18 +189,16 @@ type Options struct {
 	// wire. Default: none.
 	SandboxdAuthToken string
 
-	// RouterAuthToken is the sandbox-router's own token, for a router started
-	// with --authz-mode=tokenreview or scoped-token. The SDK sends it as
-	// "Authorization: Bearer <token>" on every REST request and gRPC call, and
-	// the router strips it before forwarding. Use a Kubernetes bearer token for
-	// tokenreview, or a v1 or sandbox-scoped v2 token for scoped-token. A scoped
-	// token only works for one Sandbox, so use one Client per Sandbox. Mint it
-	// after the SandboxClaim binds, for the Sandbox name, then attach with
-	// GetSandbox. With scoped-token, also set DisablePodIPRouting because the
-	// router rejects X-Sandbox-Pod-IP. The token is fixed once New or NewClient
-	// returns, so the router rejects requests with 401 after it expires. Requires
-	// ConnectivityRouterPortForward. Must be printable ASCII with no spaces. The
-	// SDK never logs it. Default: none.
+	// RouterAuthToken is the token for a sandbox-router started with
+	// --authz-mode=tokenreview, or scoped-token with a v1 or sandbox-scoped v2
+	// token. The SDK sends it as "Authorization: Bearer <token>" on every REST
+	// request and gRPC call. A scoped token binds one Sandbox, so mint it after
+	// the SandboxClaim binds, attach with GetSandbox on a Client of its own,
+	// and set DisablePodIPRouting because the router rejects X-Sandbox-Pod-IP.
+	// The token can't change after New or NewClient, so calls fail as
+	// unauthenticated once it expires. Requires ConnectivityRouterPortForward.
+	// Must be printable ASCII with no spaces. The SDK never logs it.
+	// Default: none.
 	RouterAuthToken string
 
 	// Namespace where the SandboxClaim will be created. Default: "default".

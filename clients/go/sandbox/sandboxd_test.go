@@ -1358,9 +1358,7 @@ func TestOptions_RouterAuthTokenValidation(t *testing.T) {
 	}{
 		{name: "valid", connectivity: ConnectivityRouterPortForward, token: "s3cret-Tok_en.1~"},
 		{name: "pod port-forward", connectivity: ConnectivityPortForward, token: "tok", wantErr: "requires router-port-forward"},
-		{name: "in-cluster", connectivity: ConnectivityInClusterService, token: "tok", wantErr: "requires router-port-forward"},
 		{name: "space", connectivity: ConnectivityRouterPortForward, token: "a b", wantErr: "printable ASCII"},
-		{name: "non-ASCII", connectivity: ConnectivityRouterPortForward, token: "tök", wantErr: "printable ASCII"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -151,7 +151,7 @@ class BuildxDockerfileArgTest(unittest.TestCase):
     def test_slow_example_images_push_amd64_only(self):
         self.assertEqual(
             self._platform_args(
-                service_name="langchain", docker_build_output_type="registry"
+                service_name="analytics-tool", docker_build_output_type="registry"
             ),
             ["--platform=linux/amd64"],
         )
@@ -159,7 +159,7 @@ class BuildxDockerfileArgTest(unittest.TestCase):
     def test_slow_example_images_keep_explicit_arm64(self):
         self.assertEqual(
             self._platform_args(
-                service_name="langchain",
+                service_name="analytics-tool",
                 docker_build_output_type="registry",
                 platform="linux/arm64",
             ),
@@ -169,7 +169,7 @@ class BuildxDockerfileArgTest(unittest.TestCase):
     def test_slow_example_images_keep_explicit_multi_arch(self):
         self.assertEqual(
             self._platform_args(
-                service_name="langchain",
+                service_name="analytics-tool",
                 docker_build_output_type="registry",
                 platform="linux/amd64,linux/arm64",
             ),
@@ -420,7 +420,7 @@ class BuildOrderAndFailureTest(unittest.TestCase):
         (os.path.join(".", "examples"), ["aider-sandbox", "chrome-sandbox"], []),
         (os.path.join(".", "examples", "aider-sandbox"), [], ["Dockerfile"]),
         (os.path.join(".", "examples", "chrome-sandbox"), [], ["Dockerfile"]),
-        (os.path.join(".", "examples", "langchain"), [], ["Dockerfile"]),
+        (os.path.join(".", "examples", "analytics-tool"), [], ["Dockerfile"]),
         (os.path.join(".", "sandbox-router"), [], ["Dockerfile"]),
     ]
 
@@ -467,7 +467,7 @@ class BuildOrderAndFailureTest(unittest.TestCase):
                 "sandbox-router-go",
                 # Everything else in walk order.
                 "aider-sandbox",
-                "langchain",
+                "analytics-tool",
             ],
         )
 
@@ -478,7 +478,7 @@ class BuildOrderAndFailureTest(unittest.TestCase):
 
         with mock.patch.object(push_images.sys, "stderr"):
             built, exit_message = self._run(build_side_effect=fail_aider)
-        self.assertIn("langchain", built)
+        self.assertIn("analytics-tool", built)
         # aider-sandbox appears twice: the failed attempt and its retry.
         self.assertEqual(len(set(built)), 5)
         self.assertIsNotNone(exit_message)
@@ -500,7 +500,7 @@ class BuildOrderAndFailureTest(unittest.TestCase):
             built, exit_message = self._run(build_side_effect=fail_aider_once)
         self.assertIsNone(exit_message)
         self.assertEqual(built.count("aider-sandbox"), 2)
-        self.assertEqual(built.count("langchain"), 1)
+        self.assertEqual(built.count("analytics-tool"), 1)
 
     def test_image_failing_twice_is_reported(self):
         def fail_aider(args, service_name, *rest):
@@ -535,7 +535,7 @@ class BuildOrderAndFailureTest(unittest.TestCase):
         # but every image after it is.
         self.assertEqual(
             built,
-            ["agent-sandbox-controller", "sandbox-router-go", "aider-sandbox", "langchain"],
+            ["agent-sandbox-controller", "sandbox-router-go", "aider-sandbox", "analytics-tool"],
         )
         self.assertIsNotNone(exit_message)
         self.assertIn("1 of 5", exit_message)

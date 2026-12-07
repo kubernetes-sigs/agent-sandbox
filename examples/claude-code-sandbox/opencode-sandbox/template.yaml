@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Path 2 (Python SDK): SandboxTemplate for the opencode-pool warm pool.
+# Python SDK path: SandboxTemplate for the opencode-pool warm pool.
 # The runtime serves the SDK data plane on :8888; run_opencode.py claims a
 # warm sandbox and drives `opencode run` through sandbox.commands.run().
 # All Secret keys are optional: without the opencode-api-keys Secret,
@@ -32,7 +32,7 @@ spec:
       containers:
       - name: opencode
         image: opencode-sandbox:v1
-        # kind-local image; for real clusters push to a registry (see README).
+        # kind-local image; for real clusters push to a registry (see ../README.md).
         imagePullPolicy: IfNotPresent
         ports:
         - containerPort: 8888

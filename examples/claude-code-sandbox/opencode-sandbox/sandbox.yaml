@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Path 1 (kubectl): a plain Sandbox. Run prompts with:
+# kubectl path: a plain Sandbox. Run prompts with:
 #   kubectl exec pod/opencode-sandbox -- opencode run "your prompt"
 # Start the interactive OpenCode TUI with:
 #   kubectl exec -it pod/opencode-sandbox -- opencode

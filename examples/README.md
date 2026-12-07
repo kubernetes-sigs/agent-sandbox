@@ -11,7 +11,7 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 - [**chrome-sandbox**](./chrome-sandbox): An example of running a Chrome browser in a sandbox.
 - [**ci-runner-sandbox**](./ci-runner-sandbox): Run each CI job in its own sandbox — a Python driver claims a warm sandbox per job, runs build/test commands, echoes logs back to the CI system, and destroys the sandbox even if the job crashes.
 - [**claimed-sandbox-service**](./claimed-sandbox-service): Route application traffic through one Kubernetes Service to multiple claimed, ready Sandboxes while excluding the unclaimed warm reserve.
-- [**claude-code-sandbox**](./claude-code-sandbox): Headless Claude Code driven by the Python SDK: JSON output, session resume, warm-pool claims, and Secret-injected credentials.
+- [**claude-code-sandbox**](./claude-code-sandbox): Headless Claude Code driven by the Python SDK: JSON output, session resume, warm-pool claims, and Secret-injected credentials. Includes OpenCode and Pi variants that run those coding-agent CLIs in a sandbox.
 - [**code-interpreter-agent-on-adk**](./code-interpreter-agent-on-adk): An example of using Agent Sandbox as a tool in Agent Development Kit (ADK).
 - [**composing-sandbox-nw-policies**](./composing-sandbox-nw-policies): An example of composing network policies for sandboxes.
 - [**containarium-execution-scoped-token**](./containarium-execution-scoped-token): An example of execution-scoped credentials in a reused Sandbox: a run-bound token delivered only through sandboxd's `ProcessConfig.env_vars`, egress pinned to a credential proxy with Cilium, and the token revoked when the process exits.
@@ -36,7 +36,6 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 - [**kata-gke-sandbox**](./kata-gke-sandbox): An example of running a sandbox with Kata Containers hardware-virtualized isolation on GKE.
 - [**keda-scale-to-zero**](./keda-scale-to-zero): An example of scaling a SandboxWarmPool down to zero (and back up) using KEDA and Google Managed Service for Prometheus (GMP), with a native Horizontal Pod Autoscaler (HPA) option for clusters without KEDA.
 - [**kueue-agent-sandbox**](./kueue-agent-sandbox): An example of admission-controlling sandbox workloads with Kueue.
-- [**langchain**](./langchain): An example of a coding agent using Agent-Sandbox and LangGraph.
 - [**latebind-storage-gke-sandbox**](./latebind-storage-gke-sandbox): Late-binding persistent storage for sandboxes on GKE using the managed add-on APIs.
 - [**managed-agents**](./managed-agents): Run managed agent platforms' self-hosted work — bash and file tool calls — inside Sandbox pods, with warm-pool claims and idle suspend/resume. Bridges: Claude Managed Agents (leased work queue) and the OpenAI Agents API (self-hosted `codex exec-server`).
 - [**manual-pdb**](./manual-pdb): An example of manual PodDisruptionBudget (PDB) configuration for sandboxes.
@@ -47,8 +46,6 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 - [**nono-sandbox**](./nono-sandbox): An example of running nono inside an Agent Sandbox, with fine-grained filesystem isolation, network filtering, credential brokering, and ephemeral per-tool micro-sandboxes.
 - [**openclaw-fleet-gke**](./openclaw-fleet-gke): A measured enterprise-fleet blueprint on GKE: sub-second warm claims with late-bound per-employee Filestore workspaces, stable per-employee URLs, two-tier sleep/wake, and rolling updates.
 - [**openclaw-gvisor-sandbox**](./openclaw-gvisor-sandbox): A production-shaped, gVisor-isolated OpenClaw sandbox using the template/claim pattern and persistent storage. It includes a variant isolated by Kata Containers on AKS, so the agent runtime gets its own VM and guest kernel.
-- [**opencode-sandbox**](./opencode-sandbox): Run the OpenCode coding agent inside a sandbox, driven by `kubectl exec` or the Python SDK warm-pool pattern.
-- [**pi-code-agent**](./pi-code-agent): An example of running the pi code agent inside a sandbox.
 - [**playwright-sandbox**](./playwright-sandbox): An example of running Playwright with Chromium in a sandbox for web scraping and screenshots.
 - [**podsnapshot-golden-warmpool**](./podsnapshot-golden-warmpool): Golden-snapshot warm pools on GKE — snapshot one primed sandbox (memory + filesystem) and every pool member pre-warmed afterward boots already restored from it, so claims adopt pre-initialized sandboxes.
 - [**policy**](./policy): Examples of restricting sandboxes with admission policies (`ValidatingAdmissionPolicy`, Kyverno, OPA Gatekeeper), template-managed network policies, and client-side command governance.

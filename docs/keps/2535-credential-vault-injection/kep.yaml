@@ -1,0 +1,17 @@
+title: Out-of-Workload Credential Proxy and Claim-Time Bindings
+kep-number: 2535
+authors:
+  - "@wycocoyu"
+status: provisional
+creation-date: "2026-12-07"
+last-updated: "2026-12-07"
+stage: alpha
+reviewers:
+  - "@aditya-shantanu"
+  - "@janetkuo"
+approvers:
+  - "@janetkuo"
+  - "@justinsb"
+see-also:
+  - "https://github.com/kubernetes-sigs/agent-sandbox/issues/2535"
+  - "https://github.com/kubernetes-sigs/agent-sandbox/issues/1580"

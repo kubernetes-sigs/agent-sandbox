@@ -310,6 +310,22 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         await self.client.delete_sandbox("test-claim", "test-ns")
         mock_sandbox.terminate.assert_called_once()
 
+    async def test_wait_for_termination_applies_to_delete_and_exit(self):
+        self.client._wait_for_termination = True
+        self.client._termination_timeout = 30
+        mock1, mock2 = MagicMock(), MagicMock()
+        mock1.terminate, mock2.terminate = AsyncMock(), AsyncMock()
+        self.client._active_connection_sandboxes[("ns", "c1")] = mock1
+        self.client._active_connection_sandboxes[("ns", "c2")] = mock2
+
+        await self.client.delete_sandbox("c1", "ns")
+        mock1.terminate.assert_awaited_once_with(wait=True, timeout=30)
+
+        with patch.object(self.client, "close", new_callable=AsyncMock):
+            async with self.client:
+                pass
+        mock2.terminate.assert_awaited_once_with(wait=True, timeout=30)
+
     async def test_delete_all(self):
         mock1 = MagicMock()
         mock1.terminate = AsyncMock()

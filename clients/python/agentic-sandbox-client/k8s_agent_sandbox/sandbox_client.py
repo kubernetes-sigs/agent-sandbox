@@ -66,6 +66,8 @@ class SandboxClient(Generic[T]):
         api_client: client.ApiClient | None = None,
         *,
         file_config: SandboxFileConfig | None = None,
+        wait_for_termination: bool = False,
+        termination_timeout: float = 180,
     ) -> None:
         """
         Initializes the SandboxClient.
@@ -84,10 +86,17 @@ class SandboxClient(Generic[T]):
                 to the underlying ``K8sHelper`` to target a specific cluster/context.
             file_config: File download limits for created and attached sandboxes.
                 Defaults to unlimited downloads.
+            wait_for_termination: If True, delete_sandbox(), delete_all() and
+                context-manager exit wait until each tracked claim is gone, as
+                ``terminate(wait=True)`` does. Untracked claims and atexit or
+                SIGTERM cleanup do not wait. Needs ``get`` on SandboxClaims.
+            termination_timeout: Seconds to wait for each claim.
         """
         # Sandbox related configuration
         self.connection_config = connection_config or SandboxLocalTunnelConnectionConfig()
         self.file_config = file_config
+        self._wait_for_termination = wait_for_termination
+        self._termination_timeout = termination_timeout
         
         # Tracer configuration
         self.tracer_config = tracer_config or SandboxTracerConfig()
@@ -133,7 +142,9 @@ class SandboxClient(Generic[T]):
         exc_tb: TracebackType | None,
     ) -> None:
         # Same cleanup as the atexit hook and AsyncSandboxClient.__aexit__.
-        SandboxClient._delete_automatic_sandboxes(self._active_connection_sandboxes, self._explicit_claims)
+        SandboxClient._delete_automatic_sandboxes(
+            self._active_connection_sandboxes, self._explicit_claims,
+            self._wait_for_termination, self._termination_timeout)
 
     def create_sandbox(
         self,
@@ -437,7 +448,9 @@ class SandboxClient(Generic[T]):
         key = (namespace, claim_name)
         sandbox = self._active_connection_sandboxes.get(key)
         if sandbox:
-            self._delete_tracked_sandbox(self._active_connection_sandboxes, key, sandbox)
+            self._delete_tracked_sandbox(
+                self._active_connection_sandboxes, key, sandbox,
+                self._wait_for_termination, self._termination_timeout)
             return
         try:
             self._delete_claim(claim_name, namespace)
@@ -464,18 +477,22 @@ class SandboxClient(Generic[T]):
                 )
 
     @staticmethod
-    def _delete_tracked_sandbox(registry: Dict[Tuple[str, str], T], key: Tuple[str, str], sandbox: Sandbox) -> None:
+    def _delete_tracked_sandbox(
+        registry: Dict[Tuple[str, str], T], key: Tuple[str, str], sandbox: Sandbox,
+        wait: bool = False, timeout: float = 180,
+    ) -> None:
         # delete_sandbox and exit cleanup both call this, so they delete a tracked sandbox the same way.
         namespace, claim_name = key
         try:
-            sandbox.terminate()
+            sandbox.terminate(wait=wait, timeout=timeout)
             registry.pop(key, None)
         except Exception as e:
             logger.error(f"Failed to delete sandbox '{claim_name}' in namespace '{namespace}': {e}")
 
     @staticmethod
     def _delete_automatic_sandboxes(
-        registry: Dict[Tuple[str, str], T], explicit_claims: set[tuple[str, str]]
+        registry: Dict[Tuple[str, str], T], explicit_claims: set[tuple[str, str]],
+        wait: bool = False, timeout: float = 180,
     ) -> None:
         for key, sandbox in list(registry.items()):
             namespace, claim_name = key
@@ -485,7 +502,7 @@ class SandboxClient(Generic[T]):
                 else:
                     # This static hook has no client to dispatch through, so it calls _delete_tracked_sandbox
                     # directly. A subclass override of delete_sandbox does not run during exit cleanup or __exit__.
-                    SandboxClient._delete_tracked_sandbox(registry, key, sandbox)
+                    SandboxClient._delete_tracked_sandbox(registry, key, sandbox, wait, timeout)
             except Exception as e:
                 logger.error(f"Cleanup failed for {claim_name} in namespace {namespace}: {e}")
 

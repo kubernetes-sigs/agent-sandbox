@@ -894,6 +894,11 @@ sandbox.terminate(wait=True, timeout=60)
 This needs `get` on SandboxClaims. On timeout it raises `TimeoutError` and keeps
 the handle, so you can call it again. `AsyncSandbox` works the same with `await`.
 
+To wait on every cleanup, create the client with `wait_for_termination=True`
+(and optionally `termination_timeout`). `delete_sandbox()`, `delete_all()` and
+context-manager exit then wait for each tracked claim. Untracked claims and
+atexit or SIGTERM cleanup do not wait.
+
 ## Testing
 
 A test script is included to verify the full lifecycle (Creation -> Execution -> File I/O -> Cleanup).

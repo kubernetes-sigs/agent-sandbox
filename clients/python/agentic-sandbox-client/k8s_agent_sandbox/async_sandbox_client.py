@@ -150,6 +150,8 @@ class AsyncSandboxClient(Generic[T]):
         api_client: async_client.ApiClient | None = None,
         *,
         file_config: SandboxFileConfig | None = None,
+        wait_for_termination: bool = False,
+        termination_timeout: float = 180,
     ) -> None:
         """
         Args:
@@ -174,6 +176,11 @@ class AsyncSandboxClient(Generic[T]):
                 cluster/context.
             file_config: File download limits for created and attached sandboxes.
                 Defaults to unlimited downloads.
+            wait_for_termination: If True, delete_sandbox(), delete_all() and
+                async context-manager exit wait until each tracked claim is gone, as
+                ``terminate(wait=True)`` does. Untracked claims and atexit or
+                SIGTERM cleanup do not wait. Needs ``get`` on SandboxClaims.
+            termination_timeout: Seconds to wait for each claim.
         """
         if connection_config is None:
             raise ValueError(
@@ -186,6 +193,8 @@ class AsyncSandboxClient(Generic[T]):
 
         self.connection_config = connection_config
         self.file_config = file_config
+        self._wait_for_termination = wait_for_termination
+        self._termination_timeout = termination_timeout
 
         self.tracer_config = tracer_config or SandboxTracerConfig()
         if self.tracer_config.enable_tracing:
@@ -583,7 +592,7 @@ class AsyncSandboxClient(Generic[T]):
             sandbox = self._active_connection_sandboxes.get(key)
         try:
             if sandbox:
-                await sandbox.terminate()
+                await sandbox.terminate(wait=self._wait_for_termination, timeout=self._termination_timeout)
                 async with self._lock:
                     self._active_connection_sandboxes.pop(key, None)
             else:

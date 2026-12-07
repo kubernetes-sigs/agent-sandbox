@@ -299,6 +299,20 @@ class TestSandboxClient(unittest.TestCase):
         explicit.terminate.assert_not_called()
         explicit.close_connection.assert_called_once()
 
+    def test_wait_for_termination_applies_to_delete_and_exit(self):
+        self.client._wait_for_termination = True
+        self.client._termination_timeout = 30
+        automatic, _ = self._track_sandboxes()
+        deleted = MagicMock()
+        self.client._active_connection_sandboxes[("ns", "deleted")] = deleted
+
+        self.client.delete_sandbox("deleted", "ns")
+        deleted.terminate.assert_called_once_with(wait=True, timeout=30)
+
+        with self.client:
+            pass
+        automatic.terminate.assert_called_once_with(wait=True, timeout=30)
+
     def test_context_manager_cleans_up_on_exception(self):
         automatic, _ = self._track_sandboxes()
 
@@ -1126,7 +1140,7 @@ from k8s_agent_sandbox.sandbox_client import SandboxClient
 from k8s_agent_sandbox.models import SandboxDirectConnectionConfig
 
 class Tracked:
-    def terminate(self):
+    def terminate(self, **kwargs):
         print("terminated", flush=True)
 
 with patch("k8s_agent_sandbox.sandbox_client.K8sHelper"):

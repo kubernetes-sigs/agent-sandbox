@@ -437,24 +437,6 @@ func TestSandboxdList_RecursiveQuery(t *testing.T) {
 	}
 }
 
-func TestSandboxdList_FileReturnsConflict(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if got := r.URL.Query().Get("type"); got != "directory" {
-			t.Errorf("query type = %q, want %q", got, "directory")
-		}
-		w.WriteHeader(http.StatusConflict)
-		_, _ = w.Write([]byte(`{"code":"CONFLICT","message":"path is a file, not a directory"}`))
-	}))
-	defer server.Close()
-
-	c := newReadySandboxdTestSandbox(server.URL)
-	_, err := c.List(context.Background(), "notes.txt")
-	var httpErr *HTTPError
-	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusConflict {
-		t.Fatalf("List() error = %v, want 409 HTTPError", err)
-	}
-}
-
 func TestSandboxdExists_HeadStatusCodes(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodHead {

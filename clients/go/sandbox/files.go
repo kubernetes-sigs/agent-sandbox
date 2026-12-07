@@ -574,9 +574,8 @@ func isNilWriter(writer io.Writer) bool {
 
 // List returns the contents of a directory in the sandbox. WithRecursive
 // includes nested entries, and WithMaxDepth limits how deep it goes. Both
-// need the sandboxd runtime. On sandboxd, a path that names a file fails with
-// a 409 HTTPError rather than returning the file's contents. The legacy
-// python-runtime answers a file path with 404.
+// need the sandboxd runtime. With the sandboxd runtime, listing a file fails
+// with a 409 HTTPError. The legacy python-runtime answers a file path with 404.
 func (f *Files) List(ctx context.Context, path string, opts ...CallOption) ([]FileEntry, error) {
 	defer f.trackOp()()
 	co := resolveCallOpts(opts)

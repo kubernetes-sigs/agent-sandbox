@@ -102,5 +102,5 @@ kubectl delete pvc -l sandbox=pi-code-agent
 
 - **Different API provider:** Pi supports multiple providers. Add additional env vars (e.g., `OPENAI_API_KEY`) to `sandbox.yaml` and create corresponding entries in the Secret.
 - **Different PVC sizes:** edit `volumeClaimTemplates` in `sandbox.yaml`.
-- **Tighter security:** add a `securityContext` to the container spec (see `examples/nullclaw-sandbox/nullclaw-sandbox.yaml` for an example).
+- **Tighter security:** add a `securityContext` to the container spec (see `examples/openclaw-gvisor-sandbox/openclaw-template.yaml` for an example).
 - **Newer Pi version:** bump the version in `Dockerfile` (`@earendil-works/pi-coding-agent@<new-version>`) and rebuild.

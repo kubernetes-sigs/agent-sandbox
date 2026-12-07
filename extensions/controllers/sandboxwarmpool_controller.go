@@ -311,8 +311,9 @@ func (r *SandboxWarmPoolReconciler) forgetReplenishState(key types.NamespacedNam
 // Tokens are consumed for every granted create up front; failed creates are
 // deliberately NOT refunded — a failed POST spends the same API-server budget
 // the rate exists to protect, and the controller's error backoff already
-// paces retries. (Creates the expectations gate refuses to issue are the one
-// exception: no POST happens, so the caller refunds via refundRefillTokens.)
+// paces retries. (Creates never issued — because building the Sandbox CR via
+// buildSandboxCR failed or the expectations gate refused the pass — are the
+// exceptions: no POST happens, so the caller refunds via refundRefillTokens.)
 // When MaxRefillRate is zero the bucket is bypassed entirely and behavior is
 // byte-identical to the unshaped path.
 func (r *SandboxWarmPoolReconciler) takeRefillTokens(key types.NamespacedName, want int32, now time.Time) (int32, time.Duration) {
@@ -363,9 +364,9 @@ func (r *SandboxWarmPoolReconciler) takeRefillTokens(key types.NamespacedName, w
 }
 
 // refundRefillTokens returns tokens that were taken for creates which were
-// never issued (the expectations gate refused the pass). No POST happened, so
-// none of the API-server budget the rate protects was spent — unlike failed
-// creates, which are deliberately not refunded.
+// never issued (buildSandboxCR failed or the expectations gate refused the
+// pass). No POST happened, so none of the API-server budget the rate protects
+// was spent — unlike failed creates, which are deliberately not refunded.
 func (r *SandboxWarmPoolReconciler) refundRefillTokens(key types.NamespacedName, n int32) {
 	if r.MaxRefillRate <= 0 || n <= 0 {
 		return

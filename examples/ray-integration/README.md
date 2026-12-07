@@ -49,11 +49,13 @@ kubectl rollout status deployment/sandbox-router -n agent-sandbox-system --timeo
 
 The Python SDK opens a local tunnel to `sandbox-router-svc` in the
 `agent-sandbox-system` namespace. The Ray overlay replaces the base NetworkPolicy
-rule for the router's proxy port with one that allows only the Ray Gateway's
-Envoy Pods. Use a cluster that enforces NetworkPolicy, and restrict access to
-create workloads in the Gateway namespace and to port-forward to the router.
-Check that no other NetworkPolicy grants unrelated workloads access to the
-router's proxy port.
+rule for the router's proxy port with one that allows the Ray Gateway's Envoy
+Pods. The router uses `--authz-mode=allow-all`. Callers with router port-forward
+access and callers with a JWT accepted by the Gateway can reach sandboxes in any
+namespace that the router serves. Grant those permissions only to trusted
+callers. Use a cluster that enforces NetworkPolicy, restrict who can create
+workloads in the Gateway namespace, and keep other policies from granting
+unrelated workloads access to the router's proxy port.
 
 ### 3: Configure the Sandbox Template and Warm Pool
 
@@ -132,23 +134,59 @@ your JWT issuer's public key set as `jwks.json`, and replace
 `https://issuer.example.com` in `examples/ray-integration/gateway.yaml` with
 the issuer URL. The issuer must mint tokens with the `ray-router` audience.
 
+You can rerun this block if the policy wait times out. The Secret and
+ConfigMap apply before the Gateway, and the route applies after Envoy accepts
+the JWT policy.
+
 ```bash
-kubectl -n agent-sandbox-system create secret tls ray-router-tls \
-    --cert=tls.crt --key=tls.key &&
-kubectl -n agent-sandbox-system create configmap ray-router-jwks --from-file=jwks=jwks.json &&
-kubectl apply -f examples/ray-integration/gateway.yaml &&
-kubectl -n agent-sandbox-system wait \
-    --for='jsonpath={.status.ancestors[0].conditions[?(@.type=="Accepted")].status}=True' \
-    securitypolicy/ray-router-jwt --timeout=120s &&
-kubectl apply -f examples/ray-integration/httproute.yaml
+(
+    set -o pipefail
+
+    kubectl -n agent-sandbox-system create secret tls ray-router-tls \
+        --cert=tls.crt --key=tls.key --dry-run=client -o yaml \
+        | kubectl apply --server-side -f - &&
+    kubectl -n agent-sandbox-system create configmap ray-router-jwks \
+        --from-file=jwks=jwks.json --dry-run=client -o yaml \
+        | kubectl apply --server-side -f - &&
+    kubectl apply -f examples/ray-integration/gateway.yaml &&
+    kubectl -n agent-sandbox-system wait \
+        --for='jsonpath={.status.ancestors[0].conditions[?(@.type=="Accepted")].status}=True' \
+        securitypolicy/ray-router-jwt --timeout=120s &&
+    kubectl apply -f examples/ray-integration/httproute.yaml
+)
 ```
 
-Give workers access to the Gateway Service and the Kubernetes API for
-SandboxClaims. Set `RAY_SANDBOX_ROUTER_URL` to the Gateway's private HTTPS
-address using the hostname in its certificate. Set `RAY_SANDBOX_ROUTER_TOKEN`
-through your secret manager before running the remote example.
+Find the Service that Envoy created for the Ray Gateway.
 
 ```bash
+kubectl -n agent-sandbox-system wait --for=condition=Programmed gateway/ray-router --timeout=180s
+envoy_service="$(kubectl -n envoy-gateway-system get services \
+    -l 'gateway.envoyproxy.io/owning-gateway-namespace=agent-sandbox-system,gateway.envoyproxy.io/owning-gateway-name=ray-router' \
+    -o jsonpath='{.items[0].metadata.name}')"
+kubectl -n envoy-gateway-system get "service/${envoy_service}" -o wide
+```
+
+Run Ray workers inside the cluster or on a network that can reach the
+Service's ClusterIP. Point a private DNS record for the certificate hostname,
+such as `ray-router.example.internal`, to that IP. Workers also need access to
+the Kubernetes API for SandboxClaims.
+
+For local testing, run the following port-forward on the same machine as the Ray
+workers. Use local DNS or a hosts entry to resolve the certificate hostname to
+`127.0.0.1`, and use port `18443` in the router URL.
+
+```bash
+kubectl -n envoy-gateway-system port-forward --address 127.0.0.1 "service/${envoy_service}" 18443:443
+```
+
+Set `RAY_SANDBOX_ROUTER_TOKEN` through your secret manager. If a private CA
+issued the certificate, make its PEM CA bundle available to each worker and set
+`REQUESTS_CA_BUNDLE` to the path on that worker.
+
+```bash
+export RAY_SANDBOX_ROUTER_URL="https://ray-router.example.internal"
+# For the local port-forward, use https://ray-router.example.internal:18443.
+# For a private CA, set REQUESTS_CA_BUNDLE to the CA bundle path.
 python examples/ray-integration/rl_poc_prod.py
 ```
 

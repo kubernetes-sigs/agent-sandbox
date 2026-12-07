@@ -524,6 +524,8 @@ enable-otel-metrics: true
 
 **Precedence (highest wins):** CLI flags > file > env vars > built-in defaults.
 
+An explicit flag always beats the file, so a key for a flag the Deployment already passes on the command line has no effect. The sample [Deployment](deploy/deployment.yaml) passes `--http-bind-address`, `--metrics-bind-address`, `--health-probe-bind-address`, `--cluster-domain`, `--proxy-timeout`, `--upstream-max-retries`, and `--cache-enabled`; to control one of those from `sandbox-router-config`, remove the corresponding argument from the Deployment. Keys for flags the Deployment does not set, such as `mtls-mode` or `tls-min-version`, do take effect.
+
 ## Deployment
 
 Example K8s manifests live in [`deploy/`](deploy/) — Deployment, Service, PodDisruptionBudget, NetworkPolicy, plus a README that walks through what to tighten before production.

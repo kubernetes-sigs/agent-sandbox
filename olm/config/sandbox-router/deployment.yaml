@@ -101,7 +101,8 @@ spec:
         - name: kubernetes-api-access
           mountPath: /var/run/secrets/kubernetes.io/serviceaccount
           readOnly: true
-        # Optional overrides for the flags below; the router starts without it.
+        # Optional flag overrides from a ConfigMap. Flags passed explicitly
+        # below win over values in the file.
         - name: router-config
           mountPath: /etc/sandbox-router
           readOnly: true

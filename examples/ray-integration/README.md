@@ -134,12 +134,12 @@ the issuer URL. The issuer must mint tokens with the `ray-router` audience.
 
 ```bash
 kubectl -n agent-sandbox-system create secret tls ray-router-tls \
-    --cert=tls.crt --key=tls.key
-kubectl -n agent-sandbox-system create configmap ray-router-jwks --from-file=jwks=jwks.json
-kubectl apply -f examples/ray-integration/gateway.yaml
+    --cert=tls.crt --key=tls.key &&
+kubectl -n agent-sandbox-system create configmap ray-router-jwks --from-file=jwks=jwks.json &&
+kubectl apply -f examples/ray-integration/gateway.yaml &&
 kubectl -n agent-sandbox-system wait \
     --for='jsonpath={.status.ancestors[0].conditions[?(@.type=="Accepted")].status}=True' \
-    securitypolicy/ray-router-jwt --timeout=120s
+    securitypolicy/ray-router-jwt --timeout=120s &&
 kubectl apply -f examples/ray-integration/httproute.yaml
 ```
 

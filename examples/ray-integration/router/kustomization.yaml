@@ -1,0 +1,28 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../../sandbox-router/deploy
+patches:
+- target:
+    group: networking.k8s.io
+    version: v1
+    kind: NetworkPolicy
+    name: sandbox-router
+    namespace: agent-sandbox-system
+  # Replace the base proxy rule because NetworkPolicy grants are additive.
+  patch: |-
+    - op: test
+      path: /spec/ingress/0/ports
+      value:
+      - port: 8080
+        protocol: TCP
+    - op: replace
+      path: /spec/ingress/0/from
+      value:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: envoy-gateway-system
+        podSelector:
+          matchLabels:
+            gateway.envoyproxy.io/owning-gateway-name: ray-router
+            gateway.envoyproxy.io/owning-gateway-namespace: agent-sandbox-system

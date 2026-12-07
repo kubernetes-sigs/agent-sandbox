@@ -33,22 +33,27 @@ docker push "${IMAGE_URL}"
 
 Install the controller and extensions from an
 [Agent Sandbox release](https://github.com/kubernetes-sigs/agent-sandbox/releases).
-Use the Go router image from the same release.
+Run this example in a dedicated cluster and use the Go router image from the
+same release.
 
 ```bash
 export VERSION=v1.0.13
 kubectl apply -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${VERSION}/sandbox-with-extensions.yaml"
 
 export ROUTER_IMAGE="registry.k8s.io/agent-sandbox/sandbox-router-go:${VERSION}"
-kubectl kustomize sandbox-router/deploy/ \
+kubectl kustomize examples/ray-integration/router/ \
     | sed "s|registry.k8s.io/agent-sandbox/sandbox-router-go:latest|${ROUTER_IMAGE}|" \
     | kubectl apply -f -
 kubectl rollout status deployment/sandbox-router -n agent-sandbox-system --timeout=120s
 ```
 
 The Python SDK opens a local tunnel to `sandbox-router-svc` in the
-`agent-sandbox-system` namespace. Use the default `allow-all` router configuration
-on a trusted test cluster and keep the Service private.
+`agent-sandbox-system` namespace. The Ray overlay replaces the base NetworkPolicy
+rule for the router's proxy port with one that allows only the Ray Gateway's
+Envoy Pods. Use a cluster that enforces NetworkPolicy, and restrict access to
+create workloads in the Gateway namespace and to port-forward to the router.
+Check that no other NetworkPolicy grants unrelated workloads access to the
+router's proxy port.
 
 ### 3: Configure the Sandbox Template and Warm Pool
 
@@ -116,31 +121,53 @@ Result: Agent successfully solved the task securely.
 
 ## Using an authenticated Gateway
 
-To run Ray workers without a local tunnel, provide an authenticated HTTPS
-endpoint for the Go router. The
-[GKE Gateway example](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/deploy/examples/gateway-gke.yaml)
-shows how to route to `sandbox-router-svc:8080` and use `/healthz` for health
-checks. Configure an HTTPS listener and access controls for your callers before
-exposing the Service. Allow the Gateway proxies and health checkers to reach
-port 8080 in the router's NetworkPolicy.
+To connect through a Gateway, install
+[Envoy Gateway v1.9](https://gateway.envoyproxy.io/v1.9/install/install-helm/)
+in the `envoy-gateway-system` namespace. The Ray Gateway uses a private
+ClusterIP Service, terminates TLS, and validates JWTs before forwarding to
+the router.
 
-Give the Ray workers access to the Kubernetes API for SandboxClaims and pass
-the router's HTTPS URL and Bearer credential through their environment. The
-SDK uses the same router headers as the local tunnel.
+Provide `tls.crt` and `tls.key` for the hostname the workers will use. Save
+your JWT issuer's public key set as `jwks.json`, and replace
+`https://issuer.example.com` in `examples/ray-integration/gateway.yaml` with
+the issuer URL. The issuer must mint tokens with the `ray-router` audience.
 
 ```bash
-export RAY_SANDBOX_ROUTER_URL="https://router.example.com"
-# Set RAY_SANDBOX_ROUTER_TOKEN through your secret manager before running the script.
+kubectl -n agent-sandbox-system create secret tls ray-router-tls \
+    --cert=tls.crt --key=tls.key
+kubectl -n agent-sandbox-system create configmap ray-router-jwks --from-file=jwks=jwks.json
+kubectl apply -f examples/ray-integration/gateway.yaml
+kubectl -n agent-sandbox-system wait \
+    --for='jsonpath={.status.ancestors[0].conditions[?(@.type=="Accepted")].status}=True' \
+    securitypolicy/ray-router-jwt --timeout=120s
+kubectl apply -f examples/ray-integration/httproute.yaml
+```
+
+Give workers access to the Gateway Service and the Kubernetes API for
+SandboxClaims. Set `RAY_SANDBOX_ROUTER_URL` to the Gateway's private HTTPS
+address using the hostname in its certificate. Set `RAY_SANDBOX_ROUTER_TOKEN`
+through your secret manager before running the remote example.
+
+```bash
 python examples/ray-integration/rl_poc_prod.py
 ```
 
 ## Clean up
 
-Remove the Gateway resources you deployed before removing the router. If you
-created the remaining resources for this example, delete them as follows.
+If you deployed the optional Gateway, delete its route, Gateway resources,
+and credentials first.
+
+```bash
+kubectl delete -f examples/ray-integration/httproute.yaml
+kubectl delete -f examples/ray-integration/gateway.yaml
+kubectl -n agent-sandbox-system delete secret ray-router-tls
+kubectl -n agent-sandbox-system delete configmap ray-router-jwks
+```
+
+If you created the remaining resources for this example, delete them as follows.
 
 ```bash
 kubectl delete -n default -f examples/ray-integration/ray-autopilot-setup.yaml
-kubectl delete -k sandbox-router/deploy/
+kubectl delete -k examples/ray-integration/router/
 kubectl delete -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${VERSION}/sandbox-with-extensions.yaml"
 ```

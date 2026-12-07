@@ -63,6 +63,7 @@ spec:
         image: registry.k8s.io/agent-sandbox/sandbox-router-go:latest
         imagePullPolicy: IfNotPresent
         args:
+        - --config=/etc/sandbox-router/config.yaml
         - --http-bind-address=:8080
         # Uncomment to enable TLS:
         # - --https-bind-address=:8443
@@ -99,6 +100,10 @@ spec:
         # client-go's in-cluster configuration reads this standard path.
         - name: kubernetes-api-access
           mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          readOnly: true
+        # Optional overrides for the flags below; the router starts without it.
+        - name: router-config
+          mountPath: /etc/sandbox-router
           readOnly: true
         # Uncomment to enable TLS mounts:
         # - name: tls-certs
@@ -156,6 +161,12 @@ spec:
                   apiVersion: v1
                   fieldPath: metadata.namespace
                 path: namespace
+      # The router treats a missing file as "no overrides", so the ConfigMap
+      # does not need to exist.
+      - name: router-config
+        configMap:
+          name: sandbox-router-config
+          optional: true
       # Uncomment to provide TLS certificates via Secret:
       # - name: tls-certs
       #   secret:

@@ -134,9 +134,10 @@ your JWT issuer's public key set as `jwks.json`, and replace
 `https://issuer.example.com` in `examples/ray-integration/gateway.yaml` with
 the issuer URL. The issuer must mint tokens with the `ray-router` audience.
 
-You can rerun this block if the policy wait times out. The Secret and
-ConfigMap apply before the Gateway, and the route applies after Envoy accepts
-the JWT policy.
+Install `jq` before running these commands. The setup names the immutable
+JWKS ConfigMap by its contents so a key-set change also updates the JWT policy.
+You can rerun the block after a timeout. The HTTPRoute applies once Envoy
+reports `Accepted=True` for the current policy generation.
 
 ```bash
 (
@@ -145,13 +146,15 @@ the JWT policy.
     kubectl -n agent-sandbox-system create secret tls ray-router-tls \
         --cert=tls.crt --key=tls.key --dry-run=client -o yaml \
         | kubectl apply --server-side -f - &&
-    kubectl -n agent-sandbox-system create configmap ray-router-jwks \
-        --from-file=jwks=jwks.json --dry-run=client -o yaml \
-        | kubectl apply --server-side -f - &&
-    kubectl apply -f examples/ray-integration/gateway.yaml &&
-    kubectl -n agent-sandbox-system wait \
-        --for='jsonpath={.status.ancestors[0].conditions[?(@.type=="Accepted")].status}=True' \
-        securitypolicy/ray-router-jwt --timeout=120s &&
+    jwks_name="$(
+        kubectl -n agent-sandbox-system create configmap ray-router-jwks \
+            --from-file=jwks=jwks.json --append-hash --dry-run=client -o json \
+            | jq '.immutable = true | .metadata.labels["app.kubernetes.io/instance"] = "ray-router-jwks"' \
+            | kubectl apply --server-side -f - -o jsonpath='{.metadata.name}'
+    )" &&
+    sed "s|name: ray-router-jwks$|name: ${jwks_name}|" examples/ray-integration/gateway.yaml \
+        | kubectl apply -f - &&
+    bash examples/ray-integration/wait-for-jwt-policy.sh &&
     kubectl apply -f examples/ray-integration/httproute.yaml
 )
 ```
@@ -179,14 +182,34 @@ workers. Use local DNS or a hosts entry to resolve the certificate hostname to
 kubectl -n envoy-gateway-system port-forward --address 127.0.0.1 "service/${envoy_service}" 18443:443
 ```
 
-Set `RAY_SANDBOX_ROUTER_TOKEN` through your secret manager. If a private CA
-issued the certificate, make its PEM CA bundle available to each worker and set
-`REQUESTS_CA_BUNDLE` to the path on that worker.
+For a multi-node KubeRay cluster, set the router URL and a Secret reference
+in the Ray container's `env` list in each worker group Pod template. Include
+the head Pod template if it can also schedule actors. Provision the
+`ray-router-client` Secret in the Ray Pods' namespace through your secret
+manager.
+
+```yaml
+env:
+- name: RAY_SANDBOX_ROUTER_URL
+  value: https://ray-router.example.internal
+- name: RAY_SANDBOX_ROUTER_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: ray-router-client
+      key: token
+```
+
+If you use a private CA, mount its PEM bundle in each Ray Pod and set
+`REQUESTS_CA_BUNDLE` in the same container environment to the mounted path.
+Run the driver with `RAY_ADDRESS=auto` from the Ray head Pod to attach to the
+existing cluster.
+
+For a local run, set `RAY_SANDBOX_ROUTER_TOKEN` through your secret manager in
+the shell that starts Ray. Set `REQUESTS_CA_BUNDLE` there too if you use a
+private CA.
 
 ```bash
-export RAY_SANDBOX_ROUTER_URL="https://ray-router.example.internal"
-# For the local port-forward, use https://ray-router.example.internal:18443.
-# For a private CA, set REQUESTS_CA_BUNDLE to the CA bundle path.
+export RAY_SANDBOX_ROUTER_URL="https://ray-router.example.internal:18443"
 python examples/ray-integration/rl_poc_prod.py
 ```
 
@@ -199,7 +222,7 @@ and credentials first.
 kubectl delete -f examples/ray-integration/httproute.yaml
 kubectl delete -f examples/ray-integration/gateway.yaml
 kubectl -n agent-sandbox-system delete secret ray-router-tls
-kubectl -n agent-sandbox-system delete configmap ray-router-jwks
+kubectl -n agent-sandbox-system delete configmap -l app.kubernetes.io/instance=ray-router-jwks
 ```
 
 If you created the remaining resources for this example, delete them as follows.

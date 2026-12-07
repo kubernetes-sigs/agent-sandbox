@@ -23,12 +23,12 @@ class RLEnvironmentWorker:
     def __init__(self, pool_name: str):
         print("Initializing RL Environment Worker...")
         
-        router_url = os.environ["RAY_SANDBOX_ROUTER_URL"]
+        router_url = os.getenv("RAY_SANDBOX_ROUTER_URL", "")
         if not router_url.lower().startswith("https://"):
-            raise ValueError("RAY_SANDBOX_ROUTER_URL must use HTTPS.")
-        router_token = os.environ["RAY_SANDBOX_ROUTER_TOKEN"].strip()
+            raise ValueError("Set RAY_SANDBOX_ROUTER_URL to an HTTPS URL in the Ray worker environment.")
+        router_token = os.getenv("RAY_SANDBOX_ROUTER_TOKEN", "").strip()
         if not router_token:
-            raise ValueError("RAY_SANDBOX_ROUTER_TOKEN must contain a Bearer credential.")
+            raise ValueError("Set RAY_SANDBOX_ROUTER_TOKEN in the Ray worker environment.")
 
         config = SandboxDirectConnectionConfig(
             api_url=router_url,

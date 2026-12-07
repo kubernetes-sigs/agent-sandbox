@@ -171,6 +171,7 @@ func New(_ context.Context, opts Options) (*Sandbox, error) {
 		SandboxdGRPCPort:    opts.SandboxdGRPCPort,
 		RouterHeaders:       routerHeaders,
 		SandboxdAuthToken:   opts.SandboxdAuthToken,
+		RouterAuthToken:     opts.RouterAuthToken,
 		RequestTimeout:      opts.RequestTimeout,
 		PerAttemptTimeout:   opts.PerAttemptTimeout,
 		HTTPTransport:       opts.HTTPTransport,

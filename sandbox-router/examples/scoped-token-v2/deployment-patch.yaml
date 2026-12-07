@@ -9,6 +9,7 @@ spec:
       containers:
       - name: sandbox-router
         args:
+        - --config=/etc/sandbox-router/config.yaml
         - --http-bind-address=:8080
         - --metrics-bind-address=:9090
         - --health-probe-bind-address=:8081

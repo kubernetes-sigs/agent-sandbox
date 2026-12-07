@@ -506,6 +506,15 @@ if err != nil { log.Fatal(err) }
 fmt.Println(result.Stdout)
 ```
 
+Another `Client` can re-attach to a suspended sandbox with `GetSandbox`. The
+returned handle is not ready until `Resume` brings the sandbox back:
+
+```go
+sb, err := client.GetSandbox(ctx, claimName, namespace)
+if err != nil { log.Fatal(err) }
+if err := sb.Resume(ctx); err != nil { log.Fatal(err) }
+```
+
 Each wait defaults to `SandboxReadyTimeout` (180s); pass `WithTimeout` to
 override it per call. A sandbox pod does not keep in-memory state across a
 suspend unless the cluster restores it (for example, through GKE pod
@@ -609,7 +618,7 @@ returns `ErrOrphanedClaim`; retry `sb.Close()` first if cleanup previously faile
 
 | Error | Meaning |
 |-------|---------|
-| `ErrNotReady` | Sandbox handle is not open or transport died. Call `Open()`. |
+| `ErrNotReady` | Sandbox handle is not open or transport died. Call `Open()`, or `Resume()` if the sandbox is suspended. |
 | `ErrAlreadyOpen` | `Open()` called on an already-open Sandbox handle. Reuse the handle, or call `Disconnect()` before reconnecting if a new transport is needed. |
 | `ErrOrphanedClaim` | A claim could not be cleaned up, or claim/sandbox verification failed during reconnect. Inspect the cause before deciding to delete the claim; see Port-Forward Recovery. |
 | `ErrTimeout` | Sandbox or Gateway did not become ready within the configured timeout. |

@@ -51,7 +51,7 @@ from .images import ImageResolver
 from .labels import (ANNOTATION_SESSION, LABEL_ENVIRONMENT, LABEL_TRIAL, label_value,
                      object_name)
 from .options import EnvironmentOptions
-from .templates import CONTAINER, ResourceSpec, common_labels, cpu_quantity
+from .templates import CONTAINER, ResourceSpec, allowlist_networks, common_labels, cpu_quantity
 from .transport.archive import pack_dir, pack_file, unpack
 from .transport.podexec import PodExecTransport
 
@@ -124,6 +124,8 @@ class AgentSandboxEnvironment(BaseEnvironment):
         self._dockerfile_workdir = (dockerfile_workdir(dockerfile.read_text())
                                     if dockerfile.is_file() else None)
         self.logger: logging.Logger = self.logger.getChild("agent_sandbox")
+        # Fail before a claim exists if the task's allowlist is out of bounds.
+        allowlist_networks(self._allowed_hosts() or (), tuple(self._options.allowed_cidrs))
 
     # --- Harbor contract: identity and capabilities ----------------------------
     @staticmethod
@@ -133,9 +135,13 @@ class AgentSandboxEnvironment(BaseEnvironment):
     @property
     def capabilities(self) -> EnvironmentCapabilities:
         # No stream mode (Harbor does not offer it to import-path environments),
-        # no accelerators in this version, no network allowlists (a
+        # no accelerators in this version, no hostname allowlists (a
         # NetworkPolicy cannot express hostnames), no compose, no host mounts.
-        return EnvironmentCapabilities()
+        return EnvironmentCapabilities(
+            disable_internet=True, network_allowlist=True,
+            network_allowlist_ipv4_addresses=True,
+            network_allowlist_ipv6_addresses=True, network_allowlist_ipv4_cidrs=True,
+            network_allowlist_ipv6_cidrs=True)
 
     @classmethod
     def resource_capabilities(cls) -> EnvironmentResourceCapabilities:
@@ -144,12 +150,13 @@ class AgentSandboxEnvironment(BaseEnvironment):
             fractional_cpus=True)
 
     @classmethod
-    def preflight(cls) -> None:
+    def preflight(cls, kwargs: dict[str, Any] | None = None) -> None:
         """Fail before any trial is queued when the kubeconfig is unusable or
         the cluster does not serve the agent-sandbox extension CRDs.
 
-        Harbor calls this without the ``--ek`` options, so the context comes
-        from ``K8S_SANDBOX_HARBOR_KUBE_CONTEXT`` or the kubeconfig's current
+        Newer Harbor versions pass the ``--ek`` options as ``kwargs``, older
+        ones pass nothing. The context comes from ``kube_context``, then
+        ``K8S_SANDBOX_HARBOR_KUBE_CONTEXT``, then the kubeconfig's current
         context. An unreachable current context is reported as a warning, not
         a failure, when no context was named: the trials may target another
         one through ``--ek kube_context``, and each trial's ``start()`` fails
@@ -159,12 +166,14 @@ class AgentSandboxEnvironment(BaseEnvironment):
         from kubernetes import client as sync_client
         from kubernetes import config as sync_config
 
-        options = EnvironmentOptions.from_kwargs({})
+        options = EnvironmentOptions.from_kwargs(dict(kwargs or {}))
         named = options.kube_context is not None
         configuration = sync_client.Configuration()
+        target = f"the API server of {options.kube_context or 'the current context'}"
         try:
             try:
                 sync_config.load_incluster_config(client_configuration=configuration)
+                target = "the in-cluster API server"
             except sync_config.ConfigException:
                 sync_config.load_kube_config(context=options.kube_context,
                                              client_configuration=configuration)
@@ -174,8 +183,8 @@ class AgentSandboxEnvironment(BaseEnvironment):
         try:
             groups = {g.name for g in api.get_api_versions(_request_timeout=_PREFLIGHT_TIMEOUT_S).groups}
         except Exception as exc:  # noqa: BLE001
-            message = (f"agent-sandbox environment: cannot reach the API server of "
-                       f"{options.kube_context or 'the current context'} ({configuration.host}): "
+            message = (f"agent-sandbox environment: cannot reach {target} "
+                       f"({configuration.host}): "
                        f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}")
             if named:
                 raise SystemExit(message) from exc
@@ -257,6 +266,13 @@ class AgentSandboxEnvironment(BaseEnvironment):
             raise RuntimeError("environment is not started")
         return self._transport
 
+    def _allowed_hosts(self) -> tuple[str, ...] | None:
+        if self._network_disabled:
+            return ()  # An empty allowlist denies all egress.
+        if not self._network_is_allowlist:
+            return None
+        return tuple(sorted(set(self.network_policy.allowed_hosts)))
+
     # --- lifecycle ---------------------------------------------------------------
     async def start(self, force_build: bool) -> None:
         del force_build  # nothing is built here; the image is prebuilt
@@ -267,7 +283,8 @@ class AgentSandboxEnvironment(BaseEnvironment):
         self._pool = await clients.templates.ensure(
             image=self._image, resources=self._resources(),
             workdir=self.task_env_config.workdir or self._dockerfile_workdir,
-            environment_name=self.environment_name, environment_id=self.environment_id)
+            environment_name=self.environment_name, environment_id=self.environment_id,
+            allowed_hosts=self._allowed_hosts())
         self._timings["template_s"] = time.monotonic() - t0
 
         t1 = time.monotonic()

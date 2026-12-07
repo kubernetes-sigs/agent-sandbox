@@ -430,7 +430,7 @@ def test_extra_pod_spec_merges_env_vars_in_container():
 
 
 # --- networkPolicyManagement (one policy per namespace, see
-# examples/agent-sandbox-rl-network-policy) -----------------------------------
+# examples/agent-sandbox-rl/examples/network_policy) -----------------------------------
 def _existing_template(**spec):
   """A live template whose labels already match this run's, so only a policy-mode
   change can produce a patch."""

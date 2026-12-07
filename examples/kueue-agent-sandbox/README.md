@@ -15,7 +15,7 @@ Kueue is designed for batch workloads that run to completion, while Agent Sandbo
 ## Prerequisites
 
 - A cluster with Agent Sandbox installed.
-- [Kueue](https://kueue.sigs.k8s.io/docs/installation/) installed. Its default configuration already manages plain Pods, which is what the Sandbox controller creates.
+- [Kueue](https://kueue.sigs.k8s.io/docs/installation/) v0.16 or later installed. Its default configuration already manages plain Pods, which is what the Sandbox controller creates.
 
 ## Step 1: Create the queue
 
@@ -23,7 +23,7 @@ Kueue is designed for batch workloads that run to completion, while Agent Sandbo
 kubectl apply -f kueue-resources.yaml
 ```
 
-[`kueue-resources.yaml`](kueue-resources.yaml) creates three objects:
+[`kueue-resources.yaml`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/kueue-agent-sandbox/kueue-resources.yaml) creates three objects:
 
 - `ClusterQueue` `cluster-queue` holds the quota, 1 CPU and 1Gi of memory in total.
 - `LocalQueue` `user-queue` lets workloads in the `default` namespace use that quota.
@@ -35,7 +35,7 @@ kubectl apply -f kueue-resources.yaml
 kubectl apply -f sandboxes.yaml
 ```
 
-[`sandboxes.yaml`](sandboxes.yaml) creates three Sandboxes. Each one requests 500m CPU and 512Mi of memory, so two of them use the whole quota and the third has to wait.
+[`sandboxes.yaml`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/kueue-agent-sandbox/sandboxes.yaml) creates three Sandboxes. Each one requests 500m CPU and 512Mi of memory, so two of them use the whole quota and the third has to wait.
 
 The only Kueue-specific part is the label on the pod template:
 
@@ -53,13 +53,13 @@ Wait until Kueue has admitted two of the sandboxes, then look at the Kueue Workl
 
 ```bash
 kubectl wait clusterqueue/cluster-queue --for=jsonpath='{.status.admittedWorkloads}'=2 --timeout=120s
-kubectl get workloads
+kubectl get workloads -n default
 ```
 
 Kueue creates one Workload per sandbox Pod. Two Workloads are admitted. The third one is not, because the queue has no quota left.
 
 ```bash
-kubectl get sandboxes
+kubectl get sandboxes -n default
 ```
 
 The two admitted sandboxes become Ready once their Pods start. The third stays not Ready, and its status only says that its Pod is Pending. Which of the three waits can differ between runs.
@@ -69,9 +69,9 @@ The two admitted sandboxes become Ready once their Pods start. The third stays n
 Delete one of the Ready sandboxes from Step 3, then wait for the remaining ones:
 
 ```bash
-kubectl delete sandbox <ready-sandbox-name>
-kubectl wait --for=condition=Ready sandbox --all --timeout=120s
-kubectl get workloads
+kubectl delete sandbox <ready-sandbox-name> -n default
+kubectl wait --for=condition=Ready sandbox --all -n default --timeout=120s
+kubectl get workloads -n default
 ```
 
 Deleting it returns its quota. Kueue admits the waiting Workload, removes the scheduling gate, and the third sandbox starts. Its Workload now shows `ADMITTED` `True`.

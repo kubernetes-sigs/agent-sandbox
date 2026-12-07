@@ -15,4 +15,4 @@ each resource is available in every selected cluster.
 
 To try the views with sample resources, use the [Sandbox quickstart](../quickstart/)
 or the [WarmPool quickstart](../warmpool-quickstart/). In the Sandbox quickstart,
-inspect the WarmPool and Claim resources before the cleanup step.
+inspect the Claim in Step 5.1 or Step 9.2, before the step deletes it.

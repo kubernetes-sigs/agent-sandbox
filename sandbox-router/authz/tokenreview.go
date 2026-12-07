@@ -186,7 +186,13 @@ func (a *TokenReviewAuthorizer) Authorize(ctx context.Context, r *http.Request, 
 	// Callers with the same token share one review. The review outlives
 	// any single caller, so a canceled request neither aborts it nor
 	// poisons the cache for the others.
-	ch := a.reviews.DoChan(key, func() (any, error) {
+	ch := a.reviews.DoChan(key, func() (res any, _ error) {
+		// DoChan re-panics on a new goroutine, which would crash the router.
+		defer func() {
+			if r := recover(); r != nil {
+				res = &tokenDecision{err: fmt.Errorf("panic during review: %v", r)}
+			}
+		}()
 		if v, hit := a.cache.Get(key); hit {
 			return v, nil
 		}

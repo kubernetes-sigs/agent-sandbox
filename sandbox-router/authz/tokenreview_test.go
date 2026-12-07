@@ -311,15 +311,11 @@ func TestTokenReview_CanceledCallerDoesNotPoisonCache(t *testing.T) {
 	}
 }
 
-func TestTokenReview_ConcurrentMissesShareOneCall(t *testing.T) {
-	release := make(chan struct{})
-	cs, calls := withReactor(t, func(a clienttesting.Action) (bool, runtime.Object, error) {
-		<-release
-		return authenticatedReview(a)
-	})
-	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{Client: cs, Log: logr.Discard()})
-
-	const n = 8
+// authorizeConcurrently starts n callers with the same token, waits until
+// they all share one in-flight review, then releases it and returns every
+// caller's result.
+func authorizeConcurrently(t *testing.T, auth *TokenReviewAuthorizer, calls *atomic.Int64, release chan struct{}, n int) []error {
+	t.Helper()
 	errs := make(chan error, n)
 	for range n {
 		go func() {
@@ -331,12 +327,46 @@ func TestTokenReview_ConcurrentMissesShareOneCall(t *testing.T) {
 	}
 	time.Sleep(50 * time.Millisecond)
 	close(release)
+	out := make([]error, 0, n)
 	for range n {
-		if err := <-errs; err != nil {
-			t.Fatalf("expected allow, got %v", err)
-		}
+		out = append(out, <-errs)
 	}
 	if calls.Load() != 1 {
 		t.Fatalf("expected 1 API call, got %d", calls.Load())
+	}
+	return out
+}
+
+func TestTokenReview_ConcurrentMissesShareOneDecision(t *testing.T) {
+	tests := []struct {
+		name  string
+		react func(clienttesting.Action) (bool, runtime.Object, error)
+		check func(error) bool
+	}{
+		{"allow", authenticatedReview, func(err error) bool { return err == nil }},
+		{"unauthenticated", func(a clienttesting.Action) (bool, runtime.Object, error) {
+			return true, a.(clienttesting.CreateAction).GetObject(), nil
+		}, func(err error) bool { return errors.Is(err, ErrUnauthenticated) }},
+		{"api error", func(clienttesting.Action) (bool, runtime.Object, error) {
+			return true, nil, errors.New("boom")
+		}, func(err error) bool { return err != nil && !errors.Is(err, ErrUnauthenticated) }},
+		{"panic", func(clienttesting.Action) (bool, runtime.Object, error) {
+			panic("boom")
+		}, func(err error) bool { return err != nil && !errors.Is(err, ErrUnauthenticated) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			release := make(chan struct{})
+			cs, calls := withReactor(t, func(a clienttesting.Action) (bool, runtime.Object, error) {
+				<-release
+				return tt.react(a)
+			})
+			auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{Client: cs, Log: logr.Discard()})
+			for i, err := range authorizeConcurrently(t, auth, calls, release, 8) {
+				if !tt.check(err) {
+					t.Fatalf("caller %d: unexpected result %v", i, err)
+				}
+			}
+		})
 	}
 }

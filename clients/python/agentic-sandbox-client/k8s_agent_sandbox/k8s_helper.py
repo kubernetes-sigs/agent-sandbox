@@ -214,7 +214,7 @@ class K8sHelper:
                        if require_ready else
                        f"SandboxClaim '{claim_name}' was deleted while resolving sandbox name")
         deadline = time.monotonic() + timeout
-        rv = resource_version or "0"
+        rv = resource_version or ((initial_claim or {}).get("metadata") or {}).get("resourceVersion") or "0"
         logger.info(f"Watching claim '{claim_name}' for {wait_target} (from resourceVersion={rv})...")
         while True:
             # timeoutSeconds is integral; preserve a positive fractional budget.

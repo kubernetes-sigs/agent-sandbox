@@ -71,7 +71,8 @@ When `updateStrategy.type == RollingUpdate` and the referenced `SandboxTemplate`
 2. **Partition active members** (after stuck-sandbox GC):
    - `freshActive`: active pool-owned members matching the current effective `SandboxBlueprint` (`len == updatedReplicas`).
    - `staleActive`: active pool-owned members not matching the current effective `SandboxBlueprint`.
-   - A member is **available** if its `Ready` condition is `True` and `now - Ready.LastTransitionTime >= minReadySeconds`.
+   - A **stale** member is **available** whenever its `Ready` condition is `True` (it is already serving warm claims; `minReadySeconds` does not disqualify recently-Ready stale stock).
+   - A **fresh** member is **available** when its `Ready` condition is `True` and `now - Ready.LastTransitionTime >= minReadySeconds`.
    - `availableReplicas = freshAvailable + staleAvailable`.
    - `totalReplicas = len(activeSandboxes) + inactiveReplicas` (includes terminating and pending-deletion members so creates never overshoot while deletes lag).
 3. **Resolve bounds** (for `desired = *spec.replicas > 0`):
@@ -187,7 +188,7 @@ type RollingUpdateSandboxWarmPool struct {
 	// Defaults to 25%.
 	// +optional
 	// +kubebuilder:validation:XIntOrString
-	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self >= 0 : self.matches('^([0-9]+)%$')",message="maxSurge must be a non-negative integer or a non-negative percentage"
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self >= 0 : self.matches('^(0|[1-9][0-9]*)%$')",message="maxSurge must be a non-negative integer or a non-negative percentage"
 	MaxSurge *intstr.IntOrString `json:"maxSurge,omitempty"`
 }
 ```

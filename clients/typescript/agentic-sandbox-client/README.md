@@ -144,8 +144,8 @@ These populate `spec.volumeClaimTemplates`, matching the Python SDK's
 this forces a cold start. The controller validates the templates against the
 SandboxTemplate's volume policy.
 
-Use `expandVolume()` to request more storage for an existing volume
-claim template:
+Use `expandVolume()` on a SandboxClaim-backed handle to request more storage
+for an existing volume claim template:
 
 ```typescript
 const result = await sandbox.expandVolume("my-volume", "3Gi");
@@ -161,8 +161,12 @@ and `resizeStatus` are `undefined` until Kubernetes reports them. Call again
 with the same target to check progress. An equal or smaller target leaves an
 existing request in place.
 
+The resize updates the current PVC. If that PVC is deleted, the Sandbox
+controller creates its replacement at the size in the volume claim template.
+
 The Kubernetes credentials supplied to the client need permission to get the
-Sandbox and get and patch the PVC.
+Sandbox and get and patch the PVC. Create a new client when switching Kubernetes
+contexts.
 
 ### Environment variables
 

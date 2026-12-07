@@ -740,6 +740,9 @@ same target to read progress without another update. A smaller target also
 returns the current request without shrinking the volume. The result includes
 the observed capacity when available, the resize status, and PVC conditions.
 
+Expansion updates the existing PVC. If that PVC is deleted, its replacement
+uses the size in the Sandbox's volume claim template.
+
 ### 13. Startup Latency: How the SDK Waits for Readiness
 
 `create_sandbox()` is fully **watch-based** — it never polls the Kubernetes

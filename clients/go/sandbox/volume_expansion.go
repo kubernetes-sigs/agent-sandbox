@@ -3,6 +3,7 @@
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
+//
 //     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
@@ -110,6 +111,8 @@ func (r VolumeExpansionResult) IsComplete() bool {
 // The original SandboxClaim must still control the Sandbox.
 // Calling again with a target at or below the PVC's current request reads its
 // progress without updating it.
+// If that PVC is deleted, its replacement uses the size in the Sandbox's
+// volume claim template.
 //
 // The caller needs permission to get the Sandbox and get and patch the PVC.
 // Kubernetes and the storage driver apply the expansion asynchronously.

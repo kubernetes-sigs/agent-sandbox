@@ -466,30 +466,6 @@ function loadDefaultKubeConfig(): k8s.KubeConfig {
   return kubeConfig;
 }
 
-function bindKubeConfig(kubeConfig: k8s.KubeConfig): k8s.KubeConfig {
-  if (typeof kubeConfig.getCurrentContext !== "function") return kubeConfig;
-
-  // Keep the injected transport and authenticators while pinning the context
-  // used by generated APIs, watches, and port-forwards. Own properties can
-  // shadow these fields even when the caller freezes the supplied config.
-  const field = { configurable: true, enumerable: true, writable: true };
-  return Object.create(kubeConfig, {
-    contexts: {
-      ...field,
-      value: kubeConfig.getContexts().map((context) => ({ ...context })),
-    },
-    clusters: {
-      ...field,
-      value: kubeConfig.getClusters().map((cluster) => ({ ...cluster })),
-    },
-    users: {
-      ...field,
-      value: kubeConfig.getUsers().map((user) => ({ ...user })),
-    },
-    currentContext: { ...field, value: kubeConfig.getCurrentContext() },
-  }) as k8s.KubeConfig;
-}
-
 /**
  * Registry-based client for managing multiple Sandbox handles.
  * Tracks all created sandboxes and supports creating, retrieving,
@@ -509,6 +485,7 @@ export class SandboxClient {
 
   protected readonly kubeConfig: k8s.KubeConfig;
   protected readonly customObjectsApi: k8s.CustomObjectsApi;
+  private readonly kubeContext: string | undefined;
 
   private readonly registry: Map<string, Sandbox> = new Map();
 
@@ -564,9 +541,8 @@ export class SandboxClient {
     this.logger = resolveLogger(options.logger, options.quiet);
     this.sandboxdOptions = normalizeSandboxdOptions(options.sandboxd);
 
-    this.kubeConfig = options.kubeConfig
-      ? bindKubeConfig(options.kubeConfig)
-      : loadDefaultKubeConfig();
+    this.kubeConfig = options.kubeConfig ?? loadDefaultKubeConfig();
+    this.kubeContext = this.kubeConfig.getCurrentContext?.();
     this.customObjectsApi = this.kubeConfig.makeApiClient(k8s.CustomObjectsApi);
   }
 
@@ -1478,6 +1454,7 @@ export class SandboxClient {
       namespace,
       customObjectsApi: this.customObjectsApi,
       kubeConfig: this.kubeConfig,
+      kubeContext: this.kubeContext,
       sandboxdOptions: this.sandboxdOptions,
       tracingManager,
       traceServiceName: this.traceServiceName,

@@ -32,7 +32,19 @@ function sandboxObject(uid = "sandbox-uid") {
   return {
     apiVersion: "agents.x-k8s.io/v1beta1",
     kind: "Sandbox",
-    metadata: { uid, name: "test-sandbox" },
+    metadata: {
+      uid,
+      name: "test-sandbox",
+      ownerReferences: [
+        {
+          apiVersion: "extensions.agents.x-k8s.io/v1beta1",
+          kind: "SandboxClaim",
+          name: "test-claim",
+          uid: "claim-uid",
+          controller: true,
+        },
+      ],
+    },
     spec: { volumeClaimTemplates: [{ metadata: { name: "workspace" } }] },
   };
 }
@@ -77,7 +89,10 @@ function claim(
   };
 }
 
-function fixture(sandboxUid: string | null = "sandbox-uid", claimUid?: string) {
+function fixture(
+  sandboxUid: string | null = "sandbox-uid",
+  claimUid: string | null = "claim-uid",
+) {
   const kubeConfig = new k8s.KubeConfig();
   const getSandbox = vi.fn().mockResolvedValue(sandboxObject());
   const read = vi.fn().mockResolvedValue(claim());
@@ -88,7 +103,7 @@ function fixture(sandboxUid: string | null = "sandbox-uid", claimUid?: string) {
   } as unknown as k8s.CoreV1Api);
   const sandbox = new Sandbox({
     claimName: "test-claim",
-    claimUid,
+    claimUid: claimUid ?? undefined,
     sandboxName: "test-sandbox",
     sandboxUid: sandboxUid ?? undefined,
     podName: "test-sandbox",
@@ -246,6 +261,16 @@ describe("Sandbox.expandVolume()", () => {
     await expect(sandbox.expandVolume("workspace", "30Gi")).rejects.toThrow(
       "is no longer controlled by SandboxClaim",
     );
+    expect(read).not.toHaveBeenCalled();
+    expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("requires a SandboxClaim UID before reading or changing a PVC", async () => {
+    const { sandbox, getSandbox, read, patch } = fixture("sandbox-uid", null);
+    await expect(sandbox.expandVolume("workspace", "30Gi")).rejects.toThrow(
+      "has no SandboxClaim UID",
+    );
+    expect(getSandbox).not.toHaveBeenCalled();
     expect(read).not.toHaveBeenCalled();
     expect(patch).not.toHaveBeenCalled();
   });
@@ -412,7 +437,7 @@ describe("Sandbox.expandVolume()", () => {
     expect(kubeConfig.getCurrentContext()).toBe("test");
   });
 
-  it("sends the merge patch to the original cluster with the original credentials after a context switch", async () => {
+  it("sends the merge patch only while the Kubernetes context matches the handle", async () => {
     const calls: Array<{
       method?: string;
       url?: string;
@@ -488,20 +513,31 @@ describe("Sandbox.expandVolume()", () => {
         currentContext: "test",
         users: [{ name: "test" }, { name: "other", token: "other-token" }],
       });
-      const sandbox = await new SandboxClient({
+      const sandbox = new Sandbox({
+        claimName: "test-claim",
+        claimUid: "claim-uid",
+        sandboxName: "test-sandbox",
+        sandboxUid: "sandbox-uid",
+        podName: "test-sandbox",
+        namespace: "team",
         kubeConfig,
-        quiet: true,
-      }).getSandboxByName("test-sandbox", "team", { waitForReady: false });
-      kubeConfig.setCurrentContext("other");
+        customObjectsApi: kubeConfig.makeApiClient(k8s.CustomObjectsApi),
+        sandboxdOptions: normalizeSandboxdOptions(),
+        traceServiceName: "test",
+        tracingManager: null,
+      });
       await expect(
         sandbox.expandVolume("workspace", "30Gi"),
       ).resolves.toMatchObject({
         requestedCapacity: "30Gi",
       });
+      kubeConfig.setCurrentContext("other");
+      await expect(sandbox.expandVolume("workspace", "40Gi")).rejects.toThrow(
+        "Kubernetes context changed",
+      );
       expect(otherRequests).toEqual([]);
       expect(kubeConfig.getCurrentContext()).toBe("other");
       expect(calls.map((request) => request.authorization)).toEqual([
-        "Bearer test-token",
         "Bearer test-token",
         "Bearer test-token",
         "Bearer test-token",

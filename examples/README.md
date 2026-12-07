@@ -3,9 +3,7 @@
 This directory contains examples of how to use the Agent Sandbox. Each subdirectory contains a different example.
 
 - [**agent-sandbox-gymnasium**](./agent-sandbox-gymnasium): A Gymnasium environment backed by Agent Sandbox warm pools for RL agent training and evaluation.
-- [**agent-sandbox-rl**](./agent-sandbox-rl): Generic, multi-cluster batch orchestration for running SWE-bench-style RL/eval workloads on Agent Sandbox warm pools.
-- [**agent-sandbox-rl-network-policy**](./agent-sandbox-rl-network-policy): One namespace-wide `NetworkPolicy` for every sandbox an agent-sandbox-rl fleet creates, instead of one per `SandboxTemplate`, for fleets with hundreds of templates per namespace on GKE, including the Dataplane V2 identity cost of per-pod labels.
-- [**agentclientprotocol**](./agentclientprotocol): A simple Agent Client Protocol (ACP) client that drives an agent running inside a sandbox.
+- [**agent-sandbox-rl**](./agent-sandbox-rl): Generic, multi-cluster batch orchestration for running SWE-bench-style RL/eval workloads on Agent Sandbox warm pools. Includes a namespace-wide `NetworkPolicy` example for fleets with many templates.
 - [**aider-sandbox**](./aider-sandbox): An example of running the Aider coding agent in a sandbox using the template/claim pattern.
 - [**aio-sandbox**](./aio-sandbox): An example of running All-in-One (AIO) Sandbox using agent-sandbox.
 - [**analytics-tool**](./analytics-tool): An example of running an analytics workload in a sandbox with a companion service.
@@ -29,9 +27,7 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 - [**gpu-l4-snapshot-sandbox**](./gpu-l4-snapshot-sandbox): Snapshot an L4 GPU sandbox on GKE, suspend it to release the GPU, and resume it with its process and GPU memory restored.
 - [**harbor-terminal-bench**](./harbor-terminal-bench): Terminal-Bench 2.0 through the Harbor evaluation framework with every trial in a `SandboxClaim` (the `clients/integrations/harbor` environment): kind smoke run with the oracle agent, the full benchmark on GKE, and a results report.
 - [**hello-world-sandbox**](./hello-world-sandbox): A simple "Hello World" sandbox example.
-- [**hermes-agent**](./hermes-agent): An example of running Hermes Agent with persistence and custom skills.
-- [**hermes-agents-as-a-service**](./hermes-agents-as-a-service): The multi-user platform pattern distilled from a real agents-as-a-service product: per-user claims over a warm pool, suspend/resume as the cost dial, PVC state survival, and injection-policy enforcement.
-- [**hpa-swp-scaling**](./hpa-swp-scaling): An example of scaling a SandboxWarmPool using Kubernetes Horizontal Pod Autoscaler (HPA).
+- [**hermes-agents-as-a-service**](./hermes-agents-as-a-service): The multi-user platform pattern distilled from a real agents-as-a-service product: per-user claims over a warm pool, suspend/resume as the cost dial, PVC state survival, and injection-policy enforcement. Also includes a single-`Sandbox` variant that runs one Hermes Agent with persistence and custom skills.
 - [**hyperlight-sandbox**](./hyperlight-sandbox): An example of running the python runtime sandbox in a Hyperlight micro-VM, with a Unikraft guest kernel and no guest agent, in an ordinary pod that gets `/dev/kvm` from a device plugin, resumed from a saved snapshot in tens of milliseconds so warm pools refill quickly.
 - [**irsa-simulation-localstack**](./irsa-simulation-localstack): Simulating IAM Roles for Service Accounts (IRSA) credential flows for sandboxes using LocalStack.
 - [**jupyterlab**](./jupyterlab): An example of running JupyterLab on Agent-Sandbox.
@@ -39,7 +35,7 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 - [**kata-aks**](./kata-aks): Full end-to-end example — Python agent, Go client, and sandbox-router — on AKS with Kata Containers (Hyper-V) VM isolation and the warm-pool/claim pattern.
 - [**kata-aks-sandbox**](./kata-aks-sandbox): An example of running a sandbox with Kata Containers hardware-virtualized isolation on AKS, using the built-in Pod Sandboxing feature.
 - [**kata-gke-sandbox**](./kata-gke-sandbox): An example of running a sandbox with Kata Containers hardware-virtualized isolation on GKE.
-- [**keda-scale-to-zero**](./keda-scale-to-zero): An example of scaling a SandboxWarmPool down to zero (and back up) using KEDA and Google Managed Service for Prometheus (GMP).
+- [**keda-scale-to-zero**](./keda-scale-to-zero): An example of scaling a SandboxWarmPool down to zero (and back up) using KEDA and Google Managed Service for Prometheus (GMP), with a native Horizontal Pod Autoscaler (HPA) option for clusters without KEDA.
 - [**kueue-agent-sandbox**](./kueue-agent-sandbox): An example of admission-controlling sandbox workloads with Kueue.
 - [**langchain**](./langchain): An example of a coding agent using Agent-Sandbox and LangGraph.
 - [**latebind-storage-gke-sandbox**](./latebind-storage-gke-sandbox): Late-binding persistent storage for sandboxes on GKE using the managed add-on APIs.
@@ -53,13 +49,12 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 - [**nono-sandbox**](./nono-sandbox): An example of running nono inside an Agent Sandbox, with fine-grained filesystem isolation, network filtering, credential brokering, and ephemeral per-tool micro-sandboxes.
 - [**nullclaw-sandbox**](./nullclaw-sandbox): An example of running Nullclaw, a minimal AI assistant runtime, inside the Agent Sandbox.
 - [**openclaw-fleet-gke**](./openclaw-fleet-gke): A measured enterprise-fleet blueprint on GKE: sub-second warm claims with late-bound per-employee Filestore workspaces, stable per-employee URLs, two-tier sleep/wake, and rolling updates.
-- [**openclaw-gvisor-sandbox**](./openclaw-gvisor-sandbox): A production-shaped, gVisor-isolated OpenClaw sandbox using the template/claim pattern and persistent storage.
-- [**openclaw-kata-aks-sandbox**](./openclaw-kata-aks-sandbox): An OpenClaw sandbox isolated by Kata Containers on AKS, so the agent runtime gets its own VM and guest kernel.
+- [**openclaw-gvisor-sandbox**](./openclaw-gvisor-sandbox): A production-shaped, gVisor-isolated OpenClaw sandbox using the template/claim pattern and persistent storage. It includes a variant isolated by Kata Containers on AKS, so the agent runtime gets its own VM and guest kernel.
 - [**opencode-sandbox**](./opencode-sandbox): Run the OpenCode coding agent inside a sandbox, driven by `kubectl exec` or the Python SDK warm-pool pattern.
 - [**pi-code-agent**](./pi-code-agent): An example of running the pi code agent inside a sandbox.
 - [**playwright-sandbox**](./playwright-sandbox): An example of running Playwright with Chromium in a sandbox for web scraping and screenshots.
 - [**podsnapshot-golden-warmpool**](./podsnapshot-golden-warmpool): Golden-snapshot warm pools on GKE — snapshot one primed sandbox (memory + filesystem) and every pool member pre-warmed afterward boots already restored from it, so claims adopt pre-initialized sandboxes.
-- [**policy**](./policy): Examples of using different policies with sandboxes.
+- [**policy**](./policy): Examples of restricting sandboxes with admission policies (`ValidatingAdmissionPolicy`, Kyverno, OPA Gatekeeper), template-managed network policies, and client-side command governance.
 - [**python-runtime-sandbox**](./python-runtime-sandbox): An example of a Python runtime sandbox.
 - [**router-scoped-mcp-sandbox**](./router-scoped-mcp-sandbox): An MCP server reached through sandbox-router's scoped-token authorizer — the agent holds a token bound to one sandbox, never a K8s credential or a third-party gateway.
 - [**python-sdk-quickstart**](./python-sdk-quickstart): A quickstart for the Python SDK: create a sandbox, run commands, and manage files without Kubernetes primitives.
@@ -71,10 +66,9 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 - [**sandbox-router-grpc**](./sandbox-router-grpc): An example of calling sandboxd's gRPC API through the sandbox-router with sandboxd's generated Go client, over plaintext h2c or over TLS through Envoy Gateway.
 - [**sandbox-tilt-demo**](./sandbox-tilt-demo): A Tilt configuration that builds the controller from source, installs the Sandbox CRD and controller on a kind cluster, and runs a demo Sandbox to watch a pod be created and torn down.
 - [**sandboxd-sandbox**](./sandboxd-sandbox): An example of running the sandboxd runtime daemon inside a sandbox for command execution and file I/O.
-- [**sandboxed-tools**](./sandboxed-tools): An example of an agent that keeps its loop outside the sandbox and executes its tools inside a `Sandbox` pod through the Kubernetes `pods/exec` API.
+- [**sandboxed-tools**](./sandboxed-tools): An example of an agent that keeps its loop outside the sandbox and executes its tools inside a `Sandbox` pod through the Kubernetes `pods/exec` API. Includes an ACP server and a terminal ACP client.
 - [**urunc-sandbox**](./urunc-sandbox): An example of running a sandbox on urunc, an OCI runtime for unikernels and single-application kernels, enabling extremely small sandboxes with various guest kernels.
 - [**vscode-sandbox**](./vscode-sandbox): An example of running VSCode in a sandbox.
 - [**warmpool-quickstart**](./warmpool-quickstart): Reference YAML for the three extension CRDs — SandboxTemplate, SandboxWarmPool, and SandboxClaim — including a secure template and an LLM-scoped network policy example.
-- [**webhook-inject-timestamp**](./webhook-inject-timestamp): A mutating webhook that stamps sandbox resources with a creation-observed timestamp for latency metrics.
 - [**webmcp-bridge-sandbox**](./webmcp-bridge-sandbox): Bridges a WebMCP-enabled page's `document.modelContext` tools onto MCP via Playwright, running inside the Sandbox pod.
 - [**windows-sandbox**](./windows-sandbox): An example of running a Windows guest inside the Agent Sandbox via KVM/QEMU.

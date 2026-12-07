@@ -21,9 +21,9 @@ from kubernetes import client, config
 # Configuration
 NAMESPACE = os.getenv("NAMESPACE", "keda-test")
 WARMPOOL = os.getenv("WARM_POOL_NAME", "python-sdk-warmpool")
-RATE_PER_SECOND = 5
-TEST_DURATION_MINUTES = 5
-CLAIM_TTL_SECONDS = 300
+RATE_PER_SECOND = int(os.getenv("RATE_PER_SECOND", "5"))
+TEST_DURATION_MINUTES = int(os.getenv("TEST_DURATION_MINUTES", "5"))
+CLAIM_TTL_SECONDS = int(os.getenv("CLAIM_TTL_SECONDS", "300"))
 
 # Initialize K8s Client
 try:

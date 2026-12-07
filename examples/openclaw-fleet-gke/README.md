@@ -375,7 +375,7 @@ storage: an employee active 8h/day costs ~1/3 of always-on. The portal's
 idle sweeper (`IDLE_TIMEOUT`) automates this; Pod Snapshots
 ([`60-snapshots/`](60-snapshots/)) make the wake seamless for in-flight
 sessions. Warm pools can follow the daily curve with HPA/KEDA
-([hpa-swp-scaling](../hpa-swp-scaling/), [keda-scale-to-zero](../keda-scale-to-zero/)).
+([keda-scale-to-zero](../keda-scale-to-zero/)).
 
 ## Known gaps
 

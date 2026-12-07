@@ -39,14 +39,14 @@ type patchOp struct {
 	Value json.RawMessage `json:"value,omitempty"`
 }
 
-func newAdmissionReviewBody(t *testing.T, uid types.UID, namespace, name string, object []byte) []byte {
+func newAdmissionReviewBody(t *testing.T, uid types.UID, namespace string, object []byte) []byte {
 	t.Helper()
 	ar := admissionv1.AdmissionReview{
 		TypeMeta: metav1.TypeMeta{Kind: "AdmissionReview", APIVersion: "admission.k8s.io/v1"},
 		Request: &admissionv1.AdmissionRequest{
 			UID:       uid,
 			Namespace: namespace,
-			Name:      name,
+			Name:      "my-claim",
 			Object:    runtime.RawExtension{Raw: object},
 		},
 	}
@@ -71,7 +71,7 @@ func doMutate(t *testing.T, body []byte) (*httptest.ResponseRecorder, admissionv
 }
 
 func TestHandleMutate_EmptyBody(t *testing.T) {
-	rec, _ := doMutateRaw(t, nil)
+	rec := doMutateRaw(t, nil)
 	if rec.Code != 400 {
 		t.Errorf("status = %d, want 400", rec.Code)
 	}
@@ -81,7 +81,7 @@ func TestHandleMutate_EmptyBody(t *testing.T) {
 }
 
 func TestHandleMutate_MalformedJSON(t *testing.T) {
-	rec, _ := doMutateRaw(t, []byte("{not valid json"))
+	rec := doMutateRaw(t, []byte("{not valid json"))
 	if rec.Code != 400 {
 		t.Errorf("status = %d, want 400", rec.Code)
 	}
@@ -92,12 +92,12 @@ func TestHandleMutate_MalformedJSON(t *testing.T) {
 
 // doMutateRaw is like doMutate but for inputs that never make it to a valid
 // AdmissionReview response (http.Error short-circuits with plain text).
-func doMutateRaw(t *testing.T, body []byte) (*httptest.ResponseRecorder, []byte) {
+func doMutateRaw(t *testing.T, body []byte) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest("POST", "/mutate", bytes.NewReader(body))
 	rec := httptest.NewRecorder()
 	handleMutate(rec, req)
-	return rec, rec.Body.Bytes()
+	return rec
 }
 
 func TestHandleMutate_MissingRequest(t *testing.T) {
@@ -125,7 +125,7 @@ func TestHandleMutate_MissingRequest(t *testing.T) {
 }
 
 func TestHandleMutate_MissingObject(t *testing.T) {
-	body := newAdmissionReviewBody(t, "uid-1", "default", "my-claim", nil)
+	body := newAdmissionReviewBody(t, "uid-1", "default", nil)
 
 	rec, got := doMutate(t, body)
 	if rec.Code != 200 {
@@ -144,7 +144,7 @@ func TestHandleMutate_UnparsableObject_FailsOpen(t *testing.T) {
 	// so json.Unmarshal into map[string]interface{} fails with a type
 	// error. failurePolicy: Ignore means the webhook must admit rather than
 	// reject in this case.
-	body := newAdmissionReviewBody(t, "uid-1", "default", "my-claim", []byte(`"not-an-object"`))
+	body := newAdmissionReviewBody(t, "uid-1", "default", []byte(`"not-an-object"`))
 
 	rec, got := doMutate(t, body)
 	if rec.Code != 200 {
@@ -160,7 +160,7 @@ func TestHandleMutate_UnparsableObject_FailsOpen(t *testing.T) {
 
 func TestHandleMutate_AddsAnnotationsMapWhenMissing(t *testing.T) {
 	object := `{"metadata":{"name":"my-claim"}}`
-	body := newAdmissionReviewBody(t, "uid-1", "default", "my-claim", []byte(object))
+	body := newAdmissionReviewBody(t, "uid-1", "default", []byte(object))
 
 	rec, got := doMutate(t, body)
 	if rec.Code != 200 {
@@ -193,7 +193,7 @@ func TestHandleMutate_AddsAnnotationsMapWhenMissing(t *testing.T) {
 
 func TestHandleMutate_AddsKeyToExistingAnnotationsMap(t *testing.T) {
 	object := `{"metadata":{"name":"my-claim","annotations":{"foo":"bar"}}}`
-	body := newAdmissionReviewBody(t, "uid-1", "default", "my-claim", []byte(object))
+	body := newAdmissionReviewBody(t, "uid-1", "default", []byte(object))
 
 	rec, got := doMutate(t, body)
 	if rec.Code != 200 {
@@ -221,7 +221,7 @@ func TestHandleMutate_AddsKeyToExistingAnnotationsMap(t *testing.T) {
 
 func TestHandleMutate_NoPatchWhenAnnotationAlreadyPresent(t *testing.T) {
 	object := `{"metadata":{"name":"my-claim","annotations":{"agents.x-k8s.io/webhook-first-observed-at":"2026-01-01T00:00:00Z"}}}`
-	body := newAdmissionReviewBody(t, "uid-1", "default", "my-claim", []byte(object))
+	body := newAdmissionReviewBody(t, "uid-1", "default", []byte(object))
 
 	rec, got := doMutate(t, body)
 	if rec.Code != 200 {
@@ -240,7 +240,7 @@ func TestHandleMutate_NoPatchWhenAnnotationAlreadyPresent(t *testing.T) {
 
 func TestHandleMutate_PreservesUIDAndTypeMeta(t *testing.T) {
 	object := `{"metadata":{"name":"my-claim"}}`
-	body := newAdmissionReviewBody(t, "abc-123-uid", "team-a", "my-claim", []byte(object))
+	body := newAdmissionReviewBody(t, "abc-123-uid", "team-a", []byte(object))
 
 	_, got := doMutate(t, body)
 	if got.Response.UID != types.UID("abc-123-uid") {

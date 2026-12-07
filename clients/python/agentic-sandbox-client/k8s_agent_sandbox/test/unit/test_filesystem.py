@@ -241,7 +241,9 @@ class TestFilesystemSafeUploadPath(unittest.TestCase):
             "dir//script.py": "/v1/files/dir/script.py",
             "dir/": "/v1/files/dir",
             "/": "/v1/files/",
+            "//": "/v1/files/",
             "/dir": "/v1/files/%2Fdir",
+            "//dir": "/v1/files/%2Fdir",
             "a b/c.txt": "/v1/files/a%20b/c.txt",
             "/workspace/a b.txt": "/v1/files/%2Fworkspace/a%20b.txt",
             "./a.txt": "/v1/files/a.txt",
@@ -367,6 +369,7 @@ class TestSandboxdAbsolutePath(unittest.TestCase):
             ("", {"allow_unsafe_paths": True}),
             ("/", {"allow_unsafe_paths": True}),
             ("./", {"allow_unsafe_paths": True}),
+            ("//", {"allow_unsafe_paths": True}),
         ):
             with self.subTest(path=path, **kwargs):
                 with self.assertRaisesRegex(ValueError, "sandbox root|does not name a file|empty"):
@@ -572,9 +575,9 @@ class TestAsyncSandboxdFilesystem(unittest.IsolatedAsyncioTestCase):
         self.connector.send_request.assert_not_awaited()
 
     async def test_delete_rejects_sandbox_root(self):
-        for path in (".", "foo/.."):
+        for path in (".", "foo/..", "//"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "sandbox root"):
-                await self.fs.delete(path)
+                await self.fs.delete(path, recursive=True)
 
         self.connector.send_request.assert_not_awaited()
 

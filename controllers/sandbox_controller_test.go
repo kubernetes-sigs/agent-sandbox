@@ -2149,21 +2149,12 @@ func TestReconcilePod(t *testing.T) {
 					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container"}}},
 				},
 			},
-			sandbox: &sandboxv1beta1.Sandbox{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      sandboxName,
-					Namespace: sandboxNs,
-					UID:       sandboxUID,
-				},
-				Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
-					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container"}}},
-					ObjectMeta: sandboxv1beta1.PodMetadata{
-						Labels:      map[string]string{"custom-label": "label-val", "empty-label": ""},
-						Annotations: map[string]string{"custom-annotation": "anno-val", "empty-annotation": ""},
-					},
-				}}, OperatingMode: sandboxv1beta1.SandboxOperatingModeRunning,
-				},
-			},
+			sandbox: func() *sandboxv1beta1.Sandbox {
+				sb := sandboxObj.DeepCopy()
+				sb.Spec.PodTemplate.ObjectMeta.Labels["empty-label"] = ""
+				sb.Spec.PodTemplate.ObjectMeta.Annotations["empty-annotation"] = ""
+				return sb
+			}(),
 			wantPod: &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:            sandboxName,

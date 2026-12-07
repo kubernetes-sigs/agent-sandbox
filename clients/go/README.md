@@ -406,8 +406,14 @@ All options are documented on the `Options` struct in
 - `RouterAuthToken`: the sandbox-router's own token, for a router started with
   `--authz-mode=tokenreview` or `scoped-token`. Requires `router-port-forward`.
   The SDK sends it as `Authorization: Bearer`, and the router strips it before
-  forwarding. With `scoped-token`, also set `DisablePodIPRouting: true` because
-  the router rejects `X-Sandbox-Pod-IP`.
+  forwarding. Use a Kubernetes bearer token for `tokenreview`, or a v1 or
+  [sandbox-scoped v2](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/README.md#scoped-token-authorizer)
+  token for `scoped-token`. A scoped token only works for one Sandbox, so use
+  one `Client` per Sandbox. Mint it after the SandboxClaim binds, for the
+  Sandbox name, then attach with `GetSandbox`. With `scoped-token`, also set
+  `DisablePodIPRouting: true` because the router rejects `X-Sandbox-Pod-IP`. The
+  token is fixed once `New` or `NewClient` returns, so the router rejects
+  requests with 401 after it expires.
 - `RouterNamespace`: namespace of `sandbox-router-svc` for the port-forward
   modes that go through the router. Defaults to the claim namespace. Set it to
   `agent-sandbox-system` when using the shipped router manifests, which deploy

@@ -19,7 +19,10 @@ Kueue is designed for batch workloads that run to completion, while Agent Sandbo
 
 ## Step 1: Create the queue
 
+From the repository root, move into this example:
+
 ```bash
+cd examples/kueue-agent-sandbox
 kubectl apply -f kueue-resources.yaml
 ```
 

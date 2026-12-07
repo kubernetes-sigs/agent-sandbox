@@ -138,7 +138,7 @@ class K8sHelper:
 
     def resolve_sandbox_name(
         self, claim_name: str, namespace: str, timeout: int, resource_version: str | None = None,
-        *, initial_claim: dict[str, Any] | None = None,
+        *, expected_uid: str | None = None, initial_claim: dict[str, Any] | None = None,
     ) -> str:
         """Resolves the actual Sandbox name from the SandboxClaim status.
         With warm pool adoption, the sandbox name may differ from the claim
@@ -149,11 +149,14 @@ class K8sHelper:
             resource_version: Optional resourceVersion to start the watch
                 from (e.g. ``metadata.resourceVersion`` of the create
                 response). Defaults to ``"0"`` — see ``_watch_claim``.
+            expected_uid: If provided, reject a terminating claim and events
+                for a same-name replacement.
             initial_claim: Optional GET response to evaluate before
                 waiting for future watch events.
         """
         return self._watch_claim(claim_name, namespace, timeout, require_ready=False,
-                                 resource_version=resource_version, initial_claim=initial_claim)
+                                 resource_version=resource_version,
+                                 expected_uid=expected_uid, initial_claim=initial_claim)
 
     def wait_for_claim_ready(
         self, claim_name: str, namespace: str, timeout: int, resource_version: str | None = None,

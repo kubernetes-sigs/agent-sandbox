@@ -61,11 +61,12 @@ PYTHON_TEST_SUITES = [
         "dir": os.path.join("examples", "harbor-terminal-bench"),
     },
     {
-        "name": "hermes-agent",
+        "name": "hermes-agents-as-a-service-single-sandbox",
         # chat_hermes.py only uses stdlib (urllib.request, json), so the test
         # needs no requirements.txt -- just pytest, installed unconditionally
         # below.
-        "dir": os.path.join("examples", "hermes-agent"),
+        "dir": os.path.join(
+            "examples", "hermes-agents-as-a-service", "single-sandbox"),
     },
     {
         "name": "demo-cilium-egress-exec-sandbox",

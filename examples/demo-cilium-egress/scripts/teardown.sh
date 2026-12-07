@@ -23,14 +23,35 @@ echo "Removing demo resources from namespace $NAMESPACE ..."
 # Optional add-ons (observability + ingress): only attempt the CRD-backed deletes
 # when their CRDs are installed, so a missing optional kind is skipped while real
 # auth/API/manifest errors still fail the script (-e). --ignore-not-found covers
-# absent resources; the router Deployment/Service are core kinds (no guard needed).
+# absent resources; the router manifests are core kinds (no guard needed).
 if kubectl get crd rules.monitoring.googleapis.com >/dev/null 2>&1; then
   kubectl delete -f "$M/observability/clusterrules.yaml" --ignore-not-found
   kubectl delete -f "$M/observability/clusterpodmonitoring.yaml" --ignore-not-found
 fi
+# The ingress add-on installs the router and Gateway into the shared
+# agent-sandbox-system namespace. Delete only the objects that carry the demo
+# label, so a sandbox-router that something else installed stays in place.
+ROUTER_NAMESPACE="agent-sandbox-system"
+DEMO_LABEL="app.kubernetes.io/part-of=demo-cilium-egress"
 if kubectl get crd gateways.gateway.networking.k8s.io >/dev/null 2>&1; then
-  kubectl delete -f "$M/router/gateway.yaml" --ignore-not-found
+  kubectl -n "$ROUTER_NAMESPACE" delete -l "$DEMO_LABEL" --ignore-not-found \
+    gateways.gateway.networking.k8s.io,httproutes.gateway.networking.k8s.io
+  # The previous version of the add-on put its Gateway in the demo namespace.
+  kubectl -n "$NAMESPACE" delete --ignore-not-found \
+    gateways.gateway.networking.k8s.io/external-http-gateway \
+    httproutes.gateway.networking.k8s.io/sandbox-router-route
 fi
+if kubectl get crd healthcheckpolicies.networking.gke.io >/dev/null 2>&1; then
+  kubectl -n "$ROUTER_NAMESPACE" delete -l "$DEMO_LABEL" --ignore-not-found \
+    healthcheckpolicies.networking.gke.io
+  kubectl -n "$NAMESPACE" delete --ignore-not-found \
+    healthcheckpolicies.networking.gke.io/router-health-check-policy
+fi
+kubectl -n "$ROUTER_NAMESPACE" delete -l "$DEMO_LABEL" --ignore-not-found \
+  deployment,service,poddisruptionbudget,networkpolicy,serviceaccount
+kubectl delete -l "$DEMO_LABEL" --ignore-not-found clusterrole,clusterrolebinding
+# The router client ServiceAccount lives in the demo namespace.
+kubectl -n "$NAMESPACE" delete -l "$DEMO_LABEL" --ignore-not-found serviceaccount
 kubectl -n "$NAMESPACE" delete deploy/sandbox-router-deployment svc/sandbox-router-svc --ignore-not-found
 kubectl -n "$NAMESPACE" delete secret sandbox-router-auth --ignore-not-found
 kubectl delete -f "$M/40-cilium-team-b-allow-github.yaml" --ignore-not-found

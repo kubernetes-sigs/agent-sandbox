@@ -100,7 +100,7 @@ func TestRoutingSeparatesSharedTrackingHashes(t *testing.T) {
 		sb.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{sandboxv1beta1.SandboxUIDLabel: "sandbox-a-uid"}
 		pod, _, err := r.reconcilePod(t.Context(), sb, sharedHash, nil)
 		require.NoError(t, err)
-		service, err := r.reconcileService(t.Context(), sb, sharedHash)
+		service, err := r.reconcileService(t.Context(), sb, sharedHash, true)
 		require.NoError(t, err)
 		pods = append(pods, pod)
 		services = append(services, service)
@@ -202,66 +202,337 @@ func TestRoutingMigrationOrdersWritesAndRetries(t *testing.T) {
 	}
 }
 
-func TestDisabledServiceDeletionPrecedesPodRouting(t *testing.T) {
-	for _, failDelete := range []bool{false, true} {
-		t.Run(fmt.Sprintf("fail-delete=%t", failDelete), func(t *testing.T) {
+func TestServiceReconcileWithStaleCache(t *testing.T) {
+	for _, mode := range []string{"owned-enabled", "owned-unset", "adoptable", "disabled"} {
+		t.Run(mode, func(t *testing.T) {
+			sb, pod := postAdoptionFixture()
+			delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
+			sb.Spec.Service = new(true)
+			sb.Status.LabelSelector = sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sb.Name)
+			service := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: sb.Name, Namespace: sb.Namespace,
+					Labels:          map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)},
+					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sb.Name)},
+				},
+				Spec: corev1.ServiceSpec{
+					ClusterIP: corev1.ClusterIPNone,
+					Selector:  map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)},
+					Ports:     servicePortsForSandbox(sb),
+				},
+			}
+			switch mode {
+			case "owned-unset":
+				sb.Spec.Service = nil
+			case "adoptable":
+				service.OwnerReferences = nil
+			case "disabled":
+				sb.Spec.Service = new(false)
+			}
+			var cached *corev1.Service
+			serviceWrites := 0
+			cl := newFakeClientWithInterceptor(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if svc, ok := obj.(*corev1.Service); ok {
+						if serviceWrites > 0 && cached != nil {
+							// Model an informer that has not observed the previous write yet.
+							cached.DeepCopyInto(svc)
+							cached = nil
+							return nil
+						}
+						if err := c.Get(ctx, key, svc, opts...); err != nil {
+							return err
+						}
+						cached = svc.DeepCopy()
+						return nil
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*corev1.Service); ok {
+						serviceWrites++
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if _, ok := obj.(*corev1.Service); ok {
+						serviceWrites++
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*corev1.Service); ok {
+						serviceWrites++
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}, sb, pod, service)
+			r := newWbReconciler(t, cl, 0)
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+			require.NoError(t, err, "cache lag must not cause a second, stale Service write")
+			assert.Equal(t, 1, serviceWrites)
+			status := getWbSandbox(t, cl).Status
+			ready := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			assert.Equal(t, metav1.ConditionTrue, ready.Status, "healthy Sandbox must not become unready: %s", ready.Message)
+			assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), status.LabelSelector)
+			cached = nil
+			live := &corev1.Service{}
+			err = cl.Get(t.Context(), client.ObjectKeyFromObject(service), live)
+			if mode == "disabled" {
+				assert.True(t, k8serrors.IsNotFound(err))
+				assert.Empty(t, status.Service)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}, live.Spec.Selector)
+				assert.True(t, metav1.IsControlledBy(live, sb))
+			}
+		})
+	}
+}
+
+func TestServiceReconcileContinuesAfterPodError(t *testing.T) {
+	for _, mode := range []string{"create", "legacy", "uid", "unowned"} {
+		t.Run(mode, func(t *testing.T) {
+			sb, pod := postAdoptionFixture()
+			sb.Spec.Service = new(true)
+			sb.Spec.PodTemplate.Spec.Containers[0].Ports = []corev1.ContainerPort{{ContainerPort: 8080}}
+			delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
+			sb.Status.LabelSelector = sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sb.Name)
+			service := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: sb.Name, Namespace: sb.Namespace,
+					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sb.Name)},
+				},
+				Spec: corev1.ServiceSpec{
+					ClusterIP: corev1.ClusterIPNone,
+					Selector:  map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)},
+				},
+			}
+			if mode == "uid" {
+				service.Spec.Selector = map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}
+				sb.Status.LabelSelector = sandboxv1beta1.SandboxUIDLabel + "=" + string(sb.UID)
+			}
+			if mode == "unowned" {
+				service.OwnerReferences = nil
+				service.Labels = map[string]string{sandboxv1beta1.SandboxAdoptableLabel: "true"}
+			}
+			objects := []runtime.Object{sb}
+			if mode != "create" {
+				objects = append(objects, pod, service)
+			}
+			injected := k8serrors.NewForbidden(corev1.Resource("pods"), pod.Name, errors.New("injected Pod write rejection"))
+			fail := true
+			cl := newFakeClientWithInterceptor(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*corev1.Pod); ok && fail {
+						return injected
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*corev1.Pod); ok && fail {
+						return injected
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}, objects...)
+			r := newWbReconciler(t, cl, 0)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+			_, err := r.Reconcile(t.Context(), req)
+			require.ErrorIs(t, err, injected)
+			status := getWbSandbox(t, cl).Status
+			assert.Equal(t, sb.Status.LabelSelector, status.LabelSelector)
+			ready := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			assert.Equal(t, metav1.ConditionFalse, ready.Status)
+			assert.Contains(t, ready.Message, injected.Error())
+			live := &corev1.Service{}
+			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(sb), live))
+			switch mode {
+			case "unowned":
+				assert.Empty(t, live.OwnerReferences, "adoption must wait for Pod reconciliation")
+				assert.Equal(t, service.Spec, live.Spec)
+			default:
+				assert.True(t, metav1.IsControlledBy(live, sb))
+				assert.Equal(t, servicePortsForSandbox(sb), live.Spec.Ports, "Pod errors must not block Service ports")
+				assert.Equal(t, NameHash(sb.Name), live.Labels[sandboxv1beta1.SandboxNameHashLabel])
+				if mode == "create" {
+					assert.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}, live.Spec.Selector)
+				} else {
+					assert.Equal(t, service.Spec.Selector, live.Spec.Selector, "Pod errors must preserve existing routing")
+				}
+			}
+
+			fail = false
+			_, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(sb), live))
+			assert.True(t, metav1.IsControlledBy(live, sb))
+			assert.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}, live.Spec.Selector)
+			assert.Equal(t, servicePortsForSandbox(sb), live.Spec.Ports)
+			assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), getWbSandbox(t, cl).Status.LabelSelector)
+		})
+	}
+}
+
+func TestServiceCreationFailurePreservesStatusSelector(t *testing.T) {
+	sb, pod := postAdoptionFixture()
+	sb.Spec.Service = new(true)
+	sb.Status.LabelSelector = sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sb.Name)
+	injected := errors.New("injected Service creation failure")
+	cl := newFakeClientWithInterceptor(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*corev1.Service); ok {
+				return injected
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}, sb, pod)
+	r := newWbReconciler(t, cl, 0)
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+	require.ErrorIs(t, err, injected)
+	assert.Equal(t, sb.Status.LabelSelector, getWbSandbox(t, cl).Status.LabelSelector)
+}
+
+func TestDisabledServiceDeletionFollowsPodLifecycle(t *testing.T) {
+	for _, mode := range []string{"update", "create", "recreate", "suspend"} {
+		for _, failDelete := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/fail-delete=%t", mode, failDelete), func(t *testing.T) {
+				sb, pod := postAdoptionFixture()
+				sb.Spec.Service = new(false)
+				sb.Status.Service = sb.Name
+				sb.Status.ServiceFQDN = sb.Name + "." + sb.Namespace + ".svc.cluster.local"
+				delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
+				service := &corev1.Service{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: sb.Name, Namespace: sb.Namespace,
+						OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sb.Name)},
+					},
+					Spec: corev1.ServiceSpec{Selector: map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)}},
+				}
+				objects := []runtime.Object{sb, service}
+				wantWrites := []string{"patch-pod", "delete-service"}
+				switch mode {
+				case "create":
+					wantWrites = []string{"create-pod", "delete-service"}
+				case "recreate":
+					sb.Spec.FailedPodPolicy = sandboxv1beta1.FailedPodPolicyRecreate
+					pod.Status.Phase = corev1.PodFailed
+					wantWrites = []string{"delete-pod", "delete-service"}
+				case "suspend":
+					sb.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+					wantWrites = []string{"delete-pod", "delete-service"}
+				}
+				if mode != "create" {
+					objects = append(objects, pod)
+				}
+				deleteErr := k8serrors.NewForbidden(corev1.Resource("services"), sb.Name, errors.New("injected Service deletion failure"))
+				var writes []string
+				cl := newFakeClientWithInterceptor(interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if _, isPod := obj.(*corev1.Pod); isPod {
+							writes = append(writes, "create-pod")
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						switch obj.(type) {
+						case *corev1.Service:
+							writes = append(writes, "patch-service")
+							return errors.New("Service patches are not permitted")
+						case *corev1.Pod:
+							writes = append(writes, "patch-pod")
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						switch obj.(type) {
+						case *corev1.Pod:
+							writes = append(writes, "delete-pod")
+						case *corev1.Service:
+							writes = append(writes, "delete-service")
+							if failDelete {
+								return deleteErr
+							}
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				}, objects...)
+				r := newWbReconciler(t, cl, time.Second)
+				req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+
+				_, err := r.Reconcile(t.Context(), req)
+				assert.Equal(t, wantWrites, writes)
+				if mode == "create" || mode == "update" {
+					livePod := getWbPod(t, cl)
+					assert.Equal(t, string(sb.UID), livePod.Labels[sandboxv1beta1.SandboxUIDLabel])
+					assert.Equal(t, NameHash(sb.Name), livePod.Labels[sandboxv1beta1.SandboxNameHashLabel], "legacy Service still matches the Pod until deletion succeeds")
+				} else {
+					assert.True(t, k8serrors.IsNotFound(cl.Get(t.Context(), client.ObjectKeyFromObject(pod), &corev1.Pod{})))
+				}
+				if failDelete {
+					require.ErrorIs(t, err, deleteErr)
+					status := getWbSandbox(t, cl).Status
+					ready := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+					require.NotNil(t, ready)
+					assert.Equal(t, metav1.ConditionFalse, ready.Status)
+					assert.Contains(t, ready.Message, deleteErr.Error())
+					live := &corev1.Service{}
+					require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(service), live))
+					assert.Equal(t, service.Spec.Selector, live.Spec.Selector)
+					failDelete = false
+					writes = nil
+					_, err = r.Reconcile(t.Context(), req)
+				}
+				require.NoError(t, err)
+				assert.True(t, k8serrors.IsNotFound(cl.Get(t.Context(), client.ObjectKeyFromObject(service), &corev1.Service{})))
+				status := getWbSandbox(t, cl).Status
+				assert.Empty(t, status.Service)
+				assert.Empty(t, status.ServiceFQDN)
+			})
+		}
+	}
+}
+
+func TestDisabledServiceDeletionContinuesAfterPodError(t *testing.T) {
+	for _, mode := range []string{"patch-error", "multiple-pods"} {
+		t.Run(mode, func(t *testing.T) {
 			sb, pod := postAdoptionFixture()
 			sb.Spec.Service = new(false)
-			sb.Status.Service = sb.Name
-			sb.Status.ServiceFQDN = sb.Name + "." + sb.Namespace + ".svc.cluster.local"
 			delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
 			service := &corev1.Service{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: sb.Name, Namespace: sb.Namespace,
 					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sb.Name)},
 				},
-				Spec: corev1.ServiceSpec{Selector: map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)}},
 			}
-			deleteErr := errors.New("injected Service deletion failure")
-			var writes []string
+			objects := []runtime.Object{sb, pod, service}
+			if mode == "multiple-pods" {
+				second := pod.DeepCopy()
+				second.Name += "-second"
+				objects = append(objects, second)
+			}
+			injected := errors.New("injected Pod patch failure")
 			cl := newFakeClientWithInterceptor(interceptor.Funcs{
 				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-					switch obj.(type) {
-					case *corev1.Service:
-						writes = append(writes, "patch-service")
-						return errors.New("Service patches are not permitted")
-					case *corev1.Pod:
-						writes = append(writes, "patch-pod")
+					if _, isPod := obj.(*corev1.Pod); isPod {
+						return injected
 					}
 					return c.Patch(ctx, obj, patch, opts...)
 				},
-				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-					if _, isService := obj.(*corev1.Service); isService {
-						writes = append(writes, "delete-service")
-						if failDelete {
-							return deleteErr
-						}
-					}
-					return c.Delete(ctx, obj, opts...)
-				},
-			}, sb, pod, service)
-			r := newWbReconciler(t, cl, time.Second)
-			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
-
-			_, err := r.Reconcile(t.Context(), req)
-			if failDelete {
-				require.ErrorIs(t, err, deleteErr)
-				assert.Equal(t, []string{"delete-service"}, writes)
-				assert.Empty(t, getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
-				live := &corev1.Service{}
-				require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(service), live))
-				assert.Equal(t, service.Spec.Selector, live.Spec.Selector)
-				failDelete = false
-				writes = nil
-				_, err = r.Reconcile(t.Context(), req)
+			}, objects...)
+			r := newWbReconciler(t, cl, 0)
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+			if mode == "patch-error" {
+				require.ErrorIs(t, err, injected)
+			} else {
+				require.NoError(t, err)
+				ready := wbReadyCondition(getWbSandbox(t, cl))
+				require.NotNil(t, ready)
+				assert.Equal(t, sandboxv1beta1.SandboxReasonMultiplePods, ready.Reason)
 			}
-			require.NoError(t, err)
-			assert.Equal(t, []string{"delete-service", "patch-pod"}, writes)
 			assert.True(t, k8serrors.IsNotFound(cl.Get(t.Context(), client.ObjectKeyFromObject(service), &corev1.Service{})))
-			assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
-			status := getWbSandbox(t, cl).Status
-			assert.Empty(t, status.Service)
-			assert.Empty(t, status.ServiceFQDN)
 		})
 	}
 }
@@ -320,7 +591,7 @@ func TestServiceRoutingFailurePreservesObservedPodState(t *testing.T) {
 	assert.Equal(t, finishedAt, finished.LastTransitionTime)
 	ready := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
 	require.NotNil(t, ready)
-	assert.Equal(t, "Error seen: failed to patch Service routing: "+injected.Error(), ready.Message)
+	assert.Equal(t, "Error seen: failed to patch owned service: "+injected.Error(), ready.Message)
 	assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
 
 	fail = false
@@ -468,7 +739,7 @@ func TestRoutingMigrationRejectsConcurrentOwnershipChange(t *testing.T) {
 			r := newWbReconciler(t, cl, 0)
 			var err error
 			if kind == "service" {
-				err = r.reconcileServiceRouting(t.Context(), sb, NameHash(sb.Name))
+				_, err = r.reconcileService(t.Context(), sb, NameHash(sb.Name), true)
 			} else {
 				_, _, err = r.reconcilePod(t.Context(), sb, NameHash(sb.Name), nil)
 			}
@@ -601,7 +872,7 @@ func TestRoutingIdentitySurvivesReservedMetadataAndClaimAdoption(t *testing.T) {
 	assert.Equal(t, sb.UID, getWbSandbox(t, cl).UID)
 	assert.NotContains(t, getWbPod(t, cl).Labels, sandboxv1beta1.SandboxWarmPoolLabel)
 	sb.Spec.Service = new(true)
-	_, err := r.reconcileService(t.Context(), sb, NameHash(sb.Name))
+	_, err := r.reconcileService(t.Context(), sb, NameHash(sb.Name), true)
 	require.NoError(t, err)
 
 	// Reusing a name does not authorize relabeling a previous incarnation's Pod.
@@ -610,7 +881,7 @@ func TestRoutingIdentitySurvivesReservedMetadataAndClaimAdoption(t *testing.T) {
 	_, _, err = r.reconcilePod(t.Context(), replacement, NameHash(sb.Name), nil)
 	require.ErrorContains(t, err, "owned by")
 	assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
-	_, err = r.reconcileService(t.Context(), replacement, NameHash(sb.Name))
+	_, err = r.reconcileService(t.Context(), replacement, NameHash(sb.Name), true)
 	require.ErrorContains(t, err, "owned by")
 }
 
@@ -620,10 +891,9 @@ func TestRoutingRequiresPersistedSandboxUID(t *testing.T) {
 	sb.Spec.Service = new(true)
 	r := newWbReconciler(t, newFakeClient(), 0)
 	_, _, podErr := r.reconcilePod(t.Context(), sb, NameHash(sb.Name), nil)
-	_, serviceErr := r.reconcileService(t.Context(), sb, NameHash(sb.Name))
+	_, serviceErr := r.reconcileService(t.Context(), sb, NameHash(sb.Name), true)
 	require.ErrorContains(t, podErr, "without a UID")
 	require.ErrorContains(t, serviceErr, "without a UID")
-	require.ErrorContains(t, r.reconcileServiceRouting(t.Context(), sb, NameHash(sb.Name)), "without a UID")
 }
 
 const overlongSandboxName = "sandbox-name-deliberately-exceeding-the-sixty-three-char-service-label-limit"
@@ -6386,7 +6656,7 @@ func TestReconcileService(t *testing.T) {
 				ClusterDomain: "cluster.local",
 			}
 
-			svc, err := r.reconcileService(t.Context(), tc.sandbox, nameHash)
+			svc, err := r.reconcileService(t.Context(), tc.sandbox, nameHash, true)
 			if tc.expectErr {
 				require.Error(t, err)
 				require.Nil(t, svc)

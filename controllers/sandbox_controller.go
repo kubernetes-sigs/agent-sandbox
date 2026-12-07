@@ -560,53 +560,34 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	// Reconcile PVCs from volumeClaimTemplates
 	recordChildErr(r.reconcilePVCs(ctx, sandbox, nameHash))
 
-	// Honor explicit Service removal before Pod changes. Suspension must
-	// still be able to delete Pods if Service deletion fails.
-	serviceDisabled := sandbox.Spec.Service != nil && !*sandbox.Spec.Service
-	var routingErr error
-	if serviceDisabled {
-		routingErr = r.reconcileServiceRouting(ctx, sandbox, nameHash)
-		recordChildErr(routingErr)
-	}
-	var pod *corev1.Pod
-	var recreateRequeue time.Duration
-	var podErr error
-	podReconciliationSkipped := routingErr != nil && sandbox.Spec.OperatingMode != sandboxv1beta1.SandboxOperatingModeSuspended
-	if !podReconciliationSkipped {
-		pod, recreateRequeue, podErr = r.reconcilePod(ctx, sandbox, nameHash, wd)
-		if isMultipleSandboxPodsError(podErr) {
-			conditionErrors = errors.Join(conditionErrors, podErr)
-			r.recordMultiplePodsEvent(sandbox, podErr)
-		} else {
-			recordChildErr(podErr)
-		}
+	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, wd)
+	if isMultipleSandboxPodsError(podErr) {
+		conditionErrors = errors.Join(conditionErrors, podErr)
+		r.recordMultiplePodsEvent(sandbox, podErr)
 	} else {
-		// The Pod was not observed, so nil does not mean absent.
-		podErr = routingErr
+		recordChildErr(podErr)
 	}
 
-	// Keep existing routing until the backing Pod can be reconciled unambiguously.
-	if !serviceDisabled && podErr == nil {
-		routingErr = r.reconcileServiceRouting(ctx, sandbox, nameHash)
-		recordChildErr(routingErr)
+	// Ambiguous Pod ownership leaves enabled or unset Services unchanged.
+	// Other Pod errors defer existing routing changes, but not creation or ports.
+	// Explicit Service removal does not depend on Pod reconciliation succeeding.
+	serviceDisabled := sandbox.Spec.Service != nil && !*sandbox.Spec.Service
+	var svc *corev1.Service
+	var svcErr error
+	if serviceDisabled || !isMultipleSandboxPodsError(podErr) {
+		svc, svcErr = r.reconcileService(ctx, sandbox, nameHash, podErr == nil)
+		recordChildErr(svcErr)
 	}
 
-	if routingErr == nil && podErr == nil && sandbox.UID != "" && (pod != nil || sandbox.Status.LabelSelector != "") {
+	if svcErr == nil && podErr == nil && sandbox.UID != "" && (pod != nil || sandbox.Status.LabelSelector != "") {
 		sandbox.Status.LabelSelector = sandboxv1beta1.SandboxUIDLabel + "=" + string(sandbox.UID)
 	}
 	if isOwnedBySandbox(pod, sandbox) {
 		sandbox.Status.PodIPs = podIPsFromStatus(pod.Status.PodIPs)
 		sandbox.Status.NodeName = pod.Spec.NodeName
-	} else if !podReconciliationSkipped {
+	} else {
 		sandbox.Status.PodIPs = nil
 		sandbox.Status.NodeName = ""
-	}
-
-	var svc *corev1.Service
-	if routingErr == nil && podErr == nil {
-		var svcErr error
-		svc, svcErr = r.reconcileService(ctx, sandbox, nameHash)
-		recordChildErr(svcErr)
 	}
 
 	// compute and set overall conditions
@@ -1507,42 +1488,9 @@ func generatedServicePortName(port int32, protocol corev1.Protocol, reservedName
 	}
 }
 
-func (r *SandboxReconciler) reconcileServiceRouting(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) error {
-	if sandbox.UID == "" {
-		return fmt.Errorf("cannot reconcile routing for Sandbox %q without a UID", sandbox.Name)
-	}
-	if sandbox.Spec.Service != nil && !*sandbox.Spec.Service {
-		_, err := r.reconcileService(ctx, sandbox, nameHash)
-		return err
-	}
-	service := &corev1.Service{}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(sandbox), service); err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		return fmt.Errorf("service routing get failed: %w", err)
-	}
-	ownership, _ := checkOwnership(service, sandbox)
-	if ownership == resourceUnowned && sandbox.Spec.Service != nil && *sandbox.Spec.Service {
-		_, err := r.reconcileService(ctx, sandbox, nameHash)
-		return err
-	}
-	if ownership != resourceOwnedBySandbox {
-		return nil
-	}
-	selector := map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sandbox.UID)}
-	if apiequality.Semantic.DeepEqual(service.Spec.Selector, selector) {
-		return nil
-	}
-	patch := client.MergeFromWithOptions(service.DeepCopy(), client.MergeFromWithOptimisticLock{})
-	service.Spec.Selector = selector
-	if err := r.Patch(ctx, service, patch); err != nil {
-		return fmt.Errorf("failed to patch Service routing: %w", err)
-	}
-	return nil
-}
-
-func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) (*corev1.Service, error) {
+// updateRouting gates selector changes and adoption of existing Services until
+// Pod reconciliation succeeds. New Services can safely use UID routing immediately.
+func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, updateRouting bool) (*corev1.Service, error) {
 	if sandbox.UID == "" {
 		return nil, fmt.Errorf("cannot reconcile Service for Sandbox %q without a UID", sandbox.Name)
 	}
@@ -1631,6 +1579,12 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 			r.clearServiceStatus(sandbox)
 			return nil, nil
 		}
+		if !updateRouting {
+			// Adoption changes ownership and routing together.
+			logger.V(4).Info("Deferring Service adoption until Pod reconciliation succeeds",
+				"Service.Name", service.Name, "Sandbox.Name", sandbox.Name)
+			return nil, nil
+		}
 		// desired is true + unowned service — adopt
 		isAdoptablePool := service.Labels != nil && service.Labels[sandboxv1beta1.SandboxAdoptableLabel] == "true"
 		hasTrackingLabel := service.Labels != nil && service.Labels[sandboxv1beta1.SandboxNameHashLabel] == nameHash
@@ -1694,7 +1648,7 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 			service.Labels[sandboxv1beta1.SandboxNameHashLabel] = nameHash
 			needsUpdate = true
 		}
-		if !apiequality.Semantic.DeepEqual(service.Spec.Selector, desiredSelector) {
+		if updateRouting && !apiequality.Semantic.DeepEqual(service.Spec.Selector, desiredSelector) {
 			service.Spec.Selector = desiredSelector
 			needsUpdate = true
 		}

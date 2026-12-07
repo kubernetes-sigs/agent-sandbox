@@ -3198,7 +3198,7 @@ func TestSandboxClaimWarmCandidateGrace(t *testing.T) {
 	}
 }
 
-func TestSandboxClaimAdoptionFailsWhenPriorityTemplateUnreadable(t *testing.T) {
+func TestSandboxClaimAdoptionFailsWhenPriorityLookupFails(t *testing.T) {
 	scheme := newScheme(t)
 	claim := &extensionsv1beta1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "claim-uid"},
@@ -3217,16 +3217,29 @@ func TestSandboxClaimAdoptionFailsWhenPriorityTemplateUnreadable(t *testing.T) {
 			Spec: corev1.PodSpec{PriorityClassName: "warm-low"},
 		}}},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim, warmPool, adopted).Build()
-	r := &SandboxClaimReconciler{Client: c, Scheme: scheme, Tracer: asmetrics.NewNoOp()}
 
-	// The pool class must not stick to a claimed Sandbox: adoption fails and retries instead.
-	err := r.completeAdoption(context.Background(), claim, adopted.DeepCopy())
-	require.ErrorIs(t, err, ErrTemplateNotFound)
+	tests := []struct {
+		name    string
+		objs    []client.Object
+		wantErr error
+	}{
+		{name: "template unreadable", objs: []client.Object{claim, warmPool, adopted}, wantErr: ErrTemplateNotFound},
+		{name: "pool unreadable", objs: []client.Object{claim, adopted}, wantErr: ErrWarmPoolNotFound},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.objs...).Build()
+			r := &SandboxClaimReconciler{Client: c, Scheme: scheme, Tracer: asmetrics.NewNoOp()}
 
-	var got sandboxv1beta1.Sandbox
-	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(adopted), &got))
-	require.Empty(t, got.OwnerReferences)
+			// The pool class must not stick to a claimed Sandbox: adoption fails and retries instead.
+			err := r.completeAdoption(context.Background(), claim, adopted.DeepCopy())
+			require.ErrorIs(t, err, tc.wantErr)
+
+			var got sandboxv1beta1.Sandbox
+			require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(adopted), &got))
+			require.Empty(t, got.OwnerReferences)
+		})
+	}
 }
 
 func TestSandboxClaimDefaults(t *testing.T) {

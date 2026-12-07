@@ -796,7 +796,7 @@ Only supported by the sandboxd runtime.
 func (f *Files) List(ctx context.Context, path string, opts ...CallOption) ([]FileEntry, error)
 ```
 
-List returns the contents of a directory in the sandbox. WithRecursive includes nested entries, and WithMaxDepth limits how deep it goes. Both need the sandboxd runtime.
+List returns the contents of a directory in the sandbox. WithRecursive includes nested entries, and WithMaxDepth limits how deep it goes. Both need the sandboxd runtime. With the sandboxd runtime, listing a file fails with a 409 HTTPError.
 
 <a name="Files.Mkdir"></a>
 #### func \(\*Files\) [Mkdir](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/files.go>)

@@ -406,10 +406,10 @@ func TestSandboxdList_RecursiveQuery(t *testing.T) {
 		opts []CallOption
 		want string
 	}{
-		{"flat", nil, ""},
-		{"recursive", []CallOption{WithRecursive()}, "recursive=true"},
-		{"max depth", []CallOption{WithRecursive(), WithMaxDepth(2)}, "max_depth=2&recursive=true"},
-		{"max depth alone", []CallOption{WithMaxDepth(2)}, ""},
+		{"flat", nil, "type=directory"},
+		{"recursive", []CallOption{WithRecursive()}, "recursive=true&type=directory"},
+		{"max depth", []CallOption{WithRecursive(), WithMaxDepth(2)}, "max_depth=2&recursive=true&type=directory"},
+		{"max depth alone", []CallOption{WithMaxDepth(2)}, "type=directory"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got string
@@ -434,6 +434,29 @@ func TestSandboxdList_RecursiveQuery(t *testing.T) {
 				t.Errorf("unexpected entries: %+v", entries)
 			}
 		})
+	}
+}
+
+func TestSandboxdList_RejectsFile(t *testing.T) {
+	// Like sandboxd, return the file for a plain GET and 409 for
+	// type=directory. The file holds a JSON object, so decoding it as a
+	// listing would succeed with no entries.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("type") == "directory" {
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"code":"CONFLICT","message":"path is a file, not a directory"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write([]byte(`{"name":"demo","version":"1.0.0"}`))
+	}))
+	defer server.Close()
+
+	c := newReadySandboxdTestSandbox(server.URL)
+	entries, err := c.List(context.Background(), "package.json")
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusConflict {
+		t.Fatalf("List() = (%+v, %v), want a 409 HTTPError", entries, err)
 	}
 }
 

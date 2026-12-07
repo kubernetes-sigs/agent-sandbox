@@ -190,7 +190,7 @@ func (a *TokenReviewAuthorizer) Authorize(ctx context.Context, r *http.Request, 
 		// DoChan re-panics on a new goroutine, which would crash the router.
 		defer func() {
 			if r := recover(); r != nil {
-				res = &tokenDecision{err: fmt.Errorf("panic during review: %v", r)}
+				res = a.cacheFailure(key, fmt.Errorf("panic during review: %v", r))
 			}
 		}()
 		if v, hit := a.cache.Get(key); hit {
@@ -220,12 +220,7 @@ func (a *TokenReviewAuthorizer) review(ctx context.Context, key, token string, t
 	out, err := a.client.AuthenticationV1().TokenReviews().Create(reqCtx, tr, metav1.CreateOptions{})
 	d := &tokenDecision{}
 	if err != nil {
-		// API failure. Cache briefly (1/3 of TTL, min 1s) so a flapping
-		// apiserver does not get pummeled — but expire much sooner
-		// than a positive decision so a transient error self-heals.
-		d.err = err
-		ttl := max(a.ttl/3, time.Second)
-		a.cache.Add(key, d, ttl)
+		d = a.cacheFailure(key, err)
 		a.log.Error(err, "tokenreview API call failed",
 			"sandbox", target.SandboxName, "namespace", target.Namespace)
 		return d
@@ -248,6 +243,15 @@ func (a *TokenReviewAuthorizer) review(ctx context.Context, key, token string, t
 			"ttl", a.ttl,
 		)
 	}
+	return d
+}
+
+// cacheFailure caches a failed review briefly (1/3 of TTL, min 1s) so a
+// flapping apiserver does not get pummeled, but expires much sooner than a
+// positive decision so a transient error self-heals.
+func (a *TokenReviewAuthorizer) cacheFailure(key string, err error) *tokenDecision {
+	d := &tokenDecision{err: err}
+	a.cache.Add(key, d, max(a.ttl/3, time.Second))
 	return d
 }
 

@@ -3198,6 +3198,37 @@ func TestSandboxClaimWarmCandidateGrace(t *testing.T) {
 	}
 }
 
+func TestSandboxClaimAdoptionFailsWhenPriorityTemplateUnreadable(t *testing.T) {
+	scheme := newScheme(t)
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "claim-uid"},
+		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-pool"}},
+	}
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pool", Namespace: "default"},
+		Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+			TemplateRef:       extensionsv1beta1.SandboxTemplateRef{Name: "missing-template"},
+			PriorityClassName: "warm-low",
+		},
+	}
+	adopted := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-sb", Namespace: "default"},
+		Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+			Spec: corev1.PodSpec{PriorityClassName: "warm-low"},
+		}}},
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim, warmPool, adopted).Build()
+	r := &SandboxClaimReconciler{Client: c, Scheme: scheme, Tracer: asmetrics.NewNoOp()}
+
+	// The pool class must not stick to a claimed Sandbox: adoption fails and retries instead.
+	err := r.completeAdoption(context.Background(), claim, adopted.DeepCopy())
+	require.ErrorIs(t, err, ErrTemplateNotFound)
+
+	var got sandboxv1beta1.Sandbox
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(adopted), &got))
+	require.Empty(t, got.OwnerReferences)
+}
+
 func TestSandboxClaimDefaults(t *testing.T) {
 	require.Equal(t, 2*time.Second, DefaultWarmCandidateGracePeriod,
 		"DefaultWarmCandidateGracePeriod is the --sandbox-claim-warm-candidate-grace-period default; changing it alters cold-fallback timing for every deployment that does not set the flag")

@@ -1,0 +1,275 @@
+# KEP-426: Support RollingUpdate Strategy for SandboxWarmPool
+
+<!--
+TOC is auto-generated via `make toc-update`.
+-->
+
+<!-- toc -->
+- [Summary](#summary)
+- [Motivation](#motivation)
+  - [Goals](#goals)
+  - [Non-Goals](#non-goals)
+- [Proposal](#proposal)
+  - [User Stories](#user-stories)
+  - [High-Level Design](#high-level-design)
+    - [Rolling Update Algorithm](#rolling-update-algorithm)
+    - [Interaction with Claims, Broken Templates, and Mid-Rollout Changes](#interaction-with-claims-broken-templates-and-mid-rollout-changes)
+    - [Coordination with KEP-1327 (#2204)](#coordination-with-kep-1327-2204)
+    - [API Changes](#api-changes)
+    - [Implementation Guidance](#implementation-guidance)
+- [Scalability](#scalability)
+- [Alternatives](#alternatives)
+<!-- /toc -->
+
+## Summary
+
+Add a `RollingUpdate` update strategy to `SandboxWarmPool` (`extensions.agents.x-k8s.io/v1beta1`) with Kubernetes Deployment-style `maxSurge` and `maxUnavailable` knobs, an optional `minReadySeconds` stabilization window, fresh-first warm claim adoption during rollouts, and template-freshness inventory counters (`updatedReplicas` and `updatedReadyReplicas`) coordinated with [KEP-1327 (#2204)](https://github.com/kubernetes-sigs/agent-sandbox/pull/2204). When the referenced `SandboxTemplate` changes, `RollingUpdate` incrementally replaces stale unclaimed sandboxes with fresh ones while keeping warm capacity available for incoming `SandboxClaim`s.
+
+## Motivation
+
+`SandboxWarmPool` currently supports two update strategies:
+
+- **`OnReplenish` (default):** Retains stale unclaimed sandboxes indefinitely until they are claimed or deleted. Warm availability is never disrupted, but old template revisions can linger indefinitely on quiet or partially utilized pools.
+- **`Recreate`:** Deletes all stale unclaimed sandboxes immediately and causes `SandboxClaim` adoption (`getCandidate`) to reject stale candidates. On large production pools (for example, 15,000 warm pods taking ~7 minutes to recreate), `Recreate` drops warm capacity to zero and prevents warm sandbox creation for the entire rollout window, defeating the purpose of maintaining a warm pool.
+
+Operators need a middle ground that refreshes the entire warm pool within a bounded time while preserving warm availability and serving warm sandboxes throughout the rollout, and without destroying warm stock if a newly pushed template is broken (for example, `ImagePullBackOff` or `CrashLoopBackOff`).
+
+### Goals
+
+- Introduce `updateStrategy.type: RollingUpdate` with Deployment-style `maxSurge` (default `25%`) and `maxUnavailable` (default `0`) parameters.
+- Support an optional `spec.minReadySeconds` (default `0`) stabilization window before a Ready fresh member counts as available for replacing stale members.
+- Preserve warm availability during rollouts: `SandboxClaim` adoption prefers Ready fresh members when available and falls back to Ready stale members rather than cold-starting.
+- Protect warm capacity against broken templates: if fresh replacements fail to become available, stale Ready members are retained.
+- Expose `status.updatedReplicas` and `status.updatedReadyReplicas` using the exact optional `*int32` known-versus-unknown contract coordinated with [KEP-1327 (#2204)](https://github.com/kubernetes-sigs/agent-sandbox/pull/2204).
+- Remain non-breaking: `OnReplenish` stays the default strategy, and `Recreate` behavior is unchanged.
+
+### Non-Goals
+
+- Replacing already-claimed `Sandbox` objects (once claimed, ownership transfers to `SandboxClaim` and the pool no longer manages them).
+- Rollout pause/resume, revision history, or automatic rollback.
+- Replacing or duplicating KEP-1327's durable template-readiness conditions (`ReplenishmentBlocked`, `TemplateReadyObserved`), observed template source identity, or readiness observation deadlines; KEP-1327 composes cleanly on top of the shared inventory counters introduced here.
+- Changing staleness semantics: metadata-only template edits (annotations or labels) still do not trigger replacement.
+
+## Proposal
+
+### User Stories
+
+- **Zero-downtime large-fleet rollouts:** As a platform operator running a 15,000-sandbox warm pool under continuous claim traffic, I want template rollouts to replace stale sandboxes incrementally (`maxSurge: 25%`, `maxUnavailable: 0`) while claims continue receiving warm sandboxes, avoiding multi-minute availability blackouts.
+- **Capacity-constrained rollouts:** As a cluster operator without headroom for surge pods, I want to configure `maxSurge: 0` and `maxUnavailable: 10%` so rollouts stay strictly within `spec.replicas` while maintaining at least 90% warm capacity.
+- **Guard against crash-looping templates:** As an operator whose sandbox images lack strict readiness probes, I want to set `minReadySeconds: 30` so a broken image that briefly passes initial readiness does not cause the rollout to delete healthy stale sandboxes.
+- **Rollout progress observability:** As an operator or GitOps controller, I want `status.updatedReplicas` and `status.updatedReadyReplicas` to show how many active pool members match the current template and are Ready, cleanly distinguishing `0` (observed zero matching members) from `nil` (template unresolved / unknown).
+
+### High-Level Design
+
+#### Rolling Update Algorithm
+
+Staleness detection reuses the existing `isSandboxStale` logic (fast path on `SandboxTemplateHashLabel` with semantic fallback via `compareSandboxBlueprint`, ignoring metadata-only edits).
+
+When `updateStrategy.type == RollingUpdate` and the referenced `SandboxTemplate` resolves cleanly:
+
+1. **Do not bulk-delete pool-owned stale members during filtering.** Unlike `Recreate`, `filterActiveSandboxes` retains pool-owned stale sandboxes as active members (orphaned stale sandboxes are still deleted immediately).
+2. **Partition active members** (after stuck-sandbox GC):
+   - `freshActive`: active pool-owned members matching the current effective `SandboxBlueprint` (`len == updatedReplicas`).
+   - `staleActive`: active pool-owned members not matching the current effective `SandboxBlueprint`.
+   - A member is **available** if its `Ready` condition is `True` and `now - Ready.LastTransitionTime >= minReadySeconds`.
+   - `availableReplicas = freshAvailable + staleAvailable`.
+   - `totalReplicas = len(activeSandboxes) + inactiveReplicas` (includes terminating and pending-deletion members so creates never overshoot while deletes lag).
+3. **Resolve bounds** (for `desired = *spec.replicas > 0`):
+   - `maxSurge`: `GetScaledValueFromIntOrPercent(rollingUpdate.maxSurge, desired, true)` (rounds **up**, default `25%`).
+   - `maxUnavailable`: `GetScaledValueFromIntOrPercent(rollingUpdate.maxUnavailable, desired, false)` (rounds **down**, default `0`), capped at `desired`.
+   - **Deadlock guard:** If `maxSurge == 0 && maxUnavailable == 0` (possible when `maxSurge: 0` and a small `maxUnavailable` percentage rounds down to `0` on a small pool), clamp `maxUnavailable = 1`, matching Kubernetes `Deployment` semantics.
+   - `maxTotal = desired + maxSurge`.
+   - `minAvailable = desired - maxUnavailable`.
+4. **Active rollout (`len(staleActive) > 0 && desired > 0`):**
+   - **Fresh creation (surge + refill):**
+     ```text
+     neededFresh = max(0, desired - len(freshActive))
+     headroom    = max(0, maxTotal - totalReplicas)
+     wantCreate  = min(neededFresh, headroom)
+     ```
+     Creates flow through the existing `maxBatchSize` cap, `MaxRefillRate` token bucket, `ReplenishDelay` (only active when `currentReplicas < desired`), and `expectations` gate.
+   - **Stale deletion:**
+     Gated on satisfied expectations (preventing phantom-surplus deletes against a stale cache). Partition `staleActive` into `staleUnavailable` and `staleAvailable`:
+     - **Unavailable stale members** do not contribute to `availableReplicas` and may be deleted first (up to `maxBatchSize`) without violating `maxUnavailable`.
+     - **Available stale members** may be deleted only while preserving `minAvailable`:
+       ```text
+       deleteAvailable = min(len(staleAvailable), max(0, availableReplicas - minAvailable))
+       ```
+       Stale deletions prioritize unavailable stale members first, then oldest available stale members first, and use `deletePoolSandbox` with UID/ResourceVersion preconditions so concurrent Claim adoption wins safely on `Conflict`.
+   - **Excess deletion during rollout:**
+     While a rollout is active, the excess threshold is `maxTotal` (not `desired`), so surge members are not mistakenly deleted as excess. If the user scales `spec.replicas` down mid-rollout so `currentReplicas > maxTotal`, excess deletion removes `currentReplicas - maxTotal` members, prioritizing stale members before fresh members (unready stale -> ready stale -> unready fresh -> ready fresh).
+5. **Stabilization requeue (`minReadySeconds > 0`):**
+   If any Ready fresh sandbox has not yet elapsed `minReadySeconds` while `len(staleActive) > 0`, schedule a deterministic requeue for the earliest remaining stabilization duration (`minReadyDuration - elapsed`) so the rollout resumes immediately without waiting for resync.
+6. **Rollout completion (`len(staleActive) == 0`):**
+   Once no active stale members remain, `RollingUpdate` reduces identically to steady-state reconciliation (target `desired`, excess threshold `desired`). Note that as in KEP-1327, `updatedReadyReplicas == spec.replicas` alone does not guarantee zero terminating stale members; complete drain requires both `replicas == updatedReplicas` and no terminating stale members.
+
+#### Interaction with Claims, Broken Templates, and Mid-Rollout Changes
+
+- **Claim adoption (`SandboxClaimReconciler.getCandidate`):**
+  - Under `Recreate`, stale candidates remain rejected.
+  - Under `OnReplenish`, candidate selection is unchanged.
+  - Under `RollingUpdate`, `SandboxClaim` **continues to adopt Ready stale members** rather than cold-starting, while **preferring Ready fresh members when available**. To avoid O(N) cache `Get` scans through unready surge pods on 15k-pod pools, `queue.SandboxKey` carries `Ready bool` and `TemplateHash string` (populated in `sandboxEventHandler.Update`), allowing `pickSmart` to prefer **Ready+Fresh -> Ready+Stale -> Unready+Fresh -> Unready+Stale** (with `NodeSpread` + FIFO within each tier) in O(1) API/cache lookups. If template resolution transiently fails during adoption, `RollingUpdate` gracefully falls back to adopting any Ready member rather than stalling claims.
+- **Claims shrinking the pool during a rollout:**
+  - `maxUnavailable` bounds deletions initiated by the rollout controller, not Claim consumption. If heavy Claims push `availableReplicas <= minAvailable`, the rollout automatically stops deleting Ready stale members while normal refill creates fresh replacements. Every claimed stale member is replaced by a fresh one, accelerating convergence without sacrificing availability.
+- **Broken new template:**
+  - With default `maxUnavailable: 0` and `maxSurge: 25%`, surge creates up to `ceil(0.25 * desired)` fresh members. Because they never become available, `availableReplicas` never exceeds `minAvailable`, so zero Ready stale members are deleted and the pool continues serving 100% warm capacity. Stuck fresh members continue to follow `readinessGracePeriodSeconds` and `#1215` unschedulable/scheduling-gated holding (`WarmPoolNotProgressing`).
+- **Second template edit mid-rollout (A -> B -> C):**
+  - Requires no special state: `isSandboxStale` evaluates against template C, treating both A and B as stale and converging directly to C.
+- **Scale to zero (`spec.replicas == 0`):**
+  - `maxTotal = 0`; standard excess deletion drains all members cleanly.
+- **Strategy switch:**
+  - Switching `OnReplenish -> RollingUpdate` begins rolling out any existing stale members. Switching `RollingUpdate -> OnReplenish` halts stale deletions and trims any surge above `spec.replicas`. Switching `RollingUpdate -> Recreate` immediately deletes remaining stale members.
+
+#### Coordination with KEP-1327 (#2204)
+
+[KEP-1327 (#2204)](https://github.com/kubernetes-sigs/agent-sandbox/pull/2204) defines the broader `SandboxWarmPool.status` health and template-transition model. To avoid conflicting status schemas between the two efforts, KEP-426 adopts the exact inventory counter contract proposed in KEP-1327:
+
+- `status.updatedReplicas` (`*int32`, `omitempty`, `Minimum=0`)
+- `status.updatedReadyReplicas` (`*int32`, `omitempty`, `Minimum=0`)
+
+Both fields are populated on every reconcile for **all** update strategies (`OnReplenish`, `Recreate`, `RollingUpdate`), counting active pool-owned members matching the current effective `SandboxBlueprint` (excluding terminating members). When the referenced `SandboxTemplate` cannot be resolved or hashed (`tmplErr != nil`), both fields are set to `nil` (omitted in JSON, meaning unknown) rather than `0`.
+
+KEP-1327 retains ownership of observed template source identity (`UID`/generation/effective revision), durable conditions (`ReplenishmentBlocked`, `TemplateReadyObserved`), and readiness observation deadlines, which layer directly onto these counters without breaking changes.
+
+#### API Changes
+
+In `extensions/api/v1beta1/sandboxwarmpool_types.go`:
+
+1. Add `RollingUpdate` to `SandboxWarmPoolUpdateStrategyType`:
+
+```go
+// +kubebuilder:validation:Enum=Recreate;OnReplenish;RollingUpdate
+type SandboxWarmPoolUpdateStrategyType string
+
+const (
+	RecreateSandboxWarmPoolUpdateStrategyType      SandboxWarmPoolUpdateStrategyType = "Recreate"
+	OnReplenishSandboxWarmPoolUpdateStrategyType   SandboxWarmPoolUpdateStrategyType = "OnReplenish"
+	RollingUpdateSandboxWarmPoolUpdateStrategyType SandboxWarmPoolUpdateStrategyType = "RollingUpdate"
+)
+```
+
+2. Extend `SandboxWarmPoolUpdateStrategy` with `rollingUpdate` and add `RollingUpdateSandboxWarmPool`:
+
+```go
+// SandboxWarmPoolUpdateStrategy defines the update strategy for the SandboxWarmPool.
+// +kubebuilder:validation:XValidation:rule="self.type == 'RollingUpdate' || !has(self.rollingUpdate)",message="rollingUpdate may only be specified when type is RollingUpdate"
+type SandboxWarmPoolUpdateStrategy struct {
+	// type indicates the type of the SandboxWarmPoolUpdateStrategy.
+	// Default is OnReplenish.
+	// +kubebuilder:default=OnReplenish
+	// +optional
+	Type SandboxWarmPoolUpdateStrategyType `json:"type,omitempty"`
+
+	// rollingUpdate specifies parameters used to control the desired behavior
+	// of a rolling update. Only valid when type is RollingUpdate.
+	// +optional
+	RollingUpdate *RollingUpdateSandboxWarmPool `json:"rollingUpdate,omitempty"`
+}
+
+// RollingUpdateSandboxWarmPool controls the desired behavior of a rolling update.
+// +kubebuilder:validation:XValidation:rule="!((!has(self.maxUnavailable) || self.maxUnavailable == 0 || self.maxUnavailable == '0%') && (has(self.maxSurge) && (self.maxSurge == 0 || self.maxSurge == '0%')))",message="maxUnavailable and maxSurge cannot both be 0"
+type RollingUpdateSandboxWarmPool struct {
+	// maxUnavailable is the maximum number of sandboxes that can be unavailable
+	// during the update. Value can be an absolute number (ex: 5) or a percentage
+	// of desired replicas (ex: 10%). Absolute number is calculated from percentage
+	// by rounding down. This cannot be 0 if maxSurge is 0.
+	// Defaults to 0 so warm capacity is preserved during rollouts.
+	// +optional
+	// +kubebuilder:validation:XIntOrString
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self >= 0 : self.matches('^(100|[1-9]?[0-9])%$')",message="maxUnavailable must be a non-negative integer or a percentage between 0% and 100%"
+	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
+
+	// maxSurge is the maximum number of sandboxes that can be created above the
+	// desired number of replicas during a rolling update. Value can be an absolute
+	// number (ex: 5) or a percentage of desired replicas (ex: 25%). Absolute number
+	// is calculated from percentage by rounding up. This cannot be 0 if
+	// maxUnavailable is 0.
+	// Defaults to 25%.
+	// +optional
+	// +kubebuilder:validation:XIntOrString
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self >= 0 : self.matches('^([0-9]+)%$')",message="maxSurge must be a non-negative integer or a non-negative percentage"
+	MaxSurge *intstr.IntOrString `json:"maxSurge,omitempty"`
+}
+```
+
+3. Add optional `minReadySeconds` to `SandboxWarmPoolSpec`:
+
+```go
+// minReadySeconds is the minimum number of seconds for which a newly Ready
+// warm pool sandbox must remain Ready before it is considered available during
+// a RollingUpdate (allowing stale sandboxes to be deleted). Defaults to 0
+// (a sandbox is considered available as soon as it is Ready).
+// +kubebuilder:validation:Minimum=0
+// +optional
+MinReadySeconds *int32 `json:"minReadySeconds,omitempty"`
+```
+
+4. Add `updatedReplicas` and `updatedReadyReplicas` to `SandboxWarmPoolStatus` (coordinated with KEP-1327):
+
+```go
+// updatedReplicas is the total number of active, pool-owned sandboxes that
+// match the effective SandboxBlueprint of the referenced SandboxTemplate.
+// Nil when the template cannot be resolved (unknown); explicit 0 when resolved
+// and no active members match.
+// +optional
+// +kubebuilder:validation:Minimum=0
+UpdatedReplicas *int32 `json:"updatedReplicas,omitempty"`
+
+// updatedReadyReplicas is the total number of active, pool-owned sandboxes
+// that match the effective SandboxBlueprint of the referenced SandboxTemplate
+// and are in a ready state.
+// Nil when the template cannot be resolved (unknown); explicit 0 when resolved
+// and no active ready members match.
+// +optional
+// +kubebuilder:validation:Minimum=0
+UpdatedReadyReplicas *int32 `json:"updatedReadyReplicas,omitempty"`
+```
+
+Example manifest:
+
+```yaml
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: my-warm-pool
+spec:
+  replicas: 100
+  sandboxTemplateRef:
+    name: my-template
+  minReadySeconds: 10
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 25%
+      maxUnavailable: 0
+```
+
+#### Implementation Guidance
+
+- **API types & generation:** Update `extensions/api/v1beta1/sandboxwarmpool_types.go`, then run `make fix-go-generate`, `make fix-api-docs`, and `make lint-api`.
+- **WarmPool reconciler (`extensions/controllers/sandboxwarmpool_controller.go`):**
+  - Extend `resolveUpdateStrategy` to return `RollingUpdateSandboxWarmPoolUpdateStrategyType`.
+  - In `filterActiveSandboxes`, keep pool-owned stale sandboxes active under `RollingUpdate` (delete stale immediately only under `Recreate` or for orphans).
+  - In `reconcilePool`, compute fresh vs. stale membership once per pass (reusing `vettedHashes`) to populate `UpdatedReplicas` and `UpdatedReadyReplicas` across all strategies (or `nil` if `tmplErr != nil`).
+  - Implement rolling-update create/delete budgets respecting `expectations`, `maxBatchSize`, `MaxRefillRate`, `ReplenishDelay`, and `minReadySeconds` requeue deadlines.
+  - Raise the excess-deletion threshold from `desiredReplicas` to `maxTotal` while rolling out, sorting stale members ahead of fresh members when trimming excess.
+- **Claim adoption (`extensions/controllers/queue/simple_sandbox_queue.go`, `extensions/controllers/sandboxclaim_controller.go`):**
+  - Add `Ready bool` and `TemplateHash string` to `queue.SandboxKey` and update them in `sandboxEventHandler.Update` and `synchronizedQueue.Push`.
+  - In `getCandidate`, resolve `expectedBlueprintHash` lazily for `RollingUpdate` pools and prefer Ready+Fresh over Ready+Stale in `pickSmart`, falling back cleanly to Ready+Stale (or any Ready member on transient template lookup error).
+- **Testing:** Cover unit tests for surge-first, unavailable-first, combined, `minReadySeconds`, broken template preservation, active claims + fresh-first fallback, A->B->C mid-rollout change, mid-rollout scale-down, deadlock guard, and `updatedReplicas`/`updatedReadyReplicas` `nil`-vs-`0` semantics; add an E2E test verifying zero warm-availability drops during template update.
+
+## Scalability
+
+- **Large-pool rollout pacing (15,000+ pods):** Surge creations and stale deletions both remain bounded per reconcile by `maxBatchSize` (default `300`) and `slowStartBatch`, and surge creations consume tokens from `--sandbox-warm-pool-max-refill-rate`. A template edit affecting many large pools simultaneously will not overwhelm the API server or kube-scheduler.
+- **Memory & API overhead:**
+  - Staleness evaluation reuses the existing `vettedHashes` map per reconcile, keeping semantic `DeepEqual` comparisons O(unique template hashes) rather than O(replicas).
+  - Storing `Ready` and `TemplateHash` on `queue.SandboxKey` adds two small scalar fields per queued warm member (~32 bytes) and keeps `SandboxClaim` candidate selection O(1) in cache `Get` calls even when thousands of unready surge pods are booting.
+- **Cluster capacity headroom:** With default `maxSurge: 25%`, a pool briefly requests up to `1.25x` its steady-state pod count during rollout. Operators on tight quotas can tune `maxSurge` lower (for example, `5%` or `0` with `maxUnavailable: 5%`).
+- **Status write amplification:** `updateStatus` already diffs against `oldStatus` before patching, so steady-state reconciles emit zero extra status writes.
+
+## Alternatives
+
+- **Default `maxUnavailable: 25%` (exact Kubernetes Deployment defaults):** Rejected because warm pools exist primarily to serve instant zero-cold-start capacity; defaulting `maxUnavailable` to `0` ensures out-of-the-box rollouts never intentionally dip below `spec.replicas` while still allowing operators to opt into non-zero `maxUnavailable` when cluster headroom is constrained.
+- **Keep `minReadySeconds` nested inside `updateStrategy.rollingUpdate`:** Rejected in favor of top-level `spec.minReadySeconds` to match core Kubernetes workload APIs (`DeploymentSpec`, `DaemonSetSpec`, `StatefulSetSpec`), where `minReadySeconds` defines replica availability independently of the update strategy struct.
+- **Reject stale members during `RollingUpdate` in `SandboxClaim` adoption (like `Recreate`):** Rejected because during the initial surge phase (or if a new template is broken), rejecting stale members forces cold starts and defeats the zero-downtime goal. Fresh-first with stale fallback gives the best of both worlds.
+- **Omit `updatedReplicas` / `updatedReadyReplicas` until KEP-1327 lands:** Rejected because operators rolling out large pools need immediate visibility into rollout progress, and adopting KEP-1327's exact `*int32` optional contract avoids any future schema churn or breaking change when KEP-1327 lands.

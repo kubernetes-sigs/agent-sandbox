@@ -3375,7 +3375,7 @@ func TestDisconnect_ThenReconnect(t *testing.T) {
 	// Wire reactors for reconnect: get claim, get sandbox, watch.
 	extensionsCS.PrependReactor("get", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
 		return true, &extv1beta1.SandboxClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default"},
+			ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default", UID: testClaimUID(claimName)},
 		}, nil
 	})
 	agentsCS.PrependReactor("get", "sandboxes", func(_ ktesting.Action) (bool, runtime.Object, error) {

@@ -360,7 +360,7 @@ EnableAutoCleanup deletes tracked sandboxes on SIGINT/SIGTERM. Claims created wi
 func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*Sandbox, error)
 ```
 
-GetSandbox retrieves an existing sandbox by claim name. Returns the cached handle if connected, otherwise re\-attaches.
+GetSandbox retrieves an existing sandbox by claim name. Returns the cached handle if connected, otherwise re\-attaches. Re\-attaching returns ErrSandboxDeleted if the claim is being deleted or was replaced.
 
 <a name="Client.ListActiveSandboxes"></a>
 #### func \(\*Client\) [ListActiveSandboxes](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)

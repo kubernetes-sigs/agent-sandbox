@@ -217,7 +217,7 @@ proxy-timeout: "180s"
 	if err != nil {
 		t.Fatalf("LoadFromFile: %v", err)
 	}
-	want := []ConfigChange{{Key: "cluster-domain", Old: "cluster.local", New: "prod.local"}}
+	want := []Change{{Key: "cluster-domain", Old: "cluster.local", New: "prod.local"}}
 	if !reflect.DeepEqual(changes, want) {
 		t.Fatalf("changes = %v, want %v", changes, want)
 	}

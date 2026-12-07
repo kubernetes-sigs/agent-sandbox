@@ -63,7 +63,7 @@ func main() {
 	// Apply config-file values BEFORE flag.Parse so CLI flags take precedence.
 	// The file path is pulled from --config / SANDBOX_ROUTER_CONFIG without
 	// touching flag.Parse, so the rest of the args are still available below.
-	var fileChanges []config.ConfigChange
+	var fileChanges []config.Change
 	var configFileMissing bool
 	if path := config.FileFromArgsAndEnv(os.Args[1:], os.Getenv); path != "" {
 		cfg.ConfigFile = path
@@ -129,7 +129,7 @@ func main() {
 // legitimately absent until someone creates that ConfigMap. Every other
 // failure — an unreadable file, malformed YAML, an unknown key — is returned
 // as an error and aborts startup, so a broken ConfigMap still fails loud.
-func loadOptionalConfig(path string, flagSet *flag.FlagSet) (changes []config.ConfigChange, missing bool, err error) {
+func loadOptionalConfig(path string, flagSet *flag.FlagSet) (changes []config.Change, missing bool, err error) {
 	changes, err = config.LoadFromFile(path, flagSet)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, true, nil

@@ -61,11 +61,11 @@ func FileFromArgsAndEnv(args []string, lookupEnv func(string) string) string {
 	return ""
 }
 
-// ConfigChange records one setting whose value a config file replaced: the
+// Change records one setting whose value a config file replaced: the
 // flag name, the value before the file was applied (env or built-in default),
 // and the value the file set. A key that merely restates the current value
 // is not a change and is not reported.
-type ConfigChange struct {
+type Change struct {
 	Key string
 	Old string
 	New string
@@ -73,7 +73,7 @@ type ConfigChange struct {
 
 // String renders the change for logs, e.g.
 // "cluster-domain: cluster.local -> prod.local".
-func (c ConfigChange) String() string {
+func (c Change) String() string {
 	return fmt.Sprintf("%s: %s -> %s", c.Key, c.Old, c.New)
 }
 
@@ -96,7 +96,7 @@ func (c ConfigChange) String() string {
 //	fs.Parse(args)                                 // CLI overrides file
 //
 // Precedence: CLI flags > file > env > built-in defaults.
-func LoadFromFile(path string, fs *flag.FlagSet) ([]ConfigChange, error) {
+func LoadFromFile(path string, fs *flag.FlagSet) ([]Change, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config file: %w", err)
@@ -110,7 +110,7 @@ func LoadFromFile(path string, fs *flag.FlagSet) ([]ConfigChange, error) {
 		return nil, fmt.Errorf("parse config YAML: %w", err)
 	}
 
-	var changes []ConfigChange
+	var changes []Change
 	for key, value := range raw {
 		if fs.Lookup(key) == nil {
 			return nil, fmt.Errorf("unknown config key %q in %s (must match a --flag name)", key, path)
@@ -127,7 +127,7 @@ func LoadFromFile(path string, fs *flag.FlagSet) ([]ConfigChange, error) {
 		// a key restating the current value (e.g. "proxy-timeout: 180s"
 		// against the 3m0s default) doesn't show up as a change.
 		if after := fs.Lookup(key).Value.String(); after != before {
-			changes = append(changes, ConfigChange{Key: key, Old: before, New: after})
+			changes = append(changes, Change{Key: key, Old: before, New: after})
 		}
 	}
 	return changes, nil

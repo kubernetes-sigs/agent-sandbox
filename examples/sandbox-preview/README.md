@@ -21,7 +21,8 @@ bash examples/sandbox-preview/verify.sh
 
 The script installs the Sandbox CRD, controller, and the preview ownership
 admission policy. It applies the [preview deployment overlay](../../sandbox-router/examples/preview/)
-with a locally built router image, then port-forwards the Service's HTTPS port.
+with a locally built router image and applies the opt-in Sandbox ingress policy.
+It then port-forwards the Service's HTTPS port.
 The overlay grants the router read access to Pods and Sandboxes in the preview
 namespace and permission to read that Namespace object. The script installs a
 wildcard frontend certificate and a separate CA for Pod identities.

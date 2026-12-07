@@ -868,27 +868,6 @@ func TestSandboxClaimReconcile(t *testing.T) {
 			},
 		},
 		{
-			name: "claim with reserved preview router app label is rejected",
-			claimToReconcile: &extensionsv1beta1.SandboxClaim{
-				ObjectMeta: metav1.ObjectMeta{Name: "claim-preview-router-label", Namespace: "default", UID: "uid-preview-router-label"},
-				Spec: extensionsv1beta1.SandboxClaimSpec{
-					WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-warmpool"},
-					AdditionalPodMetadata: sandboxv1beta1.PodMetadata{
-						Labels: map[string]string{"app": "sandbox-router-preview"},
-					},
-				},
-			},
-			existingObjects: []client.Object{template, warmPool},
-			expectSandbox:   false,
-			expectError:     false,
-			expectedCondition: metav1.Condition{
-				Type:    string(sandboxv1beta1.SandboxConditionReady),
-				Status:  metav1.ConditionFalse,
-				Reason:  "InvalidMetadata",
-				Message: "invalid additionalPodMetadata: failed to validate label \"app\": restricted system label value: \"app\"=\"sandbox-router-preview\" is not allowed in AdditionalPodMetadata",
-			},
-		},
-		{
 			name: "claim with custom allowed domain is accepted",
 			claimToReconcile: &extensionsv1beta1.SandboxClaim{
 				ObjectMeta: metav1.ObjectMeta{Name: "claim-custom-domain", Namespace: "default", UID: "uid-custom-domain"},

@@ -157,28 +157,15 @@ func TestSandboxTemplateReconcileNetworkPolicy(t *testing.T) {
 					t.Errorf("Expected 2 PolicyTypes, got %d", len(np.Spec.PolicyTypes))
 				}
 				if len(np.Spec.Ingress) != 1 || len(np.Spec.Ingress[0].From) != 1 {
-					t.Fatalf("Expected default ingress to contain one rule with one peer, got %+v", np.Spec.Ingress)
+					t.Fatalf("Expected Default Ingress rule to contain exactly 1 peer source, got %d", len(np.Spec.Ingress[0].From))
 				}
-				peer := np.Spec.Ingress[0].From[0]
-				namespaceSelector, err := metav1.LabelSelectorAsSelector(peer.NamespaceSelector)
-				if err != nil {
-					t.Fatalf("Invalid router namespace selector: %v", err)
+				peer1 := np.Spec.Ingress[0].From[0]
+				if peer1.PodSelector == nil || peer1.NamespaceSelector == nil {
+					t.Fatalf("Expected both PodSelector and NamespaceSelector to be non-nil")
 				}
-				if !namespaceSelector.Matches(labels.Set{"kubernetes.io/metadata.name": "agent-sandbox-system"}) ||
-					namespaceSelector.Matches(labels.Set{"kubernetes.io/metadata.name": "default"}) {
-					t.Errorf("Expected ingress to select only the router system namespace")
-				}
-				routerSelector, err := metav1.LabelSelectorAsSelector(peer.PodSelector)
-				if err != nil {
-					t.Fatalf("Invalid router Pod selector: %v", err)
-				}
-				for _, app := range []string{"sandbox-router", "sandbox-router-preview"} {
-					if !routerSelector.Matches(labels.Set{"app": app}) {
-						t.Errorf("Expected ingress to allow the %q router", app)
-					}
-				}
-				if routerSelector.Matches(labels.Set{"app": "unrelated"}) || routerSelector.Matches(labels.Set{}) {
-					t.Errorf("Expected ingress to select only router Pods")
+				if peer1.PodSelector.MatchLabels["app"] != "sandbox-router" ||
+					peer1.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != "agent-sandbox-system" {
+					t.Errorf("Expected first Ingress peer to target sandbox-router in agent-sandbox-system namespace")
 				}
 				if len(np.Spec.Egress) != 1 {
 					t.Fatalf("Expected 1 Default Egress rule, got %d", len(np.Spec.Egress))

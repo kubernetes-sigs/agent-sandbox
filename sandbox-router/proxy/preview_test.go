@@ -111,6 +111,44 @@ func TestPreparePreviewResponseScopesBrowserHeaders(t *testing.T) {
 	require.Equal(t, "no-store", resp.Header.Get("Cache-Control"))
 }
 
+func TestPreviewCookieRequestPolicy(t *testing.T) {
+	const origin = "https://a.preview.test"
+	const sibling = "https://b.preview.test"
+	tests := []struct {
+		name, method, site, mode, dest, origin string
+		upgrade, allowed                       bool
+	}{
+		{name: "local resource", method: http.MethodGet, site: "same-origin", mode: "no-cors", dest: "script", allowed: true},
+		{name: "address bar", method: http.MethodGet, site: "none", mode: "navigate", dest: "document", allowed: true},
+		{name: "link from another preview", method: http.MethodGet, site: "same-site", mode: "navigate", dest: "document", allowed: true},
+		{name: "link from another site", method: http.MethodGet, site: "cross-site", mode: "navigate", dest: "document", allowed: true},
+		{name: "non-document request from another preview", method: http.MethodGet, site: "same-site", dest: "image"},
+		{name: "embedded navigation", method: http.MethodGet, site: "same-site", mode: "navigate", dest: "iframe"},
+		{name: "non-navigation HEAD", method: http.MethodHead, site: "same-site"},
+		{name: "origin fallback", method: http.MethodGet, origin: sibling},
+		{name: "client without metadata", method: http.MethodGet, allowed: true},
+		{name: "cross-origin state change", method: http.MethodPost, site: "same-site", origin: sibling},
+		{name: "same-origin WebSocket", method: http.MethodGet, origin: origin, upgrade: true, allowed: true},
+		{name: "cross-origin WebSocket", method: http.MethodGet, origin: sibling, upgrade: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			req := httptest.NewRequest(test.method, origin, nil)
+			for key, value := range map[string]string{
+				"Sec-Fetch-Site": test.site,
+				"Sec-Fetch-Mode": test.mode,
+				"Sec-Fetch-Dest": test.dest,
+				"Origin":         test.origin,
+			} {
+				if value != "" {
+					req.Header.Set(key, value)
+				}
+			}
+			require.Equal(t, test.allowed, previewOriginAllowed(req, test.upgrade, origin))
+		})
+	}
+}
+
 func TestPreviewHTTPAndWebSocketRouting(t *testing.T) {
 	const (
 		domain          = "preview.example.test"
@@ -291,7 +329,7 @@ func TestPreviewHTTPAndWebSocketRouting(t *testing.T) {
 	require.Equal(t, "/", cookie.Path)
 	require.True(t, cookie.Secure && cookie.HttpOnly)
 
-	response, body := do(http.MethodGet, hostA, "/assets/main%2Fpart.js?color=blue", "", "https://"+hostB, cookie)
+	response, body := do(http.MethodGet, hostA, "/assets/main%2Fpart.js?color=blue", "", "https://"+hostA, cookie)
 	require.Equal(t, http.StatusOK, response.StatusCode)
 	require.Equal(t, "first /assets/main%2Fpart.js?color=blue https cookie=app=ok auth=", body)
 	require.Empty(t, response.Header.Get("Access-Control-Allow-Origin"))

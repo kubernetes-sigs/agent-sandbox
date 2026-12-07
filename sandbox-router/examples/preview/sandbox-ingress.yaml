@@ -1,0 +1,25 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-preview-ingress
+  namespace: preview-workspaces
+spec:
+  podSelector:
+    matchLabels:
+      sandbox.users.io/browser-preview: "enabled"
+    matchExpressions:
+    - key: agents.x-k8s.io/sandbox-name-hash
+      operator: Exists
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: agent-sandbox-system
+      podSelector:
+        matchLabels:
+          app: sandbox-router-preview
+          app.kubernetes.io/name: sandbox-router-preview
+    ports:
+    - protocol: TCP
+      port: 8443

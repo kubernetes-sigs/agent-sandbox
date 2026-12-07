@@ -117,6 +117,7 @@ replicas:
   count: 1
 YAML
 k apply -k "$run/router-overlay"
+k apply -f sandbox-router/examples/preview/sandbox-ingress.yaml
 
 router_identity="system:serviceaccount:$system:sandbox-router-preview"
 check_router_access() {
@@ -170,6 +171,9 @@ metadata:
 spec:
   service: false
   podTemplate:
+    metadata:
+      labels:
+        sandbox.users.io/browser-preview: "enabled"
     spec:
       automountServiceAccountToken: false
       containers:

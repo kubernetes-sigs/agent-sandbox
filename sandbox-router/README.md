@@ -452,11 +452,15 @@ account `get`, `list`, and `watch` permissions on `agents.x-k8s.io/sandboxes`
 in the cache's scope, plus `get` on the Namespaces that serve previews.
 The Pod cache already requires `get`, `list`, and `watch` on Pods.
 Install a Sandbox CRD and controller that publish
-`status.podUID`. The default SandboxTemplate ingress policy allows both routers
-in `agent-sandbox-system`. If you manage Sandbox ingress policies yourself, allow
-Pods labeled `app=sandbox-router-preview` in that namespace on the selected
-upstream port. The router requires the selected Pod to be ready and its UID and IP
-to match the controller's observed status. Limit write access to the
+`status.podUID`. Allow preview traffic with the
+[example Sandbox ingress policy](examples/preview/sandbox-ingress.yaml).
+Apply it in the preview namespace and set `sandbox.users.io/browser-preview: "enabled"`
+in `spec.podTemplate.metadata.labels` of each participating Sandbox or
+SandboxTemplate. The policy allows the preview Router to reach those Pods on the
+approved port. Customize the port and namespaces with the Router deployment.
+If your existing policies manage access to those Pods, you can add the same
+Router peer and port there. The router requires the selected Pod to be ready
+and its UID and IP to match the controller's observed status. Limit write access to the
 `sandboxes/status` subresource to trusted controllers.
 
 Install and verify the [preview ownership admission policy](../examples/policy/vap/preview-ownership.yaml)
@@ -496,7 +500,9 @@ only. Open
 in the browser. The router establishes a host-only session, then
 redirects to the same path without the credential. Root-relative HTTP
 and WebSocket URLs stay on that hostname. Cookie-authenticated WebSocket
-and state-changing requests require the preview's own origin.
+and state-changing requests require the preview's own origin. When the browser
+sends Fetch Metadata, cookie-authenticated requests from another origin are
+limited to top-level GET or HEAD navigations.
 
 A Pod replacement keeps the same preview URL. A same-name Sandbox
 replacement has a new UID and a new URL. Preview responses accept

@@ -223,11 +223,25 @@ func previewBootstrapRequest(r *http.Request, upgrade bool) bool {
 }
 
 func previewOriginAllowed(r *http.Request, upgrade bool, origin string) bool {
-	if !upgrade && (r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions) {
-		return true
-	}
 	values := r.Header.Values("Origin")
-	return len(values) == 1 && values[0] != "" && isAllowedOrigin(values[0], origin, nil)
+	sameOrigin := len(values) == 1 && isAllowedOrigin(values[0], origin, nil)
+	safeRequest := !upgrade && (r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions)
+	if !safeRequest {
+		return sameOrigin
+	}
+	// Sibling preview hosts are cross-origin even when the browser treats
+	// them as same-site and attaches a SameSite=Lax cookie.
+	sites := r.Header.Values("Sec-Fetch-Site")
+	if len(sites) == 1 && (sites[0] == "same-site" || sites[0] == "cross-site") {
+		return r.Method != http.MethodOptions &&
+			slices.Equal(r.Header.Values("Sec-Fetch-Mode"), []string{"navigate"}) &&
+			slices.Equal(r.Header.Values("Sec-Fetch-Dest"), []string{"document"})
+	}
+	if len(sites) > 0 && (len(sites) != 1 || (sites[0] != "same-origin" && sites[0] != "none")) {
+		return false
+	}
+	// Some HTTP clients omit Fetch Metadata and Origin for safe requests.
+	return len(values) == 0 || sameOrigin
 }
 
 func bootstrapPreview(w http.ResponseWriter, r *http.Request, token string) {

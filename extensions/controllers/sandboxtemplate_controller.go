@@ -35,11 +35,6 @@ import (
 	asmetrics "sigs.k8s.io/agent-sandbox/internal/metrics"
 )
 
-const (
-	sandboxRouterApp        = "sandbox-router"
-	sandboxPreviewRouterApp = "sandbox-router-preview"
-)
-
 // SandboxTemplateReconciler reconciles a SandboxTemplate object.
 type SandboxTemplateReconciler struct {
 	client.Client
@@ -203,11 +198,9 @@ func buildDefaultNetworkPolicySpec(templateName string) networkingv1.NetworkPoli
 				},
 			},
 			PodSelector: &metav1.LabelSelector{
-				MatchExpressions: []metav1.LabelSelectorRequirement{{
-					Key:      "app",
-					Operator: metav1.LabelSelectorOpIn,
-					Values:   []string{sandboxRouterApp, sandboxPreviewRouterApp},
-				}},
+				MatchLabels: map[string]string{
+					"app": "sandbox-router",
+				},
 			},
 		},
 	}

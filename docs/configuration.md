@@ -42,6 +42,8 @@ A `SandboxWarmPool` can override the readiness grace period for its own sandboxe
 
 ## Sandbox Service routing upgrades
 
+For clusters using the [GKE Dataplane V2 identity exclusions](../examples/agent-sandbox-rl-network-policy/README.md#gke-dataplane-v2-identities), add the `agents.x-k8s.io/sandbox-uid` exclusion to `labels` in `cilium-config` before upgrading the controller. First follow the guide's checks to confirm no network policy selects this label.
+
 The controller selects backing Pods with `agents.x-k8s.io/sandbox-uid=<Sandbox metadata.uid>`. The Sandbox's `status.selector` is `agents.x-k8s.io/sandbox-name-hash=<hash>,agents.x-k8s.io/sandbox-uid=<Sandbox metadata.uid>`; both labels must match. Pod replacement, suspend/resume, and warm-pool Claim adoption preserve this identity because the Sandbox UID does not change. Deleting and recreating a Sandbox gives it a new identity. The controller retains the name-hash label for discovery and cache compatibility.
 
 `status.selector` can be set even when no matching Pod exists or is ready. The controller does not add the Sandbox UID label to Pods owned by another controller. Such a Pod may match the old name-hash selector but not the new UID selector. Clients must handle no matching Pods and check Sandbox conditions before connecting to the workload.

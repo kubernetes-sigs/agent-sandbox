@@ -36,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
@@ -89,28 +90,44 @@ func invalidServiceNameError(name string) error {
 
 func TestRoutingSeparatesSharedTrackingHashes(t *testing.T) {
 	r := newWbReconciler(t, newFakeClient(), 0)
-	const sharedHash = "shared-tracking-hash"
+	names := []string{"uid-test-q2bwbl8g3yg6", "uid-test-6n6kyj5mu5r4"}
+	sharedHash := NameHash(names[0])
 	var pods []*corev1.Pod
 	var services []*corev1.Service
-	for _, name := range []string{"sandbox-a", "sandbox-b"} {
+	var sandboxes []*sandboxv1beta1.Sandbox
+	for _, name := range names {
+		require.Equal(t, sharedHash, NameHash(name), "fixture names must collide")
 		sb, _ := postAdoptionFixture()
 		sb.Name = name
 		sb.UID = types.UID(name + "-uid")
 		sb.Spec.Service = new(true)
-		sb.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{sandboxv1beta1.SandboxUIDLabel: "sandbox-a-uid"}
-		pod, _, err := r.reconcilePod(t.Context(), sb, sharedHash, nil)
+		sb.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{sandboxv1beta1.SandboxUIDLabel: names[0] + "-uid"}
+		_, err := r.reconcileChildResources(t.Context(), sb, nil)
 		require.NoError(t, err)
-		service, err := r.reconcileService(t.Context(), sb, sharedHash, true)
-		require.NoError(t, err)
+		pod := &corev1.Pod{}
+		service := &corev1.Service{}
+		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sb), pod))
+		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sb), service))
 		pods = append(pods, pod)
 		services = append(services, service)
+		sandboxes = append(sandboxes, sb)
 	}
 	for i, service := range services {
+		assert.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sandboxes[i].UID)}, service.Spec.Selector)
 		selected := &corev1.PodList{}
 		require.NoError(t, r.List(t.Context(), selected, client.InNamespace(service.Namespace), client.MatchingLabels(service.Spec.Selector)))
 		require.Len(t, selected.Items, 1)
 		assert.Equal(t, pods[i].Name, selected.Items[0].Name)
 		assert.Equal(t, sharedHash, selected.Items[0].Labels[sandboxv1beta1.SandboxNameHashLabel], "discovery label remains compatible")
+
+		selector, err := labels.Parse(sandboxes[i].Status.LabelSelector)
+		require.NoError(t, err)
+		hash, hasHash := selector.RequiresExactMatch(sandboxv1beta1.SandboxNameHashLabel)
+		assert.True(t, hasHash, "snapshot clients must still find the name hash in status")
+		assert.Equal(t, sharedHash, hash)
+		require.NoError(t, r.List(t.Context(), selected, client.InNamespace(service.Namespace), client.MatchingLabelsSelector{Selector: selector}))
+		require.Len(t, selected.Items, 1, "combined status selector must exclude the colliding Sandbox")
+		assert.Equal(t, pods[i].Name, selected.Items[0].Name)
 	}
 }
 
@@ -194,7 +211,7 @@ func TestRoutingMigrationOrdersWritesAndRetries(t *testing.T) {
 			assert.Equal(t, pod.UID, getWbPod(t, cl).UID, "migration must not recreate the Pod")
 			status := getWbSandbox(t, cl).Status
 			assert.Equal(t, sb.Name+"."+sb.Namespace+".svc.cluster.local", status.ServiceFQDN)
-			assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), status.LabelSelector)
+			assert.Equal(t, sandboxv1beta1.SandboxNameHashLabel+"="+NameHash(sb.Name)+","+sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), status.LabelSelector)
 			writes = nil
 			wbReconcile(t, r)
 			assert.Empty(t, writes, "completed migration must not repeat routing writes")
@@ -275,7 +292,7 @@ func TestServiceReconcileWithStaleCache(t *testing.T) {
 			ready := meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
 			require.NotNil(t, ready)
 			assert.Equal(t, metav1.ConditionTrue, ready.Status, "healthy Sandbox must not become unready: %s", ready.Message)
-			assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), status.LabelSelector)
+			assert.Equal(t, sandboxv1beta1.SandboxNameHashLabel+"="+NameHash(sb.Name)+","+sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), status.LabelSelector)
 			cached = nil
 			live := &corev1.Service{}
 			err = cl.Get(t.Context(), client.ObjectKeyFromObject(service), live)
@@ -371,7 +388,7 @@ func TestServiceReconcileContinuesAfterPodError(t *testing.T) {
 			assert.True(t, metav1.IsControlledBy(live, sb))
 			assert.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}, live.Spec.Selector)
 			assert.Equal(t, servicePortsForSandbox(sb), live.Spec.Ports)
-			assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), getWbSandbox(t, cl).Status.LabelSelector)
+			assert.Equal(t, sandboxv1beta1.SandboxNameHashLabel+"="+NameHash(sb.Name)+","+sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), getWbSandbox(t, cl).Status.LabelSelector)
 		})
 	}
 }
@@ -598,7 +615,7 @@ func TestServiceRoutingFailurePreservesObservedPodState(t *testing.T) {
 	_, err = r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
 	status = getWbSandbox(t, cl).Status
-	assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), status.LabelSelector)
+	assert.Equal(t, sandboxv1beta1.SandboxNameHashLabel+"="+NameHash(sb.Name)+","+sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), status.LabelSelector)
 	assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
 	assert.Equal(t, sb.Status.PodIPs, status.PodIPs)
 	assert.Equal(t, sb.Status.NodeName, status.NodeName)
@@ -783,7 +800,7 @@ func TestRoutingMigrationWithSuspendedOrFailedPod(t *testing.T) {
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sb), live))
 			assert.Equal(t, service.UID, live.UID, "nil service setting must preserve the existing Service")
 			assert.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}, live.Spec.Selector)
-			assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), sb.Status.LabelSelector)
+			assert.Equal(t, sandboxv1beta1.SandboxNameHashLabel+"="+NameHash(sb.Name)+","+sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), sb.Status.LabelSelector)
 			selected := &corev1.PodList{}
 			require.NoError(t, r.List(t.Context(), selected, client.InNamespace(sb.Namespace), client.MatchingLabels(live.Spec.Selector)))
 			assert.Empty(t, selected.Items)
@@ -852,7 +869,7 @@ func TestRoutingMigrationWaitsForUnambiguousPod(t *testing.T) {
 			assert.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}, liveService.Spec.Selector)
 			assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
 			status = getWbSandbox(t, cl).Status
-			assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), status.LabelSelector)
+			assert.Equal(t, sandboxv1beta1.SandboxNameHashLabel+"="+NameHash(sb.Name)+","+sandboxv1beta1.SandboxUIDLabel+"="+string(sb.UID), status.LabelSelector)
 			ready = meta.FindStatusCondition(status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
 			require.NotNil(t, ready)
 			assert.NotEqual(t, sandboxv1beta1.SandboxReasonMultiplePods, ready.Reason)
@@ -1784,7 +1801,7 @@ func TestReconcile(t *testing.T) {
 			},
 			// Verify Sandbox status
 			wantStatus: sandboxv1beta1.SandboxStatus{
-				LabelSelector: sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
+				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
 				Conditions: []metav1.Condition{
 					{
 						Type:               "Suspended",
@@ -1850,7 +1867,7 @@ func TestReconcile(t *testing.T) {
 			wantStatus: sandboxv1beta1.SandboxStatus{
 				Service:       sandboxName,
 				ServiceFQDN:   "sandbox-name.sandbox-ns.svc.cluster.local",
-				LabelSelector: sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
+				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
 				Conditions: []metav1.Condition{
 					{
 						Type:               string(sandboxv1beta1.SandboxConditionSuspended),
@@ -1959,7 +1976,7 @@ func TestReconcile(t *testing.T) {
 			wantStatus: sandboxv1beta1.SandboxStatus{
 				Service:       sandboxName,
 				ServiceFQDN:   "sandbox-name.sandbox-ns.svc.cluster.local",
-				LabelSelector: sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
+				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
 				Conditions: []metav1.Condition{
 					{
 						Type:               string(sandboxv1beta1.SandboxConditionSuspended),
@@ -2100,7 +2117,7 @@ func TestReconcile(t *testing.T) {
 			wantStatus: sandboxv1beta1.SandboxStatus{
 				Service:       sandboxName,
 				ServiceFQDN:   "sandbox-name.sandbox-ns.svc.cluster.local",
-				LabelSelector: sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
+				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
 				PodIPs:        []string{"10.244.0.5", "fd00::5"},
 				NodeName:      "node-1",
 				Conditions: []metav1.Condition{
@@ -2181,7 +2198,7 @@ func TestReconcile(t *testing.T) {
 			wantStatus: sandboxv1beta1.SandboxStatus{
 				Service:       sandboxName,
 				ServiceFQDN:   "sandbox-name.sandbox-ns.svc.cluster.local",
-				LabelSelector: sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
+				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
 				PodIPs:        []string{"10.244.0.5", "fd00::5"},
 				Conditions: []metav1.Condition{
 					{
@@ -2259,7 +2276,7 @@ func TestReconcile(t *testing.T) {
 			}},
 			},
 			wantStatus: sandboxv1beta1.SandboxStatus{
-				LabelSelector: sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
+				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
 				PodIPs:        []string{"10.244.0.5"},
 				NodeName:      "node-2",
 				Conditions: []metav1.Condition{
@@ -2612,7 +2629,7 @@ func TestReconcile(t *testing.T) {
 				},
 			},
 			wantStatus: sandboxv1beta1.SandboxStatus{
-				LabelSelector: sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
+				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
 				Conditions: []metav1.Condition{
 					{
 						Type:               "Suspended",
@@ -7236,7 +7253,7 @@ func TestReconcileChildResourcesSuspendedForeignPodDoesNotLeakIPOrNodeName(t *te
 
 	assert.Nil(t, sandboxObj.Status.PodIPs, "foreign pod IPs must NOT leak into sandbox status")
 	assert.Empty(t, sandboxObj.Status.NodeName, "foreign pod NodeName must NOT leak into sandbox status")
-	assert.Equal(t, sandboxv1beta1.SandboxUIDLabel+"="+string(sandboxObj.UID), sandboxObj.Status.LabelSelector, "LabelSelector must be set for any non-nil pod (including foreign pods)")
+	assert.Equal(t, sandboxv1beta1.SandboxNameHashLabel+"="+NameHash(sandboxObj.Name)+","+sandboxv1beta1.SandboxUIDLabel+"="+string(sandboxObj.UID), sandboxObj.Status.LabelSelector, "LabelSelector must be set for any non-nil pod (including foreign pods)")
 
 	// Confirm we actually hit the foreign-pod path (guards against silently
 	// regressing to the pod==nil clearing, which would pass the asserts above for

@@ -246,7 +246,6 @@ def is_valid_gateway_hostname(s: str) -> bool:
 
 
 def extract_sandbox_name_hash(sandbox_object: dict[str, Any]) -> str | None:
-    """Read the legacy selector or derive the tracking hash from the Sandbox name."""
     status = sandbox_object.get("status") or {}
     selector = status.get("selector") or ""
     for requirement in selector.split(","):
@@ -254,16 +253,7 @@ def extract_sandbox_name_hash(sandbox_object: dict[str, Any]) -> str | None:
         if sep and key.strip() == SANDBOX_NAME_HASH_LABEL:
             return value.strip() or None
 
-    name = (sandbox_object.get("metadata") or {}).get("name")
-    if not name:
-        return None
-
-    # Match controllers.NameHash: 32-bit FNV-1a, padded to eight hex digits.
-    # Deriving from the Sandbox name also works while its Pod is absent.
-    name_hash = 2166136261
-    for byte in name.encode("utf-8"):
-        name_hash = ((name_hash ^ byte) * 16777619) & 0xFFFFFFFF
-    return f"{name_hash:08x}"
+    return None
 
 
 def current_not_ready(obj: Mapping[str, Any]) -> Mapping[str, Any] | None:

@@ -787,11 +787,11 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
             label_selector=f"{SANDBOX_NAME_HASH_LABEL}=test-hash",
         )
 
-    def test_snapshots_list_with_uid_selector_while_suspended(self):
+    def test_snapshots_list_with_combined_selector_while_suspended(self):
         self.mock_k8s_helper.get_sandbox.return_value = {
             "metadata": {"name": "test-id"},
             "spec": {"operatingMode": "Suspended"},
-            "status": {"selector": "agents.x-k8s.io/sandbox-uid=sandbox-uid"},
+            "status": {"selector": "agents.x-k8s.io/sandbox-name-hash=44efc045,agents.x-k8s.io/sandbox-uid=sandbox-uid"},
         }
         self.engine.get_sandbox_name_hash_func = self.sandbox.get_sandbox_name_hash
         self.mock_k8s_helper.custom_objects_api.list_namespaced_custom_object.return_value = {
@@ -1512,10 +1512,10 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
         return_value=True,
     )
     @patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=False)
-    def test_suspend_with_uid_selector(self, mock_is_suspended, mock_wait):
+    def test_suspend_with_combined_selector(self, mock_is_suspended, mock_wait):
         self.mock_k8s_helper.get_sandbox.return_value = {
             "metadata": {"name": "test-id"},
-            "status": {"selector": "agents.x-k8s.io/sandbox-uid=sandbox-uid"},
+            "status": {"selector": "agents.x-k8s.io/sandbox-name-hash=44efc045,agents.x-k8s.io/sandbox-uid=sandbox-uid"},
         }
         with patch.object(self.engine, "create") as mock_create:
             mock_create.return_value = SnapshotResponse(

@@ -94,7 +94,7 @@ func TestSandboxFailedPodPolicyRecreate(t *testing.T) {
 	require.NoError(t, tc.WaitForObject(t.Context(), sandbox, predicates.SandboxHasStatus(sandboxv1beta1.SandboxStatus{
 		Service:       sandbox.Name,
 		ServiceFQDN:   fmt.Sprintf("%s.%s.svc.cluster.local", sandbox.Name, ns.Name),
-		LabelSelector: sandboxv1beta1.SandboxUIDLabel + "=" + string(sandbox.UID),
+		LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sandbox.Name) + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandbox.UID),
 		Conditions: []metav1.Condition{
 			{
 				Type:               string(sandboxv1beta1.SandboxConditionSuspended),

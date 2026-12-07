@@ -580,7 +580,7 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	}
 
 	if svcErr == nil && podErr == nil && sandbox.UID != "" && (pod != nil || sandbox.Status.LabelSelector != "") {
-		sandbox.Status.LabelSelector = sandboxv1beta1.SandboxUIDLabel + "=" + string(sandbox.UID)
+		sandbox.Status.LabelSelector = sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandbox.UID)
 	}
 	if isOwnedBySandbox(pod, sandbox) {
 		sandbox.Status.PodIPs = podIPsFromStatus(pod.Status.PodIPs)

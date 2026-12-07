@@ -47,7 +47,6 @@ class TestExtractSandboxNameHash(unittest.TestCase):
 
     def test_extract_sandbox_name_hash_single(self):
         sandbox_object = {
-            "metadata": {"name": "my-sandbox"},
             "status": {
                 "selector": "agents.x-k8s.io/sandbox-name-hash=abc12345"
             }
@@ -87,22 +86,17 @@ class TestExtractSandboxNameHash(unittest.TestCase):
         sandbox_name_hash = extract_sandbox_name_hash(sandbox_object)
         self.assertIsNone(sandbox_name_hash)
 
-    def test_extract_sandbox_name_hash_from_name_with_uid_selector(self):
-        # Expected values come from the controller's NameHash function.
-        for name, expected in [("a", "e40c292c"), ("test-id", "44efc045"),
-                               ("sandbox-633", "004575dd")]:
-            with self.subTest(name=name):
+    def test_extract_sandbox_name_hash_with_uid_requirement(self):
+        hash_requirement = "agents.x-k8s.io/sandbox-name-hash=abc12345"
+        uid_requirement = "agents.x-k8s.io/sandbox-uid=sandbox-uid"
+        for selector in (f"{hash_requirement},{uid_requirement}",
+                         f"{uid_requirement},{hash_requirement}"):
+            with self.subTest(selector=selector):
                 sandbox_object = {
-                    "metadata": {"name": name, "uid": "sandbox-uid"},
-                    "status": {"selector": "agents.x-k8s.io/sandbox-uid=sandbox-uid"},
+                    "metadata": {"name": "my-sandbox"},
+                    "status": {"selector": selector},
                 }
-                self.assertEqual(extract_sandbox_name_hash(sandbox_object), expected)
-
-    def test_extract_sandbox_name_hash_before_status_is_populated(self):
-        self.assertEqual(
-            extract_sandbox_name_hash({"metadata": {"name": "my-sandbox"}}),
-            "374de8f5",
-        )
+                self.assertEqual(extract_sandbox_name_hash(sandbox_object), "abc12345")
 
 
 def _read_kubeconfig(args):

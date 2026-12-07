@@ -2373,7 +2373,11 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 	// with that class applied, so Recreate must hash it the same way.
 	priorityPool := warmPool.DeepCopy()
 	priorityPool.Spec.PriorityClassName = "warm-low"
-	priorityBlueprintHash, hashErr := computeSandboxBlueprintHash(withPoolPriorityClass(template, priorityPool))
+	priorityTemplate := template.DeepCopy()
+	priorityTemplate.Spec.PodTemplate.Spec.PriorityClassName = "warm-low"
+	priorityTemplate.Spec.PodTemplate.Spec.Priority = nil
+	priorityTemplate.Spec.PodTemplate.Spec.PreemptionPolicy = nil
+	priorityBlueprintHash, hashErr := computeSandboxBlueprintHash(priorityTemplate)
 	if hashErr != nil {
 		t.Fatalf("failed to compute blueprint hash: %v", hashErr)
 	}

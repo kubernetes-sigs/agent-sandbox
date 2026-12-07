@@ -70,7 +70,7 @@ func handleMutate(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 
-	var rawObj map[string]interface{}
+	var rawObj map[string]any
 	hasAnnotation := false
 	hasAnnotationsMap := false
 
@@ -102,8 +102,8 @@ func handleMutate(w http.ResponseWriter, r *http.Request) {
 		}
 		goto writeResponse
 	}
-	if metadata, ok := rawObj["metadata"].(map[string]interface{}); ok {
-		if annotations, ok := metadata["annotations"].(map[string]interface{}); ok {
+	if metadata, ok := rawObj["metadata"].(map[string]any); ok {
+		if annotations, ok := metadata["annotations"].(map[string]any); ok {
 			hasAnnotationsMap = true
 			if _, exists := annotations[annotationKey]; exists {
 				hasAnnotation = true
@@ -116,9 +116,9 @@ func handleMutate(w http.ResponseWriter, r *http.Request) {
 		now := time.Now().Format(time.RFC3339Nano)
 
 		type patchOperation struct {
-			Op    string      `json:"op"`
-			Path  string      `json:"path"`
-			Value interface{} `json:"value,omitempty"`
+			Op    string `json:"op"`
+			Path  string `json:"path"`
+			Value any    `json:"value,omitempty"`
 		}
 
 		var patches []patchOperation
@@ -167,5 +167,7 @@ writeResponse:
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	w.Write(resp)
+	if _, err := w.Write(resp); err != nil {
+		log.Printf("could not write response: %v", err)
+	}
 }

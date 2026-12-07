@@ -425,7 +425,7 @@ func (r *SandboxClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	r.computeAndSetStatus(claim, sandbox, reconcileErr, claimExpired)
 	postExpiration, postTimeLeft := r.checkExpiration(claim)
 	if postExpiration && !hasClaimExpiredCondition(claim.Status.Conditions) {
-		meta.SetStatusCondition(&claim.Status.Conditions, r.computeReadyCondition(claim, sandbox, reconcileErr, true))
+		meta.SetStatusCondition(&claim.Status.Conditions, r.computeReadyCondition(claim, sandbox, nil, true))
 		if _, updateErr := r.updateStatus(ctx, originalClaimStatus, claim); updateErr != nil {
 			errs := errors.Join(reconcileErr, updateErr)
 			logger.V(1).Info("Sandboxclaim UpdateStatus error encountered", "errors", errs, "request", req.NamespacedName)
@@ -1079,6 +1079,16 @@ func (r *SandboxClaimReconciler) computeReadyCondition(claim *extensionsv1beta1.
 				Status:             metav1.ConditionFalse,
 				Reason:             "VolumeClaimTemplatesError",
 				Message:            err.Error(),
+				ObservedGeneration: claim.Generation,
+			}
+		}
+		if isClaimExpired {
+			// Fixed text: the error text can change per attempt, and each status write wakes the claim.
+			return metav1.Condition{
+				Type:               string(v1beta1.SandboxConditionReady),
+				Status:             metav1.ConditionFalse,
+				Reason:             extensionsv1beta1.ClaimExpiredReason,
+				Message:            "Claim expired. Sandbox cleanup failed; retrying.",
 				ObservedGeneration: claim.Generation,
 			}
 		}

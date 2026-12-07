@@ -1666,6 +1666,57 @@ func TestSandboxClaimCleanupPolicy(t *testing.T) {
 	}
 }
 
+// TestSandboxClaimExpiredCleanupFailureBacksOff checks that a failed Sandbox
+// delete on an expired Retain claim keeps the ClaimExpired reason and returns
+// the error, so the workqueue backs off instead of requeueing every millisecond.
+func TestSandboxClaimExpiredCleanupFailureBacksOff(t *testing.T) {
+	scheme := newScheme(t)
+	past := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "expired-claim", Namespace: "default", UID: "expired-claim"},
+		Spec: extensionsv1beta1.SandboxClaimSpec{
+			WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "pool"},
+			Lifecycle:   &extensionsv1beta1.Lifecycle{ShutdownPolicy: extensionsv1beta1.ShutdownPolicyRetain, ShutdownTime: &past},
+		},
+		Status: extensionsv1beta1.SandboxClaimStatus{Conditions: []metav1.Condition{{
+			Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionFalse,
+			Reason: extensionsv1beta1.ClaimExpiredReason,
+		}}},
+	}
+	sandbox := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: claim.Name, Namespace: claim.Namespace,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(claim, extensionsv1beta1.GroupVersion.WithKind(extensionsv1beta1.SandboxClaimKind))},
+		},
+	}
+	denied := k8errors.NewForbidden(schema.GroupResource{Resource: "sandboxes"}, sandbox.Name, errors.New("denied"))
+	c := interceptor.NewClient(
+		fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim, sandbox).WithStatusSubresource(claim).Build(),
+		interceptor.Funcs{Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*sandboxv1beta1.Sandbox); ok {
+				return denied
+			}
+			return c.Delete(ctx, obj, opts...)
+		}},
+	)
+	recorder := events.NewFakeRecorder(10)
+	r := &SandboxClaimReconciler{Client: c, Scheme: scheme, Recorder: recorder, Tracer: asmetrics.NewNoOp(), WarmSandboxQueue: queue.NewSimpleSandboxQueue()}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+
+	for range 3 {
+		res, err := r.Reconcile(context.Background(), req)
+		require.ErrorIs(t, err, denied)
+		require.Zero(t, res.RequeueAfter)
+
+		var got extensionsv1beta1.SandboxClaim
+		require.NoError(t, c.Get(context.Background(), req.NamespacedName, &got))
+		ready := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+		require.NotNil(t, ready)
+		require.Equal(t, extensionsv1beta1.ClaimExpiredReason, ready.Reason)
+	}
+	require.Empty(t, recorder.Events)
+}
+
 func TestSandboxClaimMirrorsFinishedConditionAndSchedulesTTL(t *testing.T) {
 	scheme := newScheme(t)
 	ttl := int32(120)

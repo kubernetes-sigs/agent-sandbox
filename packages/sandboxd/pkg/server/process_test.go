@@ -384,17 +384,36 @@ func TestStartKeepAlive(t *testing.T) {
 func TestRunKeepAlive(t *testing.T) {
 	const interval = 20 * time.Millisecond
 	var idle atomic.Int64
+	checked := make(chan struct{}, 1)
 	sent := make(chan struct{}, 1)
-	stop := runKeepAlive(interval, func() time.Duration { return time.Duration(idle.Load()) }, func() error {
-		sent <- struct{}{}
+	notify := func(c chan struct{}) {
+		select {
+		case c <- struct{}{}:
+		default:
+		}
+	}
+	stop := runKeepAlive(interval, func() time.Duration {
+		notify(checked)
+		return time.Duration(idle.Load())
+	}, func() error {
+		notify(sent)
 		return nil
 	})
 	defer stop()
 
+	// idle is called again only after the previous evaluation decided, so the
+	// second call means the first one saw recent output and sent nothing.
+	for range 2 {
+		select {
+		case <-checked:
+		case <-time.After(5 * time.Second):
+			t.Fatal("keep-alive worker never checked for output")
+		}
+	}
 	select {
 	case <-sent:
 		t.Fatal("keep-alive sent while output was recent")
-	case <-time.After(5 * interval):
+	default:
 	}
 	idle.Store(int64(interval))
 	select {

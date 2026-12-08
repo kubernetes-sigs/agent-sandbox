@@ -198,9 +198,10 @@ func (h *ProcessHandle) Recv() (*ProcessEvent, error) {
 		return nil, fmt.Errorf("%s: recv: %w", h.prefix, ErrConcurrentRecv)
 	}
 	h.receiving = true
+	exitSeen := h.exitSeen
 	h.mu.Unlock()
 	msg, err := h.stream.Recv()
-	for err == nil && msg.GetKeepalive() != nil {
+	for err == nil && !exitSeen && msg.GetKeepalive() != nil {
 		msg, err = h.stream.Recv()
 	}
 	h.mu.Lock()

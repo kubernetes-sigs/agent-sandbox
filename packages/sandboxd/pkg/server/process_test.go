@@ -26,6 +26,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -319,9 +320,6 @@ func TestStartStreamsStdoutStderrAndExit(t *testing.T) {
 func TestStartKeepAlive(t *testing.T) {
 	const (
 		waitForInput = "read line; echo done"
-		// Each gap between lines is well under the one second interval, but
-		// the run as a whole outlasts it.
-		steadyOutput = "for i in 1 2 3 4 5 6 7 8; do echo $i; sleep 0.2; done"
 	)
 	tests := []struct {
 		name   string
@@ -338,8 +336,6 @@ func TestStartKeepAlive(t *testing.T) {
 	}{
 		{name: "silent pipe", script: waitForInput, interval: "1", wantPings: 2, wantOut: []string{"done"}},
 		{name: "silent pty", pty: true, script: waitForInput, interval: "1", wantPings: 2, wantOut: []string{"done"}},
-		{name: "steady output pipe", script: steadyOutput, interval: "1", wantOut: []string{"1", "2", "3", "4", "5", "6", "7", "8"}},
-		{name: "steady output pty", pty: true, script: steadyOutput, interval: "1", wantOut: []string{"1", "2", "3", "4", "5", "6", "7", "8"}},
 		{name: "not requested", script: "sleep 1.5; echo done", wantOut: []string{"done"}},
 	}
 	for _, tt := range tests {
@@ -382,6 +378,29 @@ func TestStartKeepAlive(t *testing.T) {
 				require.Zero(t, res.keepAlives)
 			}
 		})
+	}
+}
+
+func TestRunKeepAlive(t *testing.T) {
+	const interval = 20 * time.Millisecond
+	var idle atomic.Int64
+	sent := make(chan struct{}, 1)
+	stop := runKeepAlive(interval, func() time.Duration { return time.Duration(idle.Load()) }, func() error {
+		sent <- struct{}{}
+		return nil
+	})
+	defer stop()
+
+	select {
+	case <-sent:
+		t.Fatal("keep-alive sent while output was recent")
+	case <-time.After(5 * interval):
+	}
+	idle.Store(int64(interval))
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no keep-alive after a quiet period")
 	}
 }
 

@@ -63,20 +63,18 @@ spec:
             capabilities:
               drop: ["ALL"]
 ---
-# Defense-in-depth CNI deny-all NetworkPolicy for every Sandbox Pod in
-# agents-net-demo. kube-net-driver already fails closed in RunPodSandbox if
-# tc clsact DropAll fails, and dials the PEP from the host network namespace,
-# so this policy isolates eth0 at the CNI layer without affecting tun0 egress.
+# Defense-in-depth CNI deny-all NetworkPolicy for every Pod in agents-net-demo.
+# Matching all Pods (podSelector: {}) ensures a Pod that omits resourceClaims
+# or loses Sandbox labels gets no CNI ingress or egress and cannot bypass the
+# PEP. kube-net-driver still enforces tc clsact DropAll on eth0 and dials the
+# PEP from the host network namespace, so tun0 egress is unaffected.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: sandbox-deny-all
   namespace: agents-net-demo
 spec:
-  podSelector:
-    matchExpressions:
-      - key: agents.x-k8s.io/sandbox-name-hash
-        operator: Exists
+  podSelector: {}
   policyTypes:
     - Ingress
     - Egress

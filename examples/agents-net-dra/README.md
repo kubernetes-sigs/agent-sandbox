@@ -108,13 +108,15 @@ Set `KEEP_CLUSTER=true` to leave the kind cluster running after the checks pass.
 
 1. Kubernetes 1.36+ with `containerd` or `CRI-O` NRI enabled. DRA `resource.k8s.io/v1` is GA and `DRAConsumableCapacity` is on by default in 1.36.
 2. `agent-sandbox` core and extensions controllers installed.
-3. `kube-net-driver` and `kube-netstack` installed in `kube-system`:
+3. `kube-net-driver` and `kube-netstack` installed in `kube-system` from the digest-pinned `v0.0.2` release manifest:
 
    ```bash
-   kubectl apply -f https://raw.githubusercontent.com/aojea/agents.net/v0.0.2/install.yaml
+   kubectl apply -f https://github.com/aojea/agents.net/releases/download/v0.0.2/install.yaml
    kubectl -n kube-system rollout status daemonset/kube-net-driver
    kubectl get resourceslices --field-selector=spec.driver=dra.agents.net
    ```
+
+   That release manifest pins `kube-net-driver` (`v0.0.2@sha256:7a9a819bbfdb4ff8162854ec8a016c9730aac22d2601840121e3f0a315227bce`) and `kube-netstack` (`v0.0.2@sha256:a1008040af0c7846797574b31f9fa75d2b17f9948a60e650b6b7188222dfa8c6`). Note the node privileges on the DaemonSet: `kube-net-driver` runs on every node with `privileged: true`, `hostNetwork: true`, `hostPID: true`, and `hostPath` mounts for kubelet DRA plugin sockets, `/var/run/netns`, and `/var/run/nri`; `kube-netstack` runs unprivileged (`runAsNonRoot: true`, UID/GID `65534`, all capabilities dropped).
 
    `install.yaml` does not mount mTLS credentials by default. Patch `daemonset/kube-net-driver` so the `kube-net-driver` container only (never `kube-netstack`) mounts your node client cert at `/etc/dra-agents-net/client` and PEP CA cert at `/etc/dra-agents-net/ca/ca.crt`, or adjust the paths in [manifests/01-device-class.yaml](manifests/01-device-class.yaml). See [demo.sh](demo.sh) for the exact patch.
 4. A reachable mTLS PEP running in `agents-net-pep` (supporting HTTP/2 or HTTP/1.1 `CONNECT`, client SAN pinning, and `(namespace, serviceAccount)` identity checks), plus an allowed HTTPS endpoint behind it.
@@ -134,7 +136,7 @@ If your allowed endpoints chain to standard system roots and you do not need a c
 
 ### 2. Deploy a `Sandbox`
 
-Apply [manifests/03-sandbox.yaml](manifests/03-sandbox.yaml) (which also creates the deny-all `NetworkPolicy/sandbox-deny-all`) and wait for readiness:
+Apply [manifests/03-sandbox.yaml](manifests/03-sandbox.yaml) (which also adds a namespace-wide deny-all `NetworkPolicy/sandbox-deny-all` with `podSelector: {}`) and wait for readiness:
 
 ```bash
 kubectl apply -f manifests/03-sandbox.yaml

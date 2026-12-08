@@ -3,13 +3,18 @@ title: "Agent Sandbox Shutdown Time"
 linkTitle: "Agent Sandbox Shutdown Time"
 weight: 2
 description: >
-  Set up a specific time when the Sandbox must be deleted.
+  Set up a specific time when the Sandbox expires.
 ---
 ## Sandbox Expiration
 
 In many agentic workflows, you don't need a sandbox running indefinitely. To prevent resource leaks, runaway tasks, or unbounded compute costs, you need a way to ensure that a session is automatically terminated after a specific deadline.
 
-While standard sandboxes run until manually deleted, configuring a `shutdownTime` allows you to schedule an exact expiration timestamp. Once this timestamp is reached, the sandbox and its associated resources are automatically garbage-collected by the control plane.
+While standard sandboxes run until manually deleted, configuring a `shutdownTime` allows you to schedule an exact expiration timestamp. Once this timestamp is reached, the controller deletes the sandbox's Pod and Service. `shutdownPolicy` decides what happens to the Sandbox itself.
+
+- `Retain` (default) keeps the Sandbox with `Ready=False` and reason `SandboxExpired`. PVCs created from `volumeClaimTemplates` stay until the Sandbox is deleted.
+- `Delete` deletes the Sandbox, and Kubernetes garbage collection then removes its PVCs.
+
+When a SandboxClaim expires, its Sandbox is always deleted. The claim's own `shutdownPolicy` only decides whether the claim is kept.
 
 ## Prerequisites
 
@@ -129,13 +134,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"sigs.k8s.io/agent-sandbox/clients/go/sandbox"
-	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 )
 
-// The SDK's CreateSandbox has no shutdown-TTL parameter yet, so build our
-// own K8sHelper and pass it into Options — this keeps a reference we can use
-// to patch the SandboxClaim's spec.lifecycle directly, the same field the
-// kubectl example above sets.
 func main() {
 	ctx := context.Background()
 	namespace := "default"
@@ -151,6 +151,7 @@ func main() {
 		RouterNamespace:     "agent-sandbox-system",
 		K8sHelper:           helper,
 		SandboxReadyTimeout: 15 * time.Second,
+		ShutdownAfter:       ttl,
 	})
 	if err != nil {
 		log.Fatal(err)
@@ -160,20 +161,6 @@ func main() {
 	fmt.Printf("Creating sandbox with a %s TTL...\n", ttl)
 	sb, err := client.CreateSandbox(ctx, "simple-sandbox-pool", namespace)
 	if err != nil {
-		log.Fatal(err)
-	}
-
-	// Schedule automatic cleanup by setting the claim's shutdownTime.
-	claim, err := helper.ExtensionsClient.SandboxClaims(namespace).Get(ctx, sb.ClaimName(), metav1.GetOptions{})
-	if err != nil {
-		log.Fatal(err)
-	}
-	shutdownAt := metav1.NewTime(time.Now().Add(ttl))
-	claim.Spec.Lifecycle = &extensionsv1beta1.Lifecycle{
-		ShutdownPolicy: extensionsv1beta1.ShutdownPolicyDelete,
-		ShutdownTime:   &shutdownAt,
-	}
-	if _, err := helper.ExtensionsClient.SandboxClaims(namespace).Update(ctx, claim, metav1.UpdateOptions{}); err != nil {
 		log.Fatal(err)
 	}
 

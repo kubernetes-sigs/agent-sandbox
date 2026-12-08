@@ -87,7 +87,7 @@ from k8s_agent_sandbox import SandboxClient
 
 def verify_sandbox_lifecycle():
     client = SandboxClient()
-    ttl_seconds = 5
+    ttl_seconds = 20
 
     print(f"Creating sandbox with a {ttl_seconds}-second TTL...")
 
@@ -139,7 +139,7 @@ import (
 func main() {
 	ctx := context.Background()
 	namespace := "default"
-	ttl := 5 * time.Second
+	ttl := 20 * time.Second
 
 	helper, err := sandbox.NewK8sHelper(nil, logr.Discard())
 	if err != nil {

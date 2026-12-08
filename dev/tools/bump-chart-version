@@ -35,7 +35,7 @@ def main():
     if len(sys.argv) > 2:
         print(f"usage: {sys.argv[0]} [CHART_YAML]", file=sys.stderr)
         return 2
-    chart_file = REPO_ROOT / (sys.argv[1] if len(sys.argv) == 2 else DEFAULT_CHART)
+    chart_file = Path(sys.argv[1]) if len(sys.argv) == 2 else REPO_ROOT / DEFAULT_CHART
     if not chart_file.exists():
         print(f"ERROR: {chart_file} does not exist.", file=sys.stderr)
         return 1
@@ -45,7 +45,7 @@ def main():
     if not match:
         print(
             "ERROR: could not find a 'version: X.Y.Z' line in "
-            f"{chart_file.relative_to(REPO_ROOT)}.",
+            f"{chart_file}.",
             file=sys.stderr,
         )
         return 1

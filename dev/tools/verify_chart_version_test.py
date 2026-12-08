@@ -240,6 +240,15 @@ class TestVerifyRouterChartVersion(ChartVersionTestCase):
         self.write_router_chart("0.1.1")
         self.assertEqual(0, self.verify())
 
+    def test_fails_when_only_router_chart_metadata_changed(self):
+        self.write(
+            "sandbox-router/helm/Chart.yaml",
+            CHART_TEMPLATE.format(version="0.1.0")
+            .replace("agent-sandbox", "sandbox-router")
+            .replace("Kubernetes controller", "A different description"),
+        )
+        self.assertEqual(1, self.verify())
+
     def test_detects_untracked_router_files(self):
         self.write("sandbox-router/helm/templates/new.yaml", "kind: ConfigMap\n")
         self.assertEqual(1, self.verify())

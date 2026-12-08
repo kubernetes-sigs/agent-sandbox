@@ -45,7 +45,6 @@ CHARTS = {
     ],
     "sandbox-router/helm/Chart.yaml": [
         "sandbox-router/helm/",
-        ":(exclude)sandbox-router/helm/Chart.yaml",
     ],
 }
 

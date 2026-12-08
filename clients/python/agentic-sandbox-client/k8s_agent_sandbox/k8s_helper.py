@@ -83,7 +83,8 @@ class _Budget:
         try:
             yield
         except urllib3.exceptions.HTTPError as e:
-            if time.monotonic() >= self._deadline:
+            reason = getattr(e, "reason", e)
+            if time.monotonic() >= self._deadline or isinstance(reason, urllib3.exceptions.TimeoutError):
                 raise TimeoutError(f"SandboxClaim '{self._name}' was not deleted before the timeout.") from e
             raise
 

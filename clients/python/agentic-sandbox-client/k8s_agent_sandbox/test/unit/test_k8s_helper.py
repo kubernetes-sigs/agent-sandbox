@@ -573,6 +573,12 @@ class TestK8sHelperDeleteSandboxClaimAndWait(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 helper.delete_sandbox_claim_and_wait("claim", "default", 5, "u1")
 
+    def test_request_timeout_before_the_deadline_is_a_timeout(self, mock_config, mock_api_cls, mock_core_cls, mock_sleep):
+        helper, _ = self._helper(mock_api_cls, urllib3.exceptions.MaxRetryError(
+            None, "", urllib3.exceptions.ReadTimeoutError(None, "", "timed out")))
+        with self.assertRaises(TimeoutError):
+            helper.get_sandbox_claim_uid("claim", "default", 5)
+
 
 @patch("k8s_agent_sandbox.k8s_helper.client.CoreV1Api")
 @patch("k8s_agent_sandbox.k8s_helper.client.CustomObjectsApi")

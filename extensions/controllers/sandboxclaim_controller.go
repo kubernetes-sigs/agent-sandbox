@@ -932,6 +932,10 @@ func (r *SandboxClaimReconciler) retryStatusPatchOnFreshBase(
 	if fresh.UID != claim.UID || fresh.Generation != claim.Generation {
 		return false, nil
 	}
+	// A pass that predates the recorded success must not erase it.
+	if claimSucceeded(fresh) && !claimSucceeded(claim) {
+		return false, nil
+	}
 
 	slices.SortFunc(fresh.Status.Conditions, func(a, b metav1.Condition) int {
 		if a.Type < b.Type {
@@ -2345,6 +2349,14 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 				logger.Info("Sandbox recorded in claim status not found, clearing stale binding", "claim", claim.Name, "sandbox", statusName)
 				claim.Status.SandboxStatus = extensionsv1beta1.SandboxStatus{}
 				clearedStaleName = statusName
+				// The cached claim can predate the success the API server records.
+				// A failed read falls back to the cached conditions.
+				fresh := &extensionsv1beta1.SandboxClaim{}
+				if getErr := r.authoritativeReader().Get(ctx, client.ObjectKeyFromObject(claim), fresh); getErr == nil &&
+					fresh.UID == claim.UID && claimSucceeded(fresh) {
+					finished := meta.FindStatusCondition(fresh.Status.Conditions, string(v1beta1.SandboxConditionFinished))
+					meta.SetStatusCondition(&claim.Status.Conditions, *finished)
+				}
 			}
 		}
 		if err == nil {

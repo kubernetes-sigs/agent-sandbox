@@ -130,6 +130,7 @@ func (s *Sandbox) Resume(ctx context.Context, opts ...CallOption) error {
 		return err
 	}
 	defer func() { <-s.lifecycleSem }()
+	s.setReleased(false)
 
 	name := s.SandboxName()
 	if name == "" {

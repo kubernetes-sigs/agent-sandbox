@@ -369,7 +369,7 @@ GetSandbox retrieves an existing sandbox by claim name. Returns the cached handl
 func (c *Client) ListActiveSandboxes() []Key
 ```
 
-ListActiveSandboxes returns tracked sandboxes, pruning inactive handles.
+ListActiveSandboxes returns the keys of the tracked handles that are connected or that suspended their sandbox with Suspend. It stops tracking a handle that is neither if the caller called Disconnect or Close on it and has not called Open or Resume since. Any other handle without a connection, such as one whose port\-forward died, is not returned but stays tracked, so DeleteAll still deletes its claim.
 
 <a name="Client.ListAllSandboxes"></a>
 #### func \(\*Client\) [ListAllSandboxes](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)

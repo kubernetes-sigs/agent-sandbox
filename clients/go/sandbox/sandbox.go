@@ -49,6 +49,7 @@ type Sandbox struct {
 	sandboxName string
 	sandboxUID  k8stypes.UID
 	suspended   bool // set by Suspend or by Open on a suspended sandbox, cleared by Resume, a successful Open, and Close
+	released    bool // set by Disconnect and Close, cleared by Open and Resume
 	podName     string
 	podIP       string
 	serviceFQDN string
@@ -269,6 +270,8 @@ func (s *Sandbox) Open(ctx context.Context) (retErr error) {
 	case <-ctx.Done():
 		return fmt.Errorf("sandbox[%s/%s]: open cancelled waiting for lifecycle lock: %w", s.opts.Namespace, s.ClaimName(), ctx.Err())
 	}
+
+	s.setReleased(false)
 
 	openCtx, openCancel := context.WithCancel(ctx)
 	unregister := s.registerLifecycleCancel(openCancel)
@@ -588,6 +591,8 @@ func (s *Sandbox) Close(ctx context.Context) error {
 		}
 	}
 
+	s.setReleased(true)
+
 	// Single deadline for all remaining cleanup (drain + delete).
 	closeDeadline := time.Now().Add(s.opts.CleanupTimeout)
 
@@ -719,6 +724,8 @@ func (s *Sandbox) Disconnect(ctx context.Context) error {
 		return fmt.Errorf("sandbox[%s/%s]: disconnect timed out waiting for lifecycle lock", s.opts.Namespace, s.ClaimName())
 	}
 
+	s.setReleased(true)
+
 	// End lifecycle span since the session is being suspended.
 	// A subsequent Open() (reconnect) will start a new span.
 	s.mu.Lock()
@@ -735,6 +742,24 @@ func (s *Sandbox) Disconnect(ctx context.Context) error {
 // IsReady returns true if the sandbox is ready for communication.
 func (s *Sandbox) IsReady() bool {
 	return s.connector.IsConnected()
+}
+
+// setReleased records whether the caller let go of this handle with
+// Disconnect or Close and has not called Open or Resume since. The managed
+// Client stops tracking only such a handle. A handle that lost its transport
+// any other way still owns its claim.
+func (s *Sandbox) setReleased(v bool) {
+	s.mu.Lock()
+	s.released = v
+	s.mu.Unlock()
+}
+
+// releasedByCaller reports the flag set by Disconnect and Close and cleared
+// by Open and Resume.
+func (s *Sandbox) releasedByCaller() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.released
 }
 
 // Commands returns the command execution sub-object.

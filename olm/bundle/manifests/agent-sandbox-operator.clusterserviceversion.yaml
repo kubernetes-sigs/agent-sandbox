@@ -372,6 +372,7 @@ spec:
               automountServiceAccountToken: false
               containers:
               - args:
+                - --config=/etc/sandbox-router/config.yaml
                 - --http-bind-address=:8080
                 - --metrics-bind-address=:9090
                 - --health-probe-bind-address=:8081
@@ -426,6 +427,9 @@ spec:
                 - mountPath: /var/run/secrets/kubernetes.io/serviceaccount
                   name: kubernetes-api-access
                   readOnly: true
+                - mountPath: /etc/sandbox-router
+                  name: router-config
+                  readOnly: true
               serviceAccountName: sandbox-router
               terminationGracePeriodSeconds: 45
               topologySpreadConstraints:
@@ -460,6 +464,9 @@ spec:
                           apiVersion: v1
                           fieldPath: metadata.namespace
                         path: namespace
+              - configMap:
+                  name: sandbox-router-config
+                name: router-config
     strategy: deployment
   installModes:
   - supported: false

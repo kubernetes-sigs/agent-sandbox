@@ -25,7 +25,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"os"
 	"os/signal"
@@ -69,11 +68,10 @@ func main() {
 	// line must still name the file the router actually read.
 	configPath := config.FileFromArgsAndEnv(os.Args[1:], os.Getenv)
 	var fileChanges []config.Change
-	var configFileMissing bool
 	if configPath != "" {
 		cfg.ConfigFile = configPath
 		var err error
-		fileChanges, configFileMissing, err = loadOptionalConfig(configPath, flag.CommandLine)
+		fileChanges, err = config.LoadFromFile(configPath, flag.CommandLine)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "config: %v\n", err)
 			os.Exit(2)
@@ -101,12 +99,9 @@ func main() {
 	// listing only the settings it actually changed. Values it restates are
 	// not changes; CLI flags parsed above may still override what follows.
 	if configPath != "" {
-		switch {
-		case configFileMissing:
-			log.Info("config file not found; continuing without it", "path", configPath)
-		case len(fileChanges) == 0:
+		if len(fileChanges) == 0 {
 			log.Info("config file loaded; no settings changed", "path", configPath)
-		default:
+		} else {
 			changes := make([]string, 0, len(fileChanges))
 			for _, ch := range fileChanges {
 				changes = append(changes, ch.String())
@@ -126,20 +121,6 @@ func main() {
 		log.Error(err, "exited with error")
 		os.Exit(1)
 	}
-}
-
-// loadOptionalConfig applies the config file at path when it exists. A missing
-// file is reported via missing=true instead of an error: deployments mount the
-// sandbox-router-config ConfigMap with optional: true, so the path is
-// legitimately absent until someone creates that ConfigMap. Every other
-// failure — an unreadable file, malformed YAML, an unknown key — is returned
-// as an error and aborts startup, so a broken ConfigMap still fails loud.
-func loadOptionalConfig(path string, flagSet *flag.FlagSet) (changes []config.Change, missing bool, err error) {
-	changes, err = config.LoadFromFile(path, flagSet)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, true, nil
-	}
-	return changes, false, err
 }
 
 // cacheSyncTimeout bounds the initial pod LIST. A slow API server should not

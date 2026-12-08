@@ -503,6 +503,8 @@ One structured log line per request is emitted to the `sandbox-router.access` lo
 
 In addition to flags and env vars, the router accepts a YAML config file via `--config FILE` or the `SANDBOX_ROUTER_CONFIG` environment variable. Keys are kebab-case and match flag names one-to-one. Unknown keys cause startup failure (no silent typos).
 
+A configured file that does not exist is also a startup failure. The router does not fall back to defaults, so a typo in the path or a deleted ConfigMap stops the pod instead of silently dropping authz or mTLS settings. The OLM bundle ships an empty `sandbox-router-config` ConfigMap and mounts it, so `--config` always has a file to read.
+
 ```yaml
 # /etc/sandbox-router/config.yaml
 http-bind-address: ":8080"

@@ -222,3 +222,51 @@ proxy-timeout: "180s"
 		t.Fatalf("changes = %v, want %v", changes, want)
 	}
 }
+
+// TestLoadFromFile_EmptyConfig pins the shipped sandbox-router-config
+// ConfigMap: a file with only comments applies no overrides and is not an
+// error, so --config can point at it and still start the router.
+func TestLoadFromFile_EmptyConfig(t *testing.T) {
+	cfg := Defaults()
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(&strings.Builder{})
+	RegisterFlags(fs, &cfg, func(string) (string, bool) { return "", false })
+
+	path := writeYAML(t, "# only comments\n# no settings\n")
+	changes, err := LoadFromFile(path, fs)
+	if err != nil {
+		t.Fatalf("LoadFromFile: %v", err)
+	}
+	if len(changes) != 0 {
+		t.Fatalf("changes = %v, want none", changes)
+	}
+}
+
+// TestLoadFromFile_ReportsChangesSorted pins the order of the returned
+// changes. raw is a map, so without sorting the order would vary between
+// starts and the startup log line would be nondeterministic.
+func TestLoadFromFile_ReportsChangesSorted(t *testing.T) {
+	cfg := Defaults()
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(&strings.Builder{})
+	RegisterFlags(fs, &cfg, func(string) (string, bool) { return "", false })
+
+	// Written in an order that is not sorted, to prove the loop sorts.
+	path := writeYAML(t, `
+proxy-timeout: "45s"
+cluster-domain: "prod.local"
+access-log: false
+`)
+	changes, err := LoadFromFile(path, fs)
+	if err != nil {
+		t.Fatalf("LoadFromFile: %v", err)
+	}
+	want := []Change{
+		{Key: "access-log", Old: "true", New: "false"},
+		{Key: "cluster-domain", Old: "cluster.local", New: "prod.local"},
+		{Key: "proxy-timeout", Old: "3m0s", New: "45s"},
+	}
+	if !reflect.DeepEqual(changes, want) {
+		t.Fatalf("changes = %v, want %v", changes, want)
+	}
+}

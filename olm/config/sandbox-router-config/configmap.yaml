@@ -1,0 +1,22 @@
+# Empty flag-override ConfigMap for the OLM-bundled sandbox-router.
+#
+# The router treats a --config path that does not exist as a fatal startup
+# error, so the file it points at must always be present. Ship it with only
+# comments: the bundle applies no overrides, but the mount is valid and an
+# operator can add settings without first creating the ConfigMap.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sandbox-router-config
+  namespace: agent-sandbox-system
+  labels:
+    app.kubernetes.io/name: sandbox-router
+    app.kubernetes.io/component: sandbox-router
+data:
+  config.yaml: |
+    # Overrides for sandbox-router flags, written as kebab-case flag names.
+    # Flags passed on the command line always win over values set here.
+    #
+    # Example:
+    #   mtls-mode: "required"
+    #   tls-min-version: "VersionTLS12"

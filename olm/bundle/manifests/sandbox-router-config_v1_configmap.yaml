@@ -1,0 +1,15 @@
+apiVersion: v1
+data:
+  config.yaml: |
+    # Overrides for sandbox-router flags, written as kebab-case flag names.
+    # Flags passed on the command line always win over values set here.
+    #
+    # Example:
+    #   mtls-mode: "required"
+    #   tls-min-version: "VersionTLS12"
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/component: sandbox-router
+    app.kubernetes.io/name: sandbox-router
+  name: sandbox-router-config

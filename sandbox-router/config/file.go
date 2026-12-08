@@ -18,6 +18,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -110,8 +111,17 @@ func LoadFromFile(path string, fs *flag.FlagSet) ([]Change, error) {
 		return nil, fmt.Errorf("parse config YAML: %w", err)
 	}
 
+	// Sort the keys so the apply order and the reported changes are stable
+	// across starts: map iteration order is randomized.
+	keys := make([]string, 0, len(raw))
+	for key := range raw {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+
 	var changes []Change
-	for key, value := range raw {
+	for _, key := range keys {
+		value := raw[key]
 		if fs.Lookup(key) == nil {
 			return nil, fmt.Errorf("unknown config key %q in %s (must match a --flag name)", key, path)
 		}

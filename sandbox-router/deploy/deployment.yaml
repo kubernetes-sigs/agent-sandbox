@@ -163,12 +163,12 @@ spec:
                   apiVersion: v1
                   fieldPath: metadata.namespace
                 path: namespace
-      # Uncomment to provide flag overrides via a ConfigMap. The router starts
-      # without the ConfigMap; flags passed explicitly in args still win.
+      # Uncomment to provide flag overrides via a ConfigMap. Create the
+      # ConfigMap first: the router fails to start when --config names a file
+      # that does not exist. Flags passed explicitly in args still win.
       # - name: router-config
       #   configMap:
       #     name: sandbox-router-config
-      #     optional: true
       # Uncomment to provide TLS certificates via Secret:
       # - name: tls-certs
       #   secret:

@@ -20,6 +20,6 @@ On a GKE Standard cluster with gVisor Pods and a Pod Snapshot policy, the recrea
 | 1 | `Sandbox.hello-world` → `Deployment.agent-sandbox-controller`, `ClusterRole.agent-sandbox-controller` | Controller (receives the operatingMode) | 443 |
 | 2 | `Deployment.agent-sandbox-controller`, `ClusterRole.agent-sandbox-controller` → Sandbox Pod (created by the controller) | Pod (deleted on suspend, recreated on resume) | 443 |
 
-- **T.** The SDK patches the Sandbox's spec.operatingMode (with the UID as a precondition) and waits for the Suspended or Ready condition. kubectl patch does the same. With the SDK the target is a Sandbox obtained through a claim; the diagram uses the hello-world example as the destination.
+- **T.** The SDK patches the Sandbox's spec.operatingMode (with the UID as a precondition) and waits for the Suspended or Ready condition. kubectl patch can set the same field, but it does not check the UID or wait; use kubectl wait --for=condition=Suspended (or Ready) to see the change finish. With the SDK the target is a Sandbox obtained through a claim; the diagram uses the hello-world example as the destination.
 - **1.** It receives the Sandbox change from its watch. While suspended, Ready is False (reason SandboxSuspended) and the Suspended condition is set.
 - **2.** When Suspended it deletes the Pod it owns, and when Running it recreates it. One suspend and resume makes two requests on the Pod. The PVCs are not deleted. Objects are created and deleted through the Kubernetes API server.

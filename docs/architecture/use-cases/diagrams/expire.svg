@@ -8,9 +8,9 @@
 
 <g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(33.50 256.4)">
 <title>G</title>
-<g id="NDID_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="cluster">
-<title>cluster_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
-<g id="a_NDID_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
+<g id="NDID_k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="cluster">
+<title>cluster_k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
+<g id="a_NDID_k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
 <polygon fill="transparent" stroke="transparent" points="8,-152.6 8,-244.4 288,-244.4 288,-152.6 8,-152.6"/>
 <text text-anchor="middle" x="148" y="-199.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Deployment.agent&#45;sandbox&#45;</text>
 <text text-anchor="middle" x="148" y="-186.3" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">controller</text>
@@ -27,9 +27,9 @@
 </a>
 </g>
 </g>
-<g id="NDID_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="node">
-<title>k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
-<g id="a_NDID_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
+<g id="NDID_k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="node">
+<title>k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
+<g id="a_NDID_k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
 <polygon fill="transparent" stroke="transparent" points="286,-242.4 10,-242.4 10,-215.4 286,-215.4 286,-242.4"/>
 <use xlink:href="#i0" x="134.5" y="-242.4"/>
 </a>
@@ -43,9 +43,9 @@
 </a>
 </g>
 </g>
-<g id="edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPod" class="edge">
-<title>k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;&gt;#/actors/sandboxPod</title>
-<g id="a_edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPod"><a xlink:title=" ">
+<g id="edge&#45;k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPod" class="edge">
+<title>k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;&gt;#/actors/sandboxPod</title>
+<g id="a_edge&#45;k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPod"><a xlink:title=" ">
 <path fill="none" stroke="#fb8c00" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M148,-152.6035C148,-127.9051 148,-102.1703 148,-83.772"/>
 <polygon fill="#fb8c00" fill-opacity="0.549020" stroke="#fb8c00" stroke-width="1.5" stroke-opacity="0.549020" points="152.2001,-83.6698 148,-71.6699 143.8001,-83.6699 152.2001,-83.6698"/>
 </a>

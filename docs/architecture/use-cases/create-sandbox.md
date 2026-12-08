@@ -3,7 +3,9 @@
 - **Trigger:** Message · HTTPS :443 · Developers (who create Sandboxes with kubectl) → `Sandbox.hello-world`
 - **Steps:** 4 · [Back to overview](../README.md)
 
-A developer sends a Sandbox definition with kubectl, and the controller creates the PVCs, the Pod and the Service for that Sandbox, in that order.
+A developer sends a Sandbox definition with kubectl.
+The controller reconciles, in this order, the PVCs (only when volumeClaimTemplates is set), the Pod, and a headless Service (only when spec.service is true).
+The hello-world example sets neither, so only the Pod is created.
 Sandbox is the core resource; no template or warm pool is used.
 The Sandbox in the diagram is the upstream example (hello-world), whose podTemplate has a single container.
 

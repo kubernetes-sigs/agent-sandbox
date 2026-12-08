@@ -41,9 +41,9 @@
 </a>
 </g>
 </g>
-<g id="NDID_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="cluster">
-<title>cluster_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
-<g id="a_NDID_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
+<g id="NDID_k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="cluster">
+<title>cluster_k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
+<g id="a_NDID_k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
 <polygon fill="transparent" stroke="transparent" points="67,-99.8 67,-231.2 347,-231.2 347,-99.8 67,-99.8"/>
 <text text-anchor="middle" x="207" y="-186.3" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Core controller (receives the</text>
 <text text-anchor="middle" x="207" y="-173.1" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">new Sandbox)</text>
@@ -110,17 +110,17 @@
 </a>
 </g>
 </g>
-<g id="NDID_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="node">
-<title>k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
-<g id="a_NDID_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
+<g id="NDID_k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="node">
+<title>k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
+<g id="a_NDID_k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
 <polygon fill="transparent" stroke="transparent" points="345,-229.2 69,-229.2 69,-202.2 345,-202.2 345,-229.2"/>
 <use xlink:href="#i2" x="178.809" y="-229.2"/>
 </a>
 </g>
 </g>
-<g id="edge&#45;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="edge">
-<title>__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch&#45;&gt;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
-<g id="a_edge&#45;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
+<g id="edge&#45;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch&#45;k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="edge">
+<title>__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch&#45;&gt;k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
+<g id="a_edge&#45;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch&#45;k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
 <path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" d="M207,-310.4035C207,-285.7051 207,-259.9703 207,-241.572"/>
 <polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="211.2001,-241.4698 207,-229.4699 202.8001,-241.4699 211.2001,-241.4698"/>
 </a>
@@ -134,9 +134,9 @@
 </a>
 </g>
 </g>
-<g id="edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPVC" class="edge">
-<title>k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;&gt;#/actors/sandboxPVC</title>
-<g id="a_edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPVC"><a xlink:title=" ">
+<g id="edge&#45;k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPVC" class="edge">
+<title>k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;&gt;#/actors/sandboxPVC</title>
+<g id="a_edge&#45;k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPVC"><a xlink:title=" ">
 <path fill="none" stroke="#fb8c00" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M132.4456,-99.8018C125.0015,-88.2295 118.1068,-77.5114 112.415,-68.6633"/>
 <polygon fill="#fb8c00" fill-opacity="0.549020" stroke="#fb8c00" stroke-width="1.5" stroke-opacity="0.549020" points="115.8822,-66.2899 105.8578,-58.4699 108.8176,-70.8343 115.8822,-66.2899"/>
 </a>
@@ -150,9 +150,9 @@
 </a>
 </g>
 </g>
-<g id="edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPod" class="edge">
-<title>k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;&gt;#/actors/sandboxPod</title>
-<g id="a_edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPod"><a xlink:title=" ">
+<g id="edge&#45;k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPod" class="edge">
+<title>k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;&gt;#/actors/sandboxPod</title>
+<g id="a_edge&#45;k8s__controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPod"><a xlink:title=" ">
 <path fill="none" stroke="#fb8c00" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M299.1743,-99.8044C308.5418,-88.0261 317.2057,-77.1326 324.3141,-68.1948"/>
 <polygon fill="#fb8c00" fill-opacity="0.549020" stroke="#fb8c00" stroke-width="1.5" stroke-opacity="0.549020" points="327.8661,-70.476 332.0485,-58.4699 321.2918,-65.2474 327.8661,-70.476"/>
 </a>

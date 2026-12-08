@@ -20,9 +20,9 @@
 </a>
 </g>
 </g>
-<g id="NDID_sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router" class="cluster">
-<title>cluster_sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router</title>
-<g id="a_NDID_sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router"><a xlink:title=" ">
+<g id="NDID_sandbox&#45;router__deploy__deployment.yaml#/resources/Deployment.sandbox&#45;router" class="cluster">
+<title>cluster_sandbox&#45;router__deploy__deployment.yaml#/resources/Deployment.sandbox&#45;router</title>
+<g id="a_NDID_sandbox&#45;router__deploy__deployment.yaml#/resources/Deployment.sandbox&#45;router"><a xlink:title=" ">
 <polygon fill="transparent" stroke="transparent" points="8,-165.8 8,-284 222,-284 222,-165.8 8,-165.8"/>
 <text text-anchor="middle" x="115" y="-239.1" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">sandbox&#45;router (port&#45;forward,</text>
 <text text-anchor="middle" x="115" y="-225.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">:8080)</text>
@@ -52,17 +52,17 @@
 </a>
 </g>
 </g>
-<g id="NDID_sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router" class="node">
-<title>sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router</title>
-<g id="a_NDID_sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router"><a xlink:title=" ">
+<g id="NDID_sandbox&#45;router__deploy__deployment.yaml#/resources/Deployment.sandbox&#45;router" class="node">
+<title>sandbox&#45;router__deploy__deployment.yaml#/resources/Deployment.sandbox&#45;router</title>
+<g id="a_NDID_sandbox&#45;router__deploy__deployment.yaml#/resources/Deployment.sandbox&#45;router"><a xlink:title=" ">
 <polygon fill="transparent" stroke="transparent" points="220,-282 10,-282 10,-255 220,-255 220,-282"/>
 <use xlink:href="#i1" x="57.8235" y="-282"/>
 </a>
 </g>
 </g>
-<g id="edge&#45;#/actors/agentApp&#45;sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router" class="edge">
-<title>#/actors/agentApp&#45;&gt;sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router</title>
-<g id="a_edge&#45;#/actors/agentApp&#45;sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router"><a xlink:title=" ">
+<g id="edge&#45;#/actors/agentApp&#45;sandbox&#45;router__deploy__deployment.yaml#/resources/Deployment.sandbox&#45;router" class="edge">
+<title>#/actors/agentApp&#45;&gt;sandbox&#45;router__deploy__deployment.yaml#/resources/Deployment.sandbox&#45;router</title>
+<g id="a_edge&#45;#/actors/agentApp&#45;sandbox&#45;router__deploy__deployment.yaml#/resources/Deployment.sandbox&#45;router"><a xlink:title=" ">
 <path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" d="M115,-379.6034C115,-350.4428 115,-316.905 115,-294.372"/>
 <polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="119.2001,-294.2698 115,-282.2699 110.8001,-294.2699 119.2001,-294.2698"/>
 </a>
@@ -76,9 +76,9 @@
 </a>
 </g>
 </g>
-<g id="edge&#45;sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router&#45;#/actors/sandboxPod" class="edge">
-<title>sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router&#45;&gt;#/actors/sandboxPod</title>
-<g id="a_edge&#45;sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router&#45;#/actors/sandboxPod"><a xlink:title=" ">
+<g id="edge&#45;sandbox&#45;router__deploy__deployment.yaml#/resources/Deployment.sandbox&#45;router&#45;#/actors/sandboxPod" class="edge">
+<title>sandbox&#45;router__deploy__deployment.yaml#/resources/Deployment.sandbox&#45;router&#45;&gt;#/actors/sandboxPod</title>
+<g id="a_edge&#45;sandbox&#45;router__deploy__deployment.yaml#/resources/Deployment.sandbox&#45;router&#45;#/actors/sandboxPod"><a xlink:title=" ">
 <path fill="none" stroke="#212121" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M115,-165.801C115,-150.1064 115,-135.2184 115,-123.372"/>
 <polygon fill="#212121" fill-opacity="0.549020" stroke="#212121" stroke-width="1.5" stroke-opacity="0.549020" points="119.2001,-123.2698 115,-111.2699 110.8001,-123.2699 119.2001,-123.2698"/>
 </a>

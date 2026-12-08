@@ -11,12 +11,12 @@
 <g class="callout-rings" pointer-events="none">
 <circle class="callout-ring" cx="107.00" cy="-399.90" r="22.09" fill="none" stroke="#0B2545" stroke-width="0.8" stroke-dasharray="3 3"/>
 </g>
-<g id="NDID_#/actors/agentApp" class="cluster">
-<title>cluster_#/actors/agentApp</title>
-<g id="a_NDID_#/actors/agentApp"><a xlink:title=" ">
+<g id="NDID_#/actors/pythonAgentApp" class="cluster">
+<title>cluster_#/actors/pythonAgentApp</title>
+<g id="a_NDID_#/actors/pythonAgentApp"><a xlink:title=" ">
 <polygon fill="transparent" stroke="transparent" points="8,-340 8,-425.4 206,-425.4 206,-340 8,-340"/>
 <text text-anchor="middle" x="107" y="-360.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">AI agent apps (programs using</text>
-<text text-anchor="middle" x="107" y="-347.3" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">the Python or Go SDK)</text>
+<text text-anchor="middle" x="107" y="-347.3" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">the Python SDK)</text>
 </a>
 </g>
 </g>
@@ -39,9 +39,9 @@
 </a>
 </g>
 </g>
-<g id="NDID_#/actors/agentApp" class="node">
-<title>#/actors/agentApp</title>
-<g id="a_NDID_#/actors/agentApp"><a xlink:title=" ">
+<g id="NDID_#/actors/pythonAgentApp" class="node">
+<title>#/actors/pythonAgentApp</title>
+<g id="a_NDID_#/actors/pythonAgentApp"><a xlink:title=" ">
 <polygon fill="transparent" stroke="transparent" points="194,-413.4 20,-413.4 20,-386.4 194,-386.4 194,-413.4"/>
 <use xlink:href="#i0" x="93.5" y="-413.4"/>
 </a>
@@ -55,9 +55,9 @@
 </a>
 </g>
 </g>
-<g id="edge&#45;#/actors/agentApp&#45;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger" class="edge">
-<title>#/actors/agentApp&#45;&gt;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger</title>
-<g id="a_edge&#45;#/actors/agentApp&#45;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger"><a xlink:title=" ">
+<g id="edge&#45;#/actors/pythonAgentApp&#45;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger" class="edge">
+<title>#/actors/pythonAgentApp&#45;&gt;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger</title>
+<g id="a_edge&#45;#/actors/pythonAgentApp&#45;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger"><a xlink:title=" ">
 <path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M107,-340.0034C107,-310.8428 107,-277.305 107,-254.772"/>
 <polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="111.2001,-254.6698 107,-242.6699 102.8001,-254.6699 111.2001,-254.6698"/>
 </a>

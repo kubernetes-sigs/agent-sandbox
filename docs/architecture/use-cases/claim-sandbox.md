@@ -3,10 +3,10 @@
 - **Trigger:** Message · HTTPS :443 · AI agent apps (programs using the Python or Go SDK) → `SandboxClaim.my-secure-sandbox`
 - **Steps:** 4 · [Back to overview](../README.md)
 
-An agent app creates a SandboxClaim with the SDK, and the extensions controller takes over a warm Sandbox from the pool and assigns it to the claim.
-With no warm sandbox, or if the claim sets env vars or volumeClaimTemplates, it creates a new Sandbox from the template.
+An agent app creates a SandboxClaim with the SDK; the extensions controller gives it a warm Sandbox.
+If there is none, or the claim sets env vars or volumeClaimTemplates, it creates a new Sandbox from the template, which must allow those (envVarsInjectionPolicy, volumeClaimTemplatesPolicy; Disallowed by default) or the claim is rejected.
 The core controller creates the Pod and PVCs.
-The claim in the diagram is the upstream example (my-secure-sandbox); it sets volumeClaimTemplates, so it creates a new Sandbox.
+The example claim sets volumeClaimTemplates, so it gets a new Sandbox.
 
 **T** (Trigger) marks the call that starts this use case. The numbers 1, 2, … label the other calls; they are not necessarily the order in which the calls happen. The table below lists the same calls.
 

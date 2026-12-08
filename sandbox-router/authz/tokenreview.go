@@ -198,9 +198,15 @@ func (a *TokenReviewAuthorizer) Authorize(ctx context.Context, r *http.Request, 
 		// API failure. Cache briefly (1/3 of TTL, min 1s) so a flapping
 		// apiserver does not get pummeled — but expire much sooner
 		// than a positive decision so a transient error self-heals.
-		d.err = err
-		ttl := max(a.ttl/3, time.Second)
-		a.cache.Add(key, d, ttl)
+		// A caller that canceled or hit its own deadline says nothing
+		// about the apiserver, so don't cache its error. When a.timeout
+		// fires first, it ends only reqCtx, so a slow apiserver is still
+		// cached.
+		if ctx.Err() == nil {
+			d.err = err
+			ttl := max(a.ttl/3, time.Second)
+			a.cache.Add(key, d, ttl)
+		}
 		a.log.Error(err, "tokenreview API call failed",
 			"sandbox", target.SandboxName, "namespace", target.Namespace)
 		return fmt.Errorf("tokenreview: %w", err)

@@ -63,6 +63,8 @@ class Sandbox:
         k8s_helper: K8sHelper | None = None,
         *,
         file_config: SandboxFileConfig | None = None,
+        wait_for_termination: bool = False,
+        termination_timeout: float = 180,
     ) -> None:
         # Sandbox Related Configuration
         self.claim_name: str | None = claim_name
@@ -99,6 +101,8 @@ class Sandbox:
         # Internal state tracking
         self._lifecycle_uid: str | None = None
         self._claim_uid_to_delete: str | None = None
+        self._wait_for_termination = wait_for_termination
+        self._termination_timeout = termination_timeout
         self._lifecycle_lock = Lock()
         self._is_closed = False
         self._pod_name: str | None = None
@@ -321,7 +325,7 @@ class Sandbox:
         self._is_closed = True
         logger.info(f"Connection to sandbox claim '{self.claim_name}' has been closed.")
     
-    def terminate(self, *, wait: bool = False, timeout: float = 180) -> None:
+    def terminate(self) -> None:
         """
         Permanent deletion of all server side infrastructure and client side connection.
 
@@ -330,11 +334,10 @@ class Sandbox:
         If the claim is already gone remotely, ``delete_sandbox_claim`` treats a
         404 as success rather than raising.
 
-        Args:
-            wait: Delete the claim in the foreground and wait until it is gone.
-                Needs ``get`` on SandboxClaims.
-            timeout: Seconds to wait. On expiry, raises ``TimeoutError`` and
-                keeps ``claim_name`` so you can retry.
+        With ``wait_for_termination``, the claim is deleted in the foreground and
+        this waits up to ``termination_timeout`` seconds until it is gone. On
+        expiry it raises ``TimeoutError`` and keeps ``claim_name`` so you can retry.
+        Needs ``get`` on SandboxClaims.
         """
         # Close the client side connection and trace manager lifecycle
         self.close_connection()
@@ -343,7 +346,8 @@ class Sandbox:
             # Already deleted (or never successfully created a claim).
             return
 
-        if wait:
+        if self._wait_for_termination:
+            timeout = self._termination_timeout
             deadline = time.monotonic() + timeout
             # Remember the UID so a retry after a timeout cannot delete a same-name replacement.
             if self._claim_uid_to_delete is None:
@@ -354,7 +358,7 @@ class Sandbox:
                     self.claim_name, self.namespace, max(deadline - time.monotonic(), 0),
                     self._claim_uid_to_delete)
         elif self._claim_uid_to_delete:
-            # After a timed-out wait=True, keep deleting only that Claim.
+            # After a timed-out waiting terminate, keep deleting only that Claim.
             self.k8s_helper.delete_pinned_sandbox_claim(self.claim_name, self.namespace, self._claim_uid_to_delete)
         else:
             self.k8s_helper.delete_sandbox_claim(self.claim_name, self.namespace)

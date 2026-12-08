@@ -884,20 +884,20 @@ For snapshot-backed suspension on GKE, use the
 
 ## Waiting for deletion
 
-`terminate()` returns once the API server accepts the delete. To wait until the
-SandboxClaim is gone, pass `wait=True`. The claim is deleted in the foreground.
+By default `terminate()` returns once the API server accepts the delete. To
+wait until the SandboxClaim is gone, create the client with
+`wait_for_termination=True` and optionally `termination_timeout` (180 seconds
+by default).
 
 ```python
-sandbox.terminate(wait=True, timeout=60)
+client = SandboxClient(wait_for_termination=True, termination_timeout=60)
 ```
 
-This needs `get` on SandboxClaims. On timeout it raises `TimeoutError` and keeps
-the handle, so you can call it again. `AsyncSandbox` works the same with `await`.
-
-To wait on every cleanup, create the client with `wait_for_termination=True`
-(and optionally `termination_timeout`). `delete_sandbox()`, `delete_all()` and
-context-manager exit then wait for each tracked claim. Untracked claims and
-atexit or SIGTERM cleanup do not wait.
+Every `terminate()` then deletes the claim in the foreground and waits, as do
+`delete_sandbox()`, `delete_all()` and context-manager exit. This needs `get`
+on SandboxClaims. On timeout `terminate()` raises `TimeoutError` and keeps the
+handle, so you can call it again. `AsyncSandbox` works the same with `await`.
+Async atexit cleanup does not wait.
 
 ## Testing
 

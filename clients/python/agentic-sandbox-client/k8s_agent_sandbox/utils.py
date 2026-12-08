@@ -146,6 +146,23 @@ def construct_sandbox_claim_lifecycle_spec(
     return lifecycle
 
 
+def sandbox_handle_options(
+    file_config: Any | None, wait_for_termination: bool, termination_timeout: float,
+) -> dict[str, Any]:
+    """Returns the client settings to pass to a sandbox handle, leaving defaults out.
+
+    Omitting defaults keeps a ``sandbox_class`` written against the older
+    constructor working.
+    """
+    options: dict[str, Any] = {}
+    if file_config is not None:
+        options["file_config"] = file_config
+    if wait_for_termination:
+        options["wait_for_termination"] = True
+        options["termination_timeout"] = termination_timeout
+    return options
+
+
 def claim_uid(claim: Mapping[str, Any] | None) -> str | None:
     """Returns the UID of a SandboxClaim object, or ``None`` if it is missing."""
     if not claim:

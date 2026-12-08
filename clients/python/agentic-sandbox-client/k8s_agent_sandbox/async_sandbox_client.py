@@ -41,7 +41,7 @@ from .async_sandbox import AsyncSandbox
 from .exceptions import SandboxNotFoundError
 from .k8s_helper import K8sHelper
 from .pod_metadata import build_pod_metadata, validate_labels
-from .utils import construct_sandbox_claim_lifecycle_spec, run_cleanup_on_sigterm
+from .utils import construct_sandbox_claim_lifecycle_spec, run_cleanup_on_sigterm, sandbox_handle_options
 from .models import AdditionalPodMetadata, SandboxConnectionConfig, SandboxFileConfig, SandboxTracerConfig
 from .trace_manager import async_trace_span, create_tracer_manager, initialize_tracer, trace
 
@@ -176,14 +176,15 @@ class AsyncSandboxClient(Generic[T]):
                 cluster/context.
             file_config: File download limits for created and attached sandboxes.
                 Defaults to unlimited downloads.
-            wait_for_termination: If True, delete_sandbox(), delete_all() and
-                async context-manager exit wait until each tracked claim is gone, as
-                ``terminate(wait=True)`` does. Untracked claims and atexit or
-                SIGTERM cleanup do not wait. Claims named through create_sandbox()
-                are closed locally on exit, not deleted. If a claim outlasts the
-                timeout, these calls log the ``TimeoutError`` and return, and the
-                claim stays tracked for a retry, except that ``async with`` exit
-                then closes the client and drops it. Needs ``get`` on SandboxClaims.
+            wait_for_termination: If True, deleting a sandbox waits until its claim
+                is gone: delete_sandbox(), delete_all(), async context-manager exit
+                and every handle's terminate() use a foreground delete and wait.
+                atexit cleanup does not wait. Claims named through
+                create_sandbox() are closed locally on exit, not deleted. If a
+                claim outlasts the timeout, these calls log the ``TimeoutError``
+                and return, and the claim stays tracked for a retry, except that
+                ``async with`` exit then closes the client and drops it.
+                Needs ``get`` on SandboxClaims.
             termination_timeout: Seconds to wait for each claim.
         """
         if connection_config is None:
@@ -414,7 +415,7 @@ class AsyncSandboxClient(Generic[T]):
                 connection_config=self.connection_config,
                 tracer_config=self.tracer_config,
                 k8s_helper=self.k8s_helper,
-                **({"file_config": self.file_config} if self.file_config is not None else {}),
+                **self._handle_options(),
             )
             self._attach_handle(sandbox)
         except (Exception, asyncio.CancelledError):
@@ -529,7 +530,7 @@ class AsyncSandboxClient(Generic[T]):
             connection_config=self.connection_config,
             tracer_config=self.tracer_config,
             k8s_helper=self.k8s_helper,
-            **({"file_config": self.file_config} if self.file_config is not None else {}),
+            **self._handle_options(),
         )
         self._attach_handle(new_handle)
 
@@ -578,6 +579,9 @@ class AsyncSandboxClient(Generic[T]):
         if registry.get(key) is sandbox:
             del registry[key]
 
+    def _handle_options(self) -> dict[str, Any]:
+        return sandbox_handle_options(self.file_config, self._wait_for_termination, self._termination_timeout)
+
     async def list_all_sandboxes(self, namespace: str = "default", label_selector: str | None = None) -> list[str]:
         """Lists all SandboxClaim names in the Kubernetes cluster for a namespace.
 
@@ -596,10 +600,7 @@ class AsyncSandboxClient(Generic[T]):
             sandbox = self._active_connection_sandboxes.get(key)
         try:
             if sandbox:
-                if self._wait_for_termination:
-                    await sandbox.terminate(wait=True, timeout=self._termination_timeout)
-                else:
-                    await sandbox.terminate()
+                await sandbox.terminate()
                 async with self._lock:
                     self._active_connection_sandboxes.pop(key, None)
             else:

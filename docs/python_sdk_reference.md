@@ -55,10 +55,10 @@ Initializes the SandboxClient.
   to the underlying ``K8sHelper`` to target a specific cluster/context.
 - `file_config` - File download limits for created and attached sandboxes.
   Defaults to unlimited downloads.
-- `wait_for_termination` - If True, delete_sandbox(), delete_all() and
-  context-manager exit wait until each tracked claim is gone, as
-  ``terminate(wait=True)`` does. Untracked claims and atexit or
-  SIGTERM cleanup do not wait. Claims named through create_sandbox()
+- `wait_for_termination` - If True, deleting a sandbox waits until its claim
+  is gone: delete_sandbox(), delete_all(), context-manager exit,
+  atexit or SIGTERM cleanup and every handle's terminate() use a
+  foreground delete and wait. Claims named through create_sandbox()
   are closed locally on exit, not deleted. If a claim outlasts the
   timeout, these calls log the ``TimeoutError`` and return, and the
   claim stays tracked for a retry. Needs ``get`` on SandboxClaims.

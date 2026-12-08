@@ -37,38 +37,31 @@ import (
 // ten. Bound that implicit expansion while allowing practical storage sizes.
 const maxVolumeExpansionExponent = 100
 
-type decimalCapacity struct {
-	sign     int
-	mantissa string
-	exponent int64
-}
-
-func exactDecimalCapacity(quantity resource.Quantity) decimalCapacity {
+func decimalExponent(quantity resource.Quantity) int64 {
 	decimal := quantity.AsDec()
-	sign := decimal.Sign()
-	if sign == 0 {
-		return decimalCapacity{}
-	}
 	digits := strings.TrimPrefix(decimal.UnscaledBig().String(), "-")
 	mantissa := strings.TrimRight(digits, "0")
 	// Widen the scale before negating it or accounting for trailing zeros.
-	exponent := int64(len(digits)-len(mantissa)) - int64(decimal.Scale())
-	return decimalCapacity{sign: sign, mantissa: mantissa, exponent: exponent}
+	return int64(len(digits)-len(mantissa)) - int64(decimal.Scale())
 }
 
-func (capacity decimalCapacity) compare(other decimalCapacity) int {
-	if capacity.sign != other.sign {
-		return cmp.Compare(capacity.sign, other.sign)
+// compareQuantities delegates equal-magnitude comparisons to Quantity.Cmp while
+// avoiding inf.Dec rescaling when a PVC holds an extreme exponent.
+func compareQuantities(a, b resource.Quantity) int {
+	sa, sb := a.Sign(), b.Sign()
+	if sa != sb {
+		return cmp.Compare(sa, sb)
 	}
-	magnitude := int64(len(capacity.mantissa)) + capacity.exponent
-	otherMagnitude := int64(len(other.mantissa)) + other.exponent
-	order := cmp.Compare(magnitude, otherMagnitude)
-	if order == 0 {
-		// At equal magnitude, lexicographic order works because neither
-		// mantissa has trailing zeros. No rescaling is needed.
-		order = strings.Compare(capacity.mantissa, other.mantissa)
+	if sa == 0 {
+		return 0
 	}
-	return capacity.sign * order
+	da, db := a.AsDec(), b.AsDec()
+	magA := int64(len(strings.TrimPrefix(da.UnscaledBig().String(), "-"))) - int64(da.Scale())
+	magB := int64(len(strings.TrimPrefix(db.UnscaledBig().String(), "-"))) - int64(db.Scale())
+	if order := cmp.Compare(magA, magB); order != 0 {
+		return sa * order
+	}
+	return a.Cmp(b)
 }
 
 // VolumeExpansionResult reports the requested storage and the capacity and
@@ -90,7 +83,7 @@ func (r VolumeExpansionResult) IsComplete() bool {
 	if r.ObservedCapacity == nil || r.ResizeStatus != "" {
 		return false
 	}
-	if exactDecimalCapacity(*r.ObservedCapacity).compare(exactDecimalCapacity(r.RequestedCapacity)) < 0 {
+	if compareQuantities(*r.ObservedCapacity, r.RequestedCapacity) < 0 {
 		return false
 	}
 	for _, condition := range r.Conditions {
@@ -106,13 +99,14 @@ func (r VolumeExpansionResult) IsComplete() bool {
 	return true
 }
 
-// ExpandVolume requests a storage increase for a named volume claim template
-// on the Sandbox resolved by Open and returns the PVC state after submission.
-// The original SandboxClaim must still control the Sandbox.
-// Calling again with a target at or below the PVC's current request reads its
-// progress without updating it.
-// If that PVC is deleted, its replacement uses the size in the Sandbox's
-// volume claim template.
+// ExpandVolume requests a storage increase for the existing PVC created from
+// the named volume claim template on the Sandbox resolved by Open, and returns
+// the PVC state after submission. The original SandboxClaim must still control
+// the Sandbox. Calling again with a target at or below the PVC's current
+// request reads its progress without updating it. A replacement Pod that
+// mounts the same PVC keeps the expanded capacity. If the PVC itself is
+// deleted and recreated, the controller uses the storage request in
+// Sandbox.spec.volumeClaimTemplates for the new claim.
 //
 // The caller needs permission to get the Sandbox and get and patch the PVC.
 // Kubernetes and the storage driver apply the expansion asynchronously.
@@ -122,13 +116,13 @@ func (s *Sandbox) ExpandVolume(ctx context.Context, templateName string, target 
 	}
 
 	// A Quantity constructed in code can serialize to a different number when
-	// its scale is outside the range of its format. Check the exact decimal
-	// value before formatting, then verify the wire value without rescaling.
-	targetCapacity := exactDecimalCapacity(target)
-	if targetCapacity.exponent < int64(resource.Nano) {
+	// its scale is outside the range of its format. Bound the exponent before
+	// formatting, then verify that the wire value matches the target.
+	exponent := decimalExponent(target)
+	if exponent < int64(resource.Nano) {
 		return VolumeExpansionResult{}, fmt.Errorf("%s: target capacity cannot be represented exactly in its Kubernetes quantity format", s.errPrefix())
 	}
-	if targetCapacity.exponent > maxVolumeExpansionExponent {
+	if exponent > maxVolumeExpansionExponent {
 		return VolumeExpansionResult{}, fmt.Errorf("%s: target capacity exponent exceeds %d", s.errPrefix(), maxVolumeExpansionExponent)
 	}
 	storageRequest := target.String()
@@ -136,7 +130,7 @@ func (s *Sandbox) ExpandVolume(ctx context.Context, templateName string, target 
 	if err != nil {
 		return VolumeExpansionResult{}, fmt.Errorf("%s: parse encoded target capacity: %w", s.errPrefix(), err)
 	}
-	if targetCapacity != exactDecimalCapacity(wireTarget) {
+	if wireTarget.Cmp(target) != 0 {
 		return VolumeExpansionResult{}, fmt.Errorf("%s: target capacity cannot be represented exactly in its Kubernetes quantity format", s.errPrefix())
 	}
 
@@ -207,8 +201,7 @@ func (s *Sandbox) ExpandVolume(ctx context.Context, templateName string, target 
 		}
 		pvcUID = pvc.UID
 
-		currentCapacity := exactDecimalCapacity(pvc.Spec.Resources.Requests[corev1.ResourceStorage])
-		if targetCapacity.compare(currentCapacity) > 0 {
+		if compareQuantities(target, pvc.Spec.Resources.Requests[corev1.ResourceStorage]) > 0 {
 			if pvc.ResourceVersion == "" {
 				return fmt.Errorf("PVC has no resource version")
 			}

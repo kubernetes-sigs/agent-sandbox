@@ -122,23 +122,32 @@ class Sandbox:
         return self._read_lifecycle()[1] == "Suspended"
 
     def expand_volume(self, template_name: str, target: str) -> VolumeExpansionResult:
-        """Request a larger PVC from a named volume claim template on this Sandbox.
+        """Request a storage increase for the existing PVC from a named volume claim template.
 
         Pass an absolute Kubernetes storage quantity such as ``"2Gi"``. An equal
-        or smaller target reports the current request and resize progress. The
-        caller needs permission to get the Sandbox and get and patch its PVC.
-        Kubernetes and the storage driver complete the expansion asynchronously.
+        or smaller target reports the current request and resize progress. A
+        replacement Pod that mounts the same PVC keeps the expanded capacity. If
+        the PVC itself is deleted and recreated, the controller uses the storage
+        request in ``Sandbox.spec.volumeClaimTemplates`` for the new claim.
+
+        The caller needs permission to get the Sandbox and get and patch its
+        PVC. Kubernetes and the storage driver complete the expansion
+        asynchronously.
         """
         with self._lifecycle_lock:
             self._ensure_open()
-            if self._lifecycle_uid is None or self._claim_uid is None:
-                raise SandboxError(
-                    "Volume expansion requires SandboxClient to verify the Sandbox UID when it creates or attaches the handle"
-                )
+            if not self.claim_name:
+                raise SandboxError("Volume expansion requires a SandboxClaim-backed Sandbox")
             return self.k8s_helper._expand_volume(
-                self.sandbox_id, self.namespace, self._lifecycle_uid, self._claim_uid,
-                template_name, target, ensure_open=self._ensure_open,
+                self.sandbox_id, self.namespace, self._lifecycle_uid, self.claim_name,
+                self._claim_uid, template_name, target,
+                ensure_open=self._ensure_open,
+                pin_identity=self._pin_expansion_identity,
             )
+
+    def _pin_expansion_identity(self, sandbox_uid: str, claim_uid: str) -> None:
+        self._lifecycle_uid = sandbox_uid
+        self._claim_uid = claim_uid
 
     def _ensure_open(self) -> None:
         if self._is_closed:

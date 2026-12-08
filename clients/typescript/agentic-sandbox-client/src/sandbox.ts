@@ -725,7 +725,6 @@ export class Sandbox {
     this.claimUid = init.claimUid;
     this.sandboxName = init.sandboxName;
     this.sandboxUid = init.sandboxUid;
-    this.lifecycleUid = init.sandboxUid;
     this._podName = init.podName;
     this._podIP = init.podIP ?? "";
     this.serviceFQDN = init.serviceFQDN ?? "";
@@ -776,11 +775,6 @@ export class Sandbox {
    */
   get isActive(): boolean {
     return !this._isClosed;
-  }
-
-  /** @internal Checks whether a cached handle still refers to these objects. */
-  matchesIdentity(sandboxUid?: string, claimUid?: string): boolean {
-    return this.sandboxUid === sandboxUid && this.claimUid === claimUid;
   }
 
   /** Runs commands inside the sandbox. Connects to sandboxd lazily. */
@@ -908,9 +902,12 @@ export class Sandbox {
   }
 
   /**
-   * Requests a storage increase for an existing volume claim template.
-   * Kubernetes and the storage driver apply the change asynchronously.
-   * Calling again with an equal or smaller target reads the current PVC state.
+   * Requests a storage increase for the existing PVC created from a named
+   * volume claim template. Kubernetes and the storage driver apply the change
+   * asynchronously. Calling again with an equal or smaller target reads the
+   * current PVC state. A replacement Pod that mounts the same PVC keeps the
+   * expanded capacity; if the PVC itself is deleted and recreated, the
+   * controller uses the storage request in `Sandbox.spec.volumeClaimTemplates`.
    */
   async expandVolume(
     templateName: string,
@@ -996,6 +993,11 @@ export class Sandbox {
           }
           // Reject a concurrent write before an older target can replace it.
           signal.throwIfAborted();
+          if (Date.now() >= budget.deadline) {
+            throw new SandboxTimeoutError(
+              `Sandbox '${this.sandboxName}' did not expand volume within ${budget.timeoutMs}ms.`,
+            );
+          }
           this.assertExpansionContext();
           try {
             const patch = core.patchNamespacedPersistentVolumeClaim(
@@ -1179,8 +1181,8 @@ export class Sandbox {
 
   /**
    * Like readSandboxObject(), but rejects with a SandboxNotFoundError when the
-   * Sandbox is gone, terminating, or replaced. Handles without a captured
-   * identity pin the UID on the first successful lifecycle read.
+   * Sandbox is gone, terminating, or replaced. The first successful read pins
+   * the `uid` on the handle, so a same-name Sandbox created later is rejected.
    */
   private async readLiveSandbox(
     uid?: string,

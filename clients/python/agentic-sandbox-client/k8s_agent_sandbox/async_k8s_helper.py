@@ -42,6 +42,7 @@ from ._volume_expansion import (
     MERGE_PATCH_CONTENT_TYPE,
     expansion_patch,
     expansion_result,
+    sandbox_identity_for_expansion,
     validate_expansion_target,
     validate_volume_template,
     volume_claim_uid,
@@ -479,29 +480,40 @@ class AsyncK8sHelper:
         ))
 
     async def _expand_volume(
-        self, sandbox_name: str, namespace: str, sandbox_uid: str, claim_uid: str,
-        template_name: str, target: str, *, ensure_open: Callable[[], None],
+        self,
+        sandbox_name: str,
+        namespace: str,
+        sandbox_uid: str | None,
+        claim_name: str,
+        claim_uid: str | None,
+        template_name: str,
+        target: str,
+        *,
+        ensure_open: Callable[[], None],
+        pin_identity: Callable[[str, str], None],
     ) -> VolumeExpansionResult:
         target_quantity = validate_expansion_target(template_name, target)
+        await self._ensure_initialized()
         pvc_name = f"{template_name}-{sandbox_name}"
         pvc_uid = None
         attempts_remaining = MAX_EXPANSION_ATTEMPTS
         while True:
             ensure_open()
             sandbox = await self.get_sandbox(sandbox_name, namespace)
-            validate_volume_template(sandbox, sandbox_name, sandbox_uid, claim_uid, template_name)
+            sandbox_uid, claim_uid = sandbox_identity_for_expansion(
+                sandbox, sandbox_name, sandbox_uid, claim_name, claim_uid,
+            )
+            pin_identity(sandbox_uid, claim_uid)
+            assert sandbox is not None
+            validate_volume_template(sandbox, sandbox_name, template_name)
             pvc = await self.core_v1_api.read_namespaced_persistent_volume_claim(pvc_name, namespace)
             pvc_uid = volume_claim_uid(pvc, pvc_name, sandbox_uid, pvc_uid)
             patch = expansion_patch(pvc, pvc_uid, target, target_quantity)
             if patch is None:
                 return expansion_result(pvc)
-            # The generated runtime accepts this option, but its stub omits it.
-            request_options: dict[str, Any] = {"_content_type": MERGE_PATCH_CONTENT_TYPE}
             ensure_open()
             try:
-                updated = await self.core_v1_api.patch_namespaced_persistent_volume_claim(
-                    pvc_name, namespace, patch, **request_options,
-                )
+                updated = await self._patch_volume_request(pvc_name, namespace, patch)
             except client.ApiException as error:
                 attempts_remaining -= 1
                 if error.status != 409 or attempts_remaining == 0:
@@ -510,15 +522,36 @@ class AsyncK8sHelper:
             else:
                 return expansion_result(updated)
 
-    async def get_sandbox(
-        self, name: str, namespace: str, *, _request_timeout: float | None = None,
-    ) -> dict[str, Any] | None:
+    async def _patch_volume_request(
+        self, name: str, namespace: str, patch: dict[str, Any],
+    ) -> client.V1PersistentVolumeClaim:
+        # The generated runtime accepts this option, but its stub omits it.
+        request_options: dict[str, Any] = {"_content_type": MERGE_PATCH_CONTENT_TYPE}
+        try:
+            return await self.core_v1_api.patch_namespaced_persistent_volume_claim(
+                name, namespace, patch, **request_options,
+            )
+        except client.ApiTypeError as error:
+            if not str(error).startswith("Got an unexpected keyword argument '_content_type'"):
+                raise
+        # Older generated clients reject the content type option before sending
+        # a request. Their ApiClient exposes the same authenticated transport.
+        api_client: Any = getattr(self.core_v1_api, "api_client")
+        return cast(client.V1PersistentVolumeClaim, await api_client.call_api(
+            "/api/v1/namespaces/{namespace}/persistentvolumeclaims/{name}",
+            "PATCH",
+            path_params={"namespace": namespace, "name": name},
+            header_params={"Content-Type": MERGE_PATCH_CONTENT_TYPE, "Accept": "application/json"},
+            body=patch,
+            response_types_map={200: "V1PersistentVolumeClaim", 201: "V1PersistentVolumeClaim"},
+            auth_settings=["BearerToken"],
+            _return_http_data_only=True,
+        ))
+
+    async def get_sandbox(self, name: str, namespace: str) -> dict[str, Any] | None:
         """Gets a Sandbox custom resource."""
         await self._ensure_initialized()
 
-        request_options: dict[str, Any] = {}
-        if _request_timeout is not None:
-            request_options["_request_timeout"] = _request_timeout
         try:
             return cast(dict[str, Any], await self.custom_objects_api.get_namespaced_custom_object(
                 group=SANDBOX_API_GROUP,
@@ -526,7 +559,6 @@ class AsyncK8sHelper:
                 namespace=namespace,
                 plural=SANDBOX_PLURAL_NAME,
                 name=name,
-                **request_options,
             ))
         except client.ApiException as e:
             if e.status == 404:

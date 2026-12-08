@@ -100,9 +100,7 @@ function mockSandboxReadyFlow(
   podAnnotation?: string,
   extraStatus: Record<string, unknown> = {},
   claimMetadata?: Record<string, unknown>,
-  sandboxUid?: string,
 ): void {
-  const claimUid = claimMetadata?.uid;
   // First watch: SandboxClaim resolves actual sandbox name
   mockWatchFn.mockImplementationOnce(
     (
@@ -130,19 +128,6 @@ function mockSandboxReadyFlow(
       callback("MODIFIED", {
         metadata: {
           name: sandboxName,
-          uid: sandboxUid,
-          ...(claimUid
-            ? {
-                ownerReferences: [
-                  {
-                    apiVersion: `${CLAIM_API_GROUP}/${CLAIM_API_VERSION}`,
-                    kind: "SandboxClaim",
-                    uid: claimUid,
-                    controller: true,
-                  },
-                ],
-              }
-            : {}),
           annotations:
             podAnnotation !== undefined
               ? { [POD_NAME_ANNOTATION]: podAnnotation }
@@ -1223,22 +1208,10 @@ describe("SandboxClient (registry)", () => {
 
     it("returns the registered handle when the same claim is created again", async () => {
       mockCreateNamespacedCustomObject
-        .mockResolvedValueOnce(claim())
+        .mockResolvedValueOnce({})
         .mockRejectedValueOnce(conflict());
-      mockSandboxReadyFlow(
-        "sb",
-        undefined,
-        {},
-        { uid: "uid-1" },
-        "sandbox-uid",
-      );
-      mockSandboxReadyFlow(
-        "sb",
-        undefined,
-        {},
-        { uid: "uid-1" },
-        "sandbox-uid",
-      );
+      mockSandboxReadyFlow("sb");
+      mockSandboxReadyFlow("sb", undefined, {}, { uid: "uid-1" });
 
       const client = new SandboxClient();
       const first = await client.createSandbox("tpl", "default", named);
@@ -1347,89 +1320,6 @@ describe("SandboxClient (registry)", () => {
 
       expect(sandbox2).toBe(sandbox1);
       expect(mockGetNamespacedCustomObject).toHaveBeenCalledTimes(2);
-    });
-
-    it("pins the UID from create and attaches a fresh handle for a same-name replacement", async () => {
-      const claimUid = "claim-uid";
-      mockCreateNamespacedCustomObject.mockResolvedValueOnce({
-        metadata: { uid: claimUid },
-      });
-      mockSandboxReadyFlow(
-        "sandbox-cache",
-        undefined,
-        {},
-        { uid: claimUid },
-        "original-uid",
-      );
-
-      const client = new SandboxClient();
-      const original = await client.createSandbox("tpl");
-      expect(original.matchesIdentity("original-uid", claimUid)).toBe(true);
-
-      const claim = {
-        metadata: { uid: claimUid },
-        status: { sandbox: { name: original.sandboxName } },
-      };
-      const replacement = {
-        metadata: {
-          name: original.sandboxName,
-          uid: "replacement-uid",
-          ownerReferences: [
-            {
-              apiVersion: `${CLAIM_API_GROUP}/${CLAIM_API_VERSION}`,
-              kind: "SandboxClaim",
-              uid: claimUid,
-              controller: true,
-            },
-          ],
-        },
-        status: { conditions: [{ type: "Ready", status: "True" }] },
-      };
-
-      mockGetNamespacedCustomObject.mockResolvedValueOnce(replacement);
-      await expect(
-        original.expandVolume("workspace", "30Gi"),
-      ).rejects.toBeInstanceOf(SandboxNotFoundError);
-
-      mockGetNamespacedCustomObject
-        .mockResolvedValueOnce(claim)
-        .mockResolvedValueOnce(replacement)
-        .mockResolvedValueOnce(claim)
-        .mockResolvedValueOnce(claim)
-        .mockResolvedValueOnce(replacement);
-      const attached = await client.getSandbox(original.claimName);
-
-      expect(attached).not.toBe(original);
-      expect(attached.matchesIdentity("replacement-uid", claimUid)).toBe(true);
-      expect(original.isActive).toBe(false);
-    });
-
-    it("rejects a referenced Sandbox controlled by another claim", async () => {
-      const claim = {
-        metadata: { uid: "claim-uid" },
-        status: { sandbox: { name: "sandbox-ref" } },
-      };
-      mockGetNamespacedCustomObject
-        .mockResolvedValueOnce(claim)
-        .mockResolvedValueOnce(claim)
-        .mockResolvedValueOnce({
-          metadata: {
-            name: "sandbox-ref",
-            uid: "sandbox-uid",
-            ownerReferences: [
-              {
-                apiVersion: `${CLAIM_API_GROUP}/${CLAIM_API_VERSION}`,
-                kind: "SandboxClaim",
-                uid: "other-claim-uid",
-                controller: true,
-              },
-            ],
-          },
-          status: { conditions: [{ type: "Ready", status: "True" }] },
-        });
-      await expect(new SandboxClient().getSandbox("claim-ref")).rejects.toThrow(
-        "is not controlled by SandboxClaim",
-      );
     });
 
     it("re-attaches when cached handle is inactive (closed)", async () => {
@@ -1834,23 +1724,6 @@ describe("SandboxClient (registry)", () => {
       expect(sandbox.sandboxName).toBe("sb-pending");
       expect(sandbox.podIP).toBe("");
       expect(mockWatchFn).not.toHaveBeenCalled();
-    });
-
-    it("rejects when waiting for Ready would attach a same-name replacement", async () => {
-      const name = "sb-replaced";
-      mockGetNamespacedCustomObject
-        .mockResolvedValueOnce({
-          ...sandboxObj(name, false),
-          metadata: { name, uid: "original-uid" },
-        })
-        .mockResolvedValueOnce({
-          ...sandboxObj(name, true),
-          metadata: { name, uid: "replacement-uid" },
-        });
-
-      await expect(
-        new SandboxClient().getSandboxByName(name),
-      ).rejects.toBeInstanceOf(SandboxNotFoundError);
     });
 
     it("throws SandboxNotFoundError at once when the Sandbox does not exist", async () => {

@@ -24,25 +24,16 @@ import functools
 import asyncio
 import contextlib
 import logging
-import math
 import sys
 import tempfile
 import uuid
-from time import monotonic
 from types import TracebackType
 from typing import Any, Callable, Generic, Literal, Self, TypeVar
 
-import aiohttp
 from kubernetes import client as sync_client
 from kubernetes_asyncio import client as async_client
 from kubernetes_asyncio.client import ApiException
 
-from ._volume_expansion import (
-    CREATION_IDENTITY_LOOKUP_TIMEOUT,
-    can_skip_creation_identity_lookup,
-    resource_uid,
-    sandbox_uid_for_claim,
-)
 from .claim_adoption import validate_claim_name, validate_claim_for_adoption, is_already_exists
 from .async_k8s_helper import AsyncK8sHelper
 from .async_connector import _DefaultSSLContext
@@ -266,28 +257,6 @@ class AsyncSandboxClient(Generic[T]):
         sandbox.connector._default_ssl_context = self._default_ssl_context
         sandbox._on_terminated = functools.partial(self._untrack, self._active_connection_sandboxes)
 
-    def _new_attached_handle(
-        self,
-        claim_name: str,
-        namespace: str,
-        sandbox_id: str,
-        sandbox_uid: str | None,
-        claim_uid: str | None,
-    ) -> T:
-        sandbox = self.sandbox_class(
-            claim_name=claim_name,
-            sandbox_id=sandbox_id,
-            namespace=namespace,
-            connection_config=self.connection_config,
-            tracer_config=self.tracer_config,
-            k8s_helper=self.k8s_helper,
-            **({"file_config": self.file_config} if self.file_config is not None else {}),
-        )
-        sandbox._lifecycle_uid = sandbox_uid
-        sandbox._claim_uid = claim_uid if sandbox_uid is not None else None
-        self._attach_handle(sandbox)
-        return sandbox
-
     async def create_sandbox(
         self,
         warmpool: str,
@@ -378,7 +347,6 @@ class AsyncSandboxClient(Generic[T]):
 
         cleanup_generated = generated_name
         claim_uid = None
-        key = (namespace, claim_name)
 
         try:
             try:
@@ -411,60 +379,31 @@ class AsyncSandboxClient(Generic[T]):
             if isinstance(created_claim, dict):
                 metadata = created_claim.get("metadata") or {}
                 claim_rv = metadata.get("resourceVersion")
-                claim_uid = resource_uid(created_claim)
-            wait_kwargs: dict[str, Any] = {}
-            if claim_uid is not None:
-                wait_kwargs["expected_uid"] = claim_uid
-            if not generated_name:
-                wait_kwargs.update(expected_uid=claim_uid, initial_claim=created_claim)
-            ready_deadline = monotonic() + sandbox_ready_timeout
+                claim_uid = metadata.get("uid")
+            wait_kwargs = {} if generated_name else {
+                "expected_uid": claim_uid, "initial_claim": created_claim,
+            }
+            sandbox_id = await self._wait_for_claim_ready(
+                claim_name, namespace, sandbox_ready_timeout, resource_version=claim_rv,
+                **wait_kwargs,
+            )
 
-            def remaining_revalidation_budget() -> float:
-                remaining = ready_deadline - monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"Could not revalidate readiness of SandboxClaim '{claim_name}' "
-                        f"within {sandbox_ready_timeout} seconds."
-                    )
-                return remaining
+            async with self._lock:
+                existing = self._active_connection_sandboxes.get((namespace, claim_name))
+            if existing and existing.is_active and existing.sandbox_id == sandbox_id:
+                # Preserve extension state across serial retries on this client.
+                return existing
 
-            revalidating = False
-            while True:
-                retry_timeout = remaining_revalidation_budget() if revalidating else None
-                # The Kubernetes watch takes integer seconds. Keep its timeout
-                # positive while the local timeout enforces the fractional budget.
-                async with asyncio.timeout(retry_timeout):
-                    async with self._lock:
-                        previous = self._active_connection_sandboxes.get(key)
-                    watch_timeout = (
-                        math.ceil(remaining_revalidation_budget()) if revalidating else sandbox_ready_timeout
-                    )
-                    sandbox_id = await self._wait_for_claim_ready(
-                        claim_name, namespace, watch_timeout, resource_version=claim_rv,
-                        **wait_kwargs,
-                    )
-                lookup_timeout = min(CREATION_IDENTITY_LOOKUP_TIMEOUT, ready_deadline - monotonic())
-                sandbox_uid = await self._try_read_created_sandbox_uid(
-                    sandbox_id, namespace, claim_uid, lookup_timeout,
-                )
-
-                # Let an already Ready claim publish immediately if its
-                # optional identity read used the last of the budget.
-                publish_timeout = max(0.0, ready_deadline - monotonic()) if revalidating else None
-                async with asyncio.timeout(publish_timeout), self._lock:
-                    if self._active_connection_sandboxes.get(key) is not previous:
-                        # Revalidate the original Claim without replaying its
-                        # creation response before reusing or replacing a handle.
-                        claim_rv = None
-                        wait_kwargs.pop("initial_claim", None)
-                        revalidating = True
-                        continue
-                    if previous and self._matches_attachment(previous, sandbox_id, sandbox_uid, claim_uid):
-                        # Preserve extension state across serial retries on this client.
-                        return previous
-                    sandbox = self._new_attached_handle(claim_name, namespace, sandbox_id, sandbox_uid, claim_uid)
-                    self._active_connection_sandboxes[key] = sandbox
-                    break
+            sandbox = self.sandbox_class(
+                claim_name=claim_name,
+                sandbox_id=sandbox_id,
+                namespace=namespace,
+                connection_config=self.connection_config,
+                tracer_config=self.tracer_config,
+                k8s_helper=self.k8s_helper,
+                **({"file_config": self.file_config} if self.file_config is not None else {}),
+            )
+            self._attach_handle(sandbox)
         except (Exception, asyncio.CancelledError):
             if cleanup_generated:
                 # Preserve legacy rollback even if the create response was lost.
@@ -475,31 +414,12 @@ class AsyncSandboxClient(Generic[T]):
                     logger.error(f"Failed to roll back SandboxClaim '{claim_name}': {cleanup_error}")
             raise
 
+        async with self._lock:
+            previous = self._active_connection_sandboxes.get((namespace, claim_name))
+            self._active_connection_sandboxes[(namespace, claim_name)] = sandbox
         if previous is not None:
             await previous.close_connection()
         return sandbox
-
-    async def _try_read_created_sandbox_uid(
-        self, sandbox_id: str, namespace: str, claim_uid: str | None, lookup_timeout: float,
-    ) -> str | None:
-        if claim_uid is None or lookup_timeout <= 0:
-            return None
-        try:
-            async with asyncio.timeout(lookup_timeout):
-                sandbox_resource = await self.k8s_helper.get_sandbox(
-                    sandbox_id, namespace, _request_timeout=lookup_timeout,
-                )
-        except ApiException as error:
-            if not can_skip_creation_identity_lookup(error.status):
-                raise
-            # The Claim is Ready. A failed identity lookup only prevents expansion.
-        except (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch):
-            raise
-        except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, ConnectionError, TimeoutError):
-            pass
-        else:
-            return sandbox_uid_for_claim(sandbox_resource, sandbox_id, claim_uid)
-        return None
 
     async def get_sandbox(
         self,
@@ -530,58 +450,9 @@ class AsyncSandboxClient(Generic[T]):
         """
         key = (namespace, claim_name)
 
-        while True:
-            async with self._lock:
-                existing = self._active_connection_sandboxes.get(key)
-            sandbox_id, sandbox_uid, claim_uid = await self._resolve_attachment(
-                claim_name, namespace, resolve_timeout, warmpool_name, existing,
-            )
+        async with self._lock:
+            existing = self._active_connection_sandboxes.get(key)
 
-            new_handle = None
-            if not (existing and self._matches_attachment(existing, sandbox_id, sandbox_uid, claim_uid)):
-                new_handle = self._new_attached_handle(claim_name, namespace, sandbox_id, sandbox_uid, claim_uid)
-
-            async with self._lock:
-                tracked = self._active_connection_sandboxes.get(key)
-                if tracked and self._matches_attachment(tracked, sandbox_id, sandbox_uid, claim_uid):
-                    handle = tracked
-                elif tracked is existing and new_handle is not None:
-                    self._active_connection_sandboxes[key] = new_handle
-                    handle = new_handle
-                else:
-                    # A concurrent attach published a different identity while
-                    # our lookup was pending. Read Kubernetes again before replacing it.
-                    handle = None
-
-            discarded = existing if new_handle is not None and handle is new_handle else new_handle
-            if discarded is not None:
-                try:
-                    await discarded.close_connection()
-                except Exception as error:
-                    logger.error(
-                        f"Failed to close stale sandbox connection for '{claim_name}' "
-                        f"in namespace '{namespace}': {error}"
-                    )
-            if handle is not None:
-                return handle
-
-    @staticmethod
-    def _matches_attachment(
-        handle: AsyncSandbox, sandbox_id: str, sandbox_uid: str | None, claim_uid: str | None,
-    ) -> bool:
-        return handle.is_active and handle.sandbox_id == sandbox_id and (
-            (sandbox_uid is None and (claim_uid is None or handle._claim_uid in (None, claim_uid)))
-            or (handle._lifecycle_uid, handle._claim_uid) == (sandbox_uid, claim_uid)
-        )
-
-    async def _resolve_attachment(
-        self,
-        claim_name: str,
-        namespace: str,
-        resolve_timeout: int,
-        warmpool_name: str | None,
-        existing: T | None,
-    ) -> tuple[str, str | None, str | None]:
         try:
             claim_object = await self.k8s_helper.get_sandbox_claim(claim_name, namespace)
             if not claim_object:
@@ -606,8 +477,6 @@ class AsyncSandboxClient(Generic[T]):
             sandbox_object = await self.k8s_helper.get_sandbox(sandbox_id, namespace)
             if not sandbox_object:
                 raise SandboxNotFoundError(f"Underlying Sandbox '{sandbox_id}' not found.")
-            claim_uid = resource_uid(claim_object)
-            sandbox_uid = sandbox_uid_for_claim(sandbox_object, sandbox_id, claim_uid)
         except ValueError:
             # Warmpool mismatch is a signed-off refusal — propagate
             # untouched so the caller sees the security-relevant reason
@@ -624,7 +493,46 @@ class AsyncSandboxClient(Generic[T]):
                 f"in namespace '{namespace}': {e}"
             ) from e
 
-        return sandbox_id, sandbox_uid, claim_uid
+        # Reuse the tracked handle only while it is active and still bound to
+        # the claim's current Sandbox.
+        if existing and existing.is_active and existing.sandbox_id == sandbox_id:
+            return existing
+
+        # Close the inactive or stale handle. A failed close must not block its
+        # replacement.
+        if existing:
+            try:
+                await existing.close_connection()
+            except Exception as e:
+                logger.error(
+                    f"Failed to close stale sandbox connection for '{claim_name}' "
+                    f"in namespace '{namespace}': {e}"
+                )
+
+        new_handle = self.sandbox_class(
+            claim_name=claim_name,
+            sandbox_id=sandbox_id,
+            namespace=namespace,
+            connection_config=self.connection_config,
+            tracer_config=self.tracer_config,
+            k8s_helper=self.k8s_helper,
+            **({"file_config": self.file_config} if self.file_config is not None else {}),
+        )
+        self._attach_handle(new_handle)
+
+        # A concurrent call may have tracked a handle for this Sandbox while
+        # this one awaited the API server. Share it rather than leave the new
+        # handle open and untracked.
+        async with self._lock:
+            tracked = self._active_connection_sandboxes.get(key)
+            if tracked and tracked.is_active and tracked.sandbox_id == sandbox_id:
+                handle = tracked
+            else:
+                self._active_connection_sandboxes[key] = new_handle
+                handle = new_handle
+        if handle is not new_handle:
+            await new_handle.close_connection()
+        return handle
 
     async def _claim_or_sandbox_gone(self, claim_name: str, sandbox_id: str, namespace: str) -> bool:
         """Returns True if the claim or the Sandbox is gone, False if both exist or a GET fails."""

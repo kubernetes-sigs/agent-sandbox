@@ -339,17 +339,12 @@ function assertClaimUid(
   claimName: string,
   expectedUid: string | undefined,
 ): void {
-  const uid = readUid(claim);
+  const uid = (claim?.metadata as Record<string, unknown> | undefined)?.uid;
   if (expectedUid && uid !== expectedUid) {
     throw new SandboxNotFoundError(
       `SandboxClaim '${claimName}' was replaced while waiting for it to be resolved.`,
     );
   }
-}
-
-function readUid(obj: Record<string, unknown> | undefined): string | undefined {
-  const uid = (obj?.metadata as Record<string, unknown> | undefined)?.uid;
-  return typeof uid === "string" && uid ? uid : undefined;
 }
 
 /**
@@ -403,11 +398,6 @@ interface ReadySandbox {
   annotations: Record<string, string>;
 }
 
-interface ResolvedClaimSandbox {
-  sandboxName: string;
-  claimUid?: string;
-}
-
 /**
  * Reads a Sandbox object: undefined when it is not Ready yet, "unnamed" when
  * it is Ready but has no metadata.name, otherwise its connection details.
@@ -431,9 +421,11 @@ function readSandbox(
   const annotations = (metadata.annotations as Record<string, string>) ?? {};
   const podNameAnnotation = annotations[POD_NAME_ANNOTATION];
   const podIPs = Array.isArray(status.podIPs) ? status.podIPs : [];
+  const sandboxUid =
+    typeof metadata.uid === "string" && metadata.uid ? metadata.uid : undefined;
   return {
     sandboxName,
-    sandboxUid: readUid(obj),
+    sandboxUid,
     claimOwnerUid: obj && sandboxClaimOwnerUid(obj),
     podName: podNameAnnotation || sandboxName,
     podNameFromAnnotation: Boolean(podNameAnnotation),
@@ -656,11 +648,11 @@ export class SandboxClient {
     let ready: ReadySandbox;
     const named = opts?.claimName !== undefined;
     let swept = false;
-    let expectedUid: string | undefined;
 
     try {
       const traceContextStr =
         sandboxTracingManager?.getTraceContextJson() ?? "";
+      let expectedUid: string | undefined;
       try {
         const created = await this.createClaim(
           claimName,
@@ -672,7 +664,8 @@ export class SandboxClient {
           sandboxTracingManager?.parentContext,
           specExtras,
         );
-        expectedUid = readUid(created);
+        expectedUid = (created?.metadata as Record<string, unknown> | undefined)
+          ?.uid as string | undefined;
       } catch (err) {
         if (!(opts?.adoptExisting && isK8s409(err))) {
           throw err;
@@ -700,7 +693,8 @@ export class SandboxClient {
         sandboxTracingManager?.parentContext,
         undefined,
         true,
-        expectedUid,
+        // Generated names are unique; only a named claim can be replaced.
+        named ? expectedUid : undefined,
       );
     } catch (err) {
       sandboxTracingManager?.endLifecycleSpan();
@@ -719,9 +713,6 @@ export class SandboxClient {
             namespace: ns,
             plural: CLAIM_PLURAL_NAME,
             name: claimName,
-            ...(expectedUid
-              ? { body: { preconditions: { uid: expectedUid } } }
-              : {}),
           }),
           CLEANUP_TIMEOUT_MS,
           () => {
@@ -754,11 +745,7 @@ export class SandboxClient {
     // Keep it, so its connections survive, unless the claim now has a new Sandbox.
     const key = `${ns}/${claimName}`;
     const prior = this.registry.get(key);
-    if (
-      prior?.isActive &&
-      prior.sandboxName === ready.sandboxName &&
-      prior.matchesIdentity(ready.sandboxUid, ready.claimOwnerUid)
-    ) {
+    if (prior?.isActive && prior.sandboxName === ready.sandboxName) {
       sandboxTracingManager?.endLifecycleSpan();
       return prior;
     }
@@ -773,8 +760,8 @@ export class SandboxClient {
   /**
    * Retrieves an existing sandbox handle by claim name.
    * Returns the cached handle if still active, otherwise re-attaches.
-   * `opts` applies only to a re-attach. A cached handle is returned while
-   * it still refers to the same Sandbox and has a usable connection target.
+   * `opts` applies only to a re-attach. A cached handle is returned as-is,
+   * unless an in-cluster mode attached it before the Sandbox had an address.
    * Port-forward and router-port-forward keep a handle with no pod IP.
    * A concurrent call for the same claim joins the attach already in flight.
    */
@@ -825,15 +812,15 @@ export class SandboxClient {
     const existing = this.registry.get(key);
     if (existing?.isActive) {
       // Verify the claim still exists and check if the sandbox name has changed.
-      let claimObj: Record<string, unknown>;
+      let claimObj: unknown;
       try {
-        claimObj = (await this.customObjectsApi.getNamespacedCustomObject({
+        claimObj = await this.customObjectsApi.getNamespacedCustomObject({
           group: CLAIM_API_GROUP,
           version: CLAIM_API_VERSION,
           namespace: ns,
           plural: CLAIM_PLURAL_NAME,
           name: claimName,
-        })) as Record<string, unknown>;
+        });
       } catch (err) {
         // Only a confirmed 404 proves the handle is stale, so only then is it
         // closed and evicted. Any other error (network, auth, 5xx) says nothing
@@ -855,7 +842,11 @@ export class SandboxClient {
       }
 
       // Detect sandboxRef name change since the handle was cached.
-      const claimStatus = (claimObj?.status as Record<string, unknown>) ?? {};
+      const claimStatus =
+        ((claimObj as Record<string, unknown>)?.status as Record<
+          string,
+          unknown
+        >) ?? {};
       const sandboxStatus =
         (claimStatus.sandbox as Record<string, unknown>) ?? {};
       const currentSandboxName = sandboxStatus.name as string | undefined;
@@ -865,15 +856,14 @@ export class SandboxClient {
         // underlying Sandbox object still exists. The claim and the sandbox
         // can drift if the Sandbox CR is externally deleted while the claim
         // status has not yet been reconciled.
-        let sandboxObj: Record<string, unknown>;
         try {
-          sandboxObj = (await this.customObjectsApi.getNamespacedCustomObject({
+          await this.customObjectsApi.getNamespacedCustomObject({
             group: SANDBOX_API_GROUP,
             version: SANDBOX_API_VERSION,
             namespace: ns,
             plural: SANDBOX_PLURAL_NAME,
             name: existing.sandboxName,
-          })) as Record<string, unknown>;
+          });
         } catch (err) {
           // As above: evict only on a confirmed 404, keep the handle otherwise.
           if (isK8s404(err)) {
@@ -891,17 +881,13 @@ export class SandboxClient {
             { cause: err },
           );
         }
-        const claimUid = readUid(claimObj);
-        if (
-          existing.matchesIdentity(readUid(sandboxObj), claimUid) &&
-          (claimUid === undefined ||
-            sandboxClaimOwnerUid(sandboxObj) === claimUid) &&
-          this.hasConnectionAddress(existing)
-        ) {
+        if (this.hasConnectionAddress(existing)) {
           return existing;
         }
+        // Attached with waitForReady: false before the Sandbox had an address.
+        // A handle's connection target is fixed when it is built, so replace it.
         this.logger.info(
-          `Sandbox '${existing.sandboxName}' identity or connection target changed; re-attaching.`,
+          `Sandbox '${existing.sandboxName}' handle has no in-cluster address; re-attaching.`,
         );
       } else {
         // The sandbox name has changed; evict and fall through to re-attach below.
@@ -920,16 +906,14 @@ export class SandboxClient {
     }
 
     // Verify the claim exists in Kubernetes
-    let claimUid: string | undefined;
     try {
-      const claim = (await this.customObjectsApi.getNamespacedCustomObject({
+      await this.customObjectsApi.getNamespacedCustomObject({
         group: CLAIM_API_GROUP,
         version: CLAIM_API_VERSION,
         namespace: ns,
         plural: CLAIM_PLURAL_NAME,
         name: claimName,
-      })) as Record<string, unknown>;
-      claimUid = readUid(claim);
+      });
     } catch (err) {
       // Distinguish 404 (not found) from other K8s errors.
       if (isK8s404(err)) {
@@ -960,7 +944,6 @@ export class SandboxClient {
           ? opts.resolveTimeout * 1000
           : undefined,
         opts?.waitForReady ?? true,
-        claimUid,
       );
     } catch (err) {
       sandboxTracingManager?.endLifecycleSpan();
@@ -1029,17 +1012,7 @@ export class SandboxClient {
           // would wait out the whole timeout for a Sandbox that never existed.
           const snapshot = await this.getSandboxSnapshot(sandboxName, ns);
           if (opts?.waitForReady === false) return snapshot;
-          const ready = await this.awaitReadySandbox(
-            sandboxName,
-            ns,
-            timeoutMs,
-          );
-          if (snapshot.sandboxUid && ready.sandboxUid !== snapshot.sandboxUid) {
-            throw new SandboxNotFoundError(
-              `Sandbox '${sandboxName}' was replaced while attaching.`,
-            );
-          }
-          return ready;
+          return this.awaitReadySandbox(sandboxName, ns, timeoutMs);
         },
         sandboxTracingManager?.parentContext,
       );
@@ -1563,8 +1536,8 @@ export class SandboxClient {
     remainingMs: number,
     resourceVersion?: string,
     expectedUid?: string,
-  ): Promise<WatchPassResult<ResolvedClaimSandbox>> {
-    return new Promise<WatchPassResult<ResolvedClaimSandbox>>((resolve) => {
+  ): Promise<WatchPassResult<string>> {
+    return new Promise<WatchPassResult<string>>((resolve) => {
       const watcher = new k8s.Watch(this.kubeConfig);
       let abortController: AbortController | undefined;
       let settled = false;
@@ -1583,7 +1556,7 @@ export class SandboxClient {
         }
       }, remainingMs);
 
-      const settle = (result: WatchPassResult<ResolvedClaimSandbox>) => {
+      const settle = (result: WatchPassResult<string>) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
@@ -1628,10 +1601,7 @@ export class SandboxClient {
                 this.logger.info(
                   `Resolved sandbox name '${name}' from claim status.`,
                 );
-                settle({
-                  type: "resolved",
-                  value: { sandboxName: name, claimUid: readUid(obj) },
-                });
+                settle({ type: "resolved", value: name });
               }
             } else if (type === "DELETED") {
               settle({
@@ -1681,7 +1651,7 @@ export class SandboxClient {
     namespace: string,
     timeoutMs: number,
     expectedUid?: string,
-  ): Promise<ResolvedClaimSandbox> {
+  ): Promise<string> {
     this.logger.info(`Resolving sandbox name from claim '${claimName}'...`);
 
     const deadline = Date.now() + timeoutMs;
@@ -1726,7 +1696,7 @@ export class SandboxClient {
           this.logger.info(
             `Resolved sandbox name '${name}' from claim status (GET).`,
           );
-          return { sandboxName: name, claimUid: readUid(claimObj) };
+          return name;
         }
       }
 
@@ -1975,37 +1945,38 @@ export class SandboxClient {
       const startTime = Date.now();
 
       // Step 1: Resolve actual sandbox name from claim status
-      const { sandboxName, claimUid } = await this.resolveSandboxName(
+      const sandboxName = await this.resolveSandboxName(
         claimName,
         namespace,
         Math.min(resolveTimeoutMs, totalTimeoutMs),
         expectedUid,
       );
 
-      let ready: ReadySandbox;
       if (!waitForReady) {
         // The in-cluster address check below is skipped too: a Sandbox that is
         // not Ready may not have its pod IP or Service yet.
-        ready = await this.getSandboxSnapshot(sandboxName, namespace);
-      } else {
-        const remainingMs = totalTimeoutMs - (Date.now() - startTime);
-        if (remainingMs <= 0) {
-          throw new SandboxTimeoutError(
-            `Sandbox name resolution for claim '${claimName}' consumed the entire timeout budget.`,
-          );
-        }
-        ready = await this.awaitReadySandbox(
+        return {
+          ...(await this.getSandboxSnapshot(sandboxName, namespace)),
           sandboxName,
-          namespace,
-          remainingMs,
+        };
+      }
+
+      // Step 2: Watch sandbox with remaining budget
+      const elapsed = Date.now() - startTime;
+      const remainingMs = totalTimeoutMs - elapsed;
+      // If claim resolution consumed the entire budget, fail fast with a
+      // clear timeout error rather than passing 0 ms to watchForSandboxReady.
+      if (remainingMs <= 0) {
+        throw new SandboxTimeoutError(
+          `Sandbox name resolution for claim '${claimName}' consumed the entire timeout budget.`,
         );
       }
-      if (claimUid && ready.claimOwnerUid !== claimUid) {
-        throw new SandboxNotFoundError(
-          `Sandbox '${sandboxName}' is not controlled by SandboxClaim '${claimName}'.`,
-        );
-      }
-      return { ...ready, sandboxName, claimOwnerUid: claimUid };
+      const ready = await this.awaitReadySandbox(
+        sandboxName,
+        namespace,
+        remainingMs,
+      );
+      return { ...ready, sandboxName };
     };
 
     return withSpan(

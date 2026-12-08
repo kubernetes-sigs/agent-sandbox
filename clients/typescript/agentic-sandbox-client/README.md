@@ -144,8 +144,8 @@ These populate `spec.volumeClaimTemplates`, matching the Python SDK's
 this forces a cold start. The controller validates the templates against the
 SandboxTemplate's volume policy.
 
-Use `expandVolume()` on a SandboxClaim-backed handle to request more storage
-for an existing volume claim template:
+Use `expandVolume()` on a SandboxClaim-backed handle to expand the existing
+PVC created from a named volume claim template:
 
 ```typescript
 const result = await sandbox.expandVolume("my-volume", "3Gi");
@@ -161,12 +161,15 @@ and `resizeStatus` are `undefined` until Kubernetes reports them. Call again
 with the same target to check progress. An equal or smaller target leaves an
 existing request in place.
 
-The resize updates the current PVC. If that PVC is deleted, the Sandbox
-controller creates its replacement at the size in the volume claim template.
+`expandVolume()` expands the existing PVC. A replacement Pod that mounts the
+same PVC keeps the expanded capacity. If the PVC itself is deleted and
+recreated, the controller uses the storage request in
+`Sandbox.spec.volumeClaimTemplates` for the new claim.
 
 The Kubernetes credentials supplied to the client need permission to get the
-Sandbox and get and patch the PVC. Create a new client when switching Kubernetes
-contexts.
+Sandbox and get and patch the PVC. Leave the supplied `KubeConfig` unchanged
+for this client, and create a new client with a separate config when switching
+Kubernetes contexts.
 
 ### Environment variables
 
@@ -258,10 +261,11 @@ kubeConfig.loadFromFile("/path/to/other-cluster.yaml");
 const client = new SandboxClient({ kubeConfig });
 ```
 
-The client keeps the context active when you construct it for every API call,
-watch, and port-forward. To use a different context, set it on the kubeconfig
-and construct a new client. The "no Kubernetes configuration found" check
-applies when the client loads its default configuration.
+The same config is used for every API call, watch, and port-forward. It is used
+as given, so leave the supplied `KubeConfig` unchanged and construct a new
+client with a separate config when switching contexts (`expandVolume()` rejects
+context changes after construction). The "no Kubernetes configuration found"
+error applies only to the default.
 
 ### Timeouts
 

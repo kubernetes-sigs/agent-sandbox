@@ -20,6 +20,7 @@ import {
   SandboxClosedError,
   SandboxError,
   SandboxNotFoundError,
+  SandboxTimeoutError,
 } from "../exceptions.js";
 import { normalizeSandboxdOptions, Sandbox } from "../sandbox.js";
 import { SandboxClient } from "../sandbox-client.js";
@@ -386,7 +387,26 @@ describe("Sandbox.expandVolume()", () => {
     await sandbox.closeLocal();
     await rejected;
     response.resolve(claim());
+    await new Promise<void>((resolve) => setImmediate(resolve));
     expect(patch).not.toHaveBeenCalled();
+  });
+
+  it("checks the budget deadline immediately before sending the patch", async () => {
+    const { sandbox, read, patch } = fixture();
+    let now = 1_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    read.mockImplementationOnce(async () => {
+      now = 2_000;
+      return claim();
+    });
+    try {
+      await expect(
+        sandbox.expandVolume("workspace", "30Gi", { timeoutMs: 500 }),
+      ).rejects.toBeInstanceOf(SandboxTimeoutError);
+      expect(patch).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it("waits for an abandoned patch before reading progress on the same handle", async () => {

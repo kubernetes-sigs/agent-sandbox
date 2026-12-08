@@ -273,89 +273,6 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         handles[0].close_connection.assert_not_awaited()
         handles[1].close_connection.assert_awaited_once_with()
 
-    async def test_delayed_get_sandbox_keeps_a_registered_same_name_replacement(self):
-        await self._check_delayed_attachment_keeps_replacement()
-
-    async def test_delayed_adoption_keeps_a_registered_same_name_replacement(self):
-        await self._check_delayed_attachment_keeps_replacement(adopt=True)
-
-    async def test_delayed_runtime_only_adoption_rechecks_the_claim_before_reusing_a_handle(self):
-        await self._check_delayed_attachment_keeps_replacement(adopt=True, runtime_only=True)
-
-    async def _check_delayed_attachment_keeps_replacement(self, *, adopt=False, runtime_only=False):
-        old_read_started = asyncio.Event()
-        release_old_read = asyncio.Event()
-        reads = 0
-
-        async def read_sandbox(*_args, **_kwargs):
-            nonlocal reads
-            reads += 1
-            read_number = reads
-            uid = "replacement-uid"
-            if read_number == 1:
-                uid = "original-uid"
-                old_read_started.set()
-                await release_old_read.wait()
-            if runtime_only and read_number != 2:
-                raise async_client.ApiException(status=503)
-            return {
-                "metadata": {
-                    "uid": uid,
-                    "ownerReferences": [{
-                        "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
-                        "kind": "SandboxClaim",
-                        "uid": "claim-uid",
-                        "controller": True,
-                    }],
-                },
-            }
-
-        claim = {
-            "metadata": {"uid": "claim-uid", "resourceVersion": "4"},
-            "spec": {"warmPoolRef": {"name": "pool"}},
-        }
-        self.mock_k8s_helper.get_sandbox_claim = AsyncMock(return_value=claim)
-        self.mock_k8s_helper.resolve_sandbox_name = AsyncMock(return_value="same-sandbox-name")
-        self.mock_k8s_helper.get_sandbox = AsyncMock(side_effect=read_sandbox)
-        self.mock_k8s_helper.wait_for_claim_ready = AsyncMock(return_value="same-sandbox-name")
-        self.mock_k8s_helper.delete_sandbox_claim = AsyncMock()
-        handles = [
-            MagicMock(is_active=True, sandbox_id="same-sandbox-name", close_connection=AsyncMock())
-            for _ in range(2)
-        ]
-        self.mock_sandbox_class.side_effect = handles
-
-        if adopt:
-            conflict = async_client.ApiException(status=409)
-            conflict.body = json.dumps({"reason": "AlreadyExists"})
-            self.mock_k8s_helper.create_sandbox_claim = AsyncMock(side_effect=conflict)
-            attachment = self.client.create_sandbox("pool", "ns", claim_name="c1", adopt_existing=True)
-        else:
-            attachment = self.client.get_sandbox("c1", "ns")
-        delayed = asyncio.create_task(attachment)
-        try:
-            await asyncio.wait_for(old_read_started.wait(), timeout=5)
-            replacement = await self.client.get_sandbox("c1", "ns")
-        finally:
-            release_old_read.set()
-
-        self.assertIs(replacement, handles[0])
-        self.assertIs(await delayed, replacement)
-        self.assertIs(self.client._active_connection_sandboxes[("ns", "c1")], replacement)
-        self.assertEqual(replacement._lifecycle_uid, "replacement-uid")
-        self.assertEqual(self.mock_k8s_helper.get_sandbox.await_count, 3)
-        replacement.close_connection.assert_not_awaited()
-        self.mock_k8s_helper.delete_sandbox_claim.assert_not_awaited()
-        if adopt:
-            self.assertEqual(self.mock_k8s_helper.wait_for_claim_ready.await_count, 2)
-            retry = self.mock_k8s_helper.wait_for_claim_ready.call_args.kwargs
-            self.assertEqual(retry["expected_uid"], "claim-uid")
-            self.assertIsNone(retry["resource_version"])
-            self.assertNotIn("initial_claim", retry)
-            self.mock_sandbox_class.assert_called_once()
-        else:
-            handles[1].close_connection.assert_awaited_once_with()
-
     async def test_get_sandbox_not_found(self):
         self.mock_k8s_helper.resolve_sandbox_name = AsyncMock(
             side_effect=Exception("Not found")
@@ -2680,15 +2597,6 @@ async def test_dropped_client_is_freed_and_its_exit_hook_still_cleans_up(tracked
     client.k8s_helper.wait_for_claim_ready = AsyncMock(return_value="sandbox-id")
     client.k8s_helper.close = AsyncMock()
     claim = {"metadata": {"uid": "uid-kept", "resourceVersion": "1"}, "spec": {"warmPoolRef": {"name": "pool"}}}
-    client.k8s_helper.get_sandbox = AsyncMock(return_value={"metadata": {
-        "uid": "sandbox-uid",
-        "ownerReferences": [{
-            "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
-            "kind": "SandboxClaim",
-            "uid": "uid-kept",
-            "controller": True,
-        }],
-    }})
     with patch.object(client, "_create_claim", new_callable=AsyncMock, return_value=claim):
         generated = await client.create_sandbox("pool", "ns")
         explicit = await client.create_sandbox("pool", "ns", claim_name="kept")

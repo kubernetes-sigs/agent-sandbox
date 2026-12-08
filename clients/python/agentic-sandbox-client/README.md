@@ -688,7 +688,8 @@ a new client retains its existing cleanup behavior.
 Random-name creation retains its existing cleanup behavior, including rollback
 when the create response is lost. Rollback uses a UID precondition when the
 response provided a UID; without one it retains the existing name-based delete.
-A `409` does not trigger rollback of the conflicting Claim.
+A `409` does not trigger rollback of the conflicting Claim. This feature does
+not add thread-safety guarantees or UID tracking to returned handles.
 
 ### 12. Custom Volume Claim Templates
 
@@ -721,8 +722,9 @@ The volume claim templates are validated against the warmpool template's policy 
 #### Expand an existing workspace volume
 
 Call `expand_volume()` on a handle returned by `create_sandbox()` or
-`get_sandbox()`. Use the volume claim template name and an absolute
-Kubernetes storage quantity.
+`get_sandbox()`. Pass the volume claim template name and an absolute
+Kubernetes storage quantity to expand the existing PVC created from that
+template.
 
 ```python
 result = sandbox.expand_volume("my-volume", "2Gi")
@@ -740,8 +742,10 @@ same target to read progress without another update. A smaller target also
 returns the current request without shrinking the volume. The result includes
 the observed capacity when available, the resize status, and PVC conditions.
 
-Expansion updates the existing PVC. If that PVC is deleted, its replacement
-uses the size in the Sandbox's volume claim template.
+`expand_volume()` expands the existing PVC. A replacement Pod that mounts the
+same PVC keeps the expanded capacity. If the PVC itself is deleted and
+recreated, the controller uses the storage request in
+`Sandbox.spec.volumeClaimTemplates` for the new claim.
 
 ### 13. Startup Latency: How the SDK Waits for Readiness
 
@@ -753,17 +757,11 @@ The wait is a **single watch on the SandboxClaim**. The claim controller
 publishes the bound sandbox name (`status.sandbox.name`), the pod IPs
 (`status.sandbox.podIPs`) and the forwarded `Ready` condition in one status
 update when it adopts a warm-pool sandbox, so the first watch event that
-carries the sandbox name normally also carries `Ready=True`. On a cold start
-(no warm sandbox available, or `env`/`volume_claim_templates` set, which force
-cold starts), the same watch keeps streaming claim updates until the forwarded
+carries the sandbox name normally also carries `Ready=True` and
+`create_sandbox()` returns immediately. On a cold start (no warm sandbox
+available, or `env`/`volume_claim_templates` set, which force cold starts)
+the same watch simply keeps streaming claim updates until the forwarded
 `Ready` condition flips to `True`.
-
-After the Claim is Ready, the SDK tries to read the Sandbox once to record its
-UID. The connection and read timeouts use the shorter of two seconds and the
-remaining readiness budget. The synchronous Kubernetes client applies its
-retry policy to that request. If the read times out or the budget is spent,
-the SDK returns a handle for runtime operations. Reattach with
-`get_sandbox()` to verify the Sandbox UID before expanding a volume.
 
 Latency guidance:
 
@@ -771,10 +769,8 @@ Latency guidance:
   loop to detect readiness; a poll interval of `T` adds an average of `T/2`
   (uniformly distributed 0..`T`) on top of the controller latency. Use
   `create_sandbox()` / the claim `Ready` condition watch.
-- `sandbox_ready_timeout` (default 180s) sets the budget for the claim readiness
-  watch, which returns as soon as the claim is Ready. If the async client
-  revalidates the claim after a concurrent attachment, it uses the time
-  remaining from the original budget.
+- `sandbox_ready_timeout` (default 180s) bounds the whole wait; the watch
+  returns as soon as the claim is Ready, the timeout only caps the worst case.
 - The Kubernetes client reuses a single authenticated connection pool for
   the watch, so no extra TLS handshakes occur on the ready path.
 - With the local-tunnel connection mode, the first request additionally pays

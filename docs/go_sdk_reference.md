@@ -1507,7 +1507,7 @@ func (s *Sandbox) Exists(ctx context.Context, path string, opts ...CallOption) (
 func (s *Sandbox) ExpandVolume(ctx context.Context, templateName string, target resource.Quantity) (VolumeExpansionResult, error)
 ```
 
-ExpandVolume requests a storage increase for a named volume claim template on the Sandbox resolved by Open and returns the PVC state after submission. The original SandboxClaim must still control the Sandbox. Calling again with a target at or below the PVC's current request reads its progress without updating it. If that PVC is deleted, its replacement uses the size in the Sandbox's volume claim template.
+ExpandVolume requests a storage increase for the existing PVC created from the named volume claim template on the Sandbox resolved by Open, and returns the PVC state after submission. The original SandboxClaim must still control the Sandbox. Calling again with a target at or below the PVC's current request reads its progress without updating it. A replacement Pod that mounts the same PVC keeps the expanded capacity. If the PVC itself is deleted and recreated, the controller uses the storage request in Sandbox.spec.volumeClaimTemplates for the new claim.
 
 The caller needs permission to get the Sandbox and get and patch the PVC. Kubernetes and the storage driver apply the expansion asynchronously.
 

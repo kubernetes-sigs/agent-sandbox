@@ -28,6 +28,7 @@ from ._volume_expansion import (
     MERGE_PATCH_CONTENT_TYPE,
     expansion_patch,
     expansion_result,
+    sandbox_identity_for_expansion,
     validate_expansion_target,
     validate_volume_template,
     volume_claim_uid,
@@ -439,8 +440,17 @@ class K8sHelper:
         ))
 
     def _expand_volume(
-        self, sandbox_name: str, namespace: str, sandbox_uid: str, claim_uid: str,
-        template_name: str, target: str, *, ensure_open: Callable[[], None],
+        self,
+        sandbox_name: str,
+        namespace: str,
+        sandbox_uid: str | None,
+        claim_name: str,
+        claim_uid: str | None,
+        template_name: str,
+        target: str,
+        *,
+        ensure_open: Callable[[], None],
+        pin_identity: Callable[[str, str], None],
     ) -> VolumeExpansionResult:
         target_quantity = validate_expansion_target(template_name, target)
         pvc_name = f"{template_name}-{sandbox_name}"
@@ -449,7 +459,12 @@ class K8sHelper:
         while True:
             ensure_open()
             sandbox = self.get_sandbox(sandbox_name, namespace)
-            validate_volume_template(sandbox, sandbox_name, sandbox_uid, claim_uid, template_name)
+            sandbox_uid, claim_uid = sandbox_identity_for_expansion(
+                sandbox, sandbox_name, sandbox_uid, claim_name, claim_uid,
+            )
+            pin_identity(sandbox_uid, claim_uid)
+            assert sandbox is not None
+            validate_volume_template(sandbox, sandbox_name, template_name)
             pvc = self.core_v1_api.read_namespaced_persistent_volume_claim(pvc_name, namespace)
             pvc_uid = volume_claim_uid(pvc, pvc_name, sandbox_uid, pvc_uid)
             patch = expansion_patch(pvc, pvc_uid, target, target_quantity)
@@ -490,13 +505,8 @@ class K8sHelper:
             _return_http_data_only=True,
         ))
 
-    def get_sandbox(
-        self, name: str, namespace: str, *, _request_timeout: tuple[float, float] | None = None,
-    ) -> dict[str, Any] | None:
+    def get_sandbox(self, name: str, namespace: str) -> dict[str, Any] | None:
         """Gets a Sandbox custom resource."""
-        request_options: dict[str, Any] = {}
-        if _request_timeout is not None:
-            request_options["_request_timeout"] = _request_timeout
         try:
             # The generated client types custom-object responses as ``object``
             # (kubernetes >= 37); they are the decoded JSON dict at runtime.
@@ -506,7 +516,6 @@ class K8sHelper:
                 namespace=namespace,
                 plural=SANDBOX_PLURAL_NAME,
                 name=name,
-                **request_options,
             ))
         except client.ApiException as e:
             if e.status == 404:

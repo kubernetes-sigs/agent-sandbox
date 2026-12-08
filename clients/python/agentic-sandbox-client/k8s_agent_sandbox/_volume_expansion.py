@@ -24,12 +24,6 @@ from .models import VolumeExpansionCondition, VolumeExpansionResult, _parse_stor
 MAX_EXPANSION_ATTEMPTS = 5
 EXPANSION_RETRY_DELAY = 0.01
 MERGE_PATCH_CONTENT_TYPE = "application/merge-patch+json"
-CREATION_IDENTITY_LOOKUP_TIMEOUT = 2.0
-
-
-def can_skip_creation_identity_lookup(status: int | None) -> bool:
-    """Return whether an already Ready claim can be used without an identity lookup."""
-    return status in (403, 429) or (status is not None and 500 <= status < 600)
 
 
 def _matches_api_group(api_version: str, expected: str) -> bool:
@@ -44,34 +38,53 @@ def resource_uid(resource: dict[str, Any] | None) -> str | None:
     return uid if isinstance(uid, str) and uid else None
 
 
-def sandbox_uid_for_claim(
-    sandbox: dict[str, Any] | None, sandbox_name: str, claim_uid: str | None,
-) -> str | None:
-    """Identify the active Sandbox and verify its owner when the claim UID is known."""
+def sandbox_identity_for_expansion(
+    sandbox: dict[str, Any] | None,
+    sandbox_name: str,
+    sandbox_uid: str | None,
+    claim_name: str,
+    claim_uid: str | None,
+) -> tuple[str, str]:
+    """Verify the active Sandbox and its controlling SandboxClaim, returning their UIDs."""
     if sandbox is None:
         raise SandboxNotFoundError(f"Sandbox '{sandbox_name}' no longer exists")
-    uid = resource_uid(sandbox)
-    if uid is None:
-        return None
     metadata = sandbox.get("metadata") or {}
     if metadata.get("deletionTimestamp") is not None:
         raise SandboxNotFoundError(f"Sandbox '{sandbox_name}' is terminating")
-    if claim_uid is not None and not any(
-        owner.get("controller") is True
-        and owner.get("uid") == claim_uid
-        and owner.get("kind") == "SandboxClaim"
-        and _matches_api_group(owner.get("apiVersion") or "", CLAIM_API_GROUP)
-        for owner in metadata.get("ownerReferences") or []
+    uid = resource_uid(sandbox)
+    if uid is None:
+        raise SandboxMetadataError(f"Sandbox '{sandbox_name}' has no UID")
+    if sandbox_uid is not None and uid != sandbox_uid:
+        raise SandboxNotFoundError(f"Sandbox '{sandbox_name}' was replaced")
+    owner = next(
+        (
+            ref for ref in (metadata.get("ownerReferences") or [])
+            if ref.get("controller") is True
+            and ref.get("kind") == "SandboxClaim"
+            and _matches_api_group(ref.get("apiVersion") or "", CLAIM_API_GROUP)
+        ),
+        None,
+    )
+    owner_uid = owner.get("uid") if isinstance(owner, dict) else None
+    owner_name = owner.get("name") if isinstance(owner, dict) else None
+    if (
+        not isinstance(owner_uid, str)
+        or not owner_uid
+        or (owner_name is not None and owner_name != claim_name)
     ):
-        raise SandboxNotFoundError(f"Sandbox '{sandbox_name}' is no longer controlled by the original SandboxClaim")
-    return uid
+        raise SandboxNotFoundError(
+            f"Sandbox '{sandbox_name}' is not controlled by SandboxClaim '{claim_name}'"
+        )
+    if claim_uid is not None and owner_uid != claim_uid:
+        raise SandboxNotFoundError(
+            f"Sandbox '{sandbox_name}' is no longer controlled by the original SandboxClaim"
+        )
+    return uid, owner_uid
 
 
 def validate_volume_template(
-    sandbox: dict[str, Any] | None, sandbox_name: str, sandbox_uid: str, claim_uid: str, template_name: str,
+    sandbox: dict[str, Any], sandbox_name: str, template_name: str,
 ) -> None:
-    if sandbox_uid_for_claim(sandbox, sandbox_name, claim_uid) != sandbox_uid or sandbox is None:
-        raise SandboxNotFoundError(f"Sandbox '{sandbox_name}' was replaced")
     templates = (sandbox.get("spec") or {}).get("volumeClaimTemplates") or []
     if not any((template.get("metadata") or {}).get("name") == template_name for template in templates):
         raise ValueError(f"Sandbox '{sandbox_name}' has no volume claim template '{template_name}'")

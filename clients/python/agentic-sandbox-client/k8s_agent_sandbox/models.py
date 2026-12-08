@@ -71,7 +71,7 @@ def _parse_storage_quantity(value: str) -> Decimal:
         return _NANO.copy_sign(quantity)
     parts = quantity.as_tuple()
     if isinstance(parts.exponent, int) and parts.exponent < -9:
-        context = Context(prec=len(parts.digits), rounding=ROUND_UP)
+        context = Context(prec=len(parts.digits), rounding=ROUND_UP, traps=[])
         return quantity.quantize(_NANO, context=context)
     return quantity
 

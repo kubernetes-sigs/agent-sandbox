@@ -458,8 +458,28 @@ func TestComputeConditions(t *testing.T) {
 			},
 		},
 		{
-			// Resuming resets a Finished kept through the suspend.
+			// Resuming resets a failed Finished kept through the suspend.
 			name: "8. Resuming - Pod missing",
+			sandbox: func() *sandboxv1beta1.Sandbox {
+				sb := sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning)
+				sb.Status.Conditions = []metav1.Condition{
+					{Type: "Suspended", Status: "True"},
+					{Type: "Finished", Status: "True", Reason: "PodFailed", Message: "Pod failed"},
+				}
+				return sb
+			}(),
+			svc: &corev1.Service{},
+			pod: nil,
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "Finished", Status: "False", ObservedGeneration: gen, Reason: "NotFinished", Message: "Sandbox has no backing Pod"},
+				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod does not exist; Service Exists"},
+			},
+		},
+		{
+			// Resuming keeps a succeeded Finished and reports Ready=False/PodSucceeded.
+			name: "8b. Resuming - Pod missing after it succeeded",
 			sandbox: func() *sandboxv1beta1.Sandbox {
 				sb := sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning)
 				sb.Status.Conditions = []metav1.Condition{
@@ -472,9 +492,9 @@ func TestComputeConditions(t *testing.T) {
 			pod: nil,
 			expectedConditions: []metav1.Condition{
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
-				{Type: "Finished", Status: "False", ObservedGeneration: gen, Reason: "NotFinished", Message: "Sandbox has no backing Pod"},
+				{Type: "Finished", Status: "True", ObservedGeneration: gen, Reason: "PodSucceeded", Message: "Pod completed successfully"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
-				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod does not exist; Service Exists"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "PodSucceeded", Message: "Pod completed successfully and was deleted"},
 			},
 		},
 		{
@@ -567,6 +587,29 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "PodNotOwned", Message: "Refused to delete pod because it is not owned by this sandbox"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "SandboxSuspended", Message: "Sandbox is suspending"},
+			},
+		},
+		{
+			// A live Pod after a recorded success drives Finished, as before.
+			name: "12d. Running Pod after Finished was recorded resets Finished",
+			sandbox: func() *sandboxv1beta1.Sandbox {
+				sb := sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning)
+				sb.Status.Conditions = []metav1.Condition{
+					{Type: "Suspended", Status: "False", Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+					{Type: "Finished", Status: "True", Reason: "PodSucceeded", Message: "Pod completed successfully"},
+				}
+				return sb
+			}(),
+			svc: &corev1.Service{},
+			pod: ownedPod(&corev1.Pod{Status: corev1.PodStatus{
+				Phase:      corev1.PodRunning,
+				Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionTrue}},
+			}}),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "Finished", Status: "False", ObservedGeneration: gen, Reason: "NotFinished", Message: "Pod has not reached a terminal phase"},
+				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Running but not Ready; Service Exists"},
 			},
 		},
 		{
@@ -4540,6 +4583,64 @@ func TestReconcileFailedPodPolicyRecreateCreatesReplacement(t *testing.T) {
 	require.Equal(t, []metav1.OwnerReference{sandboxControllerRef(sandboxName)}, replacement.OwnerReferences)
 }
 
+// A finished Pod is deleted. A succeeded Sandbox gets no new Pod and keeps
+// Finished. A failed Sandbox still gets a new Pod, which is how a user recovers
+// it.
+func TestReconcileFinishedPodDeleted(t *testing.T) {
+	tests := []struct {
+		name   string
+		phase  corev1.PodPhase
+		reason string
+	}{
+		{name: "succeeded", phase: corev1.PodSucceeded, reason: sandboxv1beta1.SandboxReasonPodSucceeded},
+		{name: "failed", phase: corev1.PodFailed, reason: sandboxv1beta1.SandboxReasonPodFailed},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := "finished-pod-deleted-" + tc.name
+			sandbox := &sandboxv1beta1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: "sb", Namespace: ns, UID: sandboxUID},
+				Spec: sandboxv1beta1.SandboxSpec{
+					SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+						Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever, Containers: []corev1.Container{{Name: "task"}}},
+					}},
+					OperatingMode: sandboxv1beta1.SandboxOperatingModeRunning,
+				},
+			}
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "sb", Namespace: ns,
+					Labels:          map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash("sb")},
+					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef("sb")},
+				},
+				Status: corev1.PodStatus{Phase: tc.phase},
+			}
+			c := newFakeClient(sandbox, pod)
+			r := SandboxReconciler{Client: c, Scheme: Scheme, Recorder: events.NewFakeRecorder(20), Tracer: &mockTracer{}, ClusterDomain: "cluster.local"}
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "sb", Namespace: ns}}
+
+			_, err := r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			require.NoError(t, c.Delete(t.Context(), pod))
+			// Two passes: the second acts on the status the first wrote.
+			for range 2 {
+				_, err = r.Reconcile(t.Context(), req)
+				require.NoError(t, err)
+			}
+
+			err = c.Get(t.Context(), req.NamespacedName, &corev1.Pod{})
+			if tc.phase == corev1.PodFailed {
+				require.NoError(t, err, "a failed Sandbox must still get a new Pod")
+				return
+			}
+			require.True(t, k8serrors.IsNotFound(err), "a succeeded Sandbox must not get a new Pod")
+			got := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, c.Get(t.Context(), req.NamespacedName, got))
+			require.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished)), "Finished must stay True")
+		})
+	}
+}
+
 func TestReconcileFailedPodPolicyRecreateDoesNotBumpOnDeleteNotFound(t *testing.T) {
 	sandboxName := "sandbox-name"
 	sandboxNs := "sandbox-ns"
@@ -8151,7 +8252,7 @@ func TestRecordLifecycleMetrics_FinishedAndExpired(t *testing.T) {
 		r.recordLifecycleMetrics(context.Background(), sb.Status.DeepCopy(), sb)
 		require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxFinishedTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "PodSucceeded")), 0.001)
 
-		// After a resume resets Finished to False, a later finish arrives as False to True.
+		// After Finished resets to False, a later finish arrives as False to True.
 		notFinished := sb.Status.DeepCopy()
 		meta.SetStatusCondition(&notFinished.Conditions, metav1.Condition{
 			Type:   string(sandboxv1beta1.SandboxConditionFinished),

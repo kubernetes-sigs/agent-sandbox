@@ -9811,21 +9811,19 @@ func TestSandboxClaimClearsDeletedAdoptedSandboxWithoutReplacement(t *testing.T)
 	require.Empty(t, updated.Status.SandboxStatus.PodIPs, "stale podIPs must not survive the deleted Sandbox")
 }
 
-// TestSandboxClaimFinishedDoesNotReplaceDeletedSandbox: the Sandbox of a claim
-// whose workload finished is deleted. The claim must neither cold-create nor
-// adopt a new Sandbox, which would run the workload again and reset Finished.
-// A claim that hasn't finished is still replaced.
-func TestSandboxClaimFinishedDoesNotReplaceDeletedSandbox(t *testing.T) {
+// TestSandboxClaimSucceededDoesNotReplaceDeletedSandbox: the Sandbox of a
+// finished claim is deleted while a warm member is ready. A succeeded claim
+// must neither adopt nor cold-create a new Sandbox, which would run the
+// workload again and reset Finished. A failed claim still adopts the member.
+func TestSandboxClaimSucceededDoesNotReplaceDeletedSandbox(t *testing.T) {
 	finishedAt := metav1.NewTime(time.Now().Add(-10 * time.Minute).Truncate(time.Second))
 	tests := []struct {
 		name           string
-		finishedReason string // empty: the claim hasn't finished
-		warmCandidate  bool
+		finishedReason string
+		replaced       bool
 	}{
-		{name: "succeeded, empty pool", finishedReason: sandboxv1beta1.SandboxReasonPodSucceeded},
-		{name: "succeeded, warm member ready", finishedReason: sandboxv1beta1.SandboxReasonPodSucceeded, warmCandidate: true},
-		{name: "failed, empty pool", finishedReason: sandboxv1beta1.SandboxReasonPodFailed},
-		{name: "not finished, empty pool"},
+		{name: "succeeded", finishedReason: sandboxv1beta1.SandboxReasonPodSucceeded},
+		{name: "failed", finishedReason: sandboxv1beta1.SandboxReasonPodFailed, replaced: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -9833,10 +9831,6 @@ func TestSandboxClaimFinishedDoesNotReplaceDeletedSandbox(t *testing.T) {
 			_, template, warmPool, _ := newOptimisticLockTestObjects()
 			finished := metav1.Condition{Type: string(sandboxv1beta1.SandboxConditionFinished), Status: metav1.ConditionTrue, Reason: tc.finishedReason, LastTransitionTime: finishedAt}
 			ready := metav1.Condition{Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: tc.finishedReason, LastTransitionTime: finishedAt}
-			if tc.finishedReason == "" {
-				finished.Status, finished.Reason = metav1.ConditionFalse, sandboxv1beta1.SandboxReasonNotFinished
-				ready.Status, ready.Reason = metav1.ConditionTrue, "SandboxReady"
-			}
 			claim := &extensionsv1beta1.SandboxClaim{
 				ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "claim-uid"},
 				Spec: extensionsv1beta1.SandboxClaimSpec{
@@ -9856,13 +9850,10 @@ func TestSandboxClaimFinishedDoesNotReplaceDeletedSandbox(t *testing.T) {
 				},
 			}
 			// The claim still names its Sandbox, but that Sandbox was deleted, so no object exists.
-			objects := []client.Object{template, warmPool, claim}
+			candidate := newPoolCandidateSandbox("pool-sb-1")
+			objects := []client.Object{template, warmPool, claim, candidate}
 			warmSandboxQueue := queue.NewSimpleSandboxQueue()
-			if tc.warmCandidate {
-				candidate := newPoolCandidateSandbox("pool-sb-1")
-				objects = append(objects, candidate)
-				warmSandboxQueue.Add(queue.GetNamespacedWarmPoolName("default", "test-pool"), queue.SandboxKey{Namespace: "default", Name: candidate.Name})
-			}
+			warmSandboxQueue.Add(queue.GetNamespacedWarmPoolName("default", "test-pool"), queue.SandboxKey{Namespace: "default", Name: candidate.Name})
 
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).
 				WithObjects(objects...).
@@ -9881,22 +9872,18 @@ func TestSandboxClaimFinishedDoesNotReplaceDeletedSandbox(t *testing.T) {
 			result, err := reconciler.Reconcile(ctx, req)
 			require.NoError(t, err)
 
-			var replacement sandboxv1beta1.Sandbox
-			getErr := fakeClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "test-claim"}, &replacement)
-			if tc.finishedReason == "" {
-				require.NoError(t, getErr, "a claim that hasn't finished must still get a replacement")
-				return
-			}
-			require.True(t, k8errors.IsNotFound(getErr), "a finished claim must not get a new Sandbox")
-
 			var updated extensionsv1beta1.SandboxClaim
 			require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &updated))
-			require.Empty(t, updated.Status.SandboxStatus.Name, "the binding to the deleted Sandbox must be cleared")
-			if tc.warmCandidate {
-				var candidate sandboxv1beta1.Sandbox
-				require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pool-sb-1"}, &candidate))
-				require.True(t, metav1.IsControlledBy(&candidate, warmPool), "the warm member must stay in the pool")
+			if tc.replaced {
+				require.Equal(t, "pool-sb-1", updated.Status.SandboxStatus.Name, "a failed claim still adopts a ready warm member")
+				return
 			}
+			var replacement sandboxv1beta1.Sandbox
+			getErr := fakeClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "test-claim"}, &replacement)
+			require.True(t, k8errors.IsNotFound(getErr), "a succeeded claim must not get a new Sandbox")
+			require.Empty(t, updated.Status.SandboxStatus.Name, "the binding to the deleted Sandbox must be cleared")
+			require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pool-sb-1"}, candidate))
+			require.True(t, metav1.IsControlledBy(candidate, warmPool), "the warm member must stay in the pool")
 
 			gotFinished := meta.FindStatusCondition(updated.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
 			require.NotNil(t, gotFinished)

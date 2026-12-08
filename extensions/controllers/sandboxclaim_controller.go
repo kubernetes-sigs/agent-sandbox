@@ -671,10 +671,11 @@ func (r *SandboxClaimReconciler) reconcileActive(ctx context.Context, claim *ext
 		return sandbox, nil
 	}
 
-	// A finished claim gets no new Sandbox. The workload would run again, and
-	// the new Sandbox would reset Finished and stop ttlSecondsAfterFinished.
-	if claimFinished(claim) {
-		logger.V(1).Info("Sandbox of a finished claim is gone; not creating a replacement", "claim", claim.Name)
+	// A succeeded claim gets no new Sandbox. The workload would run again, and
+	// the new Sandbox would reset Finished, so ttlSecondsAfterFinished would start
+	// over.
+	if claimSucceeded(claim) {
+		logger.V(1).Info("Not creating Sandbox because the claim's Pod succeeded", "claim", claim.Name)
 		return nil, nil
 	}
 
@@ -1109,13 +1110,13 @@ func (r *SandboxClaimReconciler) computeReadyCondition(claim *extensionsv1beta1.
 	}
 
 	if sandbox == nil {
-		// A finished claim gets no new Sandbox, so keep its terminal reason.
-		if finished := lifecycle.FinishedCondition(claim.Status.Conditions, string(v1beta1.SandboxConditionFinished)); finished != nil {
+		// A succeeded claim gets no new Sandbox, so keep its terminal reason.
+		if claimSucceeded(claim) {
 			return metav1.Condition{
 				Type:               string(v1beta1.SandboxConditionReady),
 				Status:             metav1.ConditionFalse,
-				Reason:             finished.Reason,
-				Message:            "Sandbox finished and was deleted. A finished claim does not get a new Sandbox.",
+				Reason:             v1beta1.SandboxReasonPodSucceeded,
+				Message:            "Pod succeeded and its Sandbox was deleted. A succeeded claim does not get a new Sandbox.",
 				ObservedGeneration: claim.Generation,
 			}
 		}
@@ -2316,9 +2317,12 @@ func claimForcesColdStart(claim *extensionsv1beta1.SandboxClaim) bool {
 	return len(claim.Spec.Env) > 0 || len(claim.Spec.VolumeClaimTemplates) > 0
 }
 
-// claimFinished reports whether the claim's workload finished (Finished=True).
-func claimFinished(claim *extensionsv1beta1.SandboxClaim) bool {
-	return lifecycle.FinishedCondition(claim.Status.Conditions, string(v1beta1.SandboxConditionFinished)) != nil
+// claimSucceeded reports whether the claim's workload succeeded
+// (Finished=True/PodSucceeded). A failed claim can still be recovered by
+// deleting its Sandbox.
+func claimSucceeded(claim *extensionsv1beta1.SandboxClaim) bool {
+	finished := lifecycle.FinishedCondition(claim.Status.Conditions, string(v1beta1.SandboxConditionFinished))
+	return finished != nil && finished.Reason == v1beta1.SandboxReasonPodSucceeded
 }
 
 func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, _ *extensionsv1beta1.SandboxTemplate) (*v1beta1.Sandbox, error) {
@@ -2504,8 +2508,8 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 		return sandbox, nil
 	}
 
-	// A finished claim never adopts, and the caller doesn't cold-create either.
-	if claimFinished(claim) {
+	// A succeeded claim never adopts a warm Sandbox.
+	if claimSucceeded(claim) {
 		return nil, nil
 	}
 

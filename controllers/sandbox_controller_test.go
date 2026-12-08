@@ -308,6 +308,293 @@ func TestServiceReconcileWithStaleCache(t *testing.T) {
 	}
 }
 
+func routingConflictFixture() (*sandboxv1beta1.Sandbox, *corev1.Pod, *corev1.Service) {
+	sb, pod := postAdoptionFixture()
+	sb.Spec.Service = new(true)
+	delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
+	pod.UID = "retained-pod"
+	pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+		Type: corev1.PodScheduled, Status: corev1.ConditionTrue,
+	})
+	oldTransition := metav1.NewTime(time.Now().Add(-time.Hour))
+	sb.Status = sandboxv1beta1.SandboxStatus{
+		Service: sb.Name, ServiceFQDN: sb.Name + "." + sb.Namespace + ".svc.cluster.local",
+		LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sb.Name),
+		PodIPs:        []string{"10.0.0.9"}, NodeName: pod.Spec.NodeName,
+		Conditions: []metav1.Condition{
+			{Type: "Ready", Status: metav1.ConditionTrue, Reason: sandboxv1beta1.SandboxReasonDependenciesReady,
+				ObservedGeneration: sb.Generation - 1, LastTransitionTime: oldTransition},
+			{Type: "PodScheduled", Status: metav1.ConditionTrue, Reason: sandboxv1beta1.SandboxReasonPodScheduled,
+				ObservedGeneration: sb.Generation - 1, LastTransitionTime: oldTransition},
+		},
+	}
+	service := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: sb.Name, Namespace: sb.Namespace, UID: "retained-service",
+			Labels:          map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)},
+			OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sb.Name)},
+		},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: corev1.ClusterIPNone,
+			Selector:  map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sb.Name)},
+			Ports:     servicePortsForSandbox(sb),
+		},
+	}
+	return sb, pod, service
+}
+
+func TestRoutingConflictsAcrossReconciles(t *testing.T) {
+	for _, mode := range []string{"service", "pod", "both", "service-adoption", "pod-adoption", "service-metadata"} {
+		for _, ready := range []bool{true, false} {
+			for _, window := range []time.Duration{0, time.Second} {
+				t.Run(fmt.Sprintf("%s/ready=%t/window=%s", mode, ready, window), func(t *testing.T) {
+					sb, pod, service := routingConflictFixture()
+					if !ready {
+						pod.Status.Conditions[0].Status = corev1.ConditionFalse
+					}
+					switch mode {
+					case "service-adoption":
+						service.OwnerReferences = nil
+					case "pod-adoption":
+						pod.OwnerReferences = nil
+					case "service-metadata":
+						service.Spec.Selector = map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}
+						service.Labels = nil
+						service.Spec.Ports = []corev1.ServicePort{{Port: 81}}
+					}
+					var cachedPod *corev1.Pod
+					var cachedService *corev1.Service
+					stale := false
+					statusWrites := 0
+					cl := newFakeClientWithInterceptor(interceptor.Funcs{
+						Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							switch obj := obj.(type) {
+							case *corev1.Pod:
+								if stale && (mode == "pod" || mode == "both" || mode == "pod-adoption") {
+									cachedPod.DeepCopyInto(obj)
+									return nil
+								}
+								if err := c.Get(ctx, key, obj, opts...); err != nil {
+									return err
+								}
+								if cachedPod == nil {
+									cachedPod = obj.DeepCopy()
+								}
+								return nil
+							case *corev1.Service:
+								if stale && mode != "pod" && mode != "pod-adoption" {
+									cachedService.DeepCopyInto(obj)
+									return nil
+								}
+								if err := c.Get(ctx, key, obj, opts...); err != nil {
+									return err
+								}
+								if cachedService == nil {
+									cachedService = obj.DeepCopy()
+								}
+								return nil
+							}
+							return c.Get(ctx, key, obj, opts...)
+						},
+						SubResourcePatch: func(ctx context.Context, c client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+							statusWrites++
+							return c.SubResource(name).Patch(ctx, obj, patch, opts...)
+						},
+					}, sb, pod, service)
+					r := newWbReconciler(t, cl, window)
+					req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+					_, err := r.Reconcile(t.Context(), req)
+					require.NoError(t, err)
+					before := getWbSandbox(t, cl)
+					assert.Equal(t, ready, meta.IsStatusConditionTrue(before.Status.Conditions, "Ready"))
+					before.Generation++
+					require.NoError(t, cl.Update(t.Context(), before))
+					statusWrites = 0
+					stale = true
+					for range 3 {
+						_, err = r.Reconcile(t.Context(), req)
+						require.True(t, k8serrors.IsConflict(err), "conflict must remain an error to trigger retry: %v", err)
+						assert.Equal(t, before.Status, getWbSandbox(t, cl).Status)
+					}
+					assert.Zero(t, statusWrites, "conflict passes must not write status")
+					stale = false
+					_, err = r.Reconcile(t.Context(), req)
+					require.NoError(t, err)
+					after := getWbSandbox(t, cl)
+					assert.Equal(t, ready, meta.IsStatusConditionTrue(after.Status.Conditions, "Ready"))
+					assert.Equal(t, after.Generation, meta.FindStatusCondition(after.Status.Conditions, "Ready").ObservedGeneration)
+					assert.Equal(t, pod.UID, getWbPod(t, cl).UID)
+					live := &corev1.Service{}
+					require.NoError(t, cl.Get(t.Context(), req.NamespacedName, live))
+					assert.Equal(t, service.UID, live.UID)
+					assert.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sb.UID)}, live.Spec.Selector)
+				})
+			}
+		}
+	}
+}
+
+func TestRoutingConflictWithOtherErrors(t *testing.T) {
+	for _, kind := range []string{"pod", "service"} {
+		for _, permanent := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/permanent=%t", kind, permanent), func(t *testing.T) {
+				sb, pod, service := routingConflictFixture()
+				sb.Spec.VolumeClaimTemplates = []sandboxv1beta1.PersistentVolumeClaimTemplate{{
+					EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "data"},
+				}}
+				var realErr error = k8serrors.NewForbidden(corev1.Resource("persistentvolumeclaims"), "data", errors.New("PVC permission denied"))
+				if permanent {
+					realErr = k8serrors.NewInvalid(schema.GroupKind{Kind: "PersistentVolumeClaim"}, "data",
+						field.ErrorList{field.Invalid(field.NewPath("spec"), "", "invalid PVC configuration")})
+				}
+				conflict := k8serrors.NewConflict(corev1.Resource(kind+"s"), sb.Name, errors.New("stale routing write"))
+				failPatch := true
+				cl := newFakeClientWithInterceptor(interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if _, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+							return realErr
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+					Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+						_, isPod := obj.(*corev1.Pod)
+						_, isService := obj.(*corev1.Service)
+						if failPatch && ((kind == "pod" && isPod) || (kind == "service" && isService)) {
+							return conflict
+						}
+						return c.Patch(ctx, obj, patch, opts...)
+					},
+				}, sb, pod, service)
+				r := newWbReconciler(t, cl, 0)
+				req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+				before := getWbSandbox(t, cl).Status
+				_, err := r.Reconcile(t.Context(), req)
+				require.ErrorIs(t, err, conflict)
+				require.ErrorIs(t, err, realErr, "the real error must not be silently discarded")
+				assert.Equal(t, before, getWbSandbox(t, cl).Status, "any routing conflict defers the status write")
+				failPatch = false
+				_, err = r.Reconcile(t.Context(), req)
+				if permanent {
+					require.NoError(t, err, "validation errors should not retry once the conflict is resolved")
+				} else {
+					require.ErrorIs(t, err, realErr)
+				}
+				ready := meta.FindStatusCondition(getWbSandbox(t, cl).Status.Conditions, "Ready")
+				require.NotNil(t, ready)
+				assert.Equal(t, metav1.ConditionFalse, ready.Status)
+				assert.Contains(t, ready.Message, realErr.Error(), "the next nonconflicting pass must publish the real failure")
+			})
+		}
+	}
+}
+
+func TestRoutingConflictRechecksOwnership(t *testing.T) {
+	for _, kind := range []string{"pod", "service"} {
+		t.Run(kind, func(t *testing.T) {
+			sb, pod, service := routingConflictFixture()
+			changed := false
+			cl := newFakeClientWithInterceptor(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					_, isPod := obj.(*corev1.Pod)
+					_, isService := obj.(*corev1.Service)
+					if !changed && ((kind == "pod" && isPod) || (kind == "service" && isService)) {
+						live := obj.DeepCopyObject().(client.Object)
+						require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), live))
+						owner := sandboxControllerRef("replacement")
+						owner.UID = "replacement-uid"
+						live.SetOwnerReferences([]metav1.OwnerReference{owner})
+						require.NoError(t, c.Update(ctx, live))
+						changed = true
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}, sb, pod, service)
+			r := newWbReconciler(t, cl, 0)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+			before := getWbSandbox(t, cl).Status
+			_, err := r.Reconcile(t.Context(), req)
+			require.True(t, k8serrors.IsConflict(err), "ownership race must reject the patch: %v", err)
+			assert.Equal(t, before, getWbSandbox(t, cl).Status)
+			_, err = r.Reconcile(t.Context(), req)
+			require.ErrorContains(t, err, "owned by")
+			ready := meta.FindStatusCondition(getWbSandbox(t, cl).Status.Conditions, "Ready")
+			require.NotNil(t, ready)
+			assert.Equal(t, metav1.ConditionFalse, ready.Status)
+			assert.Contains(t, ready.Message, "owned by")
+			var live client.Object = &corev1.Service{}
+			if kind == "pod" {
+				live = &corev1.Pod{}
+			}
+			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, live))
+			assert.Equal(t, types.UID("replacement-uid"), metav1.GetControllerOf(live).UID)
+		})
+	}
+}
+
+func TestRoutingConflictLifecycle(t *testing.T) {
+	for _, mode := range []string{"suspend", "disable-service", "failed-pod", "expire-on-retry"} {
+		t.Run(mode, func(t *testing.T) {
+			sb, pod, service := routingConflictFixture()
+			switch mode {
+			case "suspend":
+				sb.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+			case "disable-service":
+				sb.Spec.Service = new(false)
+			case "failed-pod":
+				pod.Status.Phase = corev1.PodFailed
+			}
+			failPatch := true
+			cl := newFakeClientWithInterceptor(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					_, isPod := obj.(*corev1.Pod)
+					_, isService := obj.(*corev1.Service)
+					if failPatch && ((mode == "disable-service" && isPod) || (mode != "disable-service" && isService)) {
+						return k8serrors.NewConflict(corev1.Resource("routing"), obj.GetName(), errors.New("stale version"))
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}, sb, pod, service)
+			r := newWbReconciler(t, cl, 0)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+			before := getWbSandbox(t, cl).Status
+			_, err := r.Reconcile(t.Context(), req)
+			require.True(t, k8serrors.IsConflict(err), "must retry: %v", err)
+			assert.Equal(t, before, getWbSandbox(t, cl).Status)
+			if mode == "suspend" {
+				assert.True(t, k8serrors.IsNotFound(cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{})), "conflict must not block Pod deletion")
+			}
+			if mode == "disable-service" {
+				assert.True(t, k8serrors.IsNotFound(cl.Get(t.Context(), req.NamespacedName, &corev1.Service{})), "conflict must not block Service deletion")
+			}
+			if mode == "expire-on-retry" {
+				live := getWbSandbox(t, cl)
+				live.Spec.ShutdownTime = new(metav1.NewTime(time.Now().Add(-time.Minute)))
+				require.NoError(t, cl.Update(t.Context(), live))
+			}
+			failPatch = false
+			_, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			status := getWbSandbox(t, cl).Status
+			ready := meta.FindStatusCondition(status.Conditions, "Ready")
+			require.NotNil(t, ready)
+			switch mode {
+			case "suspend":
+				assert.True(t, meta.IsStatusConditionTrue(status.Conditions, "Suspended"))
+				assert.Equal(t, sandboxv1beta1.SandboxReasonSuspended, ready.Reason)
+				assert.Empty(t, status.PodIPs)
+				assert.Empty(t, status.NodeName)
+			case "disable-service":
+				assert.Empty(t, status.Service)
+				assert.Empty(t, status.ServiceFQDN)
+			case "failed-pod":
+				assert.Equal(t, sandboxv1beta1.SandboxReasonPodFailed, ready.Reason)
+			case "expire-on-retry":
+				assert.Equal(t, sandboxv1beta1.SandboxReasonExpired, ready.Reason)
+			}
+		})
+	}
+}
+
 func TestServiceReconcileContinuesAfterPodError(t *testing.T) {
 	for _, mode := range []string{"create", "legacy", "uid", "unowned"} {
 		t.Run(mode, func(t *testing.T) {

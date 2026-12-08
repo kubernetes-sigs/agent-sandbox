@@ -482,6 +482,10 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		var recreateRequeue time.Duration
 		recreateRequeue, err = r.reconcileChildResources(ctx, sandbox, wd)
+		if _, conflict := errors.AsType[*childResourceConflictError](err); conflict {
+			// Retry without publishing status derived from stale child objects.
+			return ctrl.Result{}, err
+		}
 		expiredAfterReconcile, requeueAfter := checkSandboxExpiry(sandbox, time.Now())
 		result.RequeueAfter = requeueAfter
 		if expiredAfterReconcile {
@@ -530,6 +534,13 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 // Sandbox whose namespace is terminating; normally it is gone by then.
 const namespaceTerminatingRequeue = 30 * time.Second
 
+type childResourceConflictError struct {
+	err error
+}
+
+func (e *childResourceConflictError) Error() string { return e.err.Error() }
+func (e *childResourceConflictError) Unwrap() error { return e.err }
+
 func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, wd *writeDeferral) (time.Duration, error) {
 	// Create a hash from the sandbox.Name and use it as label value
 	nameHash := NameHash(sandbox.Name)
@@ -577,6 +588,12 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	if serviceDisabled || !isMultipleSandboxPodsError(podErr) {
 		svc, svcErr = r.reconcileService(ctx, sandbox, nameHash, podErr == nil)
 		recordChildErr(svcErr)
+	}
+
+	if k8serrors.IsConflict(podErr) || k8serrors.IsConflict(svcErr) {
+		// Include any independent errors in the retry, but defer all status
+		// changes until the conflicting child writes can be reevaluated.
+		return recreateRequeue, &childResourceConflictError{err: conditionErrors}
 	}
 
 	if svcErr == nil && podErr == nil && sandbox.UID != "" && (pod != nil || sandbox.Status.LabelSelector != "") {

@@ -557,9 +557,6 @@ def main(warmpool_name: str, gateway_name: str | None, api_url: str | None, name
 
     try:
         run_client_tests(client, warmpool_name, namespace)
-
-    except Exception as e:
-        print(f"\n--- An error occurred during the test: {e} ---")
     finally:
         print("Cleaning up all sandboxes...")
         client.delete_all()

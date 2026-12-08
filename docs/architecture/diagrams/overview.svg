@@ -1,0 +1,648 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg width="1784.01pt" height="912.3pt" viewBox="0.00 0.00 1784.01 912.3" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<defs>
+<image id="i0" xlink:href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB3aWR0aD0iNDUiIGhlaWdodD0iNDUiPjxpbWFnZSB4PSIwIiB5PSIwIiB3aWR0aD0iNDUiIGhlaWdodD0iNDUiIG9wYWNpdHk9IjEiIHhsaW5rOmhyZWY9ImRhdGE6aW1hZ2Uvc3ZnK3htbDtiYXNlNjQsUEQ5NGJXd2dkbVZ5YzJsdmJqMGlNUzR3SWlCbGJtTnZaR2x1WnowaWRYUm1MVGdpUHo0S1BITjJaeUI0Yld4dWN6MGlhSFIwY0RvdkwzZDNkeTUzTXk1dmNtY3ZNakF3TUM5emRtY2lJSFpsY25OcGIyNDlJakV1TVNJZ2VEMGlNSEI0SWlCNVBTSXdjSGdpSUhacFpYZENiM2c5SWpBZ01DQXpNREFnTXpBd0lpQnpkSGxzWlQwaVpXNWhZbXhsTFdKaFkydG5jbTkxYm1RNmJtVjNJREFnTUNBek1EQWdNekF3T3lJZ2VHMXNPbk53WVdObFBTSndjbVZ6WlhKMlpTSStDanh6ZEhsc1pTQjBlWEJsUFNKMFpYaDBMMk56Y3lJK0Nna3VjM1F3ZTJacGJHdzZJek0zTTBNME1UdDlDZ2t1YzNReU1udG1hV3hzT2lOR1JqY3dORE03ZlFvSkxuTjBNak43Wm1sc2JEb2pRa1l6TmpCRE8zMEtDUzV6ZERJMGUyWnBiR3c2STBGQ016QXdRanQ5Q2p3dmMzUjViR1UrQ2p4emVXMWliMndnYVdROUlrRWlJSFpwWlhkQ2IzZzlJaTB6TWlBdE1Ua3VPU0EyTkNBek9TNDNJajRLQ1R4d1lYUm9JR05zWVhOelBTSnpkREFpSUdROUlrMHRNak11TXl3eE9TNDJZeTB5TGprdE1DNDJMVFl0TWk0NUxUY3VOQzAxTGpWRExUTXlMREV4TGpZdE16SXNNVEV0TXpJc01DNHlZekF0TlM0M0xEQXVNUzB4TUM0MUxEQXVNaTB4TVM0eVl6QXVPUzAwTGpRc05DNHpMVGN1T0N3NExqY3RPQzQzSUNBZ1l6RXVNeTB3TGpJc01UZ3VOaTB3TGpRc01UZ3VOaTB3TGpGak1Dd3dMakl0TVM0MUxEWXRNUzQxTERaak1Dd3dMVE11TVN3d0xqY3ROaTQ0TERFdU5XTXRPQzQzTERFdU9TMDRMalFzTVM0NExUa3VNU3d5TGpkc0xUQXVOaXd3TGpkV09DNDRiREF1Tml3d0xqZ2dJQ0JqTUM0M0xEQXVPU3d3TGpVc01DNDRMRGt1TVN3eUxqZHNOaTQ0TERFdU5XTXdMakVzTUN3eExqVXNOUzQ0TERFdU5TdzJReTAwTGpVc01qQXRNakl1TVN3eE9TNDVMVEl6TGpNc01Ua3VOa3d0TWpNdU15d3hPUzQyZWlCTk5DNDJMREU1TGpaak1DMHdMalFzTVM0MExUVXVOeXd4TGpVdE5TNDVJQ0FnWXpBdE1DNHhMRE11TXkwd0xqZ3NOeTR6TFRFdU4yTTBMVEF1T0N3M0xqVXRNUzQzTERjdU9DMHhMamxqTUM0MExUQXVNaXd3TGpndE1DNDJMREV0TVdNd0xqUXRNQzQzTERBdU5DMHhMalFzTUM0MExUa3VNbk13TFRndU5TMHdMalF0T1M0eVl5MHdMak10TUM0MExUQXVOaTB3TGpndE1TMHhJQ0FnWXkwd0xqTXRNQzR5TFRNdU9DMHhMVGN1T0MweExqbHNMVGN1TXkweExqZGpMVEF1TVMwd0xqRXRNUzQxTFRVdU5DMHhMalV0TlM0NVl6QXRNQzR6TERFdU55MHdMak1zT1M0MExUQXVNbU14TUM0MUxEQXVNU3d4TUM0MkxEQXVNU3d4TXk0ekxERXVPU0FnSUdNeExqa3NNUzR6TERNdU5Dd3pMaklzTkM0eExEVXVORU16TWkweE1DNDVMRE15TFRFd0xqY3NNeklzTUhNd0xERXdMamt0TUM0MkxERXlMalZqTFRBdU9Dd3lMakl0TWk0eUxEUXVNUzAwTGpFc05TNDBZeTB5TGpjc01TNDRMVEl1T0N3eExqZ3RNVE11TXl3eExqa2dJQ0JETmk0MExERTVMamtzTkM0MkxERTVMamtzTkM0MkxERTVMalpNTkM0MkxERTVMalo2SUUwdE5pNHhMREF1TldNdE1DNHhMVEF1TXkwd0xqRXRNQzQxTERBdE1DNDRReTAyTGpFdE1DNDNMVFV1Tnkwd0xqY3NNQzB3TGpoc05pNHhMREIyTVM0M2FDMDJJQ0FnUXkwMUxEQXVPQzAyTERBdU9DMDJMakVzTUM0MVRDMDJMakVzTUM0MWVpSWdMejRLUEM5emVXMWliMncrQ2p4bklHbGtQU0xqZzZ6amdxVGpnNlRqZzd4Zk0rT0JydU9DcytPRGxPT0R2RjgwSWo0S0NUeG5QZ29KQ1R4d1lYUm9JR05zWVhOelBTSnpkREl5SWlCa1BTSk5Nak13TGpVc01qWTFTRGd4VmpNMWFERTBPUzQxWXpFeUxqY3NNQ3d5TXl3eE1DNDBMREl6TERJemRqRTRORU15TlRNdU5Td3lOVFF1Tnl3eU5ETXVNaXd5TmpVc01qTXdMalVzTWpZMWVpSWdMejRLQ1FrOGNHRjBhQ0JqYkdGemN6MGljM1F5TXlJZ1pEMGlUVFk1TGpVc016VklPREYyTWpNd1NEWTVMalZqTFRFeUxqWXNNQzB5TXkweE1DNHpMVEl6TFRJelZqVTRRelEyTGpVc05EVXVOQ3cxTmk0NUxETTFMRFk1TGpVc016VjZJaUF2UGdvSkNUeG5QZ29KQ1FrOFkybHlZMnhsSUdOc1lYTnpQU0p6ZERJMElpQmplRDBpTVRZeExqVWlJR041UFNJeE1qY2lJSEk5SWpJeklpQXZQZ29KQ1FrOGNHRjBhQ0JqYkdGemN6MGljM1F5TkNJZ1pEMGlUVEl3TVM0NExERTROQzQxWXpBc01DMHhNQzQ1TFRJekxUUXdMak10TWpOekxUUXdMak1zTWpNdE5EQXVNeXd5TTFZeE9UWm9PREF1TlZZeE9EUXVOWG9pSUM4K0Nna0pQQzluUGdvSlBDOW5QZ284TDJjK0Nqd3ZjM1puUGdvPSIvPjwvc3ZnPg==" width="27px" height="27px"/>
+<image id="i1" xlink:href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB3aWR0aD0iNDUiIGhlaWdodD0iNDUiPjxpbWFnZSB4PSIxOCIgeT0iMCIgd2lkdGg9IjI3IiBoZWlnaHQ9IjI3IiBvcGFjaXR5PSIxIiB4bGluazpocmVmPSJkYXRhOmltYWdlL3N2Zyt4bWw7YmFzZTY0LFBITjJaeUI0Yld4dWN6MGlhSFIwY0RvdkwzZDNkeTUzTXk1dmNtY3ZNakF3TUM5emRtY2lJSGRwWkhSb1BTSXlOQ0lnYUdWcFoyaDBQU0l5TkNJZ2RtbGxkMEp2ZUQwaU1DQXdJREkwSURJMElqNDhjbVZqZENCM2FXUjBhRDBpTWpRaUlHaGxhV2RvZEQwaU1qUWlJSEo0UFNJMElpQm1hV3hzUFNJak5UWTJOVGRCSWk4K1BHY2dkSEpoYm5ObWIzSnRQU0owY21GdWMyeGhkR1VvTkM0eUlEUXVNaWtnYzJOaGJHVW9NQzQyTlNraUlHWnBiR3c5SW01dmJtVWlJSE4wY205clpUMGlJMFpHUmtaR1JpSWdjM1J5YjJ0bExYZHBaSFJvUFNJeUxqTWlJSE4wY205clpTMXNhVzVsWTJGd1BTSnliM1Z1WkNJZ2MzUnliMnRsTFd4cGJtVnFiMmx1UFNKeWIzVnVaQ0krUEhCaGRHZ2daRDBpVFRRZ05tZ3hNRTB4T0NBMmFESk5OQ0F4TW1nelRURXhJREV5YURsTk5DQXhPR2c0VFRFMklERTRhRFFpTHo0OFkybHlZMnhsSUdONFBTSXhOaUlnWTNrOUlqWWlJSEk5SWpJaUx6NDhZMmx5WTJ4bElHTjRQU0k1SWlCamVUMGlNVElpSUhJOUlqSWlMejQ4WTJseVkyeGxJR040UFNJeE5DSWdZM2s5SWpFNElpQnlQU0l5SWk4K1BDOW5Qand2YzNablBnbz0iLz48L3N2Zz4=" width="27px" height="27px"/>
+<image id="i2" xlink:href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB3aWR0aD0iMTQzIiBoZWlnaHQ9IjQ1Ij48aW1hZ2UgeD0iMCIgeT0iMCIgd2lkdGg9IjQ1IiBoZWlnaHQ9IjQ1IiBvcGFjaXR5PSIxIiB4bGluazpocmVmPSJkYXRhOmltYWdlL3N2Zyt4bWw7YmFzZTY0LFBITjJaeUI0Yld4dWN6MGlhSFIwY0RvdkwzZDNkeTUzTXk1dmNtY3ZNakF3TUM5emRtY2lJSGRwWkhSb1BTSXlOQ0lnYUdWcFoyaDBQU0l5TkNJZ2RtbGxkMEp2ZUQwaU1DQXdJREkwSURJMElqNDhjbVZqZENCM2FXUjBhRDBpTWpRaUlHaGxhV2RvZEQwaU1qUWlJSEo0UFNJMElpQm1hV3hzUFNJak9VRTJRVEV5SWk4K1BHY2dkSEpoYm5ObWIzSnRQU0owY21GdWMyeGhkR1VvTkM0eUlEUXVNaWtnYzJOaGJHVW9NQzQyTlNraUlHWnBiR3c5SW01dmJtVWlJSE4wY205clpUMGlJMFpHUmtaR1JpSWdjM1J5YjJ0bExYZHBaSFJvUFNJeUxqTWlJSE4wY205clpTMXNhVzVsWTJGd1BTSnliM1Z1WkNJZ2MzUnliMnRsTFd4cGJtVnFiMmx1UFNKeWIzVnVaQ0krUEhCaGRHZ2daRDBpVFRFeUlESXVPR3c0TGpVZ05DNDJkamt1TWt3eE1pQXlNUzR5YkMwNExqVXROQzQyVmpjdU5Ib2lMejQ4Y0dGMGFDQmtQU0pOTXk0MUlEY3VORXd4TWlBeE1tdzRMalV0TkM0MlRURXlJREV5ZGprdU1pSXZQand2Wno0OEwzTjJaejRLIi8+PGltYWdlIHg9IjY3IiB5PSIwIiB3aWR0aD0iMjciIGhlaWdodD0iMjciIG9wYWNpdHk9IjEiIHhsaW5rOmhyZWY9ImRhdGE6aW1hZ2Uvc3ZnK3htbDtiYXNlNjQsUEhOMlp5QjRiV3h1Y3owaWFIUjBjRG92TDNkM2R5NTNNeTV2Y21jdk1qQXdNQzl6ZG1jaUlIZHBaSFJvUFNJeU5DSWdhR1ZwWjJoMFBTSXlOQ0lnZG1sbGQwSnZlRDBpTUNBd0lESTBJREkwSWo0OGNtVmpkQ0IzYVdSMGFEMGlNalFpSUdobGFXZG9kRDBpTWpRaUlISjRQU0kwSWlCbWFXeHNQU0lqTlRZMk5UZEJJaTgrUEdjZ2RISmhibk5tYjNKdFBTSjBjbUZ1YzJ4aGRHVW9OQzR5SURRdU1pa2djMk5oYkdVb01DNDJOU2tpSUdacGJHdzlJbTV2Ym1VaUlITjBjbTlyWlQwaUkwWkdSa1pHUmlJZ2MzUnliMnRsTFhkcFpIUm9QU0l5TGpNaUlITjBjbTlyWlMxc2FXNWxZMkZ3UFNKeWIzVnVaQ0lnYzNSeWIydGxMV3hwYm1WcWIybHVQU0p5YjNWdVpDSStQSEJoZEdnZ1pEMGlUVFFnTm1neE1FMHhPQ0EyYURKTk5DQXhNbWd6VFRFeElERXlhRGxOTkNBeE9HZzRUVEUySURFNGFEUWlMejQ4WTJseVkyeGxJR040UFNJeE5pSWdZM2s5SWpZaUlISTlJaklpTHo0OFkybHlZMnhsSUdONFBTSTVJaUJqZVQwaU1USWlJSEk5SWpJaUx6NDhZMmx5WTJ4bElHTjRQU0l4TkNJZ1kzazlJakU0SWlCeVBTSXlJaTgrUEM5blBqd3ZjM1puUGdvPSIvPjxpbWFnZSB4PSIxMTYiIHk9IjAiIHdpZHRoPSIyNyIgaGVpZ2h0PSIyNyIgb3BhY2l0eT0iMSIgeGxpbms6aHJlZj0iZGF0YTppbWFnZS9zdmcreG1sO2Jhc2U2NCxQSE4yWnlCNGJXeHVjejBpYUhSMGNEb3ZMM2QzZHk1M015NXZjbWN2TWpBd01DOXpkbWNpSUhkcFpIUm9QU0l5TkNJZ2FHVnBaMmgwUFNJeU5DSWdkbWxsZDBKdmVEMGlNQ0F3SURJMElESTBJajQ4Y21WamRDQjNhV1IwYUQwaU1qUWlJR2hsYVdkb2REMGlNalFpSUhKNFBTSTBJaUJtYVd4c1BTSWpOVFkyTlRkQklpOCtQR2NnZEhKaGJuTm1iM0p0UFNKMGNtRnVjMnhoZEdVb05DNHlJRFF1TWlrZ2MyTmhiR1VvTUM0Mk5Ta2lJR1pwYkd3OUltNXZibVVpSUhOMGNtOXJaVDBpSTBaR1JrWkdSaUlnYzNSeWIydGxMWGRwWkhSb1BTSXlMak1pSUhOMGNtOXJaUzFzYVc1bFkyRndQU0p5YjNWdVpDSWdjM1J5YjJ0bExXeHBibVZxYjJsdVBTSnliM1Z1WkNJK1BIQmhkR2dnWkQwaVRUUWdObWd4TUUweE9DQTJhREpOTkNBeE1tZ3pUVEV4SURFeWFEbE5OQ0F4T0dnNFRURTJJREU0YURRaUx6NDhZMmx5WTJ4bElHTjRQU0l4TmlJZ1kzazlJallpSUhJOUlqSWlMejQ4WTJseVkyeGxJR040UFNJNUlpQmplVDBpTVRJaUlISTlJaklpTHo0OFkybHlZMnhsSUdONFBTSXhOQ0lnWTNrOUlqRTRJaUJ5UFNJeUlpOCtQQzluUGp3dmMzWm5QZ289Ii8+PC9zdmc+" width="84.9706px" height="27px"/>
+<image id="i3" xlink:href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB3aWR0aD0iNDUiIGhlaWdodD0iNDUiPjxpbWFnZSB4PSIwIiB5PSIwIiB3aWR0aD0iNDUiIGhlaWdodD0iNDUiIG9wYWNpdHk9IjEiIHhsaW5rOmhyZWY9ImRhdGE6aW1hZ2Uvc3ZnK3htbDtiYXNlNjQsUEQ5NGJXd2dkbVZ5YzJsdmJqMGlNUzR3SWlCbGJtTnZaR2x1WnowaWRYUm1MVGdpUHo0S1BITjJaeUI0Yld4dWN6MGlhSFIwY0RvdkwzZDNkeTUzTXk1dmNtY3ZNakF3TUM5emRtY2lJSFpsY25OcGIyNDlJakV1TVNJZ2VEMGlNSEI0SWlCNVBTSXdjSGdpSUhacFpYZENiM2c5SWpBZ01DQXpNREFnTXpBd0lpQnpkSGxzWlQwaVpXNWhZbXhsTFdKaFkydG5jbTkxYm1RNmJtVjNJREFnTUNBek1EQWdNekF3T3lJZ2VHMXNPbk53WVdObFBTSndjbVZ6WlhKMlpTSStDanh6ZEhsc1pTQjBlWEJsUFNKMFpYaDBMMk56Y3lJK0Nna3VjM1F5TW50bWFXeHNPaU13TURrNU1EQTdmUW84TDNOMGVXeGxQZ284WnlCcFpEMGk0NE9zNDRLazQ0T2s0NE84WHpQamdhN2pnclBqZzVUamc3d2lQZ29KUEhCaGRHZ2dZMnhoYzNNOUluTjBNaklpSUdROUlrMHpOQzR6TERFek15NHhhREV5TGpsMk56Y3VNVWd6TkM0ell5MDNMakVzTUMweE1pNDRMVFV1TnkweE1pNDVMVEV5TGpoak1Dd3dMREFzTUN3d0xEQldNVFEyUXpJeExqUXNNVE00TGprc01qY3VNaXd4TXpNdU1pd3pOQzR6TERFek15NHhJQ0FnUXpNMExqTXNNVE16TGpFc016UXVNeXd4TXpNdU1Td3pOQzR6TERFek15NHhlaUJOTWpRd0xERXhNeTQ1ZGpFd09TNHpZekFzTVRRdU1pMHhNUzQxTERJMUxqY3RNalV1Tnl3eU5TNDNTRGcxTGpkakxURTBMaklzTUMweU5TNDNMVEV4TGpVdE1qVXVOeTB5TlM0M1ZqRXhNeTQ1SUNBZ1l6QXRNVGN1Tnl3eE5DNDBMVE15TGpFc016SXVNUzB6TWk0eFl6QXNNQ3d3TERBc01Dd3dhRFExVmpVMll6QXROeTR4TERVdU9DMHhNaTQ1TERFeUxqa3RNVEl1T1dNM0xqRXNNQ3d4TWk0NUxEVXVPQ3d4TWk0NUxERXlMamwyTWpVdU4yZzBOU0FnSUVNeU1qVXVOaXc0TVM0M0xESTBNQ3c1Tmk0eExESTBNQ3d4TVRNdU9VTXlOREFzTVRFekxqZ3NNalF3TERFeE15NDVMREkwTUN3eE1UTXVPWG9nVFRFeU55NDFMREUwTm1Nd0xUZ3VPUzAzTGpJdE1UWXVNUzB4Tmk0eExURTJMakZ6TFRFMkxqRXNOeTR5TFRFMkxqRXNNVFl1TVNBZ0lITTNMaklzTVRZdU1Td3hOaTR4TERFMkxqRkRNVEl3TGpNc01UWXlMakVzTVRJM0xqVXNNVFUwTGprc01USTNMalVzTVRRMlF6RXlOeTQxTERFME5pd3hNamN1TlN3eE5EWXNNVEkzTGpVc01UUTJlaUJOTVRJMExqTXNNVGszTGpSSU9UZ3VObll4TWk0NWFESTFMamRXTVRrM0xqUjZJQ0FnSUUweE5qSXVPU3d4T1RjdU5HZ3RNalV1TjNZeE1pNDVhREkxTGpkV01UazNMalI2SUUweU1EUXVOaXd4TkRaak1DMDRMamt0Tnk0eUxURTJMakV0TVRZdU1TMHhOaTR4Y3kweE5pNHhMRGN1TWkweE5pNHhMREUyTGpGek55NHlMREUyTGpFc01UWXVNU3d4Tmk0eElDQWdRekU1Tnk0MExERTJNaTR4TERJd05DNDJMREUxTkM0NUxESXdOQzQyTERFME5rTXlNRFF1Tml3eE5EWXNNakEwTGpZc01UUTJMREl3TkM0MkxERTBObm9nVFRJd01TNDBMREU1Tnk0MGFDMHlOUzQzZGpFeUxqbG9NalV1TjFZeE9UY3VOSG9nVFRJM09DNDJMREUwTm5ZMU1TNDBJQ0FnWXpBc055NHhMVFV1Tnl3eE1pNDRMVEV5TGpnc01USXVPV013TERBc01Dd3dMREFzTUdndE1USXVPWFl0TnpjdU1XZ3hNaTQ1UXpJM01pNDRMREV6TXk0eExESTNPQzQyTERFek9DNDVMREkzT0M0MkxERTBOa015TnpndU5pd3hORFlzTWpjNExqWXNNVFEyTERJM09DNDJMREUwTm5vaUlDOCtDand2Wno0S1BDOXpkbWMrQ2c9PSIvPjwvc3ZnPg==" width="27px" height="27px"/>
+<image id="i4" xlink:href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB3aWR0aD0iNDUiIGhlaWdodD0iNDUiPjxpbWFnZSB4PSIwIiB5PSIwIiB3aWR0aD0iNDUiIGhlaWdodD0iNDUiIG9wYWNpdHk9IjEiIHhsaW5rOmhyZWY9ImRhdGE6aW1hZ2Uvc3ZnK3htbDtiYXNlNjQsUEhOMlp5QjRiV3h1Y3owaWFIUjBjRG92TDNkM2R5NTNNeTV2Y21jdk1qQXdNQzl6ZG1jaUlIZHBaSFJvUFNJeU5DSWdhR1ZwWjJoMFBTSXlOQ0lnZG1sbGQwSnZlRDBpTUNBd0lESTBJREkwSWo0OGNtVmpkQ0IzYVdSMGFEMGlNalFpSUdobGFXZG9kRDBpTWpRaUlISjRQU0kwSWlCbWFXeHNQU0lqTmtRME5VSTRJaTgrUEdjZ2RISmhibk5tYjNKdFBTSjBjbUZ1YzJ4aGRHVW9OQzR5SURRdU1pa2djMk5oYkdVb01DNDJOU2tpSUdacGJHdzlJbTV2Ym1VaUlITjBjbTlyWlQwaUkwWkdSa1pHUmlJZ2MzUnliMnRsTFhkcFpIUm9QU0l5TGpNaUlITjBjbTlyWlMxc2FXNWxZMkZ3UFNKeWIzVnVaQ0lnYzNSeWIydGxMV3hwYm1WcWIybHVQU0p5YjNWdVpDSStQR05wY21Oc1pTQmplRDBpTVRJaUlHTjVQU0l4TWlJZ2NqMGlPU0l2UGp4d1lYUm9JR1E5SWsweklERXlhREU0VFRFeUlETmpNaTQxSURJdU5pQXpMamdnTlM0MklETXVPQ0E1Y3kweExqTWdOaTQwTFRNdU9DQTVZeTB5TGpVdE1pNDJMVE11T0MwMUxqWXRNeTQ0TFRsVE9TNDFJRFV1TmlBeE1pQXplaUl2UGp3dlp6NDhMM04yWno0SyIvPjwvc3ZnPg==" width="27px" height="27px"/>
+<image id="i5" xlink:href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB3aWR0aD0iMTkyIiBoZWlnaHQ9IjQ1Ij48aW1hZ2UgeD0iMCIgeT0iMCIgd2lkdGg9IjQ1IiBoZWlnaHQ9IjQ1IiBvcGFjaXR5PSIxIiB4bGluazpocmVmPSJkYXRhOmltYWdlL3N2Zyt4bWw7YmFzZTY0LFBITjJaeUI0Yld4dWN6MGlhSFIwY0RvdkwzZDNkeTUzTXk1dmNtY3ZNakF3TUM5emRtY2lJSGRwWkhSb1BTSXlOQ0lnYUdWcFoyaDBQU0l5TkNJZ2RtbGxkMEp2ZUQwaU1DQXdJREkwSURJMElqNDhjbVZqZENCM2FXUjBhRDBpTWpRaUlHaGxhV2RvZEQwaU1qUWlJSEo0UFNJMElpQm1hV3hzUFNJak9VRTJRVEV5SWk4K1BHY2dkSEpoYm5ObWIzSnRQU0owY21GdWMyeGhkR1VvTkM0eUlEUXVNaWtnYzJOaGJHVW9NQzQyTlNraUlHWnBiR3c5SW01dmJtVWlJSE4wY205clpUMGlJMFpHUmtaR1JpSWdjM1J5YjJ0bExYZHBaSFJvUFNJeUxqTWlJSE4wY205clpTMXNhVzVsWTJGd1BTSnliM1Z1WkNJZ2MzUnliMnRsTFd4cGJtVnFiMmx1UFNKeWIzVnVaQ0krUEhCaGRHZ2daRDBpVFRFeUlESXVPR3c0TGpVZ05DNDJkamt1TWt3eE1pQXlNUzR5YkMwNExqVXROQzQyVmpjdU5Ib2lMejQ4Y0dGMGFDQmtQU0pOTXk0MUlEY3VORXd4TWlBeE1tdzRMalV0TkM0MlRURXlJREV5ZGprdU1pSXZQand2Wno0OEwzTjJaejRLIi8+PGltYWdlIHg9IjY3IiB5PSIwIiB3aWR0aD0iMjciIGhlaWdodD0iMjciIG9wYWNpdHk9IjEiIHhsaW5rOmhyZWY9ImRhdGE6aW1hZ2Uvc3ZnK3htbDtiYXNlNjQsUEhOMlp5QjRiV3h1Y3owaWFIUjBjRG92TDNkM2R5NTNNeTV2Y21jdk1qQXdNQzl6ZG1jaUlIZHBaSFJvUFNJeU5DSWdhR1ZwWjJoMFBTSXlOQ0lnZG1sbGQwSnZlRDBpTUNBd0lESTBJREkwSWo0OGNtVmpkQ0IzYVdSMGFEMGlNalFpSUdobGFXZG9kRDBpTWpRaUlISjRQU0kwSWlCbWFXeHNQU0lqTlVJMU5UazJJaTgrUEdjZ2RISmhibk5tYjNKdFBTSjBjbUZ1YzJ4aGRHVW9OQzR5SURRdU1pa2djMk5oYkdVb01DNDJOU2tpSUdacGJHdzlJbTV2Ym1VaUlITjBjbTlyWlQwaUkwWkdSa1pHUmlJZ2MzUnliMnRsTFhkcFpIUm9QU0l5TGpNaUlITjBjbTlyWlMxc2FXNWxZMkZ3UFNKeWIzVnVaQ0lnYzNSeWIydGxMV3hwYm1WcWIybHVQU0p5YjNWdVpDSStQR05wY21Oc1pTQmplRDBpTVRJaUlHTjVQU0kxSWlCeVBTSXlMak1pTHo0OFkybHlZMnhsSUdONFBTSTFJaUJqZVQwaU1UZ3VOU0lnY2owaU1pNHpJaTgrUEdOcGNtTnNaU0JqZUQwaU1Ua2lJR041UFNJeE9DNDFJaUJ5UFNJeUxqTWlMejQ4Y0dGMGFDQmtQU0pOTVRFZ04yd3ROU0E1TGpOTk1UTWdOMncxSURrdU0wMDNMak1nTVRndU5XZzVMalFpTHo0OEwyYytQQzl6ZG1jK0NnPT0iLz48aW1hZ2UgeD0iMTE2IiB5PSIwIiB3aWR0aD0iMjciIGhlaWdodD0iMjciIG9wYWNpdHk9IjEiIHhsaW5rOmhyZWY9ImRhdGE6aW1hZ2Uvc3ZnK3htbDtiYXNlNjQsUEhOMlp5QjRiV3h1Y3owaWFIUjBjRG92TDNkM2R5NTNNeTV2Y21jdk1qQXdNQzl6ZG1jaUlIZHBaSFJvUFNJeU5DSWdhR1ZwWjJoMFBTSXlOQ0lnZG1sbGQwSnZlRDBpTUNBd0lESTBJREkwSWo0OGNtVmpkQ0IzYVdSMGFEMGlNalFpSUdobGFXZG9kRDBpTWpRaUlISjRQU0kwSWlCbWFXeHNQU0lqTlRZMk5UZEJJaTgrUEdjZ2RISmhibk5tYjNKdFBTSjBjbUZ1YzJ4aGRHVW9OQzR5SURRdU1pa2djMk5oYkdVb01DNDJOU2tpSUdacGJHdzlJbTV2Ym1VaUlITjBjbTlyWlQwaUkwWkdSa1pHUmlJZ2MzUnliMnRsTFhkcFpIUm9QU0l5TGpNaUlITjBjbTlyWlMxc2FXNWxZMkZ3UFNKeWIzVnVaQ0lnYzNSeWIydGxMV3hwYm1WcWIybHVQU0p5YjNWdVpDSStQSEJoZEdnZ1pEMGlUVFFnTm1neE1FMHhPQ0EyYURKTk5DQXhNbWd6VFRFeElERXlhRGxOTkNBeE9HZzRUVEUySURFNGFEUWlMejQ4WTJseVkyeGxJR040UFNJeE5pSWdZM2s5SWpZaUlISTlJaklpTHo0OFkybHlZMnhsSUdONFBTSTVJaUJqZVQwaU1USWlJSEk5SWpJaUx6NDhZMmx5WTJ4bElHTjRQU0l4TkNJZ1kzazlJakU0SWlCeVBTSXlJaTgrUEM5blBqd3ZjM1puUGdvPSIvPjxpbWFnZSB4PSIxNjUiIHk9IjAiIHdpZHRoPSIyNyIgaGVpZ2h0PSIyNyIgb3BhY2l0eT0iMSIgeGxpbms6aHJlZj0iZGF0YTppbWFnZS9zdmcreG1sO2Jhc2U2NCxQSE4yWnlCNGJXeHVjejBpYUhSMGNEb3ZMM2QzZHk1M015NXZjbWN2TWpBd01DOXpkbWNpSUhkcFpIUm9QU0l5TkNJZ2FHVnBaMmgwUFNJeU5DSWdkbWxsZDBKdmVEMGlNQ0F3SURJMElESTBJajQ4Y21WamRDQjNhV1IwYUQwaU1qUWlJR2hsYVdkb2REMGlNalFpSUhKNFBTSTBJaUJtYVd4c1BTSWpOVFkyTlRkQklpOCtQR2NnZEhKaGJuTm1iM0p0UFNKMGNtRnVjMnhoZEdVb05DNHlJRFF1TWlrZ2MyTmhiR1VvTUM0Mk5Ta2lJR1pwYkd3OUltNXZibVVpSUhOMGNtOXJaVDBpSTBaR1JrWkdSaUlnYzNSeWIydGxMWGRwWkhSb1BTSXlMak1pSUhOMGNtOXJaUzFzYVc1bFkyRndQU0p5YjNWdVpDSWdjM1J5YjJ0bExXeHBibVZxYjJsdVBTSnliM1Z1WkNJK1BIQmhkR2dnWkQwaVRUUWdObWd4TUUweE9DQTJhREpOTkNBeE1tZ3pUVEV4SURFeWFEbE5OQ0F4T0dnNFRURTJJREU0YURRaUx6NDhZMmx5WTJ4bElHTjRQU0l4TmlJZ1kzazlJallpSUhJOUlqSWlMejQ4WTJseVkyeGxJR040UFNJNUlpQmplVDBpTVRJaUlISTlJaklpTHo0OFkybHlZMnhsSUdONFBTSXhOQ0lnWTNrOUlqRTRJaUJ5UFNJeUlpOCtQQzluUGp3dmMzWm5QZ289Ii8+PC9zdmc+" width="114.353px" height="27px"/>
+</defs>
+<rect x="0" y="0" width="1784.01" height="912.3" fill="#ffffff"/>
+
+<g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(4 863.8)">
+<title>G</title>
+<g id="edge&#45;callout&#45;#/actors/developers" class="edge">
+<title>#/actors/developers&#45;&gt;CALLOUT_#/actors/developers</title>
+<g pointer-events="none" id="a_edge&#45;callout&#45;#/actors/developers"><a xlink:title=" ">
+<path fill="none" stroke="#0B2545" stroke-width="0.8" d="M1455.39,-630.42 C1455.39,-630.42 1449.16,-636.65 1449.16,-636.65 C1449.16,-636.65 1329.51,-636.65 1329.51,-636.65"/>
+<circle class="callout-ring" cx="1471.01" cy="-614.80" r="22.09" fill="none" stroke="#0B2545" stroke-width="0.8" stroke-dasharray="3 3"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;callout&#45;#/actors/platformAdmins" class="edge">
+<title>#/actors/platformAdmins&#45;&gt;CALLOUT_#/actors/platformAdmins</title>
+<g pointer-events="none" id="a_edge&#45;callout&#45;#/actors/platformAdmins"><a xlink:title=" ">
+<path fill="none" stroke="#0B2545" stroke-width="0.8" d="M1374.39,-836.42 C1374.39,-836.42 1368.16,-842.65 1368.16,-842.65 C1368.16,-842.65 1251.51,-842.65 1251.51,-842.65"/>
+<circle class="callout-ring" cx="1390.01" cy="-820.80" r="22.09" fill="none" stroke="#0B2545" stroke-width="0.8" stroke-dasharray="3 3"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;callout&#45;#/actors/agentApp" class="edge">
+<title>#/actors/agentApp&#45;&gt;CALLOUT_#/actors/agentApp</title>
+<g pointer-events="none" id="a_edge&#45;callout&#45;#/actors/agentApp"><a xlink:title=" ">
+<path fill="none" stroke="#0B2545" stroke-width="0.8" d="M385.39,-836.42 C385.39,-836.42 379.16,-842.65 379.16,-842.65 C379.16,-842.65 241.51,-842.65 241.51,-842.65"/>
+<circle class="callout-ring" cx="401.01" cy="-820.80" r="22.09" fill="none" stroke="#0B2545" stroke-width="0.8" stroke-dasharray="3 3"/>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FcreateSandbox__%23%2FuseCases%2FcreateSandbox%2Ftrigger" class="cluster">
+<title>cluster___sec__%23%2FuseCases%2FcreateSandbox__%23%2FuseCases%2FcreateSandbox%2Ftrigger</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FcreateSandbox__%23%2FuseCases%2FcreateSandbox%2Ftrigger"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1272.0111,-350 1272.0111,-441.8 1444.0111,-441.8 1444.0111,-350 1272.0111,-350"/>
+<text text-anchor="middle" x="1358.0111" y="-396.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Sandbox definition (example:</text>
+<text text-anchor="middle" x="1358.0111" y="-383.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">hello&#45;world)</text>
+<text text-anchor="middle" x="1358.0111" y="-370.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;etc. &#160;</text>
+</a>
+</g>
+</g>
+<g id="NDID_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="cluster">
+<title>cluster_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
+<g id="a_NDID_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="884.0111,-139.4 884.0111,-270.8 1164.0111,-270.8 1164.0111,-139.4 884.0111,-139.4"/>
+<text text-anchor="middle" x="1024.0111" y="-225.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Controller (receives the</text>
+<text text-anchor="middle" x="1024.0111" y="-212.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Sandbox change)</text>
+<text text-anchor="middle" x="1024.0111" y="-199.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">•</text>
+<text text-anchor="middle" x="1024.0111" y="-186.3" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">+4 more</text>
+<text text-anchor="middle" x="1024.0111" y="-173.1" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;agent&#45;sandbox/cmd/agent&#45;sandbox&#45;controller &#160;</text>
+<text text-anchor="middle" x="1024.0111" y="-159.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;etc. &#160;</text>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FregisterTemplate__%23%2FuseCases%2FregisterTemplate%2Ftrigger" class="cluster">
+<title>cluster___sec__%23%2FuseCases%2FregisterTemplate__%23%2FuseCases%2FregisterTemplate%2Ftrigger</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FregisterTemplate__%23%2FuseCases%2FregisterTemplate%2Ftrigger"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1008.0111,-538.5 1008.0111,-630.3 1180.0111,-630.3 1180.0111,-538.5 1008.0111,-538.5"/>
+<text text-anchor="middle" x="1094.0111" y="-585.4" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">SandboxTemplate (example:</text>
+<text text-anchor="middle" x="1094.0111" y="-572.2" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">secure&#45;datascience&#45;template)</text>
+<text text-anchor="middle" x="1094.0111" y="-559" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;etc. &#160;</text>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftrigger" class="cluster">
+<title>cluster___sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftrigger</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftrigger"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1606.0111,-538.5 1606.0111,-630.3 1768.0111,-630.3 1768.0111,-538.5 1606.0111,-538.5"/>
+<text text-anchor="middle" x="1687.0111" y="-585.4" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">SandboxWarmPool (example:</text>
+<text text-anchor="middle" x="1687.0111" y="-572.2" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">sandboxwarmpool&#45;example)</text>
+<text text-anchor="middle" x="1687.0111" y="-559" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;etc. &#160;</text>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch" class="cluster">
+<title>cluster___sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1553.0111,-350 1553.0111,-441.8 1737.0111,-441.8 1737.0111,-350 1553.0111,-350"/>
+<text text-anchor="middle" x="1645.0111" y="-396.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Extensions controller (creates</text>
+<text text-anchor="middle" x="1645.0111" y="-383.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">the warm Sandboxes)</text>
+<text text-anchor="middle" x="1645.0111" y="-370.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;etc. &#160;</text>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftrigger" class="cluster">
+<title>cluster___sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftrigger</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftrigger"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="780.0111,-538.5 780.0111,-630.3 940.0111,-630.3 940.0111,-538.5 780.0111,-538.5"/>
+<text text-anchor="middle" x="860.0111" y="-585.4" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">SandboxClaim (example: my&#45;</text>
+<text text-anchor="middle" x="860.0111" y="-572.2" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">secure&#45;sandbox)</text>
+<text text-anchor="middle" x="860.0111" y="-559" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;etc. &#160;</text>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftraffics%2Fwatch" class="cluster">
+<title>cluster___sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftraffics%2Fwatch</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftraffics%2Fwatch"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="784.0111,-350 784.0111,-441.8 956.0111,-441.8 956.0111,-350 784.0111,-350"/>
+<text text-anchor="middle" x="870.0111" y="-396.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Extensions controller (takes</text>
+<text text-anchor="middle" x="870.0111" y="-383.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">over or creates a Sandbox)</text>
+<text text-anchor="middle" x="870.0111" y="-370.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;etc. &#160;</text>
+</a>
+</g>
+</g>
+<g id="NDID_sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/Gateway.external&#45;http&#45;gateway" class="cluster">
+<title>cluster_sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/Gateway.external&#45;http&#45;gateway</title>
+<g id="a_NDID_sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/Gateway.external&#45;http&#45;gateway"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="294.0111,-538.5 294.0111,-630.3 508.0111,-630.3 508.0111,-538.5 294.0111,-538.5"/>
+<text text-anchor="middle" x="401.0111" y="-585.4" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Gateway (example: external&#45;</text>
+<text text-anchor="middle" x="401.0111" y="-572.2" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">http&#45;gateway)</text>
+<text text-anchor="middle" x="401.0111" y="-559" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;[Gateway.external&#45;http&#45;gateway] &#160;</text>
+</a>
+</g>
+</g>
+<g id="NDID_sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/HTTPRoute.sandbox&#45;router&#45;route" class="cluster">
+<title>cluster_sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/HTTPRoute.sandbox&#45;router&#45;route</title>
+<g id="a_NDID_sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/HTTPRoute.sandbox&#45;router&#45;route"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="303.0111,-350 303.0111,-441.8 523.0111,-441.8 523.0111,-350 303.0111,-350"/>
+<text text-anchor="middle" x="413.0111" y="-396.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">HTTPRoute (/ to sandbox&#45;</text>
+<text text-anchor="middle" x="413.0111" y="-383.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">router&#45;svc)</text>
+<text text-anchor="middle" x="413.0111" y="-370.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;[HTTPRoute.sandbox&#45;router&#45;route] &#160;</text>
+</a>
+</g>
+</g>
+<g id="NDID_sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router" class="cluster">
+<title>cluster_sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router</title>
+<g id="a_NDID_sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="306.0111,-126.2 306.0111,-270.8 520.0111,-270.8 520.0111,-126.2 306.0111,-126.2"/>
+<text text-anchor="middle" x="413.0111" y="-225.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">sandbox&#45;router (:8080)</text>
+<text text-anchor="middle" x="413.0111" y="-212.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">•</text>
+<text text-anchor="middle" x="413.0111" y="-199.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">sandbox&#45;router (port&#45;forward,</text>
+<text text-anchor="middle" x="413.0111" y="-186.3" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">:8080)</text>
+<text text-anchor="middle" x="413.0111" y="-173.1" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;[Deployment.sandbox&#45;router] &#160;</text>
+<text text-anchor="middle" x="413.0111" y="-159.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;agent&#45;sandbox/sandbox&#45;router&#45;go &#160;</text>
+<text text-anchor="middle" x="413.0111" y="-146.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;etc. &#160;</text>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FsuspendResume__%23%2FuseCases%2FsuspendResume%2Ftrigger" class="cluster">
+<title>cluster___sec__%23%2FuseCases%2FsuspendResume__%23%2FuseCases%2FsuspendResume%2Ftrigger</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FsuspendResume__%23%2FuseCases%2FsuspendResume%2Ftrigger"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="576.0111,-538.5 576.0111,-630.3 712.0111,-630.3 712.0111,-538.5 576.0111,-538.5"/>
+<text text-anchor="middle" x="644.0111" y="-585.4" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Sandbox definition</text>
+<text text-anchor="middle" x="644.0111" y="-572.2" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">(operatingMode change)</text>
+<text text-anchor="middle" x="644.0111" y="-559" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;etc. &#160;</text>
+</a>
+</g>
+</g>
+<g id="CW_#/actors/developers" class="cluster">
+<title>cluster_callout_#/actors/developers</title>
+<g pointer-events="none" id="a_CW_#/actors/developers"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1251.0111,-554.9 1251.0111,-645.8 1552.0111,-645.8 1552.0111,-554.9 1251.0111,-554.9"/>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/developers" class="cluster">
+<title>cluster_#/actors/developers</title>
+<g id="a_NDID_#/actors/developers"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1390.0111,-554.9 1390.0111,-640.3 1552.0111,-640.3 1552.0111,-554.9 1390.0111,-554.9"/>
+<text text-anchor="middle" x="1471.0111" y="-575.4" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Developers (who create</text>
+<text text-anchor="middle" x="1471.0111" y="-562.2" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Sandboxes with kubectl)</text>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger" class="cluster">
+<title>cluster___sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger</title>
+<g id="a_NDID___sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="75.0111,-538.5 75.0111,-630.3 227.0111,-630.3 227.0111,-538.5 75.0111,-538.5"/>
+<text text-anchor="middle" x="151.0111" y="-585.4" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">PodSnapshotManualTrigger</text>
+<text text-anchor="middle" x="151.0111" y="-572.2" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">(example)</text>
+<text text-anchor="middle" x="151.0111" y="-559" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;etc. &#160;</text>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/sandboxPVC" class="cluster">
+<title>cluster_#/actors/sandboxPVC</title>
+<g id="a_NDID_#/actors/sandboxPVC"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="710.0111,-8 710.0111,-99.8 888.0111,-99.8 888.0111,-8 710.0111,-8"/>
+<text text-anchor="middle" x="799.0111" y="-54.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">PVCs (from</text>
+<text text-anchor="middle" x="799.0111" y="-41.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">volumeClaimTemplates)</text>
+<text text-anchor="middle" x="799.0111" y="-28.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">•</text>
+<text text-anchor="middle" x="799.0111" y="-15.3" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">+2 more</text>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/sandboxPod" class="cluster">
+<title>cluster_#/actors/sandboxPod</title>
+<g id="a_NDID_#/actors/sandboxPod"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="371.0111,-21.2 371.0111,-99.8 549.0111,-99.8 549.0111,-21.2 371.0111,-21.2"/>
+<text text-anchor="middle" x="460.0111" y="-54.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Pod (from podTemplate)</text>
+<text text-anchor="middle" x="460.0111" y="-41.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">•</text>
+<text text-anchor="middle" x="460.0111" y="-28.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">+7 more</text>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/sandboxService" class="cluster">
+<title>cluster_#/actors/sandboxService</title>
+<g id="a_NDID_#/actors/sandboxService"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="956.0111,-34.4 956.0111,-99.8 1092.0111,-99.8 1092.0111,-34.4 956.0111,-34.4"/>
+<text text-anchor="middle" x="1024.0111" y="-54.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Headless Service (when</text>
+<text text-anchor="middle" x="1024.0111" y="-41.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">spec.service is true)</text>
+</a>
+</g>
+</g>
+<g id="CW_#/actors/platformAdmins" class="cluster">
+<title>cluster_callout_#/actors/platformAdmins</title>
+<g pointer-events="none" id="a_CW_#/actors/platformAdmins"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1168.0111,-774.1 1168.0111,-851.8 1468.0111,-851.8 1468.0111,-774.1 1168.0111,-774.1"/>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/platformAdmins" class="cluster">
+<title>cluster_#/actors/platformAdmins</title>
+<g id="a_NDID_#/actors/platformAdmins"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1312.0111,-774.1 1312.0111,-846.3 1468.0111,-846.3 1468.0111,-774.1 1312.0111,-774.1"/>
+<text text-anchor="middle" x="1390.0111" y="-781.4" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Cluster administrators</text>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/sandboxNetPol" class="cluster">
+<title>cluster_#/actors/sandboxNetPol</title>
+<g id="a_NDID_#/actors/sandboxNetPol"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1160.0111,-34.4 1160.0111,-99.8 1296.0111,-99.8 1296.0111,-34.4 1160.0111,-34.4"/>
+<text text-anchor="middle" x="1228.0111" y="-54.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">NetworkPolicy (one per</text>
+<text text-anchor="middle" x="1228.0111" y="-41.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">template)</text>
+</a>
+</g>
+</g>
+<g id="CW_#/actors/agentApp" class="cluster">
+<title>cluster_callout_#/actors/agentApp</title>
+<g pointer-events="none" id="a_CW_#/actors/agentApp"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="158.0111,-760.9 158.0111,-851.8 500.0111,-851.8 500.0111,-760.9 158.0111,-760.9"/>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/agentApp" class="cluster">
+<title>cluster_#/actors/agentApp</title>
+<g id="a_NDID_#/actors/agentApp"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="302.0111,-760.9 302.0111,-846.3 500.0111,-846.3 500.0111,-760.9 302.0111,-760.9"/>
+<text text-anchor="middle" x="401.0111" y="-781.4" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">AI agent apps (programs using</text>
+<text text-anchor="middle" x="401.0111" y="-768.2" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">the Python or Go SDK)</text>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/gkePodSnapshot" class="cluster">
+<title>cluster_#/actors/gkePodSnapshot</title>
+<g id="a_NDID_#/actors/gkePodSnapshot"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="75.0111,-376.4 75.0111,-441.8 235.0111,-441.8 235.0111,-376.4 75.0111,-376.4"/>
+<text text-anchor="middle" x="155.0111" y="-396.9" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">GKE Pod Snapshot (saved to</text>
+<text text-anchor="middle" x="155.0111" y="-383.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Cloud Storage)</text>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/developers" class="node">
+<title>#/actors/developers</title>
+<g id="a_NDID_#/actors/developers"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1540.0111,-628.3 1402.0111,-628.3 1402.0111,-601.3 1540.0111,-601.3 1540.0111,-628.3"/>
+<use xlink:href="#i0" x="1457.51" y="-628.3"/>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FcreateSandbox__%23%2FuseCases%2FcreateSandbox%2Ftrigger" class="node">
+<title>__sec__%23%2FuseCases%2FcreateSandbox__%23%2FuseCases%2FcreateSandbox%2Ftrigger</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FcreateSandbox__%23%2FuseCases%2FcreateSandbox%2Ftrigger"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1442.0111,-439.8 1274.0111,-439.8 1274.0111,-412.8 1442.0111,-412.8 1442.0111,-439.8"/>
+<use xlink:href="#i1" x="1344.51" y="-439.8"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;#/actors/developers&#45;__sec__%23%2FuseCases%2FcreateSandbox__%23%2FuseCases%2FcreateSandbox%2Ftrigger" class="edge">
+<title>#/actors/developers&#45;&gt;__sec__%23%2FuseCases%2FcreateSandbox__%23%2FuseCases%2FcreateSandbox%2Ftrigger</title>
+<g id="a_edge&#45;#/actors/developers&#45;__sec__%23%2FuseCases%2FcreateSandbox__%23%2FuseCases%2FcreateSandbox%2Ftrigger"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M1435.103,-554.9001C1413.8857,-519.5066 1388.1801,-476.626 1372.4665,-450.4136"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="1375.9883,-448.1197 1366.216,-439.9869 1368.7837,-452.4387 1375.9883,-448.1197"/>
+</a>
+</g>
+</g>
+<g id="CALLOUT_#/actors/developers" class="node">
+<title>CALLOUT_#/actors/developers</title>
+<g pointer-events="none" id="a_CALLOUT_#/actors/developers"><a xlink:title=" ">
+<rect x="1250.51" y="-645.80" width="79.00" height="18.30" fill="#ffffff" fill-opacity="0.6" stroke="none"/>
+<path d="M1250.51,-639.80 V-645.80 H1256.51" fill="none" stroke="#0B2545" stroke-width="1.2"/>
+<path d="M1323.51,-645.80 H1329.51 V-639.80" fill="none" stroke="#0B2545" stroke-width="1.2"/>
+<path d="M1250.51,-633.50 V-627.50 H1256.51" fill="none" stroke="#0B2545" stroke-width="1.2"/>
+<path d="M1323.51,-627.50 H1329.51 V-633.50" fill="none" stroke="#0B2545" stroke-width="1.2"/>
+<text text-anchor="start" x="1256.51" y="-633.88" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="7.92" fill="#4a5068">Used in 1 use case</text>
+</a>
+</g>
+</g>
+<g id="NDID_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="node">
+<title>k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
+<g id="a_NDID_k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1162.0111,-268.8 886.0111,-268.8 886.0111,-241.8 1162.0111,-241.8 1162.0111,-268.8"/>
+<use xlink:href="#i2" x="981.526" y="-268.8"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;__sec__%23%2FuseCases%2FcreateSandbox__%23%2FuseCases%2FcreateSandbox%2Ftrigger&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="edge">
+<title>__sec__%23%2FuseCases%2FcreateSandbox__%23%2FuseCases%2FcreateSandbox%2Ftrigger&#45;&gt;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
+<g id="a_edge&#45;__sec__%23%2FuseCases%2FcreateSandbox__%23%2FuseCases%2FcreateSandbox%2Ftrigger&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" d="M1272.0123,-382.2707C1203.9601,-347.4296 1112.2273,-300.4645 1061.5627,-274.5255"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="1063.097,-270.5926 1050.5015,-268.8624 1059.2689,-278.0696 1063.097,-270.5926"/>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/sandboxPVC" class="node">
+<title>#/actors/sandboxPVC</title>
+<g id="a_NDID_#/actors/sandboxPVC"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="886.0111,-97.8 712.0111,-97.8 712.0111,-70.8 886.0111,-70.8 886.0111,-97.8"/>
+<use xlink:href="#i3" x="785.511" y="-97.8"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPVC" class="edge">
+<title>k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;&gt;#/actors/sandboxPVC</title>
+<g id="a_edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPVC"><a xlink:title=" ">
+<path fill="none" stroke="#fb8c00" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M884.0117,-148.9004C862.2108,-132.3317 841.8776,-116.8785 826.5676,-105.2429"/>
+<polygon fill="#fb8c00" fill-opacity="0.549020" stroke="#fb8c00" stroke-width="1.5" stroke-opacity="0.549020" points="828.9124,-101.7496 816.8171,-97.8325 823.8297,-108.4374 828.9124,-101.7496"/>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/sandboxPod" class="node">
+<title>#/actors/sandboxPod</title>
+<g id="a_NDID_#/actors/sandboxPod"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="547.0111,-97.8 373.0111,-97.8 373.0111,-70.8 547.0111,-70.8 547.0111,-97.8"/>
+<use xlink:href="#i3" x="446.511" y="-97.8"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPod" class="edge">
+<title>k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;&gt;#/actors/sandboxPod</title>
+<g id="a_edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxPod"><a xlink:title=" ">
+<path fill="none" stroke="#fb8c00" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M884.0128,-212.8537C765.4483,-176.9059 601.5681,-127.2189 516.4449,-101.4102"/>
+<polygon fill="#fb8c00" fill-opacity="0.549020" stroke="#fb8c00" stroke-width="1.5" stroke-opacity="0.549020" points="517.4458,-97.3249 504.7433,-97.8624 515.0085,-105.3636 517.4458,-97.3249"/>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/sandboxService" class="node">
+<title>#/actors/sandboxService</title>
+<g id="a_NDID_#/actors/sandboxService"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1090.0111,-97.8 958.0111,-97.8 958.0111,-70.8 1090.0111,-70.8 1090.0111,-97.8"/>
+<use xlink:href="#i3" x="1010.51" y="-97.8"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxService" class="edge">
+<title>k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;&gt;#/actors/sandboxService</title>
+<g id="a_edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxService"><a xlink:title=" ">
+<path fill="none" stroke="#fb8c00" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M1024.0111,-139.4018C1024.0111,-128.6496 1024.0111,-118.6347 1024.0111,-110.172"/>
+<polygon fill="#fb8c00" fill-opacity="0.549020" stroke="#fb8c00" stroke-width="1.5" stroke-opacity="0.549020" points="1028.2112,-110.0698 1024.0111,-98.0699 1019.8112,-110.0699 1028.2112,-110.0698"/>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/sandboxNetPol" class="node">
+<title>#/actors/sandboxNetPol</title>
+<g id="a_NDID_#/actors/sandboxNetPol"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1294.0111,-97.8 1162.0111,-97.8 1162.0111,-70.8 1294.0111,-70.8 1294.0111,-97.8"/>
+<use xlink:href="#i3" x="1214.51" y="-97.8"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxNetPol" class="edge">
+<title>k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;&gt;#/actors/sandboxNetPol</title>
+<g id="a_edge&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller&#45;#/actors/sandboxNetPol"><a xlink:title=" ">
+<path fill="none" stroke="#fb8c00" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M1162.2758,-139.4017C1177.4476,-126.6842 1191.3886,-114.9983 1202.4906,-105.6922"/>
+<polygon fill="#fb8c00" fill-opacity="0.549020" stroke="#fb8c00" stroke-width="1.5" stroke-opacity="0.549020" points="1205.3687,-108.7601 1211.8671,-97.8325 1199.9726,-102.3225 1205.3687,-108.7601"/>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/platformAdmins" class="node">
+<title>#/actors/platformAdmins</title>
+<g id="a_NDID_#/actors/platformAdmins"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1456.0111,-834.3 1324.0111,-834.3 1324.0111,-807.3 1456.0111,-807.3 1456.0111,-834.3"/>
+<use xlink:href="#i0" x="1376.51" y="-834.3"/>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FregisterTemplate__%23%2FuseCases%2FregisterTemplate%2Ftrigger" class="node">
+<title>__sec__%23%2FuseCases%2FregisterTemplate__%23%2FuseCases%2FregisterTemplate%2Ftrigger</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FregisterTemplate__%23%2FuseCases%2FregisterTemplate%2Ftrigger"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1178.0111,-628.3 1010.0111,-628.3 1010.0111,-601.3 1178.0111,-601.3 1178.0111,-628.3"/>
+<use xlink:href="#i1" x="1080.51" y="-628.3"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;#/actors/platformAdmins&#45;__sec__%23%2FuseCases%2FregisterTemplate__%23%2FuseCases%2FregisterTemplate%2Ftrigger" class="edge">
+<title>#/actors/platformAdmins&#45;&gt;__sec__%23%2FuseCases%2FregisterTemplate__%23%2FuseCases%2FregisterTemplate%2Ftrigger</title>
+<g id="a_edge&#45;#/actors/platformAdmins&#45;__sec__%23%2FuseCases%2FregisterTemplate__%23%2FuseCases%2FregisterTemplate%2Ftrigger"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M1336.9198,-774.1023C1331.2937,-769.5373 1325.5895,-765.0607 1320.0111,-760.9 1254.2743,-711.8699 1172.4355,-661.3905 1127.4798,-634.4993"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="1129.6009,-630.8741 1117.1416,-628.3426 1125.3029,-638.0912 1129.6009,-630.8741"/>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftrigger" class="node">
+<title>__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftrigger</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftrigger"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1762.0111,-628.3 1612.0111,-628.3 1612.0111,-601.3 1762.0111,-601.3 1762.0111,-628.3"/>
+<use xlink:href="#i1" x="1673.51" y="-628.3"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;#/actors/platformAdmins&#45;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftrigger" class="edge">
+<title>#/actors/platformAdmins&#45;&gt;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftrigger</title>
+<g id="a_edge&#45;#/actors/platformAdmins&#45;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftrigger"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M1457.3338,-774.1048C1520.1893,-730.5081 1611.0561,-667.4826 1657.4014,-635.3374"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="1659.9858,-638.6563 1667.4524,-628.366 1655.1983,-631.7541 1659.9858,-638.6563"/>
+</a>
+</g>
+</g>
+<g id="CALLOUT_#/actors/platformAdmins" class="node">
+<title>CALLOUT_#/actors/platformAdmins</title>
+<g pointer-events="none" id="a_CALLOUT_#/actors/platformAdmins"><a xlink:title=" ">
+<rect x="1168.51" y="-851.80" width="83.00" height="18.30" fill="#ffffff" fill-opacity="0.6" stroke="none"/>
+<path d="M1168.51,-845.80 V-851.80 H1174.51" fill="none" stroke="#0B2545" stroke-width="1.2"/>
+<path d="M1245.51,-851.80 H1251.51 V-845.80" fill="none" stroke="#0B2545" stroke-width="1.2"/>
+<path d="M1168.51,-839.50 V-833.50 H1174.51" fill="none" stroke="#0B2545" stroke-width="1.2"/>
+<path d="M1245.51,-833.50 H1251.51 V-839.50" fill="none" stroke="#0B2545" stroke-width="1.2"/>
+<text text-anchor="start" x="1174.51" y="-839.88" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="7.92" fill="#4a5068">Used in 2 use cases</text>
+</a>
+</g>
+</g>
+<g id="edge&#45;__sec__%23%2FuseCases%2FregisterTemplate__%23%2FuseCases%2FregisterTemplate%2Ftrigger&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="edge">
+<title>__sec__%23%2FuseCases%2FregisterTemplate__%23%2FuseCases%2FregisterTemplate%2Ftrigger&#45;&gt;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
+<g id="a_edge&#45;__sec__%23%2FuseCases%2FregisterTemplate__%23%2FuseCases%2FregisterTemplate%2Ftrigger&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" d="M1079.1549,-538.5024C1063.3878,-457.5274 1039.3521,-334.0866 1029.0188,-281.018"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="1033.0886,-279.9435 1026.6724,-268.9675 1024.8434,-281.549 1033.0886,-279.9435"/>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch" class="node">
+<title>__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="1735.0111,-439.8 1555.0111,-439.8 1555.0111,-412.8 1735.0111,-412.8 1735.0111,-439.8"/>
+<use xlink:href="#i1" x="1631.51" y="-439.8"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftrigger&#45;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch" class="edge">
+<title>__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftrigger&#45;&gt;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch</title>
+<g id="a_edge&#45;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftrigger&#45;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M1670.0113,-538.5029C1663.1238,-507.5915 1655.6403,-474.0046 1650.6738,-451.7147"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="1654.77,-450.7862 1648.0607,-439.9869 1646.5711,-452.6131 1654.77,-450.7862"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="edge">
+<title>__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch&#45;&gt;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
+<g id="a_edge&#45;__sec__%23%2FuseCases%2FwarmPool__%23%2FuseCases%2FwarmPool%2Ftraffics%2Fwatch&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" d="M1553.0159,-384.1022C1524.2755,-371.966 1492.1875,-359.4663 1462.0111,-350 1346.6853,-313.8222 1210.0233,-286.6777 1120.3953,-270.9263"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="1120.8835,-266.7482 1108.3407,-268.8267 1119.4421,-275.0236 1120.8835,-266.7482"/>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/agentApp" class="node">
+<title>#/actors/agentApp</title>
+<g id="a_NDID_#/actors/agentApp"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="488.0111,-834.3 314.0111,-834.3 314.0111,-807.3 488.0111,-807.3 488.0111,-834.3"/>
+<use xlink:href="#i3" x="387.511" y="-834.3"/>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftrigger" class="node">
+<title>__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftrigger</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftrigger"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="938.0111,-628.3 782.0111,-628.3 782.0111,-601.3 938.0111,-601.3 938.0111,-628.3"/>
+<use xlink:href="#i1" x="846.511" y="-628.3"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;#/actors/agentApp&#45;__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftrigger" class="edge">
+<title>#/actors/agentApp&#45;&gt;__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftrigger</title>
+<g id="a_edge&#45;#/actors/agentApp&#45;__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftrigger"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M500.0075,-776.3703C599.34,-731.7897 747.5274,-665.2829 818.8033,-633.2942"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="820.5557,-637.1113 829.784,-628.366 817.1163,-629.4477 820.5557,-637.1113"/>
+</a>
+</g>
+</g>
+<g id="NDID_sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/Gateway.external&#45;http&#45;gateway" class="node">
+<title>sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/Gateway.external&#45;http&#45;gateway</title>
+<g id="a_NDID_sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/Gateway.external&#45;http&#45;gateway"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="506.0111,-628.3 296.0111,-628.3 296.0111,-601.3 506.0111,-601.3 506.0111,-628.3"/>
+<use xlink:href="#i4" x="387.511" y="-628.3"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;#/actors/agentApp&#45;sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/Gateway.external&#45;http&#45;gateway" class="edge">
+<title>#/actors/agentApp&#45;&gt;sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/Gateway.external&#45;http&#45;gateway</title>
+<g id="a_edge&#45;#/actors/agentApp&#45;sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/Gateway.external&#45;http&#45;gateway"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" d="M401.0111,-760.9049C401.0111,-720.973 401.0111,-670.4948 401.0111,-640.5323"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="405.2112,-640.366 401.0111,-628.366 396.8112,-640.366 405.2112,-640.366"/>
+</a>
+</g>
+</g>
+<g id="NDID_sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router" class="node">
+<title>sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router</title>
+<g id="a_NDID_sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="518.0111,-268.8 308.0111,-268.8 308.0111,-241.8 518.0111,-241.8 518.0111,-268.8"/>
+<use xlink:href="#i5" x="355.835" y="-268.8"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;#/actors/agentApp&#45;sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router" class="edge">
+<title>#/actors/agentApp&#45;&gt;sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router</title>
+<g id="a_edge&#45;#/actors/agentApp&#45;sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" d="M310.0111,-760.9C201.8705,-701.1819 123.8737,-749.6751 57.0111,-645.8 -14.1449,-535.2545 -23.115,-454.2271 57.0111,-350 86.4182,-311.7476 204.8317,-285.6891 297.1152,-270.7389"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="297.8974,-274.8674 309.09,-268.8369 296.5797,-266.5714 297.8974,-274.8674"/>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FsuspendResume__%23%2FuseCases%2FsuspendResume%2Ftrigger" class="node">
+<title>__sec__%23%2FuseCases%2FsuspendResume__%23%2FuseCases%2FsuspendResume%2Ftrigger</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FsuspendResume__%23%2FuseCases%2FsuspendResume%2Ftrigger"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="710.0111,-628.3 578.0111,-628.3 578.0111,-601.3 710.0111,-601.3 710.0111,-628.3"/>
+<use xlink:href="#i1" x="630.511" y="-628.3"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;#/actors/agentApp&#45;__sec__%23%2FuseCases%2FsuspendResume__%23%2FuseCases%2FsuspendResume%2Ftrigger" class="edge">
+<title>#/actors/agentApp&#45;&gt;__sec__%23%2FuseCases%2FsuspendResume__%23%2FuseCases%2FsuspendResume%2Ftrigger</title>
+<g id="a_edge&#45;#/actors/agentApp&#45;__sec__%23%2FuseCases%2FsuspendResume__%23%2FuseCases%2FsuspendResume%2Ftrigger"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M471.6662,-760.9031C521.1646,-718.9416 584.3994,-665.3351 618.8545,-636.1262"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="621.5709,-639.3295 628.0085,-628.366 616.1391,-632.9221 621.5709,-639.3295"/>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger" class="node">
+<title>__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger</title>
+<g id="a_NDID___sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="224.0111,-628.3 80.0111,-628.3 80.0111,-601.3 224.0111,-601.3 224.0111,-628.3"/>
+<use xlink:href="#i1" x="138.511" y="-628.3"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;#/actors/agentApp&#45;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger" class="edge">
+<title>#/actors/agentApp&#45;&gt;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger</title>
+<g id="a_edge&#45;#/actors/agentApp&#45;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M328.6115,-760.9031C277.891,-718.9416 213.0948,-665.3351 177.7889,-636.1262"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="180.3322,-632.7792 168.4089,-628.366 174.9776,-639.2514 180.3322,-632.7792"/>
+</a>
+</g>
+</g>
+<g id="CALLOUT_#/actors/agentApp" class="node">
+<title>CALLOUT_#/actors/agentApp</title>
+<g pointer-events="none" id="a_CALLOUT_#/actors/agentApp"><a xlink:title=" ">
+<rect x="158.51" y="-851.80" width="83.00" height="18.30" fill="#ffffff" fill-opacity="0.6" stroke="none"/>
+<path d="M158.51,-845.80 V-851.80 H164.51" fill="none" stroke="#0B2545" stroke-width="1.2"/>
+<path d="M235.51,-851.80 H241.51 V-845.80" fill="none" stroke="#0B2545" stroke-width="1.2"/>
+<path d="M158.51,-839.50 V-833.50 H164.51" fill="none" stroke="#0B2545" stroke-width="1.2"/>
+<path d="M235.51,-833.50 H241.51 V-839.50" fill="none" stroke="#0B2545" stroke-width="1.2"/>
+<text text-anchor="start" x="164.51" y="-839.88" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="7.92" fill="#4a5068">Used in 5 use cases</text>
+</a>
+</g>
+</g>
+<g id="NDID___sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftraffics%2Fwatch" class="node">
+<title>__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftraffics%2Fwatch</title>
+<g id="a_NDID___sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftraffics%2Fwatch"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="954.0111,-439.8 786.0111,-439.8 786.0111,-412.8 954.0111,-412.8 954.0111,-439.8"/>
+<use xlink:href="#i1" x="856.511" y="-439.8"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftrigger&#45;__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftraffics%2Fwatch" class="edge">
+<title>__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftrigger&#45;&gt;__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftraffics%2Fwatch</title>
+<g id="a_edge&#45;__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftrigger&#45;__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftraffics%2Fwatch"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M864.0588,-538.5026C865.6922,-507.7128 867.4664,-474.2685 868.6489,-451.9781"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="872.8433,-452.1926 869.2851,-439.9869 864.4551,-451.7475 872.8433,-452.1926"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftraffics%2Fwatch&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="edge">
+<title>__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftraffics%2Fwatch&#45;&gt;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
+<g id="a_edge&#45;__sec__%23%2FuseCases%2FclaimSandbox__%23%2FuseCases%2FclaimSandbox%2Ftraffics%2Fwatch&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" d="M938.7226,-350.0035C962.136,-324.0055 986.5836,-296.8591 1003.2708,-278.3299"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="1006.7007,-280.7975 1011.6102,-269.0699 1000.4588,-275.1761 1006.7007,-280.7975"/>
+</a>
+</g>
+</g>
+<g id="NDID_sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/HTTPRoute.sandbox&#45;router&#45;route" class="node">
+<title>sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/HTTPRoute.sandbox&#45;router&#45;route</title>
+<g id="a_NDID_sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/HTTPRoute.sandbox&#45;router&#45;route"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="521.0111,-439.8 305.0111,-439.8 305.0111,-412.8 521.0111,-412.8 521.0111,-439.8"/>
+<use xlink:href="#i4" x="399.511" y="-439.8"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/Gateway.external&#45;http&#45;gateway&#45;sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/HTTPRoute.sandbox&#45;router&#45;route" class="edge">
+<title>sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/Gateway.external&#45;http&#45;gateway&#45;&gt;sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/HTTPRoute.sandbox&#45;router&#45;route</title>
+<g id="a_edge&#45;sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/Gateway.external&#45;http&#45;gateway&#45;sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/HTTPRoute.sandbox&#45;router&#45;route"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" d="M405.8683,-538.5026C407.8284,-507.7128 409.9574,-474.2685 411.3765,-451.9781"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="415.5689,-452.2295 412.1398,-439.9869 407.1858,-451.6958 415.5689,-452.2295"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/HTTPRoute.sandbox&#45;router&#45;route&#45;sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router" class="edge">
+<title>sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/HTTPRoute.sandbox&#45;router&#45;route&#45;&gt;sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router</title>
+<g id="a_edge&#45;sandbox&#45;router/deploy/examples/gateway&#45;gke.yaml#/resources/HTTPRoute.sandbox&#45;router&#45;route&#45;sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" d="M413.0111,-350.0035C413.0111,-325.3051 413.0111,-299.5703 413.0111,-281.172"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="417.2112,-281.0698 413.0111,-269.0699 408.8112,-281.0699 417.2112,-281.0698"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router&#45;#/actors/sandboxPod" class="edge">
+<title>sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router&#45;&gt;#/actors/sandboxPod</title>
+<g id="a_edge&#45;sandbox&#45;router/deploy/deployment.yaml#/resources/Deployment.sandbox&#45;router&#45;#/actors/sandboxPod"><a xlink:title=" ">
+<path fill="none" stroke="#212121" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M448.4946,-126.2006C450.1286,-120.2556 451.6571,-114.6946 453.0327,-109.6897"/>
+<polygon fill="#212121" fill-opacity="0.549020" stroke="#212121" stroke-width="1.5" stroke-opacity="0.549020" points="457.0959,-110.7539 456.2264,-98.0699 448.9963,-108.5276 457.0959,-110.7539"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;__sec__%23%2FuseCases%2FsuspendResume__%23%2FuseCases%2FsuspendResume%2Ftrigger&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller" class="edge">
+<title>__sec__%23%2FuseCases%2FsuspendResume__%23%2FuseCases%2FsuspendResume%2Ftrigger&#45;&gt;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller</title>
+<g id="a_edge&#45;__sec__%23%2FuseCases%2FsuspendResume__%23%2FuseCases%2FsuspendResume%2Ftrigger&#45;k8s/controller.yaml#/resources/Deployment.agent&#45;sandbox&#45;controller"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" d="M661.9743,-538.5019C679.4479,-479.7386 711.5257,-400.2946 766.0111,-350 810.7477,-308.7044 874.9847,-285.0482 928.1685,-271.7064"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="929.3473,-275.7428 940.0325,-268.8532 927.3831,-267.5756 929.3473,-275.7428"/>
+</a>
+</g>
+</g>
+<g id="NDID_#/actors/gkePodSnapshot" class="node">
+<title>#/actors/gkePodSnapshot</title>
+<g id="a_NDID_#/actors/gkePodSnapshot"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="233.0111,-439.8 77.0111,-439.8 77.0111,-412.8 233.0111,-412.8 233.0111,-439.8"/>
+<use xlink:href="#i3" x="141.511" y="-439.8"/>
+</a>
+</g>
+</g>
+<g id="edge&#45;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger&#45;#/actors/gkePodSnapshot" class="edge">
+<title>__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger&#45;&gt;#/actors/gkePodSnapshot</title>
+<g id="a_edge&#45;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger&#45;#/actors/gkePodSnapshot"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M153.2254,-538.503C153.7135,-507.8346 154.2435,-474.5326 154.5983,-452.2425"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="158.8017,-452.0522 154.7933,-439.9869 150.4028,-451.9185 158.8017,-452.0522"/>
+</a>
+</g>
+</g>
+</g>
+<g class="band">
+<line x1="11.00" y1="887.00" x2="1773.01" y2="887.00" stroke="#0B2545" stroke-width="0.79"/>
+<text x="11.00" y="905.70" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="7.92" fill="#4a5068">Diagram</text>
+<text x="61.60" y="905.70" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="11.00" fill="#1a1a2e">Agent Sandbox: components and use cases</text>
+<text x="1773.01" y="905.70" text-anchor="end" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="9.46" fill="#4a5068">kubernetes-sigs/agent-sandbox@8e2f984 · 2026-12-03</text>
+</g>
+</svg>

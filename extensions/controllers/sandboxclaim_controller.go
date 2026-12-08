@@ -1156,13 +1156,9 @@ func (r *SandboxClaimReconciler) computeAndSetStatus(claim *extensionsv1beta1.Sa
 	if sandbox == nil && errors.Is(err, errSandboxAlreadyExists) && claim.Status.SandboxStatus.Name != "" {
 		return
 	}
-	r.syncFinishedCondition(claim, sandbox)
-	if isClaimExpired && err != nil && sandbox != nil {
-		// A TTL expiry can lapse when the Sandbox reports Finished=False again before cleanup succeeds.
-		isClaimExpired, _ = r.checkExpiration(claim)
-	}
 	readyCondition := r.computeReadyCondition(claim, sandbox, err, isClaimExpired)
 	meta.SetStatusCondition(&claim.Status.Conditions, readyCondition)
+	r.syncFinishedCondition(claim, sandbox)
 
 	if sandbox != nil {
 		claim.Status.SandboxStatus.Name = sandbox.Name

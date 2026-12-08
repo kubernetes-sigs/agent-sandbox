@@ -33,7 +33,9 @@ def __init__(connection_config: SandboxConnectionConfig | None = None,
              cleanup: bool = False,
              api_client: client.ApiClient | None = None,
              *,
-             file_config: SandboxFileConfig | None = None) -> None
+             file_config: SandboxFileConfig | None = None,
+             wait_for_termination: bool = False,
+             termination_timeout: float = 180) -> None
 ```
 
 Initializes the SandboxClient.
@@ -53,6 +55,11 @@ Initializes the SandboxClient.
   to the underlying ``K8sHelper`` to target a specific cluster/context.
 - `file_config` - File download limits for created and attached sandboxes.
   Defaults to unlimited downloads.
+- `wait_for_termination` - If True, delete_sandbox(), delete_all() and
+  context-manager exit wait until each tracked claim is gone, as
+  ``terminate(wait=True)`` does. Untracked claims and atexit or
+  SIGTERM cleanup do not wait. Needs ``get`` on SandboxClaims.
+- `termination_timeout` - Seconds to wait for each claim.
 
 <a id="k8s_agent_sandbox.sandbox_client.SandboxClient.enable_auto_cleanup"></a>
 

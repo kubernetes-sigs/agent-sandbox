@@ -78,14 +78,13 @@ export class SandboxTemplateNotFoundError extends SandboxError {}
 export class SandboxWarmPoolNotFoundError extends SandboxError {}
 
 /**
- * Raised when the SandboxClaim, or the Sandbox a ready-wait is watching,
- * reported a terminal Ready=False reason for its current generation.
+ * Raised when the SandboxClaim or its Sandbox reports a terminal Ready=False
+ * reason.
  *
- * The controllers will not retry these (e.g. InvalidMetadata,
- * VolumeClaimTemplatesError, ClaimExpired, or PodSucceeded and PodFailed once
- * a run-to-completion Pod has exited); the Sandbox cannot become ready without
- * user action, so ready-waits reject instead of waiting out the timeout. See
- * TERMINAL_CLAIM_READY_REASONS in constants.ts.
+ * The claim controller will not retry these (e.g. InvalidMetadata,
+ * VolumeClaimTemplatesError, ClaimExpired); the claim cannot become ready
+ * without user action, so ready-waits reject instead of waiting out the
+ * timeout. See TERMINAL_CLAIM_READY_REASONS in constants.ts.
  */
 export class SandboxClaimFailedError extends SandboxError {}
 

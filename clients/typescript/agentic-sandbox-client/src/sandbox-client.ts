@@ -275,13 +275,8 @@ function buildClaimSpecExtras(
 }
 
 /**
- * Returns the object's Ready condition when it is False and describes the
- * current spec. Returns undefined if Ready is absent or not False, or if its
- * observedGeneration is older than metadata.generation, because the current
- * spec may already fix a failure reported for an older one. This matches the
- * Go SDK's currentNotReady. Like Go, it cannot see a Pod replaced within the
- * same generation, so until the controller reconciles the replacement, Ready
- * still carries the exited Pod's reason.
+ * Returns the Ready=False condition, or undefined if Ready is absent, not
+ * False, or describes an older generation than metadata.generation.
  */
 function currentNotReady(
   obj: Record<string, unknown> | undefined,
@@ -323,11 +318,8 @@ function inspectClaimConditions(claim: Record<string, unknown>): void {
 }
 
 /**
- * Returns a SandboxClaimFailedError when the Sandbox's current Ready condition
- * is False with a TERMINAL_CLAIM_READY_REASONS reason, such as PodSucceeded or
- * PodFailed after a run-to-completion Pod exits. The claim wait stops as soon
- * as the claim names its Sandbox, which can be before the claim forwards these
- * reasons, so the Sandbox ready-wait checks them itself.
+ * The claim wait stops once the claim names its Sandbox, which can be before
+ * the claim forwards the Sandbox's terminal reasons, so check them here.
  */
 function sandboxTerminalFailure(
   obj: Record<string, unknown> | undefined,

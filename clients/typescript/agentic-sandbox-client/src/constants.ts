@@ -107,9 +107,8 @@ export const TUNNEL_BACKPRESSURE_THRESHOLD_BYTES = 1024 * 1024;
 // SandboxClaim Ready=False reasons the claim controller will not recover from on
 // its own (see computeReadyCondition in
 // extensions/controllers/sandboxclaim_controller.go). Watch-based ready-waits
-// fail fast on these instead of burning the full timeout. The Sandbox ready-wait
-// applies the same set to the Sandbox's own Ready condition, where the core
-// reasons appear before the claim forwards them. Transient reasons
+// fail fast on these, on the claim and on its Sandbox, instead of burning the
+// full timeout. Transient reasons
 // (AdoptionPending, SandboxMissing, SandboxNotReady, ReconcilerError) are
 // intentionally absent: the controller retries those. PodTerminating is also
 // absent: it is transient while the Pod is being deleted, and the outcome is

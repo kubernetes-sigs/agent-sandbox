@@ -3474,37 +3474,23 @@ describe("SandboxClient (registry)", () => {
       const sandbox = await client.createSandbox("warmpool-ok");
       expect(sandbox.sandboxName).toBe("sandbox-transient");
     });
-  });
 
-  // ===== Ready=False reported for an older generation =====
-  // The controller may report a failure for an older spec that the current
-  // spec already fixes, so only a current-generation failure ends the wait.
-
-  describe("claim condition generation check", () => {
-    it("ignores TemplateNotFound observed for an older claim generation", async () => {
+    it("GET path: ignores TemplateNotFound observed for an older claim generation", async () => {
       mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
-      mockGetNamespacedCustomObject.mockImplementation(({ plural }) =>
-        Promise.resolve(
-          plural === CLAIM_PLURAL_NAME
-            ? {
-                metadata: { generation: 2 },
-                status: {
-                  conditions: [
-                    {
-                      type: "Ready",
-                      status: "False",
-                      reason: "TemplateNotFound",
-                      observedGeneration: 1,
-                    },
-                  ],
-                },
-              }
-            : {
-                metadata: { name: "sb-gen" },
-                status: { conditions: [{ type: "Ready", status: "True" }] },
-              },
-        ),
-      );
+      mockGetNamespacedCustomObject.mockResolvedValueOnce({
+        metadata: { generation: 2 },
+        status: {
+          conditions: [
+            {
+              type: "Ready",
+              status: "False",
+              reason: "TemplateNotFound",
+              observedGeneration: 1,
+            },
+          ],
+        },
+      });
+
       mockWatchFn.mockImplementationOnce(
         (
           _path: string,
@@ -3515,8 +3501,22 @@ describe("SandboxClient (registry)", () => {
           return Promise.resolve(new AbortController());
         },
       );
+      mockWatchFn.mockImplementationOnce(
+        (
+          _path: string,
+          _query: unknown,
+          callback: (type: string, obj: Record<string, unknown>) => void,
+        ) => {
+          callback("MODIFIED", {
+            metadata: { name: "sb-gen", annotations: {} },
+            status: { conditions: [{ type: "Ready", status: "True" }] },
+          });
+          return Promise.resolve(new AbortController());
+        },
+      );
 
-      const sandbox = await new SandboxClient().createSandbox("tpl");
+      const client = new SandboxClient();
+      const sandbox = await client.createSandbox("tpl");
       expect(sandbox.sandboxName).toBe("sb-gen");
     });
   });

@@ -596,7 +596,10 @@ class AsyncSandboxClient(Generic[T]):
             sandbox = self._active_connection_sandboxes.get(key)
         try:
             if sandbox:
-                await sandbox.terminate(wait=self._wait_for_termination, timeout=self._termination_timeout)
+                if self._wait_for_termination:
+                    await sandbox.terminate(wait=True, timeout=self._termination_timeout)
+                else:
+                    await sandbox.terminate()
                 async with self._lock:
                     self._active_connection_sandboxes.pop(key, None)
             else:

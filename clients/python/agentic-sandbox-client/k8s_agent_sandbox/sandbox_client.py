@@ -487,7 +487,11 @@ class SandboxClient(Generic[T]):
         # delete_sandbox and exit cleanup both call this, so they delete a tracked sandbox the same way.
         namespace, claim_name = key
         try:
-            sandbox.terminate(wait=wait, timeout=timeout)
+            # The no-argument call keeps a sandbox_class written against terminate(self) working.
+            if wait:
+                sandbox.terminate(wait=True, timeout=timeout)
+            else:
+                sandbox.terminate()
             registry.pop(key, None)
         except Exception as e:
             logger.error(f"Failed to delete sandbox '{claim_name}' in namespace '{namespace}': {e}")

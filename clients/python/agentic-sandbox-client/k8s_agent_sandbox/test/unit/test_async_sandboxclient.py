@@ -308,7 +308,7 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         self.client._active_connection_sandboxes[("test-ns", "test-claim")] = mock_sandbox
 
         await self.client.delete_sandbox("test-claim", "test-ns")
-        mock_sandbox.terminate.assert_called_once()
+        mock_sandbox.terminate.assert_called_once_with()
 
     async def test_wait_for_termination_applies_to_delete_and_exit(self):
         self.client._wait_for_termination = True

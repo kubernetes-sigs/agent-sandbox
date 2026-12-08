@@ -254,7 +254,7 @@ class TestSandboxClient(unittest.TestCase):
         
         self.client.delete_sandbox("test-claim", "test-namespace")
         
-        mock_sandbox.terminate.assert_called_once()
+        mock_sandbox.terminate.assert_called_once_with()
         self.assertNotIn(("test-namespace", "test-claim"), self.client._active_connection_sandboxes)
         self.mock_k8s_helper.delete_sandbox_claim.assert_not_called()
 

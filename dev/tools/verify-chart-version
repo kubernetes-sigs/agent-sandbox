@@ -13,16 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Verifies helm/Chart.yaml is version-bumped when generated chart files change.
+"""Verifies a chart is version-bumped when its content changes.
 
-The chart embeds content produced by the //go:generate directives in codegen.go
-(the CRDs and the controller-gen RBAC rules). Shipping a change to that content
-under an unchanged chart version means two different charts exist claiming to be
-the same version, which breaks `helm upgrade` and any future OCI publishing.
+The controller chart (helm/) embeds content produced by the //go:generate
+directives in codegen.go (the CRDs and the controller-gen RBAC rules). The
+sandbox-router chart (sandbox-router/helm/) has no generated content, so any
+change under it counts. Shipping a change under an unchanged chart version
+means two different charts exist claiming to be the same version, which breaks
+`helm upgrade` and any future OCI publishing.
 
 This compares the working tree against the merge base with the PR's base branch
-and fails if the generated chart content changed without the chart version
-increasing.
+and fails if a chart's content changed without its version increasing.
 """
 
 import os
@@ -32,15 +33,21 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CHART_PATH = "helm/Chart.yaml"
 
-# Chart content written by codegen.go. Keep in sync with the //go:generate
-# directives that target helm/.
-GENERATED_CHART_PATHS = [
-    "helm/crds/",
-    "helm/templates/rbac.generated.yaml",
-    "helm/templates/extensions-rbac.generated.yaml",
-]
+# Each chart maps to the git pathspecs whose changes require a version bump.
+# The controller chart lists the content written by codegen.go, so keep it in
+# sync with the //go:generate directives that target helm/.
+CHARTS = {
+    "helm/Chart.yaml": [
+        "helm/crds/",
+        "helm/templates/rbac.generated.yaml",
+        "helm/templates/extensions-rbac.generated.yaml",
+    ],
+    "sandbox-router/helm/Chart.yaml": [
+        "sandbox-router/helm/",
+        ":(exclude)sandbox-router/helm/Chart.yaml",
+    ],
+}
 
 VERSION_RE = re.compile(r"^version:\s*[\"']?(\d+)\.(\d+)\.(\d+)[\"']?\s*$", re.MULTILINE)
 
@@ -116,16 +123,16 @@ def resolve_merge_base(repo_root, ref):
     return None
 
 
-def changed_generated_files(repo_root, merge_base):
-    """Generated chart files differing from the merge base, including untracked ones."""
+def changed_chart_files(repo_root, merge_base, pathspecs):
+    """Chart files differing from the merge base, including untracked ones."""
     diff = git(
-        ["diff", "--name-only", merge_base, "--"] + GENERATED_CHART_PATHS,
+        ["diff", "--name-only", merge_base, "--"] + pathspecs,
         repo_root,
     )
     # git diff does not report untracked files, so a newly generated CRD would
     # otherwise slip through.
     untracked = git(
-        ["ls-files", "--others", "--exclude-standard", "--"] + GENERATED_CHART_PATHS,
+        ["ls-files", "--others", "--exclude-standard", "--"] + pathspecs,
         repo_root,
     )
     return sorted(
@@ -145,25 +152,64 @@ def parse_version(text, source):
     return tuple(int(group) for group in match.groups())
 
 
-def chart_version_at(repo_root, revision):
+def chart_version_at(repo_root, revision, chart_path):
     """The chart version at a git revision, or None if the chart did not exist."""
-    result = git(["show", f"{revision}:{CHART_PATH}"], repo_root, check=False)
+    result = git(["show", f"{revision}:{chart_path}"], repo_root, check=False)
     if result.returncode != 0:
         return None
-    return parse_version(result.stdout, f"{CHART_PATH} at {revision}")
+    return parse_version(result.stdout, f"{chart_path} at {revision}")
 
 
 def format_version(version):
     return ".".join(str(part) for part in version)
 
 
-def verify(repo_root):
-    """Returns a process exit code."""
-    chart_file = Path(repo_root) / CHART_PATH
+def verify_chart(repo_root, chart_path, pathspecs, merge_base, version_revision):
+    """Returns a process exit code for one chart."""
+    chart_file = Path(repo_root) / chart_path
     if not chart_file.exists():
-        print(f"ERROR: {CHART_PATH} does not exist.", file=sys.stderr)
+        print(f"ERROR: {chart_path} does not exist.", file=sys.stderr)
         return 1
 
+    changed = changed_chart_files(repo_root, merge_base, pathspecs)
+    if not changed:
+        print(f"{chart_path}: chart content is unchanged; no version bump required.")
+        return 0
+
+    base_version = chart_version_at(repo_root, version_revision, chart_path)
+    if base_version is None:
+        print(f"{chart_path} is new in this change; no version bump required.")
+        return 0
+
+    head_version = parse_version(chart_file.read_text(), chart_path)
+
+    if head_version > base_version:
+        print(
+            f"{chart_path}: chart content changed and the version was bumped "
+            f"({format_version(base_version)} -> {format_version(head_version)})."
+        )
+        return 0
+
+    print(
+        f"ERROR: chart content changed but the {chart_path} version "
+        f"was not increased (still {format_version(head_version)}).",
+        file=sys.stderr,
+    )
+    print("", file=sys.stderr)
+    print("Changed chart files:", file=sys.stderr)
+    for path in changed:
+        print(f"  {path}", file=sys.stderr)
+    print("", file=sys.stderr)
+    print(
+        f"Run 'dev/tools/bump-chart-version {chart_path}' (or edit the version "
+        "by hand) and commit the result.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def verify(repo_root):
+    """Returns a process exit code."""
     ref = base_ref()
     merge_base = resolve_merge_base(repo_root, ref)
     if merge_base is None:
@@ -177,11 +223,6 @@ def verify(repo_root):
         print(f"WARNING: {message}; skipping.")
         return 0
 
-    changed = changed_generated_files(repo_root, merge_base)
-    if not changed:
-        print("Generated chart content is unchanged; no version bump required.")
-        return 0
-
     # The version must exceed the base branch tip, not just the merge base;
     # otherwise a bump that landed concurrently is duplicated. PULL_BASE_SHA is
     # that tip under Prow, where neither origin/<ref> nor a local <ref> exists.
@@ -193,36 +234,13 @@ def verify(repo_root):
         if tip.returncode != 0:
             tip = git(["rev-parse", ref], repo_root, check=False)
         version_revision = tip.stdout.strip() if tip.returncode == 0 else merge_base
-    base_version = chart_version_at(repo_root, version_revision)
-    if base_version is None:
-        print(f"{CHART_PATH} is new in this change; no version bump required.")
-        return 0
 
-    head_version = parse_version(chart_file.read_text(), CHART_PATH)
-
-    if head_version > base_version:
-        print(
-            f"Generated chart content changed and the chart version was bumped "
-            f"({format_version(base_version)} -> {format_version(head_version)})."
-        )
-        return 0
-
-    print(
-        f"ERROR: generated chart content changed but the {CHART_PATH} version "
-        f"was not increased (still {format_version(head_version)}).",
-        file=sys.stderr,
-    )
-    print("", file=sys.stderr)
-    print("Changed generated chart files:", file=sys.stderr)
-    for path in changed:
-        print(f"  {path}", file=sys.stderr)
-    print("", file=sys.stderr)
-    print(
-        "Run 'dev/tools/bump-chart-version' (or edit the version in "
-        f"{CHART_PATH} by hand) and commit the result.",
-        file=sys.stderr,
-    )
-    return 1
+    # Check every chart so one run reports all the missing bumps.
+    results = [
+        verify_chart(repo_root, chart_path, pathspecs, merge_base, version_revision)
+        for chart_path, pathspecs in CHARTS.items()
+    ]
+    return int(any(results))
 
 
 def main():

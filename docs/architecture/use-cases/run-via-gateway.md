@@ -4,7 +4,7 @@
 - **Steps:** 3 · [Back to overview](../README.md)
 
 An app outside the cluster sends a command using the SDK's Gateway connection.
-The request travels from the Gateway (in the example, a GKE external load balancer) through the HTTPRoute to the sandbox-router Service, and the router forwards it to the Pod IP given in the headers.
+The request travels from the Gateway through the HTTPRoute to the sandbox-router Service, and the router sends it to the Pod IP in X-Sandbox-Pod-IP or, without that header, finds the Pod through its cache or DNS.
 The Pod's HTTP server (in the example, /execute on port 8888) runs the command and returns the result.
 This path is for the HTTP runtime; sandboxd uses another.
 

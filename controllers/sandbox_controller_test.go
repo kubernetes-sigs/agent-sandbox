@@ -532,7 +532,7 @@ func TestRoutingConflictRechecksOwnership(t *testing.T) {
 }
 
 func TestRoutingConflictLifecycle(t *testing.T) {
-	for _, mode := range []string{"suspend", "disable-service", "failed-pod", "expire-on-retry"} {
+	for _, mode := range []string{"suspend", "disable-service", "failed-pod", "failed-pod-recreate", "expire-on-retry"} {
 		t.Run(mode, func(t *testing.T) {
 			sb, pod, service := routingConflictFixture()
 			switch mode {
@@ -540,8 +540,11 @@ func TestRoutingConflictLifecycle(t *testing.T) {
 				sb.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
 			case "disable-service":
 				sb.Spec.Service = new(false)
-			case "failed-pod":
+			case "failed-pod", "failed-pod-recreate":
 				pod.Status.Phase = corev1.PodFailed
+				if mode == "failed-pod-recreate" {
+					sb.Spec.FailedPodPolicy = sandboxv1beta1.FailedPodPolicyRecreate
+				}
 			}
 			failPatch := true
 			cl := newFakeClientWithInterceptor(interceptor.Funcs{
@@ -555,12 +558,14 @@ func TestRoutingConflictLifecycle(t *testing.T) {
 				},
 			}, sb, pod, service)
 			r := newWbReconciler(t, cl, 0)
+			now := time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC)
+			r.recreateBackoff.now = func() time.Time { return now }
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
 			before := getWbSandbox(t, cl).Status
 			_, err := r.Reconcile(t.Context(), req)
 			require.True(t, k8serrors.IsConflict(err), "must retry: %v", err)
 			assert.Equal(t, before, getWbSandbox(t, cl).Status)
-			if mode == "suspend" {
+			if mode == "suspend" || mode == "failed-pod-recreate" {
 				assert.True(t, k8serrors.IsNotFound(cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{})), "conflict must not block Pod deletion")
 			}
 			if mode == "disable-service" {
@@ -572,7 +577,7 @@ func TestRoutingConflictLifecycle(t *testing.T) {
 				require.NoError(t, cl.Update(t.Context(), live))
 			}
 			failPatch = false
-			_, err = r.Reconcile(t.Context(), req)
+			result, err := r.Reconcile(t.Context(), req)
 			require.NoError(t, err)
 			status := getWbSandbox(t, cl).Status
 			ready := meta.FindStatusCondition(status.Conditions, "Ready")
@@ -588,6 +593,16 @@ func TestRoutingConflictLifecycle(t *testing.T) {
 				assert.Empty(t, status.ServiceFQDN)
 			case "failed-pod":
 				assert.Equal(t, sandboxv1beta1.SandboxReasonPodFailed, ready.Reason)
+			case "failed-pod-recreate":
+				assert.Equal(t, metav1.ConditionFalse, ready.Status)
+				require.Equal(t, recreateBackoffBase, result.RequeueAfter, "Service conflict must not discard recreation backoff")
+				require.True(t, k8serrors.IsNotFound(cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{})), "replacement must wait for backoff")
+				now = now.Add(recreateBackoffBase)
+				_, err = r.Reconcile(t.Context(), req)
+				require.NoError(t, err)
+				replacement := getWbPod(t, cl)
+				assert.True(t, isOwnedBySandbox(replacement, sb))
+				assert.Equal(t, string(sb.UID), replacement.Labels[sandboxv1beta1.SandboxUIDLabel])
 			case "expire-on-retry":
 				assert.Equal(t, sandboxv1beta1.SandboxReasonExpired, ready.Reason)
 			}

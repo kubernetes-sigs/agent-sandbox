@@ -49,7 +49,7 @@ type Sandbox struct {
 	sandboxName string
 	sandboxUID  k8stypes.UID
 	suspended   bool // set by Suspend or by Open on a suspended sandbox, cleared by Resume, a successful Open, and Close
-	released    bool // set by Disconnect and Close, cleared by Open and Resume
+	released    bool // set by Disconnect and Close, cleared by a successful Open or Resume
 	podName     string
 	podIP       string
 	serviceFQDN string
@@ -271,8 +271,6 @@ func (s *Sandbox) Open(ctx context.Context) (retErr error) {
 		return fmt.Errorf("sandbox[%s/%s]: open cancelled waiting for lifecycle lock: %w", s.opts.Namespace, s.ClaimName(), ctx.Err())
 	}
 
-	s.setReleased(false)
-
 	openCtx, openCancel := context.WithCancel(ctx)
 	unregister := s.registerLifecycleCancel(openCancel)
 	defer func() {
@@ -369,6 +367,7 @@ func (s *Sandbox) Open(ctx context.Context) (retErr error) {
 		return s.rollbackOpen(err)
 	}
 	s.setSuspendedLocally(false)
+	s.setReleased(false)
 
 	return nil
 }
@@ -510,6 +509,7 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 	// Client.GetSandbox hand out this handle after a later Disconnect
 	// instead of re-attaching it.
 	s.setSuspendedLocally(false)
+	s.setReleased(false)
 	return nil
 }
 
@@ -755,7 +755,7 @@ func (s *Sandbox) setReleased(v bool) {
 }
 
 // releasedByCaller reports the flag set by Disconnect and Close and cleared
-// by Open and Resume.
+// by a successful Open or Resume.
 func (s *Sandbox) releasedByCaller() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -573,6 +573,25 @@ func TestSandbox_Resume_Running_Disconnected_Reconnects(t *testing.T) {
 	}
 }
 
+func TestSandbox_Resume_Failed_KeepsReleasedFlag(t *testing.T) {
+	// A Resume that fails before reaching the sandbox must leave a
+	// disconnected handle released, so Client.DeleteAll leaves its claim
+	// alone.
+	cr := newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeRunning, readyCond(seedGeneration))
+	sb, cs := newSuspendTestSandbox(t, cr, false)
+	sb.setReleased(true)
+	cs.PrependReactor("get", "sandboxes", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver unavailable")
+	})
+
+	if err := sb.Resume(context.Background()); err == nil {
+		t.Fatal("Resume succeeded, want an error")
+	}
+	if !sb.releasedByCaller() {
+		t.Error("handle is no longer marked released after a failed Resume")
+	}
+}
+
 func TestSandbox_Resume_Timeout(t *testing.T) {
 	// Suspended with no Ready condition and no controller to add one: the
 	// wait must give up within the timeout instead of blocking forever.
@@ -764,6 +783,18 @@ func TestSandbox_Close_ClearsSuspendedFlag(t *testing.T) {
 	if !c.releasedByCaller() {
 		t.Error("handle is not marked released after Close")
 	}
+
+	// Opening the closed handle again creates a new claim that the handle
+	// owns.
+	if err := c.Open(ctx); err != nil {
+		t.Fatalf("Open after Close: %v", err)
+	}
+	if c.releasedByCaller() {
+		t.Error("handle is still marked released after Open on a closed handle")
+	}
+	if err := c.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 }
 
 func TestOpen_Reconnect_ClearsSuspendedFlag(t *testing.T) {
@@ -799,6 +830,37 @@ func TestOpen_Reconnect_ClearsSuspendedFlag(t *testing.T) {
 	}
 	if err := c.Close(ctx); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestOpen_FailedReconnect_KeepsReleasedFlag(t *testing.T) {
+	// The caller disconnected, then a reconnect failed before reaching the
+	// sandbox. The handle must stay released so Client.DeleteAll leaves the
+	// claim alone, as it did before the reconnect attempt.
+	opts := defaultTestOpts()
+	c, agentsCS, extensionsCS := newTestSandbox(opts)
+	sb := readySandbox("sb")
+	setupWatchWithReactor(agentsCS, extensionsCS, sb)
+	agentsCS.PrependReactor("get", "sandboxes", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, sb, nil
+	})
+
+	ctx := context.Background()
+	if err := c.Open(ctx); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := c.Disconnect(ctx); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver unavailable")
+	})
+
+	if err := c.Open(ctx); err == nil {
+		t.Fatal("reconnect Open succeeded, want an error")
+	}
+	if !c.releasedByCaller() {
+		t.Error("handle is no longer marked released after a failed reconnect")
 	}
 }
 

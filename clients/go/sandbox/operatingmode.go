@@ -130,7 +130,6 @@ func (s *Sandbox) Resume(ctx context.Context, opts ...CallOption) error {
 		return err
 	}
 	defer func() { <-s.lifecycleSem }()
-	s.setReleased(false)
 
 	name := s.SandboxName()
 	if name == "" {
@@ -218,6 +217,7 @@ func (s *Sandbox) Resume(ctx context.Context, opts ...CallOption) error {
 		return retErr
 	}
 	s.setSuspendedLocally(false)
+	s.setReleased(false)
 	s.log.Info("sandbox resumed", "sandbox", name)
 	return nil
 }

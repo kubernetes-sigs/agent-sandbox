@@ -182,7 +182,8 @@ class AsyncSandboxClient(Generic[T]):
                 SIGTERM cleanup do not wait. Claims named through create_sandbox()
                 are closed locally on exit, not deleted. If a claim outlasts the
                 timeout, these calls log the ``TimeoutError`` and return, and the
-                claim stays tracked for a retry. Needs ``get`` on SandboxClaims.
+                claim stays tracked for a retry, except that ``async with`` exit
+                then closes the client and drops it. Needs ``get`` on SandboxClaims.
             termination_timeout: Seconds to wait for each claim.
         """
         if connection_config is None:

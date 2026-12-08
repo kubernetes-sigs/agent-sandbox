@@ -1,0 +1,43 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# A parent Kustomization supplies the preview-capable Router image.
+nameSuffix: -preview
+# Keep this router out of both the Go and legacy Python Service selectors.
+labels:
+- pairs:
+    app: sandbox-router-preview
+    app.kubernetes.io/name: sandbox-router-preview
+  includeSelectors: true
+resources:
+- ../../deploy
+- rbac-preview.yaml
+- networkpolicy.yaml
+patches:
+# The Pod informer is namespaced. Replace the base cluster-wide Pod grant
+# in place so reapplying this overlay also narrows an existing installation.
+- target:
+    kind: ClusterRole
+    name: sandbox-router
+  patch: |-
+    - op: replace
+      path: /rules
+      value:
+      - apiGroups: [""]
+        resources: ["namespaces"]
+        resourceNames: ["preview-workspaces"]
+        verbs: ["get"]
+- target:
+    kind: Deployment
+    name: sandbox-router
+  path: deployment-patch.yaml
+- target:
+    kind: Service
+    name: sandbox-router-svc
+  patch: |-
+    - op: add
+      path: /spec/ports/-
+      value:
+        name: proxy-tls
+        port: 8443
+        targetPort: proxy-tls
+        protocol: TCP

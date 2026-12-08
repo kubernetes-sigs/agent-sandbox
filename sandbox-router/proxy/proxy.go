@@ -16,6 +16,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -31,8 +32,10 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"golang.org/x/net/http/httpguts"
 	"google.golang.org/grpc/codes"
+	"k8s.io/utils/clock"
 
 	"sigs.k8s.io/agent-sandbox/sandbox-router/authz"
+	"sigs.k8s.io/agent-sandbox/sandbox-router/cache"
 	"sigs.k8s.io/agent-sandbox/sandbox-router/config"
 	"sigs.k8s.io/agent-sandbox/sandbox-router/observability"
 )
@@ -41,16 +44,22 @@ import (
 // HTTP request is parsed into a Target and proxied to the upstream sandbox
 // with the same body, headers (minus Host), and method.
 type Handler struct {
-	cfg             *config.Config
-	metrics         *observability.Metrics
-	propagator      propagation.TextMapPropagator
-	transport       http.RoundTripper
-	httpTransport   *http.Transport
-	grpcTransport   *http.Transport
-	grpcConnections *grpcConnections
-	cache           Lookup
-	authz           authz.Authorizer
-	log             logr.Logger
+	cfg                  *config.Config
+	metrics              *observability.Metrics
+	propagator           propagation.TextMapPropagator
+	transport            http.RoundTripper
+	httpTransport        *http.Transport
+	grpcTransport        *http.Transport
+	grpcConnections      *grpcConnections
+	cache                Lookup
+	authz                authz.Authorizer
+	previewLookup        PreviewLookup
+	previewVerify        PreviewVerify
+	previewClock         clock.PassiveClock
+	previewAuthz         authz.Authorizer
+	previewTransport     http.RoundTripper
+	previewHTTPTransport *http.Transport
+	log                  logr.Logger
 }
 
 // Options bundles the dependencies NewHandler needs. Metrics, Propagator,
@@ -68,8 +77,12 @@ type Options struct {
 	// Authorizer guards every proxied request. When nil, the handler
 	// uses authz.AllowAll — the Python-compatible default. Set this to
 	// a TokenReview authorizer to enforce per-sandbox auth (KEP-NNNN).
-	Authorizer authz.Authorizer
-	Logger     logr.Logger
+	Authorizer        authz.Authorizer
+	PreviewLookup     PreviewLookup
+	PreviewVerify     PreviewVerify
+	PreviewRoots      *x509.CertPool
+	PreviewAuthorizer authz.Authorizer
+	Logger            logr.Logger
 }
 
 // NewHandler builds a Handler from o.
@@ -81,33 +94,6 @@ func NewHandler(o Options) *Handler {
 		o.Propagator = propagation.TraceContext{}
 	}
 	httpTransport := defaultTransport(o.Config)
-	var tr http.RoundTripper = httpTransport
-	// Wrap with retry only if max-retries > 0. The transport is unchanged
-	// when retries are disabled so the request path stays a single Dial.
-	if o.Config.UpstreamMaxRetries > 0 {
-		// Total attempts = 1 (initial) + UpstreamMaxRetries.
-		attempts := 1 + o.Config.UpstreamMaxRetries
-		var onRetry func(*http.Request, error, int)
-		if o.Metrics != nil {
-			metrics := o.Metrics
-			onRetry = func(req *http.Request, _ error, _ int) {
-				metrics.UpstreamRetriesTotal.WithLabelValues(
-					observability.SandboxNamespaceFromContext(req.Context()),
-				).Inc()
-			}
-		}
-		tr = newRetryTransport(tr, attempts,
-			o.Config.UpstreamRetryInitialDelay,
-			o.Config.UpstreamRetryMaxDelay,
-			onRetry,
-		)
-	}
-	// Wrap with metrics last (outermost) so every upstream byte —
-	// including those on the single successful attempt after dial-class
-	// retries — is counted exactly once.
-	if o.Metrics != nil {
-		tr = newMetricsTransport(tr, o.Metrics)
-	}
 	authorizer := o.Authorizer
 	if authorizer == nil {
 		authorizer = authz.AllowAll{}
@@ -115,24 +101,73 @@ func NewHandler(o Options) *Handler {
 	grpcTr := grpcTransport(o.Config)
 	grpcConns := newGRPCConnections(grpcTr.DialContext)
 	grpcTr.DialContext = grpcConns.dialContext
-	return &Handler{
+	h := &Handler{
 		cfg:             o.Config,
 		metrics:         o.Metrics,
 		propagator:      o.Propagator,
-		transport:       tr,
+		transport:       wrapHTTPTransport(httpTransport, o.Config, o.Metrics),
 		httpTransport:   httpTransport,
 		grpcTransport:   grpcTr,
 		grpcConnections: grpcConns,
 		cache:           o.Cache,
 		authz:           authorizer,
+		previewLookup:   o.PreviewLookup,
+		previewVerify:   o.PreviewVerify,
+		previewClock:    clock.RealClock{},
+		previewAuthz:    o.PreviewAuthorizer,
 		log:             o.Logger,
 	}
+	if o.Config.PreviewDomain != "" && o.PreviewRoots != nil {
+		// Isolate preview connections from ordinary routing and never reuse
+		// a connection authenticated for a previous Pod.
+		h.previewHTTPTransport = httpTransport.Clone()
+		h.previewHTTPTransport.DisableKeepAlives = true
+		h.previewHTTPTransport.DialTLSContext = h.verifiedPreviewDial(o.PreviewRoots.Clone(), httpTransport.DialContext)
+		h.previewHTTPTransport.DialContext = func(context.Context, string, string) (net.Conn, error) {
+			return nil, errPreviewVerification
+		}
+		h.previewTransport = wrapHTTPTransport(h.previewHTTPTransport, o.Config, o.Metrics)
+	}
+	return h
+}
+
+func wrapHTTPTransport(transport *http.Transport, cfg *config.Config, metrics *observability.Metrics) http.RoundTripper {
+	var tr http.RoundTripper = transport
+	// Wrap with retry only if max-retries > 0. The transport is unchanged
+	// when retries are disabled so the request path stays a single Dial.
+	if cfg.UpstreamMaxRetries > 0 {
+		// Total attempts = 1 (initial) + UpstreamMaxRetries.
+		attempts := 1 + cfg.UpstreamMaxRetries
+		var onRetry func(*http.Request, error, int)
+		if metrics != nil {
+			onRetry = func(req *http.Request, _ error, _ int) {
+				metrics.UpstreamRetriesTotal.WithLabelValues(
+					observability.SandboxNamespaceFromContext(req.Context()),
+				).Inc()
+			}
+		}
+		tr = newRetryTransport(tr, attempts,
+			cfg.UpstreamRetryInitialDelay,
+			cfg.UpstreamRetryMaxDelay,
+			onRetry,
+		)
+	}
+	// Wrap with metrics last (outermost) so every upstream byte —
+	// including those on the single successful attempt after dial-class
+	// retries — is counted exactly once.
+	if metrics != nil {
+		tr = newMetricsTransport(tr, metrics)
+	}
+	return tr
 }
 
 // CloseIdleConnections releases idle upstream connections without interrupting
 // active requests. Use Close for final cleanup after server shutdown.
 func (h *Handler) CloseIdleConnections() {
 	h.httpTransport.CloseIdleConnections()
+	if h.previewHTTPTransport != nil {
+		h.previewHTTPTransport.CloseIdleConnections()
+	}
 	h.grpcTransport.CloseIdleConnections()
 }
 
@@ -147,6 +182,17 @@ func (h *Handler) Close() {
 // ServeHTTP implements http.Handler.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	kind := classifyRequest(r)
+	uid, preview, validPreview := previewUID(r.Host, h.cfg.PreviewDomain)
+	upgrade := isUpgradeRequest(r)
+	previewOrigin := ""
+	if preview {
+		w.Header().Set("Cache-Control", "no-store")
+		previewOrigin = requestOrigin(r, h.cfg.AuthzTrustForwardedProto)
+		if perr := h.validatePreviewRequest(r, kind, validPreview, upgrade, previewOrigin); perr != nil {
+			writeProxyError(w, r, protoHTTP, perr)
+			return
+		}
+	}
 	if kind == protoGRPCWebReject {
 		if labels := observability.LabelsFromContext(r.Context()); labels != nil {
 			labels.GRPC = true
@@ -161,12 +207,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// A CORS preflight carries no routing headers — the browser only
 	// lists their names — so answer it before any routing or authz.
-	if h.maybeHandlePreflight(w, r) {
-		return
+	if !preview {
+		if h.maybeHandlePreflight(w, r) {
+			return
+		}
+		// CORS headers for the real gRPC-Web request go on before routing and
+		// authorization so the browser can also read error responses.
+		h.maybeSetCORSHeaders(w, r, kind)
 	}
-	// CORS headers for the real gRPC-Web request go on before routing and
-	// authorization so the browser can also read error responses.
-	h.maybeSetCORSHeaders(w, r, kind)
 	grpcRequest := kind.isGRPCish()
 	if grpcRequest {
 		if labels := observability.LabelsFromContext(r.Context()); labels != nil {
@@ -189,7 +237,36 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	upstreamPath, upstreamRawPath := r.URL.Path, r.URL.RawPath
 	var pathRouted bool
-	target, perr := h.resolveTarget(r, grpcRequest, &upstreamPath, &upstreamRawPath, &pathRouted)
+	var target Target
+	var resolved cache.Entry
+	var upstreamURL *url.URL
+	var perr *Error
+	var src Source
+	var previewToken string
+	var credSrc authz.TokenSource
+	authorizer := h.authz
+	if preview {
+		var found bool
+		previewToken, credSrc, found = authz.TokenFromRequest(r, PreviewTokenLocations())
+		if !found {
+			writeProxyError(w, r, kind, &Error{Status: http.StatusUnauthorized, Detail: "preview credential required"})
+			return
+		}
+		if credSrc == authz.TokenSourceQuery && (!previewBootstrapRequest(r, upgrade) || !validCookieValue(previewToken)) {
+			writeProxyError(w, r, kind, &Error{Status: http.StatusBadRequest, Detail: "preview query credentials are only accepted for browser navigation"})
+			return
+		}
+		if credSrc == authz.TokenSourceCookie && !previewOriginAllowed(r, upgrade, previewOrigin) {
+			writeProxyError(w, r, kind, &Error{Status: http.StatusForbidden, Detail: "preview cookie requires a same-origin request"})
+			return
+		}
+		authorizer = h.previewAuthz
+		target, upstreamURL, resolved, perr = h.resolvePreview(uid, upstreamPath, r.URL.RawQuery)
+		src = SourceCache
+	} else {
+		credSrc = h.credentialSource(r)
+		target, perr = h.resolveTarget(r, grpcRequest, &upstreamPath, &upstreamRawPath, &pathRouted)
+	}
 	if perr != nil {
 		writeProxyError(w, r, kind, perr)
 		return
@@ -206,12 +283,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		labels.SandboxID = target.ID
 	}
 
-	// Detect Upgrade once, ahead of authorization: the browser-session
-	// bootstrap below and the Rewrite callback further down both need
-	// it, and computing it in one place keeps them from disagreeing if
-	// the predicate ever changes.
-	upgrade := isUpgradeRequest(r)
-
 	// Cross-Site WebSocket Hijacking guard. A cookie is an ambient
 	// credential — unlike a header or a query parameter, the browser
 	// attaches it to a request an attacker's page initiated, and a
@@ -222,8 +293,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// callback below strips Origin for upgrades. Header- and
 	// query-sourced credentials are exempt: a third-party page cannot
 	// forge either one.
-	credSrc := h.credentialSource(r)
-	if credSrc == authz.TokenSourceCookie {
+	if !preview && credSrc == authz.TokenSourceCookie {
 		origin := r.Header.Get("Origin")
 		if !isAllowedOrigin(origin, requestOrigin(r, h.cfg.AuthzTrustForwardedProto), h.cfg.AuthzCookieAllowedOrigins) {
 			observability.LoggerFromContext(r.Context(), h.log).Info("authorization denied: origin not allowed for cookie-authenticated request",
@@ -245,7 +315,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// ErrorHandler also needs src to invalidate the cache entry on
 	// dial-class failures, and the Rewrite callback re-uses the URL.
 	target0 := target // capture for closures
-	upstreamURL, src, resolved := target0.Resolve("http", h.cfg.ClusterDomain, upstreamPath, r.URL.RawQuery, h.cache)
+	if !preview {
+		upstreamURL, src, resolved = target0.Resolve("http", h.cfg.ClusterDomain, upstreamPath, r.URL.RawQuery, h.cache)
+	}
 	if upstreamRawPath != "" {
 		// Header routing seeds RawPath from r.URL; path routing rewrites
 		// it in resolveTarget. Target.Resolve only assigns URL.Path, so
@@ -278,7 +350,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeProxyError(w, r, kind, &Error{Status: http.StatusInternalServerError, Detail: err.Error()})
 		return
 	}
-	if err := h.authz.Authorize(r.Context(), r, authorizationTarget); err != nil {
+	if err := authorizer.Authorize(r.Context(), r, authorizationTarget); err != nil {
 		status := authz.HTTPStatusFor(err)
 		observability.LoggerFromContext(r.Context(), h.log).Info("authorization denied",
 			"sandbox", target.ID,
@@ -295,6 +367,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.metrics != nil {
 		h.metrics.AuthzDecisionsTotal.WithLabelValues(target.Namespace, "allow").Inc()
 	}
+	var previewExpiry time.Time
+	if preview {
+		previewExpiry, err = h.previewVerify(r.Context(), resolved)
+		if err != nil {
+			perr := &Error{Status: http.StatusServiceUnavailable, Detail: "preview binding cannot be confirmed"}
+			if errors.Is(err, cache.ErrPreviewBindingChanged) {
+				perr = previewVerificationError(errPreviewUnavailable)
+			}
+			writeProxyError(w, r, kind, perr)
+			return
+		}
+	}
 	if grpcRequest {
 		if err := grpcContextError(r.Context()); err != nil {
 			writeProxyError(w, r, kind, &Error{Status: http.StatusBadGateway, Detail: err.Error()})
@@ -309,11 +393,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// WebSocket handshake, which cannot carry a header and, in any real
 	// browser flow, never carries this query parameter either — relies
 	// on the cookie a browser attaches automatically.
+	if preview && credSrc == authz.TokenSourceQuery {
+		if !h.previewStillCurrent(resolved, previewExpiry) {
+			writeProxyError(w, r, kind, previewVerificationError(errPreviewUnavailable))
+			return
+		}
+		bootstrapPreview(w, r, previewToken)
+		return
+	}
 	if h.maybeBootstrapCookie(w, r, target, credSrc, upgrade, pathRouted) {
 		return
 	}
 
 	outboundRawQuery := r.URL.RawQuery
+	if preview {
+		outboundRawQuery = stripQueryParam(outboundRawQuery, previewTokenParam)
+	}
 	if h.cfg.AuthzCookieQueryParam != "" {
 		// Never forward the bootstrap credential to the sandbox itself.
 		// In practice this only fires for the non-GET/HEAD and upgrade
@@ -372,13 +467,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// header means the credential is found and removed
 			// regardless of which line it arrived on, and nothing else
 			// the client sent is silently dropped along with it.
-			if h.cfg.AuthzCookieName != "" {
-				if vs := pr.Out.Header.Values("Cookie"); len(vs) > 0 {
-					if stripped := stripCookieFromHeader(strings.Join(vs, "; "), h.cfg.AuthzCookieName); stripped == "" {
-						pr.Out.Header.Del("Cookie")
-					} else {
-						pr.Out.Header.Set("Cookie", stripped)
-					}
+			if vs := pr.Out.Header.Values("Cookie"); len(vs) > 0 && (preview || h.cfg.AuthzCookieName != "") {
+				cookies := strings.Join(vs, "; ")
+				if h.cfg.AuthzCookieName != "" {
+					cookies = stripCookieFromHeader(cookies, h.cfg.AuthzCookieName)
+				}
+				if preview {
+					cookies = stripCookieFromHeader(cookies, previewCookieName)
+				}
+				if cookies == "" {
+					pr.Out.Header.Del("Cookie")
+				} else {
+					pr.Out.Header.Set("Cookie", cookies)
 				}
 			}
 			// SetXForwarded uses Set() for Host + Proto (overwrites,
@@ -399,6 +499,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// always present, no allocation when the headers already
 			// exist, and respects the inbound request's TLS state.
 			pr.SetXForwarded()
+			if preview {
+				pr.Out.Header.Set("X-Forwarded-Proto", "https")
+			}
 			// Origin is a hard problem on upgrade. Many WebSocket
 			// backends (vscode-server is the classic case) validate
 			// Origin == Host for CSRF protection. We rewrite Host to
@@ -421,6 +524,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Transport:     h.transport,
 		FlushInterval: -1, // immediate flush for SSE / streaming responses
 		ErrorHandler: func(w http.ResponseWriter, errReq *http.Request, err error) {
+			if preview {
+				w.Header().Set("Cache-Control", "no-store")
+				if perr := previewVerificationError(err); perr != nil {
+					if errors.Is(err, errPreviewVerification) {
+						h.recordUpstreamErrorReason(target0.Namespace, "tls")
+						observability.LoggerFromContext(errReq.Context(), h.log).Error(err,
+							"preview upstream TLS verification failed", "sandbox", target0.ID, "namespace", target0.Namespace)
+					}
+					writeProxyError(w, errReq, kind, perr)
+					return
+				}
+			}
 			var bodyLimit *http.MaxBytesError
 			if grpcRequest && errors.As(err, &bodyLimit) {
 				writeProxyError(w, errReq, kind, &Error{
@@ -461,7 +576,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// nothing useful to evict. Either cache path resolved a full
 			// entry, so evict exactly that entry: one a recreated Pod
 			// refreshed mid-dial survives, even if it reused the IP.
-			if h.cache != nil && isDeadHostDialError(err) && (src == SourceCache || src == SourceCacheName) {
+			if !preview && h.cache != nil && isDeadHostDialError(err) && (src == SourceCache || src == SourceCacheName) {
 				invalidated := h.cache.Invalidate(resolved)
 				if invalidated && h.metrics != nil {
 					h.metrics.CacheInvalidationsTotal.WithLabelValues(target0.Namespace).Inc()
@@ -503,6 +618,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// does not know its prefix; in preserve mode it already emits prefixed
 	// redirects, and rewriting them again would double the prefix. gRPC
 	// responses keep their own hook.
+	if preview {
+		rp.Transport = h.previewTransport
+		rp.ModifyResponse = preparePreviewResponse
+	}
 	if pathRouted && !grpcRequest && h.cfg.PathRoutingRewriteResponses {
 		base := strings.TrimSuffix(bootstrapCookiePath(h.cfg.PathRoutingPrefix, target0), "/")
 		isSelf := selfHostMatcher(r.Host, upstreamURL.Host)
@@ -526,6 +645,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, h.cfg.ProxyTimeout)
 		defer cancel()
+	}
+	if preview {
+		ctx = context.WithValue(ctx, previewEndpointKey{}, previewEndpoint{entry: resolved, request: ctx, expires: previewExpiry})
 	}
 	rp.ServeHTTP(w, r.WithContext(ctx))
 }

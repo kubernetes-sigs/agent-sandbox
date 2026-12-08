@@ -22,6 +22,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
 // MTLSMode controls how the router validates client certificates on incoming
@@ -164,10 +166,10 @@ type Config struct {
 
 	// PathRoutingPrefix, when non-empty, additionally lets a caller address
 	// a sandbox via a URL path segment instead of X-Sandbox-* headers:
-	// <PathRoutingPrefix>/<namespace>/<id>/<port>/<rest...>. This is the
-	// only way a browser can reach a WebSocket-dependent backend inside a
-	// sandbox (a web IDE's terminal, a dev server's HMR socket) through
-	// this router: a page or an iframe cannot set custom request headers
+	// <PathRoutingPrefix>/<namespace>/<id>/<port>/<rest...>. This lets
+	// browsers reach WebSocket-dependent backends when the router serves
+	// multiple sandboxes on one hostname. A page or an iframe cannot
+	// set custom request headers
 	// at all, and the WebSocket handshake specifically has no API for
 	// them either (see the "Browser-facing traffic" section of the
 	// package README for why — it is a platform limitation, not
@@ -188,6 +190,14 @@ type Config struct {
 	// SDKs that already hold cluster-internal knowledge, never for a
 	// browser tab.
 	PathRoutingPrefix string
+
+	// PreviewDomain reserves <sandbox-uid>.<PreviewDomain> for HTTPS
+	// previews. Empty disables hostname routing.
+	PreviewDomain string
+	// PreviewPort is the operator-selected upstream TLS port for previews.
+	PreviewPort int
+	// PreviewUpstreamCAFile contains the CA trusted to issue preview Pod identities.
+	PreviewUpstreamCAFile string
 
 	// PathRoutingPreservePrefix, when true, forwards a path-routed request
 	// to the sandbox with its full original path intact —
@@ -472,6 +482,29 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("--path-routing-prefix must not contain whitespace or control characters, got %q", c.PathRoutingPrefix)
 		}
 	}
+	if c.PreviewDomain == "" && c.PreviewPort != 0 {
+		return errors.New("--preview-port requires --preview-domain")
+	}
+	if c.PreviewDomain == "" && c.PreviewUpstreamCAFile != "" {
+		return errors.New("--preview-upstream-ca-file requires --preview-domain")
+	}
+	if c.PreviewDomain != "" {
+		if len(validation.IsDNS1123Subdomain(c.PreviewDomain)) != 0 || !strings.Contains(c.PreviewDomain, ".") {
+			return errors.New("--preview-domain must be a lowercase DNS suffix without a wildcard")
+		}
+		if c.PreviewPort < 1 || c.PreviewPort > 65535 {
+			return errors.New("--preview-domain requires --preview-port between 1 and 65535")
+		}
+		if c.PreviewUpstreamCAFile == "" {
+			return errors.New("--preview-domain requires --preview-upstream-ca-file")
+		}
+		if c.HTTPSAddr == "" && !c.AuthzTrustForwardedProto {
+			return errors.New("--preview-domain requires router TLS or --authz-trust-forwarded-proto behind a trusted TLS proxy")
+		}
+		if c.AuthzMode != AuthzScopedToken || c.AuthzScopedTokenVerificationKeysFile == "" || !c.CacheEnabled {
+			return errors.New("--preview-domain requires scoped-token v2 verification keys and --cache-enabled")
+		}
+	}
 	if c.PathRoutingPreservePrefix && c.PathRoutingPrefix == "" {
 		return errors.New("--path-routing-preserve-prefix requires --path-routing-prefix")
 	}
@@ -563,8 +596,8 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("--grpc-web-allowed-origins entry %q must have the form scheme://host[:port], with no path/query/fragment", origin)
 		}
 	}
-	if c.AuthzTrustForwardedProto && c.AuthzCookieName == "" {
-		return errors.New("--authz-trust-forwarded-proto has no effect without --authz-cookie-name, which is what runs the same-origin check it affects")
+	if c.AuthzTrustForwardedProto && c.AuthzCookieName == "" && c.PreviewDomain == "" {
+		return errors.New("--authz-trust-forwarded-proto has no effect without --authz-cookie-name or --preview-domain")
 	}
 	return nil
 }

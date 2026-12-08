@@ -554,9 +554,13 @@ func TestSandbox_Resume_Running_Disconnected_Reconnects(t *testing.T) {
 	cr := newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeRunning, readyCond(seedGeneration))
 	cr.Status.PodIPs = []string{"10.0.0.5"}
 	sb, cs := newSuspendTestSandbox(t, cr, false)
+	sb.setReleased(true)
 
 	if err := sb.Resume(context.Background()); err != nil {
 		t.Fatalf("Resume on disconnected running sandbox: %v", err)
+	}
+	if sb.releasedByCaller() {
+		t.Error("handle is still marked released after Resume")
 	}
 	if hasPatchAction(cs) {
 		t.Error("Resume patched an already running sandbox; want no patch")
@@ -757,6 +761,9 @@ func TestSandbox_Close_ClearsSuspendedFlag(t *testing.T) {
 	if c.suspendedLocally() {
 		t.Error("handle is still tracked as suspended after Close")
 	}
+	if !c.releasedByCaller() {
+		t.Error("handle is not marked released after Close")
+	}
 }
 
 func TestOpen_Reconnect_ClearsSuspendedFlag(t *testing.T) {
@@ -786,6 +793,9 @@ func TestOpen_Reconnect_ClearsSuspendedFlag(t *testing.T) {
 	}
 	if c.suspendedLocally() {
 		t.Error("handle is still tracked as suspended after a successful reconnect")
+	}
+	if c.releasedByCaller() {
+		t.Error("handle is still marked released after a successful reconnect")
 	}
 	if err := c.Close(ctx); err != nil {
 		t.Fatalf("Close: %v", err)

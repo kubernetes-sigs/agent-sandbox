@@ -58,7 +58,7 @@ If multiple owned Pods make the backing-Pod mapping ambiguous, the controller re
 
 Clients that read `status.selector` must refresh it after upgrade and use the full selector when selecting Pods. Custom Services or policies that independently select by name hash are not migrated by this controller.
 
-Existing Python snapshot clients can still read the name hash from `status.selector`, so they do not need to be upgraded before the controller.
+Python SDK v1.0.0 and later can still read the name hash from `status.selector`, so they do not need to be upgraded before the controller. Users on Python SDK versions older than v1.0.0 must upgrade the SDK to v1.0.0 or later before upgrading the controller.
 
 Do not run old and new controller writers concurrently. Downgrading to a controller that uses name-hash selectors can restore the old routing behavior. Keep this change in any rollback image, or treat a downgrade as a routing behavior rollback requiring separate qualification.
 

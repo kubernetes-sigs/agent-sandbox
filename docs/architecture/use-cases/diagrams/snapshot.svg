@@ -1,91 +1,88 @@
 <?xml version="1.0" encoding="UTF-8" standalone="no"?>
-<svg width="276pt" height="490.4pt" viewBox="0.00 0.00 276 490.4" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+<svg width="276pt" height="493.6pt" viewBox="0.00 0.00 276 493.6" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
 <defs>
 <image id="i0" xlink:href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB3aWR0aD0iNDUiIGhlaWdodD0iNDUiPjxpbWFnZSB4PSIwIiB5PSIwIiB3aWR0aD0iNDUiIGhlaWdodD0iNDUiIG9wYWNpdHk9IjEiIHhsaW5rOmhyZWY9ImRhdGE6aW1hZ2Uvc3ZnK3htbDtiYXNlNjQsUEQ5NGJXd2dkbVZ5YzJsdmJqMGlNUzR3SWlCbGJtTnZaR2x1WnowaWRYUm1MVGdpUHo0S1BITjJaeUI0Yld4dWN6MGlhSFIwY0RvdkwzZDNkeTUzTXk1dmNtY3ZNakF3TUM5emRtY2lJSFpsY25OcGIyNDlJakV1TVNJZ2VEMGlNSEI0SWlCNVBTSXdjSGdpSUhacFpYZENiM2c5SWpBZ01DQXpNREFnTXpBd0lpQnpkSGxzWlQwaVpXNWhZbXhsTFdKaFkydG5jbTkxYm1RNmJtVjNJREFnTUNBek1EQWdNekF3T3lJZ2VHMXNPbk53WVdObFBTSndjbVZ6WlhKMlpTSStDanh6ZEhsc1pTQjBlWEJsUFNKMFpYaDBMMk56Y3lJK0Nna3VjM1F5TW50bWFXeHNPaU13TURrNU1EQTdmUW84TDNOMGVXeGxQZ284WnlCcFpEMGk0NE9zNDRLazQ0T2s0NE84WHpQamdhN2pnclBqZzVUamc3d2lQZ29KUEhCaGRHZ2dZMnhoYzNNOUluTjBNaklpSUdROUlrMHpOQzR6TERFek15NHhhREV5TGpsMk56Y3VNVWd6TkM0ell5MDNMakVzTUMweE1pNDRMVFV1TnkweE1pNDVMVEV5TGpoak1Dd3dMREFzTUN3d0xEQldNVFEyUXpJeExqUXNNVE00TGprc01qY3VNaXd4TXpNdU1pd3pOQzR6TERFek15NHhJQ0FnUXpNMExqTXNNVE16TGpFc016UXVNeXd4TXpNdU1Td3pOQzR6TERFek15NHhlaUJOTWpRd0xERXhNeTQ1ZGpFd09TNHpZekFzTVRRdU1pMHhNUzQxTERJMUxqY3RNalV1Tnl3eU5TNDNTRGcxTGpkakxURTBMaklzTUMweU5TNDNMVEV4TGpVdE1qVXVOeTB5TlM0M1ZqRXhNeTQ1SUNBZ1l6QXRNVGN1Tnl3eE5DNDBMVE15TGpFc016SXVNUzB6TWk0eFl6QXNNQ3d3TERBc01Dd3dhRFExVmpVMll6QXROeTR4TERVdU9DMHhNaTQ1TERFeUxqa3RNVEl1T1dNM0xqRXNNQ3d4TWk0NUxEVXVPQ3d4TWk0NUxERXlMamwyTWpVdU4yZzBOU0FnSUVNeU1qVXVOaXc0TVM0M0xESTBNQ3c1Tmk0eExESTBNQ3d4TVRNdU9VTXlOREFzTVRFekxqZ3NNalF3TERFeE15NDVMREkwTUN3eE1UTXVPWG9nVFRFeU55NDFMREUwTm1Nd0xUZ3VPUzAzTGpJdE1UWXVNUzB4Tmk0eExURTJMakZ6TFRFMkxqRXNOeTR5TFRFMkxqRXNNVFl1TVNBZ0lITTNMaklzTVRZdU1Td3hOaTR4TERFMkxqRkRNVEl3TGpNc01UWXlMakVzTVRJM0xqVXNNVFUwTGprc01USTNMalVzTVRRMlF6RXlOeTQxTERFME5pd3hNamN1TlN3eE5EWXNNVEkzTGpVc01UUTJlaUJOTVRJMExqTXNNVGszTGpSSU9UZ3VObll4TWk0NWFESTFMamRXTVRrM0xqUjZJQ0FnSUUweE5qSXVPU3d4T1RjdU5HZ3RNalV1TjNZeE1pNDVhREkxTGpkV01UazNMalI2SUUweU1EUXVOaXd4TkRaak1DMDRMamt0Tnk0eUxURTJMakV0TVRZdU1TMHhOaTR4Y3kweE5pNHhMRGN1TWkweE5pNHhMREUyTGpGek55NHlMREUyTGpFc01UWXVNU3d4Tmk0eElDQWdRekU1Tnk0MExERTJNaTR4TERJd05DNDJMREUxTkM0NUxESXdOQzQyTERFME5rTXlNRFF1Tml3eE5EWXNNakEwTGpZc01UUTJMREl3TkM0MkxERTBObm9nVFRJd01TNDBMREU1Tnk0MGFDMHlOUzQzZGpFeUxqbG9NalV1TjFZeE9UY3VOSG9nVFRJM09DNDJMREUwTm5ZMU1TNDBJQ0FnWXpBc055NHhMVFV1Tnl3eE1pNDRMVEV5TGpnc01USXVPV013TERBc01Dd3dMREFzTUdndE1USXVPWFl0TnpjdU1XZ3hNaTQ1UXpJM01pNDRMREV6TXk0eExESTNPQzQyTERFek9DNDVMREkzT0M0MkxERTBOa015TnpndU5pd3hORFlzTWpjNExqWXNNVFEyTERJM09DNDJMREUwTm5vaUlDOCtDand2Wno0S1BDOXpkbWMrQ2c9PSIvPjwvc3ZnPg==" width="27px" height="27px"/>
-<image id="i1" xlink:href="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHhtbG5zOnhsaW5rPSJodHRwOi8vd3d3LnczLm9yZy8xOTk5L3hsaW5rIiB3aWR0aD0iNDUiIGhlaWdodD0iNDUiPjxpbWFnZSB4PSIxOCIgeT0iMCIgd2lkdGg9IjI3IiBoZWlnaHQ9IjI3IiBvcGFjaXR5PSIxIiB4bGluazpocmVmPSJkYXRhOmltYWdlL3N2Zyt4bWw7YmFzZTY0LFBITjJaeUI0Yld4dWN6MGlhSFIwY0RvdkwzZDNkeTUzTXk1dmNtY3ZNakF3TUM5emRtY2lJSGRwWkhSb1BTSXlOQ0lnYUdWcFoyaDBQU0l5TkNJZ2RtbGxkMEp2ZUQwaU1DQXdJREkwSURJMElqNDhjbVZqZENCM2FXUjBhRDBpTWpRaUlHaGxhV2RvZEQwaU1qUWlJSEo0UFNJMElpQm1hV3hzUFNJak5UWTJOVGRCSWk4K1BHY2dkSEpoYm5ObWIzSnRQU0owY21GdWMyeGhkR1VvTkM0eUlEUXVNaWtnYzJOaGJHVW9NQzQyTlNraUlHWnBiR3c5SW01dmJtVWlJSE4wY205clpUMGlJMFpHUmtaR1JpSWdjM1J5YjJ0bExYZHBaSFJvUFNJeUxqTWlJSE4wY205clpTMXNhVzVsWTJGd1BTSnliM1Z1WkNJZ2MzUnliMnRsTFd4cGJtVnFiMmx1UFNKeWIzVnVaQ0krUEhCaGRHZ2daRDBpVFRRZ05tZ3hNRTB4T0NBMmFESk5OQ0F4TW1nelRURXhJREV5YURsTk5DQXhPR2c0VFRFMklERTRhRFFpTHo0OFkybHlZMnhsSUdONFBTSXhOaUlnWTNrOUlqWWlJSEk5SWpJaUx6NDhZMmx5WTJ4bElHTjRQU0k1SWlCamVUMGlNVElpSUhJOUlqSWlMejQ4WTJseVkyeGxJR040UFNJeE5DSWdZM2s5SWpFNElpQnlQU0l5SWk4K1BDOW5Qand2YzNablBnbz0iLz48L3N2Zz4=" width="27px" height="27px"/>
 </defs>
-<rect x="0" y="0" width="276" height="490.4" fill="#ffffff"/>
+<rect x="0" y="0" width="276" height="493.6" fill="#ffffff"/>
 
-<g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(31.00 437.4)">
+<g id="graph0" class="graph" transform="scale(1 1) rotate(0) translate(38.00 440.6)">
 <title>G</title>
-<g class="callout-rings" pointer-events="none">
-<circle class="callout-ring" cx="107.00" cy="-399.90" r="22.09" fill="none" stroke="#0B2545" stroke-width="0.8" stroke-dasharray="3 3"/>
-</g>
 <g id="NDID_#/actors/pythonAgentApp" class="cluster">
 <title>cluster_#/actors/pythonAgentApp</title>
 <g id="a_NDID_#/actors/pythonAgentApp"><a xlink:title=" ">
-<polygon fill="transparent" stroke="transparent" points="8,-340 8,-425.4 206,-425.4 206,-340 8,-340"/>
-<text text-anchor="middle" x="107" y="-360.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">AI agent apps (programs using</text>
-<text text-anchor="middle" x="107" y="-347.3" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">the Python SDK)</text>
+<polygon fill="transparent" stroke="transparent" points="11,-363.2 11,-428.6 189,-428.6 189,-363.2 11,-363.2"/>
+<text text-anchor="middle" x="100" y="-383.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">AI agent apps (programs using</text>
+<text text-anchor="middle" x="100" y="-370.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">the Python SDK)</text>
 </a>
 </g>
 </g>
-<g id="NDID___sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger" class="cluster">
-<title>cluster___sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger</title>
-<g id="a_NDID___sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger"><a xlink:title=" ">
-<polygon fill="transparent" stroke="transparent" points="31,-152.6 31,-244.4 183,-244.4 183,-152.6 31,-152.6"/>
-<text text-anchor="middle" x="107" y="-199.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">PodSnapshotManualTrigger</text>
-<text text-anchor="middle" x="107" y="-186.3" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">(example)</text>
-<text text-anchor="middle" x="107" y="-173.1" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;etc. &#160;</text>
+<g id="NDID_#/actors/kubeApiServer" class="cluster">
+<title>cluster_#/actors/kubeApiServer</title>
+<g id="a_NDID_#/actors/kubeApiServer"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="24,-179 24,-257.6 176,-257.6 176,-179 24,-179"/>
+<text text-anchor="middle" x="100" y="-212.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Create a</text>
+<text text-anchor="middle" x="100" y="-199.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">PodSnapshotManualTrigger</text>
+<text text-anchor="middle" x="100" y="-186.3" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">(example)</text>
 </a>
 </g>
 </g>
 <g id="NDID_#/actors/gkePodSnapshot" class="cluster">
 <title>cluster_#/actors/gkePodSnapshot</title>
 <g id="a_NDID_#/actors/gkePodSnapshot"><a xlink:title=" ">
-<polygon fill="transparent" stroke="transparent" points="27,-8 27,-73.4 187,-73.4 187,-8 27,-8"/>
-<text text-anchor="middle" x="107" y="-28.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">GKE Pod Snapshot (saved to</text>
-<text text-anchor="middle" x="107" y="-15.3" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Cloud Storage)</text>
+<polygon fill="transparent" stroke="transparent" points="8,-8 8,-86.6 192,-86.6 192,-8 8,-8"/>
+<text text-anchor="middle" x="100" y="-41.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">GKE Pod Snapshot (picks up the</text>
+<text text-anchor="middle" x="100" y="-28.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">trigger, saves to Cloud</text>
+<text text-anchor="middle" x="100" y="-15.3" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Storage)</text>
 </a>
 </g>
 </g>
 <g id="NDID_#/actors/pythonAgentApp" class="node">
 <title>#/actors/pythonAgentApp</title>
 <g id="a_NDID_#/actors/pythonAgentApp"><a xlink:title=" ">
-<polygon fill="transparent" stroke="transparent" points="194,-413.4 20,-413.4 20,-386.4 194,-386.4 194,-413.4"/>
-<use xlink:href="#i0" x="93.5" y="-413.4"/>
+<polygon fill="transparent" stroke="transparent" points="187,-426.6 13,-426.6 13,-399.6 187,-399.6 187,-426.6"/>
+<use xlink:href="#i0" x="86.5" y="-426.6"/>
 </a>
 </g>
 </g>
-<g id="NDID___sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger" class="node">
-<title>__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger</title>
-<g id="a_NDID___sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger"><a xlink:title=" ">
-<polygon fill="transparent" stroke="transparent" points="179,-242.4 35,-242.4 35,-215.4 179,-215.4 179,-242.4"/>
-<use xlink:href="#i1" x="93.5" y="-242.4"/>
+<g id="NDID_#/actors/kubeApiServer" class="node">
+<title>#/actors/kubeApiServer</title>
+<g id="a_NDID_#/actors/kubeApiServer"><a xlink:title=" ">
+<polygon fill="transparent" stroke="transparent" points="172,-255.6 28,-255.6 28,-228.6 172,-228.6 172,-255.6"/>
+<use xlink:href="#i0" x="86.5" y="-255.6"/>
 </a>
 </g>
 </g>
-<g id="edge&#45;#/actors/pythonAgentApp&#45;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger" class="edge">
-<title>#/actors/pythonAgentApp&#45;&gt;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger</title>
-<g id="a_edge&#45;#/actors/pythonAgentApp&#45;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger"><a xlink:title=" ">
-<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M107,-340.0034C107,-310.8428 107,-277.305 107,-254.772"/>
-<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="111.2001,-254.6698 107,-242.6699 102.8001,-254.6699 111.2001,-254.6698"/>
+<g id="edge&#45;#/actors/pythonAgentApp&#45;#/actors/kubeApiServer" class="edge">
+<title>#/actors/pythonAgentApp&#45;&gt;#/actors/kubeApiServer</title>
+<g id="a_edge&#45;#/actors/pythonAgentApp&#45;#/actors/kubeApiServer"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M100,-363.2038C100,-332.016 100,-293.1332 100,-267.972"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="104.2001,-267.8698 100,-255.8699 95.8001,-267.8699 104.2001,-267.8698"/>
 </a>
 </g>
 </g>
 <g id="NDID_#/actors/gkePodSnapshot" class="node">
 <title>#/actors/gkePodSnapshot</title>
 <g id="a_NDID_#/actors/gkePodSnapshot"><a xlink:title=" ">
-<polygon fill="transparent" stroke="transparent" points="185,-71.4 29,-71.4 29,-44.4 185,-44.4 185,-71.4"/>
-<use xlink:href="#i0" x="93.5" y="-71.4"/>
+<polygon fill="transparent" stroke="transparent" points="190,-84.6 10,-84.6 10,-57.6 190,-57.6 190,-84.6"/>
+<use xlink:href="#i0" x="86.5" y="-84.6"/>
 </a>
 </g>
 </g>
-<g id="edge&#45;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger&#45;#/actors/gkePodSnapshot" class="edge">
-<title>__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger&#45;&gt;#/actors/gkePodSnapshot</title>
-<g id="a_edge&#45;__sec__%23%2FuseCases%2Fsnapshot__%23%2FuseCases%2Fsnapshot%2Ftrigger&#45;#/actors/gkePodSnapshot"><a xlink:title=" ">
-<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M107,-152.6035C107,-127.9051 107,-102.1703 107,-83.772"/>
-<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="111.2001,-83.6698 107,-71.6699 102.8001,-83.6699 111.2001,-83.6698"/>
+<g id="edge&#45;#/actors/kubeApiServer&#45;#/actors/gkePodSnapshot" class="edge">
+<title>#/actors/kubeApiServer&#45;&gt;#/actors/gkePodSnapshot</title>
+<g id="a_edge&#45;#/actors/kubeApiServer&#45;#/actors/gkePodSnapshot"><a xlink:title=" ">
+<path fill="none" stroke="#d81b60" stroke-width="1.5" stroke-dasharray="5,2" stroke-opacity="0.549020" d="M100,-179.0006C100,-150.6145 100,-118.6844 100,-96.972"/>
+<polygon fill="#d81b60" fill-opacity="0.549020" stroke="#d81b60" stroke-width="1.5" stroke-opacity="0.549020" points="104.2001,-96.8698 100,-84.8699 95.8001,-96.8699 104.2001,-96.8698"/>
 </a>
 </g>
 </g>
-<g class="step"><rect x="99.0" y="-302.9" width="16" height="16" rx="8" fill="#ffffff" stroke="#000000" stroke-width="1"/><text x="107.0" y="-291.1" text-anchor="middle" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="10" font-weight="bold" fill="#000000">T</text></g>
-<g class="step"><rect x="99.0" y="-123.8" width="16" height="16" rx="8" fill="#ffffff" stroke="#000000" stroke-width="1"/><text x="107.0" y="-112.0" text-anchor="middle" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="10" font-weight="bold" fill="#000000">1</text></g>
+<g class="step"><rect x="92.0" y="-321.3" width="16" height="16" rx="8" fill="#ffffff" stroke="#000000" stroke-width="1"/><text x="100.0" y="-309.5" text-anchor="middle" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="10" font-weight="bold" fill="#000000">T</text></g>
+<g class="step"><rect x="92.0" y="-143.5" width="16" height="16" rx="8" fill="#ffffff" stroke="#000000" stroke-width="1"/><text x="100.0" y="-131.7" text-anchor="middle" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="10" font-weight="bold" fill="#000000">1</text></g>
 </g>
 <g class="band">
-<line x1="11.00" y1="448.60" x2="265.00" y2="448.60" stroke="#0B2545" stroke-width="0.79"/>
-<text x="11.00" y="467.30" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="7.92" fill="#4a5068">Use case</text>
-<text x="61.60" y="467.30" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="11.00" fill="#1a1a2e">“Taking a snapshot (GKE Pod Snapshot)”</text>
-<text x="265.00" y="483.80" text-anchor="end" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="9.46" fill="#4a5068">kubernetes-sigs/agent-sandbox@8e2f984 · 2026-12-03</text>
+<line x1="11.00" y1="451.80" x2="265.00" y2="451.80" stroke="#0B2545" stroke-width="0.79"/>
+<text x="11.00" y="470.50" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="7.92" fill="#4a5068">Use case</text>
+<text x="61.60" y="470.50" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="11.00" fill="#1a1a2e">“Taking a snapshot (GKE Pod Snapshot)”</text>
+<text x="265.00" y="487.00" text-anchor="end" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="9.46" fill="#4a5068">kubernetes-sigs/agent-sandbox@8e2f984 · 2026-12-03</text>
 </g>
 </svg>

@@ -64,17 +64,6 @@ func newFakeClient(scheme *runtime.Scheme, initialObjs ...runtime.Object) client
 		Build()
 }
 
-func newFakeClientWithInterceptor(scheme *runtime.Scheme, funcs interceptor.Funcs, initialObjs ...runtime.Object) client.WithWatch {
-	return fake.NewClientBuilder().
-		WithScheme(scheme).
-		WithStatusSubresource(&extensionsv1beta1.SandboxWarmPool{}).
-		WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
-		WithIndex(&extensionsv1beta1.SandboxWarmPool{}, extensionsv1beta1.TemplateRefField, sandboxTemplateRefNameIndexer).
-		WithRuntimeObjects(initialObjs...).
-		WithInterceptorFuncs(funcs).
-		Build()
-}
-
 // syncPoolExpectations simulates the informer watch catching up with every
 // write the reconciler issued. The fake client is strongly consistent (writes
 // are immediately visible to the next List), so after a reconcile the state a
@@ -776,11 +765,14 @@ func TestReconcilePoolReturnsErrorWhenWarmPoolReadFails(t *testing.T) {
 			},
 		},
 	}
-	orphan := createPoolSandbox(poolName, poolNamespace, poolNameHash, template, "-orphan")
+	orphanA := createPoolSandbox(poolName, poolNamespace, poolNameHash, template, "-orphan-a")
+	orphanB := createPoolSandbox(poolName, poolNamespace, poolNameHash, template, "-orphan-b")
+	var gets atomic.Int32
 	r := SandboxWarmPoolReconciler{
-		Client: newFakeClient(scheme, template, warmPool.DeepCopy(), orphan),
-		APIReader: newFakeClientWithInterceptor(scheme, interceptor.Funcs{
+		Client: newFakeClient(scheme, template, warmPool.DeepCopy(), orphanA, orphanB),
+		APIReader: interceptor.NewClient(newFakeClient(scheme), interceptor.Funcs{
 			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				gets.Add(1)
 				return errors.New("apiserver unavailable")
 			},
 		}),
@@ -790,10 +782,14 @@ func TestReconcilePoolReturnsErrorWhenWarmPoolReadFails(t *testing.T) {
 
 	_, err := r.reconcilePool(context.Background(), warmPool.DeepCopy())
 	require.ErrorContains(t, err, "apiserver unavailable")
+	require.Equal(t, 1, strings.Count(err.Error(), "apiserver unavailable"), "read error must be joined once, not once per orphan")
+	require.Equal(t, int32(1), gets.Load(), "WarmPool API read must happen once per reconcile, not once per orphan")
 
-	live := &sandboxv1beta1.Sandbox{}
-	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: orphan.Name, Namespace: poolNamespace}, live))
-	require.Empty(t, live.OwnerReferences)
+	for _, name := range []string{orphanA.Name, orphanB.Name} {
+		live := &sandboxv1beta1.Sandbox{}
+		require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: name, Namespace: poolNamespace}, live))
+		require.Empty(t, live.OwnerReferences, "expected sandbox %q to stay unowned", name)
+	}
 }
 
 // Several pools may share one SandboxTemplate (for example a small and a large

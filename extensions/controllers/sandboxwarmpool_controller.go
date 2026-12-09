@@ -115,8 +115,8 @@ type SandboxWarmPoolReconciler struct {
 	client.Client
 	// APIReader reads directly from the API server, bypassing the informer
 	// cache. Used only to confirm that a WarmPool still exists and is not
-	// being deleted before it adopts an unowned Sandbox. When unset, the
-	// in-memory WarmPool is used.
+	// being deleted before it adopts or deletes an unowned Sandbox. When
+	// unset, the in-memory WarmPool is used.
 	APIReader              client.Reader
 	Scheme                 *runtime.Scheme
 	MaxBatchSize           int
@@ -1054,6 +1054,21 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 
 	vettedHashes := make(map[string]bool)
 
+	// One uncached GET per pass, shared by every unowned Sandbox (ReplicaSet
+	// canAdoptOnce). A read error is joined once, not once per orphan.
+	var (
+		adoptOnce      sync.Once
+		canAdopt       bool
+		adoptErr       error
+		adoptErrJoined bool
+	)
+	poolCanAdoptOnce := func() (bool, error) {
+		adoptOnce.Do(func() {
+			canAdopt, adoptErr = r.poolCanAdopt(ctx, warmPool)
+		})
+		return canAdopt, adoptErr
+	}
+
 	// Determine the update strategy, defaulting to OnReplenish if not specified or unknown.
 	updateStrategy := resolveUpdateStrategy(warmPool)
 	if raw := warmPool.Spec.UpdateStrategy; raw != nil &&
@@ -1093,13 +1108,16 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 		}
 
 		if isOrphan {
-			canAdopt, err := r.poolCanAdopt(ctx, warmPool)
+			ok, err := poolCanAdoptOnce()
 			if err != nil {
-				allErrors = errors.Join(allErrors, err)
+				if !adoptErrJoined {
+					allErrors = errors.Join(allErrors, err)
+					adoptErrJoined = true
+				}
 				inactiveReplicas++
 				continue
 			}
-			if !canAdopt {
+			if !ok {
 				logger.V(4).Info("Refusing to adopt unowned sandbox: WarmPool is gone or being deleted",
 					"sandbox", sb.Name)
 				inactiveReplicas++

@@ -91,8 +91,8 @@ func TestClient_Registry(t *testing.T) {
 		t.Errorf("expected test-claim, got %s", active[0].ClaimName)
 	}
 
-	// Inactive sandboxes (baseURL=="") are pruned from the registry.
-	inactive := &Sandbox{log: logr.Discard()}
+	// A handle the caller disconnected is pruned from the registry.
+	inactive := &Sandbox{log: logr.Discard(), released: true}
 	inactive.connector = &connector{} // baseURL="" -> IsReady() = false
 	key = Key{Namespace: "default", ClaimName: "inactive-claim"}
 	c.mu.Lock()
@@ -171,6 +171,84 @@ func TestClient_DeleteAll(t *testing.T) {
 		if !d.at.Before(firstWaitTimesOut) {
 			t.Errorf("delete of %s was sent %v after DeleteAll started, after the first wait timed out", d.name, d.at.Sub(start))
 		}
+	}
+}
+
+// trackConnectedHandle registers a connected handle that owns claimName.
+func trackConnectedHandle(c *Client, claimName string) *Sandbox {
+	sb := &Sandbox{
+		k8s:  c.k8s,
+		log:  logr.Discard(),
+		opts: c.opts,
+		connector: &connector{
+			strategy:   &DirectStrategy{URL: "http://fake"},
+			httpClient: &http.Client{},
+		},
+		inflightOps:  &sync.WaitGroup{},
+		lifecycleSem: make(chan struct{}, 1),
+	}
+	sb.connector.baseURL = "http://fake"
+	sb.claimName = claimName
+	sb.sandboxName = "sb-" + claimName
+	c.mu.Lock()
+	c.registry[Key{Namespace: "default", ClaimName: claimName}] = sb
+	c.mu.Unlock()
+	return sb
+}
+
+func TestClient_DeleteAllAfterPortForwardDied(t *testing.T) {
+	// A dead port-forward makes IsReady false while the handle still owns
+	// its claim. ListActiveSandboxes must keep tracking that handle so
+	// DeleteAll deletes the claim. A handle the caller disconnected is
+	// still pruned, and DeleteAll leaves its claim alone.
+	c, extensionsCS := newTestClient(t,
+		&extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "died-claim", Namespace: "default"}},
+		&extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "disconnected-claim", Namespace: "default"}},
+	)
+	deletes := recordClaimDeletes(extensionsCS)
+	died := trackConnectedHandle(c, "died-claim")
+	disconnected := trackConnectedHandle(c, "disconnected-claim")
+
+	// The port-forward monitor reports a dead tunnel through SetLastError.
+	died.connector.SetLastError(ErrPortForwardDied)
+	if err := disconnected.Disconnect(context.Background()); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+
+	if got := c.ListActiveSandboxes(); len(got) != 0 {
+		t.Errorf("ListActiveSandboxes = %v, want no usable handles", got)
+	}
+	c.DeleteAll(context.Background())
+
+	var deleted []string
+	for _, d := range deletes() {
+		deleted = append(deleted, d.name)
+	}
+	if want := []string{"died-claim"}; !reflect.DeepEqual(deleted, want) {
+		t.Fatalf("DeleteAll deleted claims %v, want %v", deleted, want)
+	}
+}
+
+func TestClient_DisconnectedHandleStaysPrunedAfterLateTunnelDeath(t *testing.T) {
+	// The port-forward monitor can report a dead tunnel after the caller's
+	// Disconnect has already closed the connector. The late report must not
+	// make DeleteAll delete the claim the caller disconnected from.
+	c, extensionsCS := newTestClient(t,
+		&extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "disconnected-claim", Namespace: "default"}},
+	)
+	deletes := recordClaimDeletes(extensionsCS)
+	sb := trackConnectedHandle(c, "disconnected-claim")
+
+	if err := sb.Disconnect(context.Background()); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	sb.connector.SetLastError(ErrPortForwardDied)
+
+	c.ListActiveSandboxes()
+	c.DeleteAll(context.Background())
+
+	if got := deletes(); len(got) != 0 {
+		t.Fatalf("DeleteAll sent %d claim deletes, want none", len(got))
 	}
 }
 

@@ -217,6 +217,7 @@ func (s *Sandbox) Resume(ctx context.Context, opts ...CallOption) error {
 		return retErr
 	}
 	s.setSuspendedLocally(false)
+	s.setReleased(false)
 	s.log.Info("sandbox resumed", "sandbox", name)
 	return nil
 }

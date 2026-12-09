@@ -215,7 +215,8 @@ func (c *Client) trackOrAdoptRace(key Key, sb *Sandbox) *Sandbox {
 	return sb
 }
 
-// ListActiveSandboxes returns tracked sandboxes, pruning inactive handles.
+// ListActiveSandboxes returns the connected and suspended handles, and stops
+// tracking the other handles the caller disconnected or closed.
 func (c *Client) ListActiveSandboxes() []Key {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -225,7 +226,12 @@ func (c *Client) ListActiveSandboxes() []Key {
 		// Keep suspended handles: pruning them would make DeleteAll miss
 		// their claims.
 		if !sb.IsReady() && !sb.suspendedLocally() {
-			delete(c.registry, key)
+			// A handle that lost its transport without the caller letting
+			// go, such as one whose port-forward died, also still owns its
+			// claim.
+			if sb.releasedByCaller() {
+				delete(c.registry, key)
+			}
 			continue
 		}
 		active = append(active, key)

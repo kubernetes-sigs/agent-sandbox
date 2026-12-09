@@ -49,6 +49,7 @@ type Sandbox struct {
 	sandboxName string
 	sandboxUID  k8stypes.UID
 	suspended   bool // set by Suspend or by Open on a suspended sandbox, cleared by Resume, a successful Open, and Close
+	released    bool // set by Disconnect and Close, cleared by a successful Open or Resume
 	podName     string
 	podIP       string
 	serviceFQDN string
@@ -366,6 +367,7 @@ func (s *Sandbox) Open(ctx context.Context) (retErr error) {
 		return s.rollbackOpen(err)
 	}
 	s.setSuspendedLocally(false)
+	s.setReleased(false)
 
 	return nil
 }
@@ -507,6 +509,7 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 	// Client.GetSandbox hand out this handle after a later Disconnect
 	// instead of re-attaching it.
 	s.setSuspendedLocally(false)
+	s.setReleased(false)
 	return nil
 }
 
@@ -587,6 +590,8 @@ func (s *Sandbox) Close(ctx context.Context) error {
 			return fmt.Errorf("sandbox[%s/%s]: close timed out waiting for lifecycle lock", s.opts.Namespace, s.ClaimName())
 		}
 	}
+
+	s.setReleased(true)
 
 	// Single deadline for all remaining cleanup (drain + delete).
 	closeDeadline := time.Now().Add(s.opts.CleanupTimeout)
@@ -719,6 +724,8 @@ func (s *Sandbox) Disconnect(ctx context.Context) error {
 		return fmt.Errorf("sandbox[%s/%s]: disconnect timed out waiting for lifecycle lock", s.opts.Namespace, s.ClaimName())
 	}
 
+	s.setReleased(true)
+
 	// End lifecycle span since the session is being suspended.
 	// A subsequent Open() (reconnect) will start a new span.
 	s.mu.Lock()
@@ -735,6 +742,24 @@ func (s *Sandbox) Disconnect(ctx context.Context) error {
 // IsReady returns true if the sandbox is ready for communication.
 func (s *Sandbox) IsReady() bool {
 	return s.connector.IsConnected()
+}
+
+// setReleased records whether the caller let go of this handle with
+// Disconnect or Close and no Open or Resume has succeeded since. The managed
+// Client stops tracking only such a handle. A handle that lost its transport
+// any other way still owns its claim.
+func (s *Sandbox) setReleased(v bool) {
+	s.mu.Lock()
+	s.released = v
+	s.mu.Unlock()
+}
+
+// releasedByCaller reports the flag set by Disconnect and Close and cleared
+// by a successful Open or Resume.
+func (s *Sandbox) releasedByCaller() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.released
 }
 
 // Commands returns the command execution sub-object.

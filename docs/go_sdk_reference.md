@@ -369,7 +369,7 @@ GetSandbox retrieves an existing sandbox by claim name. Returns the cached handl
 func (c *Client) ListActiveSandboxes() []Key
 ```
 
-ListActiveSandboxes returns tracked sandboxes, pruning inactive handles.
+ListActiveSandboxes returns the connected and suspended handles, and stops tracking the other handles the caller disconnected or closed.
 
 <a name="Client.ListAllSandboxes"></a>
 #### func \(\*Client\) [ListAllSandboxes](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)

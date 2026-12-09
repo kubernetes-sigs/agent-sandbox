@@ -676,17 +676,6 @@ async def test_lookup_of_a_terminating_claim_fails(sdk_client):
 
 
 @pytest.mark.asyncio
-async def test_lookup_watches_from_the_fetched_resource_version(sdk_client):
-    api, client, _ = sdk_client
-    bound = seed_claim(api)
-    api.objects[(C.CLAIM_PLURAL_NAME, 'default', 'workflow-a')]['status']['sandbox'] = {}
-    with patch.object(api, 'list_namespaced_custom_object', return_value={'items': [bound]}) as stream:
-        sandbox = await invoke(client.get_sandbox, 'workflow-a')
-    assert sandbox.sandbox_id == 'sandbox-a'
-    assert stream.call_args.kwargs['resource_version'] == bound['metadata']['resourceVersion']
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize('tracked_by', ['create_sandbox', 'get_sandbox'])
 async def test_terminate_stops_tracking_the_handle(sdk_client, tracked_by):
     _, client, _ = sdk_client

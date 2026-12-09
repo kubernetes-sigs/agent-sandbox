@@ -89,7 +89,7 @@ func NewClient(_ context.Context, opts Options) (*Client, error) {
 // cleaned up; a claim named with WithClaimName is left in place.
 func (c *Client) CreateSandbox(ctx context.Context, warmPoolName, namespace string, opts ...CreateOption) (*Sandbox, error) {
 	if namespace == "" {
-		namespace = defaultNamespace
+		namespace = c.opts.Namespace
 	}
 
 	var co createOptions
@@ -133,7 +133,7 @@ func (c *Client) CreateSandbox(ctx context.Context, warmPoolName, namespace stri
 // sandbox returns a handle that is not ready; call Resume on it.
 func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*Sandbox, error) {
 	if namespace == "" {
-		namespace = defaultNamespace
+		namespace = c.opts.Namespace
 	}
 	key := Key{Namespace: namespace, ClaimName: claimName}
 
@@ -237,7 +237,7 @@ func (c *Client) ListActiveSandboxes() []Key {
 // narrowed with WithLabelSelector.
 func (c *Client) ListAllSandboxes(ctx context.Context, namespace string, opts ...ListOption) ([]string, error) {
 	if namespace == "" {
-		namespace = defaultNamespace
+		namespace = c.opts.Namespace
 	}
 	var lo listOptions
 	for _, opt := range opts {
@@ -257,7 +257,7 @@ func (c *Client) ListAllSandboxes(ctx context.Context, namespace string, opts ..
 // DeleteSandbox closes the handle (if tracked) and deletes the claim.
 func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string) error {
 	if namespace == "" {
-		namespace = defaultNamespace
+		namespace = c.opts.Namespace
 	}
 	key := Key{Namespace: namespace, ClaimName: claimName}
 

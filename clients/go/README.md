@@ -375,6 +375,8 @@ if err != nil { log.Fatal(err) }
 defer keep.DeleteAll(ctx)
 ```
 
+Passing an empty namespace uses the client's `Options.Namespace`.
+
 ## Configuration
 
 All options are documented on the `Options` struct in

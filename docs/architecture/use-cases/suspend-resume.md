@@ -6,8 +6,7 @@
 The SDK's suspend and resume set the Sandbox's operatingMode to Suspended or Running through the API server; the change reaches the controller over its watch.
 On Suspended the controller has the API server delete the Pod and keeps the PVCs and the Sandbox.
 On Running it has the Pod recreated from the current podTemplate, reattaching the PVCs.
-On GKE Standard with gVisor Pods and a Pod Snapshot policy, the recreated Pod can be restored from the latest snapshot.
-Counts are estimated.
+On GKE (Autopilot or Standard) with gVisor and a Pod Snapshot policy, the recreated Pod can be restored from the latest snapshot.
 
 **T** (Trigger) marks the call that starts this use case. The numbers 1, 2, … label the other calls; they are not necessarily the order in which the calls happen. The table below lists the same calls.
 

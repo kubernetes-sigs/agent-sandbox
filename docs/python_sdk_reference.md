@@ -58,10 +58,11 @@ Initializes the SandboxClient.
 - `wait_for_termination` - If True, deleting a sandbox waits until its claim
   is gone: delete_sandbox(), delete_all(), context-manager exit,
   atexit or SIGTERM cleanup and every handle's terminate() use a
-  foreground delete and wait. Claims named through create_sandbox()
-  are closed locally on exit, not deleted. If a claim outlasts the
-  timeout, these calls log the ``TimeoutError`` and return, and the
-  claim stays tracked for a retry. Needs ``get`` on SandboxClaims.
+  foreground delete and wait. Claims named through
+  create_sandbox() are closed locally on exit, not deleted. If a
+  claim outlasts the timeout, these calls log the ``TimeoutError``
+  and return, and the claim stays tracked for a retry.
+  Needs ``get`` on SandboxClaims.
 - `termination_timeout` - Seconds to wait for each claim.
 
 <a id="k8s_agent_sandbox.sandbox_client.SandboxClient.enable_auto_cleanup"></a>

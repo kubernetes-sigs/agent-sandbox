@@ -200,7 +200,7 @@ class K8sHelper:
         Ready condition is True.
 
         The watch always starts from an explicit resourceVersion — the
-        claim's own (from the create response) when the caller has it, else
+        claim's own (from ``resource_version`` or ``initial_claim``) when the caller has it, else
         ``"0"`` — so the apiserver serves it from the watch cache. A watch
         with UNSET resourceVersion forces a quorum etcd read to establish
         initial state on every wait, which at high claim rates is pure

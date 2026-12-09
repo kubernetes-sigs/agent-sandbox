@@ -25,7 +25,7 @@ DEFAULT_PLATFORMS = "linux/amd64,linux/arm64"
 
 # Example images whose arm64 pip install under QEMU takes up to 25 minutes.
 # They are not promoted, so they default to amd64 only.
-AMD64_ONLY_IMAGES = {"aider-sandbox", "analytics-tool", "langchain"}
+AMD64_ONLY_IMAGES = {"aider-sandbox", "analytics-tool"}
 
 
 def _platforms_for(args, service_name):

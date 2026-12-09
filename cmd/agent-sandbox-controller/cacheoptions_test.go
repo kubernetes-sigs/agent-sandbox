@@ -245,7 +245,7 @@ func TestBuildCacheOptionsCombinedWatchNamespacesAndLabelSelector(t *testing.T) 
 	if svc == nil {
 		t.Fatal("no Service entry in ByObject with the label-selector flag enabled")
 	}
-	want := controllers.SandboxNameHashLabel
+	want := sandboxv1beta1.SandboxNameHashLabel
 	for name, entry := range map[string]*cache.ByObject{"Pod": pod, "Service": svc} {
 		if entry.Label == nil {
 			t.Errorf("%s cache not label-scoped", name)

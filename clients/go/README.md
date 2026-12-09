@@ -710,3 +710,10 @@ go test ./clients/go/sandbox/ -tags=integration -v -timeout=300s \
 go test ./clients/go/sandbox/ -tags=integration -v -timeout=300s \
     -args --api-url=http://sandbox-router-svc.agent-sandbox-system.svc.cluster.local:8080
 ```
+
+## GKE Pod Snapshots
+
+The opt-in [`gkeextensions/snapshots`](gkeextensions/snapshots/) package adds
+GKE Pod Snapshot support: snapshot a running sandbox, suspend with a
+snapshot, resume from the latest snapshot, or restore a specific one. It
+requires the GKE Pod Snapshot Controller; see the package README for setup.

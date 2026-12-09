@@ -1,0 +1,463 @@
+// Copyright 2026 The Kubernetes Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package snapshots
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	fakecore "k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+
+	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
+	sandbox "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
+	fakeagents "sigs.k8s.io/agent-sandbox/clients/k8s/clientset/versioned/fake"
+	fakeexttyped "sigs.k8s.io/agent-sandbox/clients/k8s/extensions/clientset/versioned/typed/api/v1beta1/fake"
+	extv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
+)
+
+func TestSuspend_SnapshotsFirst(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, agentsCS, dyn, _, h := newOpenedSandbox(t, cr)
+	completeTriggerOnCreate(dyn, "snap-uid-1")
+	w := newSandbox(sb, h, "default", logr.Discard())
+
+	stop := controllerStop(t)
+	simulateController(agentsCS, func(cr *sandboxv1beta1.Sandbox) {
+		upsertCondition(cr, suspendedCond())
+	}, stop)
+
+	if err := w.Suspend(context.Background(), SuspendTimeout(10*time.Second)); err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	if len(w.engine.triggers) != 1 {
+		t.Fatalf("expected one recorded trigger, got %v", w.engine.triggers)
+	}
+	suspended, err := w.IsSuspended(context.Background())
+	if err != nil || !suspended {
+		t.Fatalf("IsSuspended = %v err=%v, want true", suspended, err)
+	}
+}
+
+func TestSuspend_AlreadySuspendedSkipsSnapshot(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, agentsCS, dyn, _, h := newOpenedSandbox(t, cr)
+	completeTriggerOnCreate(dyn, "snap-uid-1")
+	w := newSandbox(sb, h, "default", logr.Discard())
+
+	stop := controllerStop(t)
+	simulateController(agentsCS, func(cr *sandboxv1beta1.Sandbox) {
+		upsertCondition(cr, suspendedCond())
+	}, stop)
+
+	if err := w.Suspend(context.Background(), SuspendTimeout(10*time.Second)); err != nil {
+		t.Fatalf("first Suspend: %v", err)
+	}
+	createsBefore := countCreates(dyn)
+	// A retry after a timed-out Suspend must complete the suspension without
+	// snapshotting a pod that is already gone.
+	if err := w.Suspend(context.Background(), SuspendTimeout(10*time.Second)); err != nil {
+		t.Fatalf("second Suspend: %v", err)
+	}
+	if len(w.engine.triggers) != 1 {
+		t.Fatalf("second Suspend recorded a new trigger: %v", w.engine.triggers)
+	}
+	if creates := countCreates(dyn); creates != createsBefore {
+		t.Fatalf("second Suspend issued %d creates, want %d", creates, createsBefore)
+	}
+}
+
+func countCreates(dyn *dynamicfake.FakeDynamicClient) int {
+	n := 0
+	for _, a := range dyn.Actions() {
+		if a.GetVerb() == "create" {
+			n++
+		}
+	}
+	return n
+}
+
+func TestSuspend_WithoutSnapshot(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, agentsCS, dyn, _, h := newOpenedSandbox(t, cr)
+	w := newSandbox(sb, h, "default", logr.Discard())
+
+	stop := controllerStop(t)
+	simulateController(agentsCS, func(cr *sandboxv1beta1.Sandbox) {
+		upsertCondition(cr, suspendedCond())
+	}, stop)
+
+	if err := w.Suspend(context.Background(), WithoutSnapshot(), SuspendTimeout(10*time.Second)); err != nil {
+		t.Fatalf("Suspend: %v", err)
+	}
+	if len(w.engine.triggers) != 0 {
+		t.Fatalf("WithoutSnapshot must not create triggers: %v", w.engine.triggers)
+	}
+	for _, a := range dyn.Actions() {
+		if a.GetVerb() == "create" {
+			t.Fatal("WithoutSnapshot issued a trigger create")
+		}
+	}
+	suspended, err := w.IsSuspended(context.Background())
+	if err != nil || !suspended {
+		t.Fatalf("IsSuspended = %v err=%v, want true", suspended, err)
+	}
+}
+
+func TestSuspend_SnapshotFailureAborts(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, agentsCS, dyn, _, h := newOpenedSandbox(t, cr)
+	failTriggerOnCreate(dyn, "quota exceeded")
+	w := newSandbox(sb, h, "default", logr.Discard())
+
+	err := w.Suspend(context.Background(), SuspendTimeout(10*time.Second))
+	if !errors.Is(err, ErrSnapshotFailed) {
+		t.Fatalf("err = %v, want ErrSnapshotFailed", err)
+	}
+	for _, a := range agentsCS.Actions() {
+		if a.GetVerb() == "patch" {
+			t.Fatal("operatingMode patched despite snapshot failure")
+		}
+	}
+}
+
+func TestSuspend_MissingNameHashFails(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	// no status.selector
+	sb, _, _, _, h := newOpenedSandbox(t, cr)
+	w := newSandbox(sb, h, "default", logr.Discard())
+	if err := w.Suspend(context.Background(), SuspendTimeout(5*time.Second)); err == nil {
+		t.Fatal("expected failure without a name hash")
+	}
+}
+
+func seedRestoredPod(t *testing.T, coreCS *fakecore.Clientset, name, uid string) {
+	t.Helper()
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Status: corev1.PodStatus{Conditions: []corev1.PodCondition{{
+			Type: "PodRestored", Status: corev1.ConditionTrue,
+			Message: "restored from snapshot " + uid,
+		}}},
+	}
+	if _, err := coreCS.CoreV1().Pods("default").Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed pod: %v", err)
+	}
+}
+
+// suspendCR flips an opened sandbox to suspended through the fake, so Resume
+// tests start from the suspended state without driving a full Suspend.
+func suspendCR(t *testing.T, cs *fakeagents.Clientset) {
+	t.Helper()
+	ctx := context.Background()
+	cr, err := cs.AgentsV1beta1().Sandboxes("default").Get(ctx, "sb-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get cr: %v", err)
+	}
+	cr.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+	upsertCondition(cr, suspendedCond())
+	if _, err := cs.AgentsV1beta1().Sandboxes("default").Update(ctx, cr, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("suspend cr: %v", err)
+	}
+}
+
+func TestResume_RestoresFromLatest(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, agentsCS, dyn, coreCS, h := newOpenedSandbox(t, cr)
+	suspendCR(t, agentsCS)
+	if err := dyn.Tracker().Add(newPodSnapshot("snap-a", "hash-1", true, time.Now())); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	seedRestoredPod(t, coreCS, "sb-1", "snap-a")
+	w := newSandbox(sb, h, "default", logr.Discard())
+
+	// Resume pins the restore annotation to snap-a; simulate the claim
+	// controller propagating it to the podTemplate.
+	stop := controllerStop(t)
+	simulateRestorePropagation(t, h, agentsCS, w.ClaimName(), "sb-1", stop)
+
+	res, err := w.Resume(context.Background(), WithTimeout(10*time.Second))
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if !res.RestoredFromSnapshot || res.SnapshotUID != "snap-a" {
+		t.Fatalf("result = %+v, want restored from snap-a", res)
+	}
+}
+
+func TestResume_NoSnapshots(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, agentsCS, _, _, h := newOpenedSandbox(t, cr)
+	suspendCR(t, agentsCS)
+	w := newSandbox(sb, h, "default", logr.Discard())
+
+	stop := controllerStop(t)
+	simulateController(agentsCS, func(cr *sandboxv1beta1.Sandbox) {
+		upsertCondition(cr, readyCond())
+	}, stop)
+
+	res, err := w.Resume(context.Background(), WithTimeout(10*time.Second))
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if res.RestoredFromSnapshot || res.SnapshotUID != "" {
+		t.Fatalf("result = %+v, want no restore", res)
+	}
+}
+
+func TestResume_AlreadyRunning(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, _, _, _, h := newOpenedSandbox(t, cr)
+	w := newSandbox(sb, h, "default", logr.Discard())
+	res, err := w.Resume(context.Background(), WithTimeout(10*time.Second))
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if res.RestoredFromSnapshot {
+		t.Fatalf("running sandbox must not report a restore: %+v", res)
+	}
+}
+
+func TestResume_VerificationFailure(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, agentsCS, dyn, coreCS, h := newOpenedSandbox(t, cr)
+	suspendCR(t, agentsCS)
+	if err := dyn.Tracker().Add(newPodSnapshot("snap-a", "hash-1", true, time.Now())); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	// The pod exists but carries no PodRestored condition: a fresh instance.
+	freshPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "sb-1", Namespace: "default"}}
+	if _, err := coreCS.CoreV1().Pods("default").Create(context.Background(), freshPod, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("seed fresh pod: %v", err)
+	}
+	w := newSandbox(sb, h, "default", logr.Discard())
+
+	stop := controllerStop(t)
+	simulateRestorePropagation(t, h, agentsCS, w.ClaimName(), "sb-1", stop)
+
+	_, err := w.Resume(context.Background(), WithTimeout(10*time.Second))
+	if !errors.Is(err, ErrRestoreVerification) {
+		t.Fatalf("err = %v, want ErrRestoreVerification", err)
+	}
+}
+
+func TestResume_ClearsStaleRestoreAnnotation(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	cr.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{restoreAnnotation: "stale-uid"}
+	sb, agentsCS, _, _, h := newOpenedSandbox(t, cr)
+	suspendCR(t, agentsCS)
+	w := newSandbox(sb, h, "default", logr.Discard())
+
+	ctx := context.Background()
+	claimName := w.ClaimName()
+	claim, err := h.ExtensionsClient.SandboxClaims("default").Get(ctx, claimName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get claim: %v", err)
+	}
+	claim.Spec.AdditionalPodMetadata.Annotations = map[string]string{restoreAnnotation: "stale-uid"}
+	if _, err := h.ExtensionsClient.SandboxClaims("default").Update(ctx, claim, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("seed claim annotation: %v", err)
+	}
+
+	// Stand in for the claim controller: once the claim drops the restore
+	// annotation, the shared simulator removes it from the podTemplate and
+	// marks Ready with field-scoped patches.
+	stop := controllerStop(t)
+	simulateRestorePropagation(t, h, agentsCS, claimName, "sb-1", stop)
+
+	res, err := w.Resume(context.Background(), WithTimeout(10*time.Second))
+	if err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if res.RestoredFromSnapshot {
+		t.Fatalf("no snapshots seeded, want a fresh resume: %+v", res)
+	}
+	final, err := agentsCS.AgentsV1beta1().Sandboxes("default").Get(ctx, "sb-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("get cr: %v", err)
+	}
+	if _, ok := final.Spec.PodTemplate.ObjectMeta.Annotations[restoreAnnotation]; ok {
+		t.Fatal("stale restore annotation survived Resume")
+	}
+}
+
+func TestRestore_SpecificSnapshot(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	// Propagation is immediate: the CR already carries the target annotation.
+	cr.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{restoreAnnotation: "snap-a"}
+	sb, agentsCS, dyn, coreCS, h := newOpenedSandbox(t, cr)
+	suspendCR(t, agentsCS)
+	if err := dyn.Tracker().Add(newPodSnapshot("snap-a", "hash-1", true, time.Now())); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	seedRestoredPod(t, coreCS, "sb-1", "snap-a")
+	w := newSandbox(sb, h, "default", logr.Discard())
+
+	stop := controllerStop(t)
+	simulateController(agentsCS, func(cr *sandboxv1beta1.Sandbox) {
+		upsertCondition(cr, readyCond())
+	}, stop)
+
+	res, err := w.Restore(context.Background(), "snap-a", WithTimeout(10*time.Second))
+	if err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if !res.RestoredFromSnapshot || res.SnapshotUID != "snap-a" {
+		t.Fatalf("result = %+v, want restored from snap-a", res)
+	}
+}
+
+func TestRestore_UnknownSnapshot(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, agentsCS, _, _, h := newOpenedSandbox(t, cr)
+	suspendCR(t, agentsCS)
+	w := newSandbox(sb, h, "default", logr.Discard())
+	_, err := w.Restore(context.Background(), "nope", WithTimeout(5*time.Second))
+	if !errors.Is(err, ErrSnapshotNotFound) {
+		t.Fatalf("err = %v, want ErrSnapshotNotFound", err)
+	}
+}
+
+func TestClose_CleansTriggers(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, _, dyn, _, h := newOpenedSandbox(t, cr)
+	completeTriggerOnCreate(dyn, "uid-1")
+	w := newSandbox(sb, h, "default", logr.Discard())
+	if _, err := w.engine.Create(context.Background(), "t1", WithTimeout(5*time.Second)); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := w.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if len(w.engine.triggers) != 0 {
+		t.Fatalf("triggers not cleaned: %v", w.engine.triggers)
+	}
+}
+
+func TestRestore_RunningSandbox(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, _, dyn, _, h := newOpenedSandbox(t, cr)
+	if err := dyn.Tracker().Add(newPodSnapshot("snap-a", "hash-1", true, time.Now())); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	w := newSandbox(sb, h, "default", logr.Discard())
+	_, err := w.Restore(context.Background(), "snap-a", WithTimeout(5*time.Second))
+	if !errors.Is(err, ErrNotSuspended) {
+		t.Fatalf("err = %v, want ErrNotSuspended", err)
+	}
+}
+
+func TestOpen_RebindsEngineToNewSandbox(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, agentsCS, extCS, _, _, h := newOpenedSandboxExt(t, cr)
+	w := newSandbox(sb, h, "default", logr.Discard())
+	if err := w.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// A second Open creates a new claim that resolves to a different sandbox.
+	cr2 := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr2.Name, cr2.UID = "sb-2", "uid-sb-2"
+	cr2.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-2"
+	seedSandbox(t, agentsCS, cr2)
+	extCS.PrependReactor("create", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+		claim := action.(ktesting.CreateAction).GetObject().(*extv1beta1.SandboxClaim)
+		if claim.Name == "" {
+			claim.Name = "claim-test-rebind"
+		}
+		claim.UID = types.UID("uid-claim-rebind")
+		claim.Status.SandboxStatus.Name = "sb-2"
+		if err := extCS.Tracker().Add(claim); err != nil {
+			return true, nil, err
+		}
+		return true, claim, nil // stop the chain: the harness reactor would re-stamp sb-1
+	})
+
+	if err := w.Open(context.Background()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if got := w.Snapshots().sandboxName; got != "sb-2" {
+		t.Fatalf("engine still targets %q, want sb-2", got)
+	}
+}
+
+func TestRestore_NotReadySnapshotWaits(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, agentsCS, dyn, _, h := newOpenedSandbox(t, cr)
+	suspendCR(t, agentsCS)
+	if err := dyn.Tracker().Add(newPodSnapshot("snap-a", "hash-1", false, time.Now())); err != nil {
+		t.Fatalf("seed snapshot: %v", err)
+	}
+	w := newSandbox(sb, h, "default", logr.Discard())
+	_, err := w.Restore(context.Background(), "snap-a", WithTimeout(300*time.Millisecond))
+	if !errors.Is(err, sandbox.ErrTimeout) {
+		t.Fatalf("err = %v, want sandbox.ErrTimeout while snapshot is NotReady", err)
+	}
+	for _, a := range h.ExtensionsClient.(*fakeexttyped.FakeExtensionsV1beta1).Actions() {
+		if a.GetVerb() == "patch" {
+			t.Fatal("NotReady snapshot must not be pinned on the claim")
+		}
+	}
+}
+
+func TestRestore_RejectsConcurrentLifecycle(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, _, _, _, h := newOpenedSandbox(t, cr)
+	w := newSandbox(sb, h, "default", logr.Discard())
+	w.lifecycleMu.Lock()
+	_, err := w.Restore(context.Background(), "snap-a", WithTimeout(time.Second))
+	w.lifecycleMu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "in progress") {
+		t.Fatalf("err = %v, want concurrent-lifecycle rejection", err)
+	}
+}
+
+func TestResume_RejectsConcurrentLifecycle(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, _, _, _, h := newOpenedSandbox(t, cr)
+	w := newSandbox(sb, h, "default", logr.Discard())
+	w.lifecycleMu.Lock()
+	_, err := w.Resume(context.Background(), WithTimeout(time.Second))
+	w.lifecycleMu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "in progress") {
+		t.Fatalf("err = %v, want concurrent-lifecycle rejection", err)
+	}
+}

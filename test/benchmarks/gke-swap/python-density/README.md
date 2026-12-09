@@ -29,7 +29,7 @@ with `agent-sandbox` enables nodes to host up to **200% more active agent sandbo
 
 ## 1. Architecture & Workload Design
 
-*   **Runtime Container Image (`python-runtime-sandbox`):** Workloads run inside the standard [`python-runtime-sandbox`](../../python-runtime-sandbox) container image (`us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/python-runtime-sandbox:latest-main`), which pre-packages Python 3.14, `pandas`, and an HTTP REST execution server listening on port `8888`.
+*   **Runtime Container Image (`python-runtime-sandbox`):** Workloads run inside the standard [`python-runtime-sandbox`](../../../../examples/python-runtime-sandbox) container image (`us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/python-runtime-sandbox:latest-main`), which pre-packages Python 3.14, `pandas`, and an HTTP REST execution server listening on port `8888`.
 *   **Dataset Pre-Staging & Storage Isolation:** To eliminate network download
     storms during density scale-up, the 20M MovieLens dataset (`ratings.csv`, 5M
     row working set) is pre-staged on the host node at
@@ -70,8 +70,8 @@ with `agent-sandbox` enables nodes to host up to **200% more active agent sandbo
 
 ## 2. Related Files
 
-*   **`pythonsandbox_density_test.go`**: Go e2e benchmark test harness located at [`test/e2e/extensions/pythonsandbox_density_test.go`](../../../test/e2e/extensions/pythonsandbox_density_test.go).
-*   **`python_workload.py`**: Python analytical workload script located at [`test/e2e/extensions/python_workload.py`](../../../test/e2e/extensions/python_workload.py).
+*   **`pythonsandbox_density_test.go`**: Go e2e benchmark test harness located at [`test/e2e/extensions/pythonsandbox_density_test.go`](../../../e2e/extensions/pythonsandbox_density_test.go).
+*   **`python_workload.py`**: Python analytical workload script located at [`test/e2e/extensions/python_workload.py`](../../../e2e/extensions/python_workload.py).
 *   **`run_pythonsandbox_density_test.sh`**: Automated runner script in this directory.
 *   **`parse_telemetry.py`**: Telemetry metrics parser in this directory.
 
@@ -83,14 +83,14 @@ with `agent-sandbox` enables nodes to host up to **200% more active agent sandbo
 Provision the GKE cluster with both `baseline-pool` (no swap) and `lssd-swap-pool` (Local NVMe SSD Swap) using the root helper script:
 
 ```bash
-# From the repo root, navigate to examples/gke-swap
-cd examples/gke-swap
+# From the repo root, navigate to test/benchmarks/gke-swap
+cd test/benchmarks/gke-swap
 
 # Deploy c4-standard-8 cluster (baseline + LSSD swap node pools)
 ./deploy_cluster.sh
 ```
 
-*(Optional: For gVisor runtime cluster setup, run `examples/gke-swap/runtimes/gVisor/deploy_cluster.sh`).*
+*(Optional: For gVisor runtime cluster setup, run `test/benchmarks/gke-swap/runtimes/gVisor/deploy_cluster.sh`).*
 
 ### Step 2: Deploy Node Tuner DaemonSet
 Ensure node core isolation and kernel tuning are active:

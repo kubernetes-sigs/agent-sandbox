@@ -24,7 +24,7 @@ RUNTIME_CLASS=${RUNTIME_CLASS:-""}
 
 # Get the directory of this script
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" >/dev/null 2>&1 && pwd )"
-REPO_ROOT="${DIR}/../.."
+REPO_ROOT="${DIR}/../../.."
 
 cd "${REPO_ROOT}"
 export KUBECONFIG="${KUBECONFIG:-"${REPO_ROOT}/bin/KUBECONFIG"}"

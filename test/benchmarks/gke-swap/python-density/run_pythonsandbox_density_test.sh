@@ -17,7 +17,7 @@ set -eo pipefail
 
 # Directory paths
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 
 # Resolve KUBECONFIG: Use existing KUBECONFIG or fall back to ~/.kube/config directly
 export KUBECONFIG="${KUBECONFIG:-"${HOME}/.kube/config"}"

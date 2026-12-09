@@ -3546,6 +3546,33 @@ func TestRecordCreationLatencyMetric(t *testing.T) {
 			},
 		},
 		{
+			name: "records controller latency from observedTimes when observability annotations are disabled",
+			claim: &extensionsv1beta1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "unpersisted-time",
+					Namespace:         "default",
+					UID:               "uid-unpersisted-time",
+					CreationTimestamp: pastTime,
+					Annotations: map[string]string{
+						asmetrics.WebhookAnnotation: time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano),
+					},
+				},
+				Spec: extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-warmpool"}},
+				Status: extensionsv1beta1.SandboxClaimStatus{
+					Conditions: []metav1.Condition{{Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionTrue}},
+				},
+			},
+			oldStatus:                      &extensionsv1beta1.SandboxClaimStatus{},
+			expectedObservations:           1,
+			expectedControllerObservations: 1,
+			expectedAnnotation:             true,
+			setupReconciler: func(r *SandboxClaimReconciler) {
+				r.DisableObservabilityAnnotations = true
+				key := types.NamespacedName{Name: "unpersisted-time", Namespace: "default"}
+				r.observedTimes.Store(key, observedTimeEntry{timestamp: time.Now().Add(-5 * time.Second), uid: "uid-unpersisted-time"})
+			},
+		},
+		{
 			name: "skips claim startup latency if webhook duration is negative but records controller latency",
 			claim: &extensionsv1beta1.SandboxClaim{
 				ObjectMeta: metav1.ObjectMeta{

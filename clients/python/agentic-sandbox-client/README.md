@@ -733,9 +733,12 @@ print(result.requested_capacity, result.observed_capacity, result.is_complete())
 
 With `AsyncSandboxClient`, call `await sandbox.expand_volume("my-volume", "2Gi")`.
 The caller needs Kubernetes permission to get the Sandbox and get and patch its
-PVC. The StorageClass must allow volume expansion and the storage driver
-must support it. The driver and filesystem determine whether the volume
-can grow while the Pod is running.
+PVC. Kubernetes RBAC cannot scope `patch` on `persistentvolumeclaims` to PVCs
+owned by a Sandbox, so granting it lets the caller patch any PVC in the
+namespace unless the Role restricts `resourceNames`. Grant it narrowly. The
+StorageClass must allow volume expansion and the storage driver must support it.
+The driver and filesystem determine whether the volume can grow while the Pod is
+running.
 
 Kubernetes expands the volume asynchronously. Call the method again with the
 same target to read progress without another update. A smaller target also

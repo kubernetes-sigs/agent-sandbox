@@ -167,9 +167,10 @@ recreated, the controller uses the storage request in
 `Sandbox.spec.volumeClaimTemplates` for the new claim.
 
 The Kubernetes credentials supplied to the client need permission to get the
-Sandbox and get and patch the PVC. Leave the supplied `KubeConfig` unchanged
-for this client, and create a new client with a separate config when switching
-Kubernetes contexts.
+Sandbox and get and patch the PVC. Kubernetes RBAC cannot scope `patch` on
+`persistentvolumeclaims` to PVCs owned by a Sandbox, so granting it lets the
+caller patch any PVC in the namespace unless the Role restricts
+`resourceNames`. Grant it narrowly.
 
 ### Environment variables
 
@@ -262,10 +263,8 @@ const client = new SandboxClient({ kubeConfig });
 ```
 
 The same config is used for every API call, watch, and port-forward. It is used
-as given, so leave the supplied `KubeConfig` unchanged and construct a new
-client with a separate config when switching contexts (`expandVolume()` rejects
-context changes after construction). The "no Kubernetes configuration found"
-error applies only to the default.
+as given, so the "no Kubernetes configuration found" error applies only to the
+default.
 
 ### Timeouts
 

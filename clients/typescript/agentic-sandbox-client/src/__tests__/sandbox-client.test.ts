@@ -51,6 +51,7 @@ vi.mock("@kubernetes/client-node", () => {
     };
   });
 
+  const CoreV1Api = vi.fn();
   const CustomObjectsApi = vi.fn();
 
   // biome-ignore lint/complexity/useArrowFunction: constructor mock requires function keyword
@@ -58,7 +59,7 @@ vi.mock("@kubernetes/client-node", () => {
     return { watch: mockWatchFn };
   });
 
-  return { KubeConfig: MockKubeConfig, CustomObjectsApi, Watch };
+  return { KubeConfig: MockKubeConfig, CoreV1Api, CustomObjectsApi, Watch };
 });
 
 // ---------- import SUT after mocks ----------

@@ -650,8 +650,8 @@ export interface SandboxInit {
   serviceFQDN?: string;
   namespace: string;
   customObjectsApi: CustomObjectsApi;
+  coreV1Api?: CoreV1Api;
   kubeConfig: KubeConfig;
-  kubeContext?: string;
   sandboxdOptions: ResolvedSandboxdOptions;
   tracingManager: TracerManager | null;
   traceServiceName: string;
@@ -692,7 +692,6 @@ export class Sandbox {
 
   private connectionStrategy: SandboxdConnectionStrategy;
   private readonly kubeConfig: KubeConfig;
-  private readonly kubeContext?: string;
   private coreApi?: CoreV1Api;
   private readonly sandboxdOptions: ResolvedSandboxdOptions;
   private readonly traceServiceName: string;
@@ -730,9 +729,8 @@ export class Sandbox {
     this.serviceFQDN = init.serviceFQDN ?? "";
     this.namespace = init.namespace;
     this.customObjectsApi = init.customObjectsApi;
+    this.coreApi = init.coreV1Api;
     this.kubeConfig = init.kubeConfig;
-    this.kubeContext =
-      init.kubeContext ?? init.kubeConfig.getCurrentContext?.();
     this.sandboxdOptions = init.sandboxdOptions;
     this.tracingManager = init.tracingManager;
     this.traceServiceName = init.traceServiceName;
@@ -948,7 +946,6 @@ export class Sandbox {
         const maxAttempts = 5;
         for (let attempt = 1; ; attempt++) {
           signal.throwIfAborted();
-          this.assertExpansionContext();
           const obj = await this.abortable(
             signal,
             this.readLiveSandbox(sandboxUid),
@@ -971,7 +968,6 @@ export class Sandbox {
             );
           }
           signal.throwIfAborted();
-          this.assertExpansionContext();
           this.coreApi ??= this.kubeConfig.makeApiClient(CoreV1Api);
           const core = this.coreApi;
           const pvc = await this.abortable(
@@ -998,7 +994,6 @@ export class Sandbox {
               `Sandbox '${this.sandboxName}' did not expand volume within ${budget.timeoutMs}ms.`,
             );
           }
-          this.assertExpansionContext();
           try {
             const patch = core.patchNamespacedPersistentVolumeClaim(
               {
@@ -1028,14 +1023,6 @@ export class Sandbox {
       );
     } finally {
       dispose();
-    }
-  }
-
-  private assertExpansionContext(): void {
-    if (this.kubeConfig.getCurrentContext?.() !== this.kubeContext) {
-      throw new SandboxMetadataError(
-        "Kubernetes context changed after attachment. Create a new SandboxClient for this context.",
-      );
     }
   }
 

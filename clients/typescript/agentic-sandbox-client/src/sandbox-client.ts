@@ -477,7 +477,7 @@ export class SandboxClient {
 
   protected readonly kubeConfig: k8s.KubeConfig;
   protected readonly customObjectsApi: k8s.CustomObjectsApi;
-  private readonly kubeContext: string | undefined;
+  protected readonly coreV1Api: k8s.CoreV1Api;
 
   private readonly registry: Map<string, Sandbox> = new Map();
 
@@ -534,8 +534,8 @@ export class SandboxClient {
     this.sandboxdOptions = normalizeSandboxdOptions(options.sandboxd);
 
     this.kubeConfig = options.kubeConfig ?? loadDefaultKubeConfig();
-    this.kubeContext = this.kubeConfig.getCurrentContext?.();
     this.customObjectsApi = this.kubeConfig.makeApiClient(k8s.CustomObjectsApi);
+    this.coreV1Api = this.kubeConfig.makeApiClient(k8s.CoreV1Api);
   }
 
   /**
@@ -1426,8 +1426,8 @@ export class SandboxClient {
       serviceFQDN: ready.serviceFQDN,
       namespace,
       customObjectsApi: this.customObjectsApi,
+      coreV1Api: this.coreV1Api,
       kubeConfig: this.kubeConfig,
-      kubeContext: this.kubeContext,
       sandboxdOptions: this.sandboxdOptions,
       tracingManager,
       traceServiceName: this.traceServiceName,

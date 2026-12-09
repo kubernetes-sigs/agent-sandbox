@@ -526,8 +526,11 @@ fmt.Println(result.RequestedCapacity.String(), result.ObservedCapacity, result.I
 ```
 
 The caller needs Kubernetes permission to get the Sandbox and get and patch its
-PVC. The StorageClass must allow volume expansion, and the storage driver must
-support it. Kubernetes and the driver apply the expansion asynchronously. Call
+PVC. Kubernetes RBAC cannot scope `patch` on `persistentvolumeclaims` to PVCs
+owned by a Sandbox, so granting it lets the caller patch any PVC in the
+namespace unless the Role restricts `resourceNames`. Grant it narrowly. The
+StorageClass must allow volume expansion, and the storage driver must support
+it. Kubernetes and the driver apply the expansion asynchronously. Call
 `ExpandVolume` again with the same target to read progress without issuing
 another patch; an equal or smaller target leaves the current request in place.
 

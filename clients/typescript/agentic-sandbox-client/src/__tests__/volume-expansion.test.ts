@@ -454,10 +454,11 @@ describe("Sandbox.expandVolume()", () => {
     Object.freeze(kubeConfig);
     expect(() => new SandboxClient({ kubeConfig, quiet: true })).not.toThrow();
     expect(makeApiClient).toHaveBeenCalledWith(k8s.CustomObjectsApi);
+    expect(makeApiClient).toHaveBeenCalledWith(k8s.CoreV1Api);
     expect(kubeConfig.getCurrentContext()).toBe("test");
   });
 
-  it("sends the merge patch only while the Kubernetes context matches the handle", async () => {
+  it("sends an authenticated merge patch through the constructed CoreV1Api", async () => {
     const calls: Array<{
       method?: string;
       url?: string;
@@ -483,25 +484,12 @@ describe("Sandbox.expandVolume()", () => {
           : claim();
       res.end(JSON.stringify(object));
     });
-    const otherRequests: string[] = [];
-    const other = createServer((req, res) => {
-      otherRequests.push(req.method ?? "");
-      res.setHeader("Content-Type", "application/json");
-      res.end(JSON.stringify(claim()));
-    });
     server.listen(0, "127.0.0.1");
-    other.listen(0, "127.0.0.1");
-    await Promise.all([once(server, "listening"), once(other, "listening")]);
+    await once(server, "listening");
     try {
       const address = server.address();
-      const otherAddress = other.address();
-      if (
-        !address ||
-        typeof address === "string" ||
-        !otherAddress ||
-        typeof otherAddress === "string"
-      )
-        throw new Error("Expected TCP servers");
+      if (!address || typeof address === "string")
+        throw new Error("Expected TCP server");
       const kubeConfig = new k8s.KubeConfig();
       kubeConfig.addAuthenticator({
         isAuthProvider: (user) => user.name === "test",
@@ -520,18 +508,10 @@ describe("Sandbox.expandVolume()", () => {
             server: `http://127.0.0.1:${address.port}`,
             skipTLSVerify: true,
           },
-          {
-            name: "other",
-            server: `http://127.0.0.1:${otherAddress.port}`,
-            skipTLSVerify: true,
-          },
         ],
-        contexts: [
-          { name: "test", cluster: "test", user: "test" },
-          { name: "other", cluster: "other", user: "other" },
-        ],
+        contexts: [{ name: "test", cluster: "test", user: "test" }],
         currentContext: "test",
-        users: [{ name: "test" }, { name: "other", token: "other-token" }],
+        users: [{ name: "test" }],
       });
       const sandbox = new Sandbox({
         claimName: "test-claim",
@@ -542,6 +522,7 @@ describe("Sandbox.expandVolume()", () => {
         namespace: "team",
         kubeConfig,
         customObjectsApi: kubeConfig.makeApiClient(k8s.CustomObjectsApi),
+        coreV1Api: kubeConfig.makeApiClient(k8s.CoreV1Api),
         sandboxdOptions: normalizeSandboxdOptions(),
         traceServiceName: "test",
         tracingManager: null,
@@ -551,12 +532,6 @@ describe("Sandbox.expandVolume()", () => {
       ).resolves.toMatchObject({
         requestedCapacity: "30Gi",
       });
-      kubeConfig.setCurrentContext("other");
-      await expect(sandbox.expandVolume("workspace", "40Gi")).rejects.toThrow(
-        "Kubernetes context changed",
-      );
-      expect(otherRequests).toEqual([]);
-      expect(kubeConfig.getCurrentContext()).toBe("other");
       expect(calls.map((request) => request.authorization)).toEqual([
         "Bearer test-token",
         "Bearer test-token",
@@ -574,10 +549,7 @@ describe("Sandbox.expandVolume()", () => {
         spec: { resources: { requests: { storage: "30Gi" } } },
       });
     } finally {
-      await Promise.all([
-        new Promise<void>((resolve) => server.close(() => resolve())),
-        new Promise<void>((resolve) => other.close(() => resolve())),
-      ]);
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });

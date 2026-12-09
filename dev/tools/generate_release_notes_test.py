@@ -14,8 +14,11 @@
 
 """Unit tests for dev/tools/generate-release-notes."""
 
+import contextlib
 import importlib.util
+import io
 import os
+import sys
 import unittest
 from importlib.machinery import SourceFileLoader
 from unittest import mock
@@ -419,6 +422,47 @@ class FooterAndAssemblyTest(unittest.TestCase):
         mock_diff.assert_called_once_with(
             "ccc33333", max_chars=generate_release_notes.MAX_DIFF_CHARS_PER_COMMIT
         )
+
+
+class GeminiPrerequisitesTest(unittest.TestCase):
+    """Tests the checks that generate_release_notes makes before it calls Gemini."""
+
+    def setUp(self):
+        patches = contextlib.ExitStack()
+        self.addCleanup(patches.close)
+        # Restores the environment after each test.
+        patches.enter_context(mock.patch.dict(os.environ))
+        # A None entry makes the import fail, also where google-genai is installed.
+        patches.enter_context(
+            mock.patch.dict(sys.modules, {"google": None, "google.genai": None})
+        )
+        self.stdout = patches.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def _generate(self):
+        return generate_release_notes.generate_release_notes(
+            commits=[],
+            breaking_changes="",
+            contributors=[],
+            tag="v0.1.0",
+            installation_notes="",
+        )
+
+    def test_skips_gemini_without_gcp_project_even_if_genai_is_not_installed(self):
+        os.environ.pop("GCP_PROJECT", None)
+
+        notes = self._generate()
+
+        self.assertIsNone(notes)
+        self.assertIn("GCP_PROJECT environment variable not set", self.stdout.getvalue())
+        self.assertNotIn("google-genai", self.stdout.getvalue())
+
+    def test_reports_missing_genai_when_gcp_project_is_set(self):
+        os.environ["GCP_PROJECT"] = "example-project"
+
+        notes = self._generate()
+
+        self.assertIsNone(notes)
+        self.assertIn("'google-genai' library not installed", self.stdout.getvalue())
 
 
 if __name__ == "__main__":

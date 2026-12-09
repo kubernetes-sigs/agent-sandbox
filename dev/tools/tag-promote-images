@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import os
+import re
 import sys
 import argparse
 import subprocess
@@ -27,6 +28,8 @@ DEFAULT_K8S_IO_DIR = "../../kubernetes/k8s.io"
 STAGING_REPO_BASE = "us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox"
 # Path within the k8s.io repository
 IMAGES_YAML_PATH = "registry.k8s.io/images/k8s-staging-agent-sandbox/images.yaml"
+# Format of the manifest (or multi-arch index) digests written to images.yaml
+DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 
 # Git Remotes defaults are controlled by CLI arguments
 
@@ -80,52 +83,119 @@ def check_environment(only_tagging=False):
         print("❌ Not logged in to GitHub. Please run 'gh auth login'.")
         sys.exit(1)
 
-    # Check Google Cloud CLI (gcloud) only if not in only_tagging mode
-    if not only_tagging:
-        # Attempt to list tags for one of our staging images to verify authentication/scopes
-        test_image = f"{STAGING_REPO_BASE}/{IMAGES_TO_PROMOTE[0]}"
-        if run_command(["gcloud", "container", "images", "list-tags", test_image, "--limit=1"], 
-                      capture_output=True, allow_error=True) is None:
-            print(f"❌ Failed to access staging registry: {test_image}")
-            print("   Your current gcloud identity may not have the required permissions or scopes.")
-            print("   Run 'gcloud auth login' to authenticate.")
-            sys.exit(1)
+    # Check crane only if not in only_tagging mode. The staging registry is public,
+    # so reading tags and digests from it needs no cloud credentials.
+    if not only_tagging and not crane_available():
+        print("❌ 'crane' CLI not found or not executable. It is required to read the staging registry.")
+        print("   Install it with 'go install github.com/google/go-containerregistry/cmd/crane@latest'")
+        print("   and make sure \"$(go env GOPATH)/bin\" is on your PATH.")
+        sys.exit(1)
+
+
+def crane_available():
+    """Returns True if the crane CLI is installed and runs."""
+    try:
+        return run_command(["crane", "version"], capture_output=True, allow_error=True) is not None
+    except OSError:
+        # Not on PATH (FileNotFoundError) or not executable (PermissionError).
+        return False
+
 
 def get_gh_username():
     """Fetches the authenticated GitHub username."""
     print("👤 Fetching GitHub username...")
     return run_command(["gh", "api", "user", "--jq", ".login"], capture_output=True)
 
+
+def run_crane(args):
+    """Runs a read-only crane command and returns its stripped stdout.
+
+    Returns None if crane exits non-zero. The reason is printed and the output
+    of the failed command is discarded, so that callers can retry. Exits if
+    crane cannot be started, because a retry does not fix that.
+    """
+    try:
+        result = subprocess.run(
+            ["crane", *args],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as e:
+        # Not on PATH (FileNotFoundError) or not executable (PermissionError).
+        print(f"❌ Cannot run 'crane': {e}")
+        sys.exit(1)
+    if result.returncode != 0:
+        stderr_lines = (result.stderr or "").strip().splitlines()
+        reason = stderr_lines[-1] if stderr_lines else f"exit code {result.returncode}"
+        print(f"   ⚠️  'crane {args[0]}' failed, will retry: {reason}")
+        return None
+    return result.stdout.strip()
+
+
+def staging_tag_pattern(tag):
+    """Returns the regex for staging image tags: vYYYYMMDD-<git tag>-main.
+
+    The git tag is escaped so that the dots in a semver tag match literally.
+    """
+    return re.compile(rf"^v([0-9]{{8}})-{re.escape(tag)}-main$")
+
+
+def select_latest_staging_tag(staging_tags, tag):
+    """Returns the staging tag of the newest build of the git tag, or None.
+
+    Only full matches of vYYYYMMDD-<git tag>-main are considered, and the one
+    with the latest YYYYMMDD build date wins. Two matches cannot share a build
+    date, because they would be the same tag: a rebuild on the same day moves
+    the tag, and the tag then resolves to the newer build.
+    """
+    pattern = staging_tag_pattern(tag)
+    build_dates = {}
+    for staging_tag in staging_tags:
+        match = pattern.fullmatch(staging_tag)
+        if match:
+            build_dates[staging_tag] = match.group(1)
+    if not build_dates:
+        return None
+    return max(build_dates, key=build_dates.get)
+
+
+def find_staging_digest(image_path, tag):
+    """Returns the digest of the newest staging build of the git tag, or None if not available yet."""
+    tags_output = run_crane(["ls", image_path])
+    if not tags_output:
+        return None
+
+    staging_tag = select_latest_staging_tag(tags_output.splitlines(), tag)
+    if not staging_tag:
+        return None
+
+    # For multi-arch images this is the digest of the image index.
+    digest = run_crane(["digest", f"{image_path}:{staging_tag}"])
+    if not digest:
+        return None
+    if not DIGEST_RE.fullmatch(digest):
+        print(f"   ⚠️  Ignoring unexpected digest for {staging_tag}: {digest!r}")
+        return None
+    return digest
+
+
 def get_latest_digest(image_name, tag):
     """Polls the staging registry for the latest digest matching the tag."""
     image_path = f"{STAGING_REPO_BASE}/{image_name}"
-    # Enforce image tag format: vYYYYMMDD-<git tag>-main
-    filter_arg = f"tags~v[0-9]{{8}}-{tag}-main"
-    
-    print(f"   Searching {image_path} for tag pattern: {filter_arg}")
-    
+
+    # Image tag format: vYYYYMMDD-<git tag>-main
+    print(f"   Searching {image_path} for tag pattern: {staging_tag_pattern(tag).pattern}")
+
     # Wait up to 90 minutes (90 * 60s)
-    for i in range(90): 
-        try:
-            out = run_command(
-                [
-                    "gcloud", "container", "images", "list-tags", 
-                    image_path, 
-                    f"--filter={filter_arg}", 
-                    "--format=get(digest)",
-                    "--sort-by=~timestamp", # Get the latest build first
-                    "--limit=1"
-                ], 
-                capture_output=True
-            )
-            if out:
-                return out
-        except subprocess.CalledProcessError:
-            pass 
-        
+    for i in range(90):
+        digest = find_staging_digest(image_path, tag)
+        if digest:
+            return digest
+
         time.sleep(60)
         print(f"   [Wait: {i+1}m] Still waiting...", flush=True)
-    
+
     return None
 
 
@@ -298,7 +368,7 @@ def main():
         digest = get_latest_digest(image, tag)
         print("") # Newline after dots
         if not digest:
-            print(f"❌ Timeout waiting for {image}. Please check Cloud Build logs.")
+            print(f"❌ Timeout waiting for {image}. Please check Cloud Build logs and any 'crane' warnings above.")
             sys.exit(1)
         print(f"✅ Found {image}: {digest}")
         collected_digests[image] = digest

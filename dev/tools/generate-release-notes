@@ -788,18 +788,20 @@ def generate_release_notes(
     model="gemini-4-neon",
 ):
     """Generates curated release notes using Gemini via the Vertex AI API platform."""
+    project_id = os.getenv("GCP_PROJECT", "").strip()
+    location = os.getenv("GCP_LOCATION", "global").strip()
+
+    # Check this first: without a project, Gemini is skipped on purpose (for
+    # example in the release workflow) and google-genai is not needed.
+    if not project_id:
+        print("⚠️ GCP_PROJECT environment variable not set. Skipping Gemini release notes.")
+        return None
+
     try:
         from google import genai
         from google.genai import errors
     except ImportError:
         print("❌ Error: 'google-genai' library not installed. Run 'pip install google-genai'.")
-        return None
-
-    project_id = os.getenv("GCP_PROJECT", "").strip()
-    location = os.getenv("GCP_LOCATION", "global").strip()
-
-    if not project_id:
-        print("⚠️ GCP_PROJECT environment variable not set. Skipping Gemini release notes.")
         return None
 
     prompt = build_prompt(

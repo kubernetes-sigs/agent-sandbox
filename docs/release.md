@@ -24,7 +24,7 @@ To move an image from staging to the production registry, a **promotion process*
 This step can be automated by running `make release-promote TAG=vX.Y.Z`. This calls [`dev/tools/tag-promote-images`](../dev/tools/tag-promote-images) script which handles the promotion process.
 
 > [!IMPORTANT]
-> `make release-promote` by default also creates and pushes the git tag. You can use `SKIP_TAGGING=true` to skip tagging, or `ONLY_TAGGING=true` to only perform tagging. It requires `gh` and `gcloud` authentication.
+> `make release-promote` by default also creates and pushes the git tag. You can use `SKIP_TAGGING=true` to skip tagging, or `ONLY_TAGGING=true` to only perform tagging. It requires `gh` authentication (`gh auth login`). Unless `ONLY_TAGGING=true` is set, it also requires the [`crane`](https://github.com/google/go-containerregistry/blob/main/cmd/crane/README.md) CLI on your `PATH` (`go install github.com/google/go-containerregistry/cmd/crane@latest`). `crane` reads the image tags and digests from the staging registry. The staging registry is public, so no `gcloud` authentication is required.
 
 ## Automated Release Workflow
 
@@ -60,11 +60,27 @@ The workflow is triggered manually via `workflow_dispatch` (requires write acces
 
 ## Release Notes Generation
 
-The release process automatically generates release notes using the Gemini API. The script [`dev/tools/generate-release-notes`](../dev/tools/generate-release-notes) gathers information and sends it to Gemini to create a summary.
+The script [`dev/tools/generate-release-notes`](../dev/tools/generate-release-notes) writes the release notes for the draft release. When Google Cloud credentials are available, it gathers information and sends it to Gemini (through Vertex AI) to create a curated summary.
+
+### Release Notes in the Automated Workflow
+
+The automated [`release.yml`](../.github/workflows/release.yml) workflow intentionally has no Google Cloud credentials, so that the repository does not have to store a long-lived service account key. `GCP_PROJECT` is not set in the workflow, so the script skips Gemini. The draft release then falls back to the standard GitHub-generated release notes (`What's Changed`, `New Contributors`, and the `Full Changelog` link), together with the announcement header and the installation instructions.
+
+### Adding Gemini-Curated Highlights
+
+Maintainers can still generate the Gemini-curated highlights locally and paste them into the draft release before they publish it:
+
+```bash
+gcloud auth application-default login
+pip install google-genai==1.51.0
+GCP_PROJECT=<your-gcp-project> ./dev/tools/generate-release-notes --tag vX.Y.Z
+```
+
+This requires `gh` authentication and a Google Cloud project with access to Gemini on Vertex AI. The script prints the notes and saves them to `release_notes_preview.md`. `GCP_LOCATION` (default: `global`) and `--model` are optional.
 
 ### Information Used by Gemini
 
-Gemini uses the following information to generate release notes:
+When the script calls Gemini, Gemini uses the following information to generate release notes:
 
 -   **Commits and Filtered Code Diffs**: Commit titles, messages, `git show --stat` changed-file lists, and filtered non-test/non-generated diffs between the previous release and the target release so the summary reflects the merged code even when a PR description is stale.
 -   **PR Metadata**: Pull Request descriptions, labels, and human author handles (fetched via `gh pr view`).

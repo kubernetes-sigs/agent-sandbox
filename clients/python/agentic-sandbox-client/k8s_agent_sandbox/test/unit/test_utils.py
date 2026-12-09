@@ -86,6 +86,18 @@ class TestExtractSandboxNameHash(unittest.TestCase):
         sandbox_name_hash = extract_sandbox_name_hash(sandbox_object)
         self.assertIsNone(sandbox_name_hash)
 
+    def test_extract_sandbox_name_hash_with_uid_requirement(self):
+        hash_requirement = "agents.x-k8s.io/sandbox-name-hash=abc12345"
+        uid_requirement = "agents.x-k8s.io/sandbox-uid=sandbox-uid"
+        for selector in (f"{hash_requirement},{uid_requirement}",
+                         f"{uid_requirement},{hash_requirement}"):
+            with self.subTest(selector=selector):
+                sandbox_object = {
+                    "metadata": {"name": "my-sandbox"},
+                    "status": {"selector": selector},
+                }
+                self.assertEqual(extract_sandbox_name_hash(sandbox_object), "abc12345")
+
 
 def _read_kubeconfig(args):
     flag, path = args

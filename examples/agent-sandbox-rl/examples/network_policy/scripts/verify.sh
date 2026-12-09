@@ -136,7 +136,7 @@ else
   printf '%s' "$ids" | python3 -c '
 import sys,json
 items=json.load(sys.stdin)["items"]
-per_pod=("k8s:agents.x-k8s.io/sandbox-name-hash","k8s:agents.x-k8s.io/claim-uid")
+per_pod=("k8s:agents.x-k8s.io/sandbox-name-hash","k8s:agents.x-k8s.io/sandbox-uid","k8s:agents.x-k8s.io/claim-uid")
 bounded=("k8s:agents.x-k8s.io/warm-pool-sandbox","k8s:agent-sandbox-rl/run-id")
 def has(i, keys):
     return any(k in (i.get("security-labels") or {}) for k in keys)
@@ -144,9 +144,9 @@ pod=sum(1 for i in items if has(i, per_pod))
 run=sum(1 for i in items if not has(i, per_pod) and has(i, bounded))
 print(f"INFO  CiliumIdentities: {len(items)} total")
 if pod:
-    print(f"INFO  {pod} carry a per-pod key (sandbox-name-hash, claim-uid): these grow with the number of pods; see the README section on Cilium")
+    print(f"INFO  {pod} carry a per-pod key (sandbox-name-hash, sandbox-uid, claim-uid): these grow with the number of pods; see the README section on Cilium")
 else:
-    print("INFO  none carry a per-pod key (sandbox-name-hash, claim-uid)")
+    print("INFO  none carry a per-pod key (sandbox-name-hash, sandbox-uid, claim-uid)")
 print(f"INFO  {run} carry only per-pool or per-run keys (warm-pool-sandbox, run-id): expected, bounded by pools and runs")'
 fi
 

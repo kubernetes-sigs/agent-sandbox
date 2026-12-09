@@ -149,9 +149,10 @@ in [network-policy-api-sandbox](../../../network-policy-api-sandbox).
 ## GKE Dataplane V2 identities
 
 Dataplane V2 is built on Cilium, which keys a pod's security identity on its full
-label set. Every sandbox pod carries `agents.x-k8s.io/sandbox-name-hash` (unique per
-sandbox); claimed pods carry `agents.x-k8s.io/claim-uid`, pool pods carry
-`agents.x-k8s.io/warm-pool-sandbox`, and the SDK adds `agent-sandbox-rl/run-id`.
+label set. Every sandbox pod carries `agents.x-k8s.io/sandbox-name-hash` and
+`agents.x-k8s.io/sandbox-uid` (one UID per sandbox); claimed pods carry
+`agents.x-k8s.io/claim-uid`, pool pods carry `agents.x-k8s.io/warm-pool-sandbox`,
+and the SDK adds `agent-sandbox-rl/run-id`.
 Unless the agent is told otherwise, each pod therefore gets its own identity.
 
 Cilium's `labels` option drops keys from identity computation. Its patterns are
@@ -199,7 +200,7 @@ pods lose the isolation it gave them. Work through the steps in order.
 
    ```yaml
    # cilium-config, key "labels"
-   labels: "k8s:!^agents\\.x-k8s\\.io/sandbox-name-hash$ k8s:!^agents\\.x-k8s\\.io/claim-uid$"
+   labels: "k8s:!^agents\\.x-k8s\\.io/sandbox-name-hash$ k8s:!^agents\\.x-k8s\\.io/sandbox-uid$ k8s:!^agents\\.x-k8s\\.io/claim-uid$"
    ```
 
    The double backslash yields `\.` in the value. The `^` and `$` anchors keep a

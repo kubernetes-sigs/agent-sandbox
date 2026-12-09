@@ -3,11 +3,10 @@
 - **Trigger:** Message · HTTPS :443 · AI agent apps (programs using the Python SDK) → Kubernetes API server (kube-apiserver)
 - **Steps:** 1 · [Back to overview](../README.md)
 
-On GKE, when the Python SDK creates a PodSnapshotManualTrigger through the API server, GKE Pod Snapshot picks it up, checkpoints the whole sandbox Pod (memory and filesystem) and saves it to Cloud Storage.
-It requires a GKE Standard cluster and Pods on gVisor.
-The agent-sandbox controller takes no part in this; the label it sets (sandbox-name-hash) is used to group snapshots per Sandbox.
+On GKE, when the Python SDK creates a PodSnapshotManualTrigger through the API server, GKE Pod Snapshot picks it up and checkpoints the whole Pod (memory and filesystem) to Cloud Storage.
+It requires GKE Standard, Pods on gVisor, a PodSnapshotStorageConfig and a PodSnapshotPolicy that selects the Pod; a trigger alone sets nothing up.
+The agent-sandbox controller takes no part; the policy groups snapshots by the label it sets (sandbox-name-hash).
 This applies only when the GKE feature is used.
-Counts are estimated.
 
 **T** (Trigger) marks the call that starts this use case. The numbers 1, 2, … label the other calls; they are not necessarily the order in which the calls happen. The table below lists the same calls.
 

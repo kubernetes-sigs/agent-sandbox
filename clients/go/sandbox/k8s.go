@@ -240,20 +240,27 @@ func (h *K8sHelper) getClaim(ctx context.Context, name, namespace string, tracer
 }
 
 // deleteClaim deletes a SandboxClaim. Returns nil if the claim is already gone.
-func (h *K8sHelper) deleteClaim(ctx context.Context, name, namespace string) error {
-	return h.deleteClaimWithOptions(ctx, name, namespace, metav1.DeleteOptions{})
+// A non-empty uid makes the delete a no-op if a same-name claim has replaced
+// the original.
+func (h *K8sHelper) deleteClaim(ctx context.Context, name, namespace string, uid types.UID) error {
+	return h.deleteClaimWithOptions(ctx, name, namespace, deleteOptions(uid, false))
 }
 
-// deleteClaimForeground deletes a SandboxClaim with foreground propagation. A
-// non-empty uid makes the delete a no-op if a same-name claim has replaced the
-// original.
+// deleteClaimForeground is deleteClaim with foreground propagation.
 func (h *K8sHelper) deleteClaimForeground(ctx context.Context, name, namespace string, uid types.UID) error {
-	foreground := metav1.DeletePropagationForeground
-	opts := metav1.DeleteOptions{PropagationPolicy: &foreground}
+	return h.deleteClaimWithOptions(ctx, name, namespace, deleteOptions(uid, true))
+}
+
+func deleteOptions(uid types.UID, foreground bool) metav1.DeleteOptions {
+	var opts metav1.DeleteOptions
+	if foreground {
+		policy := metav1.DeletePropagationForeground
+		opts.PropagationPolicy = &policy
+	}
 	if uid != "" {
 		opts.Preconditions = &metav1.Preconditions{UID: &uid}
 	}
-	return h.deleteClaimWithOptions(ctx, name, namespace, opts)
+	return opts
 }
 
 func (h *K8sHelper) deleteClaimWithOptions(ctx context.Context, name, namespace string, opts metav1.DeleteOptions) error {
@@ -266,7 +273,9 @@ func (h *K8sHelper) deleteClaimWithOptions(ctx context.Context, name, namespace 
 			h.Log.V(1).Info("claim already deleted (404)", "claim", name)
 			return nil
 		}
-		if opts.Preconditions != nil && k8serrors.IsConflict(err) {
+		// An admission webhook can also answer 409 while the UID still
+		// matches, so confirm the claim was replaced before ignoring it.
+		if opts.Preconditions != nil && k8serrors.IsConflict(err) && h.claimReplaced(ctx, name, namespace, *opts.Preconditions.UID) {
 			h.Log.V(1).Info("claim was replaced, nothing to delete", "claim", name)
 			return nil
 		}
@@ -843,4 +852,13 @@ func formatConditions(conditions []metav1.Condition) string {
 		b.WriteString(string(cond.Status))
 	}
 	return b.String()
+}
+
+// claimReplaced reports whether name is gone or now has a UID other than uid.
+func (h *K8sHelper) claimReplaced(ctx context.Context, name, namespace string, uid types.UID) bool {
+	claim, err := h.ExtensionsClient.SandboxClaims(namespace).Get(ctx, name, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return true
+	}
+	return err == nil && claim.UID != uid
 }

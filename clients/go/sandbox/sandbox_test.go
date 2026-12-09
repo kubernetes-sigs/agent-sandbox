@@ -3456,7 +3456,7 @@ func TestDeleteClaim_EmptyName(t *testing.T) {
 		ExtensionsClient: extensionsCS.ExtensionsV1beta1(),
 		Log:              logr.Discard(),
 	}
-	if err := h.deleteClaim(context.Background(), "", "default"); err != nil {
+	if err := h.deleteClaim(context.Background(), "", "default", ""); err != nil {
 		t.Fatalf("deleteClaim(\"\") should return nil, got: %v", err)
 	}
 	if deleteCalled {
@@ -3480,6 +3480,37 @@ func TestDeleteClaimForeground_ConflictIsNotAnError(t *testing.T) {
 	})
 	if err := h.deleteClaimForeground(context.Background(), "x", "default", "old"); err != nil {
 		t.Fatalf("a replaced claim should not fail the delete: %v", err)
+	}
+}
+
+func TestDeleteClaim_PinsUIDAndRechecksConflict(t *testing.T) {
+	conflict := k8serrors.NewConflict(schema.GroupResource{Resource: "sandboxclaims"}, "x", errors.New("denied"))
+	for _, tc := range []struct {
+		name    string
+		claim   *extv1beta1.SandboxClaim
+		wantErr bool
+	}{
+		{"Replaced", &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "default", UID: "new"}}, false},
+		{"Gone", nil, false},
+		{"SameUIDIsRealFailure", &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "default", UID: "old"}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, extensionsCS := newClaimHelper(tc.claim)
+			var pinned types.UID
+			extensionsCS.PrependReactor("delete", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+				if opts := action.(ktesting.DeleteActionImpl).DeleteOptions; opts.Preconditions != nil {
+					pinned = *opts.Preconditions.UID
+				}
+				return true, nil, conflict
+			})
+			err := h.deleteClaim(context.Background(), "x", "default", "old")
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("deleteClaim error = %v, wantErr %v", err, tc.wantErr)
+			}
+			if pinned != "old" {
+				t.Errorf("delete pinned UID %q, want old", pinned)
+			}
+		})
 	}
 }
 

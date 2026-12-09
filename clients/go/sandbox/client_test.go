@@ -229,6 +229,36 @@ func TestClient_DeleteAllAfterPortForwardDied(t *testing.T) {
 	}
 }
 
+func TestClient_GetSandboxFailedReattachKeepsHandleTracked(t *testing.T) {
+	unavailable := k8serrors.NewServiceUnavailable("apiserver down")
+	for _, tc := range []struct {
+		name       string
+		getErr     error
+		wantDelete int
+	}{
+		{"TransientError", unavailable, 1},
+		{"ClaimGone", k8serrors.NewNotFound(schema.GroupResource{Resource: "sandboxclaims"}, "dead-claim"), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, extensionsCS := newTestClient(t)
+			deletes := recordClaimDeletes(extensionsCS)
+			extensionsCS.PrependReactor("get", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+				return true, nil, tc.getErr
+			})
+			trackConnectedHandle(c, "dead-claim").connector.SetLastError(ErrPortForwardDied)
+
+			if _, err := c.GetSandbox(context.Background(), "dead-claim", "default"); err == nil {
+				t.Fatal("GetSandbox succeeded, want an error")
+			}
+			c.DeleteAll(context.Background())
+
+			if got := len(deletes()); got != tc.wantDelete {
+				t.Fatalf("DeleteAll sent %d claim deletes, want %d", got, tc.wantDelete)
+			}
+		})
+	}
+}
+
 func TestClient_DisconnectedHandleStaysPrunedAfterLateTunnelDeath(t *testing.T) {
 	// The port-forward monitor can report a dead tunnel after the caller's
 	// Disconnect has already closed the connector. The late report must not

@@ -143,16 +143,31 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 		c.mu.Unlock()
 		return existing, nil
 	}
-	// Evict stale handle atomically: we already know existing is nil or
-	// neither ready nor suspended, and no concurrent caller can have
-	// changed it since we still hold the lock. A suspended handle is not
-	// stale: re-attaching through Open would fail because the sandbox has
-	// no pod, and the caller can Resume the returned handle instead.
-	if existing != nil {
-		delete(c.registry, key)
-	}
 	c.mu.Unlock()
 
+	sb, err := c.reattach(ctx, claimName, namespace)
+	if err != nil {
+		// Keep a stale handle tracked: its claim may still exist, and
+		// DeleteAll must be able to delete it. Drop it only when the claim
+		// is gone.
+		if existing != nil && errors.Is(err, ErrSandboxDeleted) {
+			c.mu.Lock()
+			if c.registry[key] == existing {
+				delete(c.registry, key)
+			}
+			c.mu.Unlock()
+		}
+		return nil, err
+	}
+
+	// A concurrent GetSandbox/CreateSandbox for the same key may have installed
+	// a handle while we were attaching; adopt it if so.
+	return c.trackOrAdoptRace(key, sb), nil
+}
+
+// reattach builds a handle for an existing claim and opens it. A suspended
+// sandbox returns a handle that is not ready.
+func (c *Client) reattach(ctx context.Context, claimName, namespace string) (*Sandbox, error) {
 	sandboxOpts := c.opts
 	sandboxOpts.Namespace = namespace
 	sandboxOpts.K8sHelper = c.k8s
@@ -181,10 +196,7 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 	if err := sb.Open(ctx); err != nil && !sb.suspendedLocally() {
 		return nil, fmt.Errorf("sandbox: failed to re-attach to claim %q in %q: %w", claimName, namespace, err)
 	}
-
-	// A concurrent GetSandbox/CreateSandbox for the same key may have installed
-	// a handle while we were attaching; adopt it if so.
-	return c.trackOrAdoptRace(key, sb), nil
+	return sb, nil
 }
 
 // trackOrAdoptRace resolves the registry race that both CreateSandbox and
@@ -276,7 +288,7 @@ func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string)
 	if sb != nil {
 		return sb.Close(ctx)
 	}
-	return c.k8s.deleteClaim(ctx, claimName, namespace)
+	return c.k8s.deleteClaim(ctx, claimName, namespace, "")
 }
 
 // DeleteAll closes and deletes all tracked sandboxes. Best-effort.

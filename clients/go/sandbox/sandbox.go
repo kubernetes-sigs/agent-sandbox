@@ -745,7 +745,7 @@ func (s *Sandbox) IsReady() bool {
 }
 
 // setReleased records whether the caller let go of this handle with
-// Disconnect or Close and has not called Open or Resume since. The managed
+// Disconnect or Close and no Open or Resume has succeeded since. The managed
 // Client stops tracking only such a handle. A handle that lost its transport
 // any other way still owns its claim.
 func (s *Sandbox) setReleased(v bool) {

@@ -2344,16 +2344,19 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 			// Confirm with the API server. A cached 404 can lag a just-created Sandbox.
 			err = r.authoritativeReader().Get(ctx, key, sandbox)
 			if k8errors.IsNotFound(err) {
+				// The cached claim can predate the success the API server records,
+				// so read it fresh before replacing the Sandbox. A failed read,
+				// including a deleted claim, ends the pass instead of trusting the cache.
+				fresh := &extensionsv1beta1.SandboxClaim{}
+				if getErr := r.authoritativeReader().Get(ctx, client.ObjectKeyFromObject(claim), fresh); getErr != nil {
+					return nil, fmt.Errorf("failed to read claim %q before replacing sandbox %q: %w", claim.Name, statusName, getErr)
+				}
 				// Drop the dead binding in memory (name and serviceFQDN) so the
 				// end-of-pass status write persists the clear and cold create can run.
 				logger.Info("Sandbox recorded in claim status not found, clearing stale binding", "claim", claim.Name, "sandbox", statusName)
 				claim.Status.SandboxStatus = extensionsv1beta1.SandboxStatus{}
 				clearedStaleName = statusName
-				// The cached claim can predate the success the API server records.
-				// A failed read falls back to the cached conditions.
-				fresh := &extensionsv1beta1.SandboxClaim{}
-				if getErr := r.authoritativeReader().Get(ctx, client.ObjectKeyFromObject(claim), fresh); getErr == nil &&
-					fresh.UID == claim.UID && claimSucceeded(fresh) {
+				if fresh.UID == claim.UID && claimSucceeded(fresh) {
 					finished := meta.FindStatusCondition(fresh.Status.Conditions, string(v1beta1.SandboxConditionFinished))
 					meta.SetStatusCondition(&claim.Status.Conditions, *finished)
 				}

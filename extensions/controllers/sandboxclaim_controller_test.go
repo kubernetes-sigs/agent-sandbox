@@ -9908,13 +9908,16 @@ func TestSandboxClaimSucceededDoesNotReplaceDeletedSandbox(t *testing.T) {
 func TestSandboxClaimStaleSucceededClaimDoesNotRerun(t *testing.T) {
 	tests := []struct {
 		name       string
-		warmReady  bool // a warm member is ready, so the pass tries to adopt
-		forcedCold bool // claim env forces a cold start, which skips the fresh read before cold create
-		lookupErr  bool // the Sandbox lookup fails, so the pass never sees the Sandbox is gone
+		warmReady  bool  // a warm member is ready, so the pass tries to adopt
+		forcedCold bool  // claim env forces a cold start, which skips the fresh read before cold create
+		lookupErr  bool  // the Sandbox lookup fails, so the pass never sees the Sandbox is gone
+		claimRead  error // the fresh claim read before replacing the Sandbox returns this
 	}{
 		{name: "forced cold start", forcedCold: true},
 		{name: "warm adoption", warmReady: true},
 		{name: "sandbox lookup error", lookupErr: true},
+		{name: "fresh claim read fails, forced cold start", forcedCold: true, claimRead: errors.New("transient")},
+		{name: "claim deleted, forced cold start", forcedCold: true, claimRead: k8errors.NewNotFound(schema.GroupResource{Resource: "sandboxclaims"}, "test-claim")},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -9945,9 +9948,9 @@ func TestSandboxClaimStaleSucceededClaimDoesNotRerun(t *testing.T) {
 			server := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(claim).Build()
 			ctx := context.Background()
 			key := types.NamespacedName{Name: "test-claim", Namespace: "default"}
-			reconcilerOn := func(c client.WithWatch) *SandboxClaimReconciler {
+			reconcilerOn := func(c client.WithWatch, reader client.Reader) *SandboxClaimReconciler {
 				return &SandboxClaimReconciler{
-					Client: c, APIReader: server, Scheme: scheme, WarmSandboxQueue: warmSandboxQueue,
+					Client: c, APIReader: reader, Scheme: scheme, WarmSandboxQueue: warmSandboxQueue,
 					Recorder: events.NewFakeRecorder(10), Tracer: asmetrics.NewNoOp(),
 				}
 			}
@@ -9984,12 +9987,20 @@ func TestSandboxClaimStaleSucceededClaimDoesNotRerun(t *testing.T) {
 				},
 			})
 
-			_, _ = reconcilerOn(cached).Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			reader := interceptor.NewClient(server, interceptor.Funcs{
+				Get: func(ctx context.Context, inner client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*extensionsv1beta1.SandboxClaim); ok && k == key && tc.claimRead != nil {
+						return tc.claimRead
+					}
+					return inner.Get(ctx, k, obj, opts...)
+				},
+			})
+			_, _ = reconcilerOn(cached, reader).Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			var got extensionsv1beta1.SandboxClaim
 			require.NoError(t, server.Get(ctx, key, &got))
 			require.True(t, claimSucceeded(&got), "the stale pass must not erase the recorded success")
 
-			_, _ = reconcilerOn(server).Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			_, _ = reconcilerOn(server, server).Reconcile(ctx, reconcile.Request{NamespacedName: key})
 			var sandboxes sandboxv1beta1.SandboxList
 			require.NoError(t, server.List(ctx, &sandboxes, client.InNamespace("default")))
 			for _, sb := range sandboxes.Items {

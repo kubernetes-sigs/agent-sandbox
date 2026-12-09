@@ -302,6 +302,44 @@ func TestClient_ListAllSandboxes_LabelSelector(t *testing.T) {
 	}
 }
 
+// A Client built with Options.Namespace uses it when a call passes an empty
+// namespace.
+func TestClient_EmptyNamespaceUsesOptionsNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		verb string
+		call func(*Client) error
+	}{
+		{"create", func(c *Client) error { _, err := c.CreateSandbox(context.Background(), "pool", ""); return err }},
+		{"get", func(c *Client) error { _, err := c.GetSandbox(context.Background(), "claim", ""); return err }},
+		{"list", func(c *Client) error { _, err := c.ListAllSandboxes(context.Background(), ""); return err }},
+		{"delete", func(c *Client) error { return c.DeleteSandbox(context.Background(), "claim", "") }},
+	} {
+		t.Run(tc.verb, func(t *testing.T) {
+			extensionsCS := fakeextensions.NewClientset()
+			var got string
+			extensionsCS.PrependReactor(tc.verb, "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+				got = action.GetNamespace()
+				return true, nil, errors.New("stop after recording the namespace")
+			})
+			opts := Options{Namespace: "team-a", Quiet: true}
+			opts.K8sHelper = &K8sHelper{
+				AgentsClient:     fakeagents.NewClientset().AgentsV1beta1(),
+				ExtensionsClient: extensionsCS.ExtensionsV1beta1(),
+				Log:              logr.Discard(),
+			}
+			c, err := NewClient(context.Background(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_ = tc.call(c)
+			if got != "team-a" {
+				t.Fatalf("%s request namespace = %q, want %q", tc.verb, got, "team-a")
+			}
+		})
+	}
+}
+
 func TestClient_DeleteSandbox_Untracked(t *testing.T) {
 	c, extensionsCS := newTestClient(t)
 

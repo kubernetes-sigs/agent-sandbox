@@ -17,6 +17,7 @@ package tlsutil
 import (
 	"crypto/tls"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -87,4 +88,52 @@ func ParseCipherSuites(names []string) ([]uint16, error) {
 		ids = append(ids, id)
 	}
 	return ids, nil
+}
+
+// namedCurves lists the curve and hybrid key exchange names that
+// ParseCurvePreferences accepts.
+var namedCurves = map[string]tls.CurveID{
+	"CurveP256":          tls.CurveP256,
+	"CurveP384":          tls.CurveP384,
+	"CurveP521":          tls.CurveP521,
+	"X25519":             tls.X25519,
+	"X25519MLKEM768":     tls.X25519MLKEM768,
+	"SecP256r1MLKEM768":  tls.SecP256r1MLKEM768,
+	"SecP384r1MLKEM1024": tls.SecP384r1MLKEM1024,
+}
+
+// ParseCurvePreferences converts curve names or numeric IDs to tls.CurveID
+// values. Numeric IDs match the Kubernetes API server's
+// --tls-curve-preferences flag. Unknown values cause an error, because Go
+// silently ignores curves it does not support.
+func ParseCurvePreferences(values []string) ([]tls.CurveID, error) {
+	var ids []tls.CurveID
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		id, ok := namedCurves[v]
+		if !ok {
+			n, err := strconv.ParseUint(v, 10, 16)
+			if err != nil {
+				return nil, fmt.Errorf("unknown TLS curve %q", v)
+			}
+			id = tls.CurveID(n)
+			if !isKnownCurve(id) {
+				return nil, fmt.Errorf("unsupported TLS curve ID %d", n)
+			}
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+func isKnownCurve(id tls.CurveID) bool {
+	for _, known := range namedCurves {
+		if known == id {
+			return true
+		}
+	}
+	return false
 }

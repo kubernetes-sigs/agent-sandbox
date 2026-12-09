@@ -77,6 +77,31 @@ func TestBuildServerTLS_TLSProfile(t *testing.T) {
 		}
 	})
 
+	t.Run("curve preferences applied", func(t *testing.T) {
+		cfg := &config.Config{
+			MTLSMode:            config.MTLSOff,
+			TLSMinVersion:       "VersionTLS13",
+			TLSCurvePreferences: []string{"X25519MLKEM768"},
+		}
+		tc, err := BuildServerTLS(cfg, reloader)
+		if err != nil {
+			t.Fatalf("BuildServerTLS: %v", err)
+		}
+		if len(tc.CurvePreferences) != 1 || tc.CurvePreferences[0] != tls.X25519MLKEM768 {
+			t.Errorf("CurvePreferences = %v, want [X25519MLKEM768]", tc.CurvePreferences)
+		}
+	})
+
+	t.Run("invalid curve preference", func(t *testing.T) {
+		cfg := &config.Config{
+			MTLSMode:            config.MTLSOff,
+			TLSCurvePreferences: []string{"bogus"},
+		}
+		if _, err := BuildServerTLS(cfg, reloader); err == nil {
+			t.Fatalf("expected error for invalid curve preference")
+		}
+	})
+
 	t.Run("cipher suites ignored for TLS 1.3", func(t *testing.T) {
 		cfg := &config.Config{
 			MTLSMode:      config.MTLSOff,
@@ -120,6 +145,17 @@ func TestBuildServerTLS_TLSProfile(t *testing.T) {
 
 func TestBuildMetricsTLS(t *testing.T) {
 	reloader := newReloaderForTest(t)
+
+	t.Run("curve preferences applied", func(t *testing.T) {
+		cfg := &config.Config{TLSCurvePreferences: []string{"CurveP384"}}
+		tc, err := BuildMetricsTLS(cfg, reloader)
+		if err != nil {
+			t.Fatalf("BuildMetricsTLS: %v", err)
+		}
+		if len(tc.CurvePreferences) != 1 || tc.CurvePreferences[0] != tls.CurveP384 {
+			t.Errorf("CurvePreferences = %v, want [CurveP384]", tc.CurvePreferences)
+		}
+	})
 
 	t.Run("default MinVersion is TLS 1.2", func(t *testing.T) {
 		cfg := &config.Config{}

@@ -24,20 +24,23 @@ func TestBuildMetricsTLSOpts(t *testing.T) {
 		name         string
 		minVersion   string
 		cipherSuites string
+		curves       string
 		wantNil      bool
 		wantErr      bool
 	}{
-		{"empty_inputs", "", "", true, false},
-		{"version_only", "VersionTLS12", "", false, false},
-		{"ciphers_only", "", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", false, false},
-		{"version_and_ciphers", "VersionTLS12", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", false, false},
-		{"invalid_version", "VersionTLS99", "", false, true},
-		{"invalid_cipher", "VersionTLS12", "BOGUS_CIPHER", false, true},
-		{"tls13_skips_ciphers", "VersionTLS13", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", false, false},
+		{"empty_inputs", "", "", "", true, false},
+		{"version_only", "VersionTLS12", "", "", false, false},
+		{"ciphers_only", "", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "", false, false},
+		{"version_and_ciphers", "VersionTLS12", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "", false, false},
+		{"invalid_version", "VersionTLS99", "", "", false, true},
+		{"invalid_cipher", "VersionTLS12", "BOGUS_CIPHER", "", false, true},
+		{"tls13_skips_ciphers", "VersionTLS13", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "", false, false},
+		{"curves_only", "", "", "X25519MLKEM768", false, false},
+		{"invalid_curve", "", "", "BOGUS", false, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := buildMetricsTLSOpts(tt.minVersion, tt.cipherSuites)
+			got, err := buildMetricsTLSOpts(tt.minVersion, tt.cipherSuites, tt.curves)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("buildMetricsTLSOpts(%q, %q) error = %v, wantErr %v", tt.minVersion, tt.cipherSuites, err, tt.wantErr)
 			}
@@ -68,7 +71,7 @@ func TestBuildMetricsTLSOpts(t *testing.T) {
 	})
 
 	t.Run("applies_minversion", func(t *testing.T) {
-		opts, err := buildMetricsTLSOpts("VersionTLS13", "")
+		opts, err := buildMetricsTLSOpts("VersionTLS13", "", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -82,7 +85,7 @@ func TestBuildMetricsTLSOpts(t *testing.T) {
 	})
 
 	t.Run("applies_ciphers", func(t *testing.T) {
-		opts, err := buildMetricsTLSOpts("VersionTLS12", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256")
+		opts, err := buildMetricsTLSOpts("VersionTLS12", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -99,7 +102,7 @@ func TestBuildMetricsTLSOpts(t *testing.T) {
 	})
 
 	t.Run("tls13_no_ciphers_applied", func(t *testing.T) {
-		opts, err := buildMetricsTLSOpts("VersionTLS13", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256")
+		opts, err := buildMetricsTLSOpts("VersionTLS13", "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256", "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -112,6 +115,21 @@ func TestBuildMetricsTLSOpts(t *testing.T) {
 		}
 		if len(cfg.CipherSuites) != 0 {
 			t.Errorf("CipherSuites should be empty for TLS 1.3, got %v", cfg.CipherSuites)
+		}
+	})
+
+	t.Run("applies_curves", func(t *testing.T) {
+		opts, err := buildMetricsTLSOpts("VersionTLS13", "", "X25519MLKEM768, 23")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := &tls.Config{}
+		for _, fn := range opts {
+			fn(cfg)
+		}
+		want := []tls.CurveID{tls.X25519MLKEM768, tls.CurveP256}
+		if len(cfg.CurvePreferences) != len(want) || cfg.CurvePreferences[0] != want[0] || cfg.CurvePreferences[1] != want[1] {
+			t.Errorf("CurvePreferences = %v, want %v", cfg.CurvePreferences, want)
 		}
 	})
 }

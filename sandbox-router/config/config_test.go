@@ -87,6 +87,15 @@ func TestApplyEnvDefaults(t *testing.T) {
 			},
 		},
 		{
+			name: "tls curve preferences from env",
+			env:  map[string]string{EnvTLSCurvePrefs: "X25519MLKEM768, CurveP384"},
+			want: func(c *Config) bool {
+				return len(c.TLSCurvePreferences) == 2 &&
+					c.TLSCurvePreferences[0] == "X25519MLKEM768" &&
+					c.TLSCurvePreferences[1] == "CurveP384"
+			},
+		},
+		{
 			name: "empty tls min version keeps default",
 			env:  map[string]string{EnvTLSMinVersion: ""},
 			want: func(c *Config) bool { return c.TLSMinVersion == "" },

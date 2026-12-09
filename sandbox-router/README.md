@@ -285,6 +285,7 @@ Run `sandbox-router --help` for the full list. The most relevant:
 | `--tls-client-ca-file` | — | CA bundle for verifying client certs when mTLS is on. |
 | `--tls-min-version` | `""` (TLS 1.2) | Minimum TLS version: `VersionTLS10`, `VersionTLS11`, `VersionTLS12`, `VersionTLS13`. Honors `TLS_MIN_VERSION`. |
 | `--tls-cipher-suites` | `""` (Go defaults) | Comma-separated Go cipher-suite names. Honors `TLS_CIPHER_SUITES`. Ignored when min version is TLS 1.3. |
+| `--tls-curve-preferences` | `""` (Go defaults) | Comma-separated key exchange curves, as names (for example `X25519MLKEM768`) or numeric Go `crypto/tls` CurveID values. Honors `TLS_CURVE_PREFERENCES`. |
 | `--mtls-mode` | `off` | `off` / `optional` / `required`. |
 | `--cluster-domain` | `cluster.local` | Honors `CLUSTER_DOMAIN` env var (Python parity). |
 | `--proxy-timeout` | `180s` | HTTP per-request upstream timeout (not gRPC). Honors `PROXY_TIMEOUT_SECONDS` (numeric seconds). |

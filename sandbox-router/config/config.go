@@ -116,6 +116,10 @@ type Config struct {
 	// TLSCipherSuites is an optional list of cipher suites for the HTTPS
 	// proxy listener, using Go cipher-suite names. Empty uses Go defaults.
 	TLSCipherSuites []string
+	// TLSCurvePreferences is an optional list of key exchange curves for the
+	// HTTPS proxy listener, as names (e.g. X25519MLKEM768) or numeric IDs.
+	// Empty means Go defaults.
+	TLSCurvePreferences []string
 
 	// ClusterDomain is the Kubernetes cluster DNS suffix used to build target
 	// service FQDNs (e.g. "cluster.local"). Honors CLUSTER_DOMAIN.

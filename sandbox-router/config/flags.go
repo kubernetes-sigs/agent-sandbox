@@ -41,6 +41,7 @@ const (
 
 	EnvTLSMinVersion   = "TLS_MIN_VERSION"
 	EnvTLSCipherSuites = "TLS_CIPHER_SUITES"
+	EnvTLSCurvePrefs   = "TLS_CURVE_PREFERENCES"
 
 	// EnvAuthToken is the shared token the Python router enforced. The Go
 	// router never reads its value; Validate refuses to start while it is
@@ -93,6 +94,10 @@ func RegisterFlags(fs *flag.FlagSet, c *Config, lookup LookupEnvFunc) {
 		"Comma-separated cipher suites for the HTTPS proxy listener, using Go "+
 			"cipher-suite names (e.g. TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256). "+
 			"Default: Go defaults. Honors "+EnvTLSCipherSuites+".")
+	stringSliceVar(fs, &c.TLSCurvePreferences, "tls-curve-preferences",
+		"Comma-separated key exchange curves for the HTTPS proxy listener, as "+
+			"names (e.g. X25519MLKEM768) or numeric Go crypto/tls CurveID values. "+
+			"Default: Go defaults. Honors "+EnvTLSCurvePrefs+".")
 
 	fs.StringVar(&c.ClusterDomain, "cluster-domain", c.ClusterDomain,
 		"Kubernetes cluster DNS suffix used to build sandbox FQDNs. "+
@@ -364,15 +369,10 @@ func applyEnvDefaults(c *Config, lookup LookupEnvFunc) {
 		c.TLSMinVersion = v
 	}
 	if v, ok := lookup(EnvTLSCipherSuites); ok && v != "" {
-		parts := strings.Split(v, ",")
-		var out []string
-		for _, p := range parts {
-			p = strings.TrimSpace(p)
-			if p != "" {
-				out = append(out, p)
-			}
-		}
-		c.TLSCipherSuites = out
+		c.TLSCipherSuites = splitCSV(v)
+	}
+	if v, ok := lookup(EnvTLSCurvePrefs); ok && v != "" {
+		c.TLSCurvePreferences = splitCSV(v)
 	}
 }
 
@@ -407,6 +407,13 @@ func (c *csvFlag) Set(v string) error {
 		*c.dst = nil
 		return nil
 	}
+	*c.dst = splitCSV(v)
+	return nil
+}
+
+// splitCSV splits a comma-separated list, trimming spaces and dropping
+// empty entries.
+func splitCSV(v string) []string {
 	parts := strings.Split(v, ",")
 	out := make([]string, 0, len(parts))
 	for _, p := range parts {
@@ -415,6 +422,5 @@ func (c *csvFlag) Set(v string) error {
 			out = append(out, p)
 		}
 	}
-	*c.dst = out
-	return nil
+	return out
 }

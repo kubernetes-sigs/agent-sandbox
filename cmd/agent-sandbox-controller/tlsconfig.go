@@ -27,7 +27,7 @@ func alpnOpt(c *tls.Config) {
 	c.NextProtos = []string{"h2", "http/1.1"}
 }
 
-func buildMetricsTLSOpts(minVersion, cipherSuites string) ([]func(*tls.Config), error) {
+func buildMetricsTLSOpts(minVersion, cipherSuites, curvePreferences string) ([]func(*tls.Config), error) {
 	var opts []func(*tls.Config)
 
 	var minVer uint16
@@ -51,6 +51,18 @@ func buildMetricsTLSOpts(minVersion, cipherSuites string) ([]func(*tls.Config), 
 		if len(ids) > 0 && minVer < tls.VersionTLS13 {
 			opts = append(opts, func(c *tls.Config) {
 				c.CipherSuites = ids
+			})
+		}
+	}
+
+	if curvePreferences != "" {
+		curves, err := inttls.ParseCurvePreferences(strings.Split(curvePreferences, ","))
+		if err != nil {
+			return nil, err
+		}
+		if len(curves) > 0 {
+			opts = append(opts, func(c *tls.Config) {
+				c.CurvePreferences = curves
 			})
 		}
 	}

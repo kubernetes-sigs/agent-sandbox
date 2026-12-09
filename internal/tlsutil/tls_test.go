@@ -181,3 +181,43 @@ func TestIsTLS13CipherSuite(t *testing.T) {
 		}
 	}
 }
+
+func TestParseCurvePreferences(t *testing.T) {
+	cases := []struct {
+		name  string
+		input []string
+		want  []tls.CurveID
+		err   bool
+	}{
+		{"nil", nil, nil, false},
+		{"names", []string{"X25519MLKEM768", " CurveP384 "}, []tls.CurveID{tls.X25519MLKEM768, tls.CurveP384}, false},
+		{"numeric", []string{"4588", "23"}, []tls.CurveID{tls.X25519MLKEM768, tls.CurveP256}, false},
+		{"hybrid 1024", []string{"SecP384r1MLKEM1024"}, []tls.CurveID{tls.SecP384r1MLKEM1024}, false},
+		{"blank entries skipped", []string{"", "X25519"}, []tls.CurveID{tls.X25519}, false},
+		{"unknown name", []string{"bogus"}, nil, true},
+		{"unknown id", []string{"1"}, nil, true},
+		{"id out of range", []string{"70000"}, nil, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseCurvePreferences(tc.input)
+			if tc.err {
+				if err == nil {
+					t.Fatalf("expected error for %q", tc.input)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Errorf("index %d: got %v, want %v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}

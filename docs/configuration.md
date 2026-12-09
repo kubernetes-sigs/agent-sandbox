@@ -260,6 +260,7 @@ The controller's metrics server can optionally serve over HTTPS with configurabl
 * `--metrics-cert-dir` (default: `""`): Directory containing `tls.crt` and `tls.key` for the metrics server. Only used when `--metrics-secure-serving` is enabled. The controller exits at startup if either file is missing.
 * `--tls-min-version` (default: Go default, currently TLS 1.2): Minimum TLS version for the metrics server. Accepted values: `VersionTLS10`, `VersionTLS11`, `VersionTLS12`, `VersionTLS13`.
 * `--tls-cipher-suites` (default: Go defaults): Comma-separated list of cipher suites using Go cipher-suite names (e.g. `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256`). TLS 1.3 cipher suites are not configurable in Go and are ignored when `--tls-min-version=VersionTLS13`.
+* `--tls-curve-preferences` (default: Go defaults): Comma-separated list of key exchange curves for the metrics server, as names (for example `X25519MLKEM768`, `SecP384r1MLKEM1024`) or numeric Go `crypto/tls` CurveID values.
 
 ### Enabling secure metrics end-to-end
 

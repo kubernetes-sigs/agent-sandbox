@@ -34,6 +34,43 @@ import (
 // because the binary's main() already runs config.Validate before reaching
 // here.
 func BuildServerTLS(cfg *config.Config, reloader *CertReloader) (*tls.Config, error) {
+	tc, err := buildBaseTLS(cfg, reloader)
+	if err != nil {
+		return nil, err
+	}
+
+	switch cfg.MTLSMode {
+	case config.MTLSOff:
+		tc.ClientAuth = tls.NoClientCert
+	case config.MTLSOptional:
+		tc.ClientAuth = tls.VerifyClientCertIfGiven
+	case config.MTLSRequired:
+		tc.ClientAuth = tls.RequireAndVerifyClientCert
+	default:
+		return nil, fmt.Errorf("unsupported mtls mode %q", cfg.MTLSMode)
+	}
+
+	if cfg.MTLSMode != config.MTLSOff {
+		pool, err := LoadCAPool(cfg.TLSClientCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("load client CA: %w", err)
+		}
+		tc.ClientCAs = pool
+	}
+
+	return tc, nil
+}
+
+// BuildMetricsTLS assembles a *tls.Config for the metrics endpoint. It shares
+// the same certificate (via reloader) and TLS version/cipher settings as the
+// proxy, but without mTLS — Prometheus scraping does not present client certs.
+func BuildMetricsTLS(cfg *config.Config, reloader *CertReloader) (*tls.Config, error) {
+	return buildBaseTLS(cfg, reloader)
+}
+
+// buildBaseTLS applies the certificate, TLS version, cipher suites, and curve
+// preferences that the proxy and metrics listeners share.
+func buildBaseTLS(cfg *config.Config, reloader *CertReloader) (*tls.Config, error) {
 	if reloader == nil {
 		return nil, errors.New("reloader must not be nil")
 	}
@@ -65,59 +102,12 @@ func BuildServerTLS(cfg *config.Config, reloader *CertReloader) (*tls.Config, er
 		}
 	}
 
-	switch cfg.MTLSMode {
-	case config.MTLSOff:
-		tc.ClientAuth = tls.NoClientCert
-	case config.MTLSOptional:
-		tc.ClientAuth = tls.VerifyClientCertIfGiven
-	case config.MTLSRequired:
-		tc.ClientAuth = tls.RequireAndVerifyClientCert
-	default:
-		return nil, fmt.Errorf("unsupported mtls mode %q", cfg.MTLSMode)
-	}
-
-	if cfg.MTLSMode != config.MTLSOff {
-		pool, err := LoadCAPool(cfg.TLSClientCAFile)
+	if len(cfg.TLSCurvePreferences) > 0 {
+		curves, err := inttls.ParseCurvePreferences(cfg.TLSCurvePreferences)
 		if err != nil {
-			return nil, fmt.Errorf("load client CA: %w", err)
+			return nil, fmt.Errorf("parse TLS curve preferences: %w", err)
 		}
-		tc.ClientCAs = pool
-	}
-
-	return tc, nil
-}
-
-// BuildMetricsTLS assembles a *tls.Config for the metrics endpoint. It shares
-// the same certificate (via reloader) and TLS version/cipher settings as the
-// proxy, but without mTLS — Prometheus scraping does not present client certs.
-func BuildMetricsTLS(cfg *config.Config, reloader *CertReloader) (*tls.Config, error) {
-	if reloader == nil {
-		return nil, errors.New("reloader must not be nil")
-	}
-
-	minVersion := uint16(tls.VersionTLS12)
-	if cfg.TLSMinVersion != "" {
-		v, err := inttls.ParseTLSVersion(cfg.TLSMinVersion)
-		if err != nil {
-			return nil, fmt.Errorf("parse TLS min version: %w", err)
-		}
-		minVersion = v
-	}
-
-	tc := &tls.Config{
-		MinVersion:     minVersion,
-		GetCertificate: reloader.GetCertificate,
-		NextProtos:     []string{"h2", "http/1.1"},
-	}
-
-	if len(cfg.TLSCipherSuites) > 0 {
-		ids, err := inttls.ParseCipherSuites(cfg.TLSCipherSuites)
-		if err != nil {
-			return nil, fmt.Errorf("parse TLS cipher suites: %w", err)
-		}
-		if minVersion < tls.VersionTLS13 {
-			tc.CipherSuites = ids
-		}
+		tc.CurvePreferences = curves
 	}
 
 	return tc, nil

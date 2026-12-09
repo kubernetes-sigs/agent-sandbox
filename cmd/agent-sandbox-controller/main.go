@@ -93,6 +93,7 @@ func main() {
 	var metricsCertDir string
 	var tlsMinVersion string
 	var tlsCipherSuites string
+	var tlsCurvePreferences string
 
 	flag.BoolVar(&printVersion, "version", false, "Print version information and exit.")
 	flag.StringVar(&clusterDomain, "cluster-domain", "cluster.local", "Kubernetes cluster domain for service FQDN generation")
@@ -190,6 +191,10 @@ func main() {
 			"using Go cipher-suite names (e.g. TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256). "+
 			"If not set, the Go default applies. TLS 1.3 cipher suites are not configurable. "+
 			"A downstream operator can use this flag to inject the cluster TLS profile.")
+	flag.StringVar(&tlsCurvePreferences, "tls-curve-preferences", "",
+		"Comma-separated key exchange curves for the metrics server, as names "+
+			"(e.g. X25519MLKEM768) or numeric Go crypto/tls CurveID values. "+
+			"If not set, the Go default applies.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -365,7 +370,7 @@ func main() {
 		}
 		setupLog.Info("metrics server TLS enabled (--metrics-secure-serving)")
 		metricsOpts.TLSOpts = append(metricsOpts.TLSOpts, alpnOpt)
-		tlsOpts, err := buildMetricsTLSOpts(tlsMinVersion, tlsCipherSuites)
+		tlsOpts, err := buildMetricsTLSOpts(tlsMinVersion, tlsCipherSuites, tlsCurvePreferences)
 		if err != nil {
 			setupLog.Error(err, "invalid TLS configuration")
 			os.Exit(1)
@@ -378,7 +383,7 @@ func main() {
 			}
 			setupLog.Info("TLS configuration applied to metrics server", kv...)
 		}
-	} else if metricsCertDir != "" || tlsMinVersion != "" || tlsCipherSuites != "" {
+	} else if metricsCertDir != "" || tlsMinVersion != "" || tlsCipherSuites != "" || tlsCurvePreferences != "" {
 		setupLog.Error(nil, "TLS flags require --metrics-secure-serving")
 		os.Exit(1)
 	}

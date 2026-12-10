@@ -286,6 +286,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.authz.Authorize(r.Context(), r, authorizationTarget); err != nil {
+		if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
+			h.recordUpstreamErrorReason(target.Namespace, reasonClientCanceled)
+			observability.LoggerFromContext(r.Context(), h.log).V(1).Info(
+				"client canceled the request during authorization",
+				"sandbox", target.ID,
+				"namespace", target.Namespace,
+			)
+			writeProxyError(w, r, kind, &Error{
+				Status: http.StatusBadGateway,
+				Detail: "The client canceled the request",
+			})
+			return
+		}
 		status := authz.HTTPStatusFor(err)
 		observability.LoggerFromContext(r.Context(), h.log).Info("authorization denied",
 			"sandbox", target.ID,

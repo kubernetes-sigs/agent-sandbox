@@ -20,11 +20,13 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -220,7 +222,13 @@ func TestTokenReview_CallerContextErrorNotCached(t *testing.T) {
 			if err != nil {
 				t.Fatalf("clientset: %v", err)
 			}
-			auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{Client: cs, Log: logr.Discard(), RequestTimeout: tc.requestTimeout})
+			var errorLogs int
+			logger := funcr.New(func(_, args string) {
+				if strings.Contains(args, `"error"=`) {
+					errorLogs++
+				}
+			}, funcr.Options{})
+			auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{Client: cs, Log: logger, RequestTimeout: tc.requestTimeout})
 
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -234,6 +242,9 @@ func TestTokenReview_CallerContextErrorNotCached(t *testing.T) {
 			err = auth.Authorize(ctx, reqWithBearer("t1"), testAuthorizationTarget("ns", "s"))
 			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("expected a context error, got %v", err)
+			}
+			if (errorLogs > 0) != tc.wantCached {
+				t.Errorf("error-level logs = %d, want them only for an apiserver timeout", errorLogs)
 			}
 
 			released.Store(true)

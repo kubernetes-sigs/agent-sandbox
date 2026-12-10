@@ -602,7 +602,8 @@ class AsyncSandboxClient(Generic[T]):
             if sandbox:
                 await sandbox.terminate()
                 async with self._lock:
-                    self._active_connection_sandboxes.pop(key, None)
+                    if self._active_connection_sandboxes.get(key) is sandbox:
+                        del self._active_connection_sandboxes[key]
             else:
                 await self._delete_claim(claim_name, namespace)
         except Exception as e:
@@ -681,7 +682,7 @@ class AsyncSandboxClient(Generic[T]):
             )
             with kube_config_dir_cm as kube_config_dir:
                 helper = K8sHelper(api_client=atexit_api_client, kube_config_temp_dir=kube_config_dir)
-                for ns, claim_name in (key for key, _ in tracked):
+                for (ns, claim_name), sandbox in tracked:
                     if (ns, claim_name) in explicit_claims:
                         continue
                     try:
@@ -689,6 +690,7 @@ class AsyncSandboxClient(Generic[T]):
                             claim_name,
                             ns,
                             _request_timeout=_ATEXIT_DELETE_REQUEST_TIMEOUT_SECONDS,
+                            expected_uid=sandbox._claim_uid_to_delete,
                         )
                     except Exception as e:
                         if sys.stderr is not None:

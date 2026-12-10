@@ -258,6 +258,17 @@ class TestSandboxClient(unittest.TestCase):
         self.assertNotIn(("test-namespace", "test-claim"), self.client._active_connection_sandboxes)
         self.mock_k8s_helper.delete_sandbox_claim.assert_not_called()
 
+    def test_delete_sandbox_keeps_replacement_handle(self):
+        key = ("test-namespace", "test-claim")
+        replacement = MagicMock()
+        mock_sandbox = MagicMock()
+        mock_sandbox.terminate.side_effect = lambda: self.client._active_connection_sandboxes.__setitem__(key, replacement)
+        self.client._active_connection_sandboxes[key] = mock_sandbox
+
+        self.client.delete_sandbox("test-claim", "test-namespace")
+
+        self.assertIs(self.client._active_connection_sandboxes[key], replacement)
+
     def test_delete_sandbox_not_in_registry_success(self):
         with patch.object(self.client, '_delete_claim') as mock_delete_claim:
             self.client.delete_sandbox("test-claim", "test-namespace")

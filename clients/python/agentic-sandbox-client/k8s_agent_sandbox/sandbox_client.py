@@ -485,7 +485,8 @@ class SandboxClient(Generic[T]):
         namespace, claim_name = key
         try:
             sandbox.terminate()
-            registry.pop(key, None)
+            if registry.get(key) is sandbox:
+                del registry[key]
         except Exception as e:
             logger.error(f"Failed to delete sandbox '{claim_name}' in namespace '{namespace}': {e}")
 

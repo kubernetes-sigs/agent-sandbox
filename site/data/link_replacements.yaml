@@ -136,6 +136,10 @@ replacements:
     replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/typescript/agentic-sandbox-client/src/index.ts)'
     description: "TypeScript client src/index.ts to GitHub"
 
+  - pattern: '\]\(src/gke-extensions/snapshots/\)'
+    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/typescript/agentic-sandbox-client/src/gke-extensions/snapshots/)'
+    description: "TypeScript client GKE snapshots module to GitHub"
+
   # managed-agents collection: the child README links to its parent
   # collection README via a path-specific form (../../managed-agents/README.md
   # rather than ../README.md) so this rule cannot capture other READMEs.

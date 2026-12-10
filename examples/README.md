@@ -4,9 +4,9 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 
 - [**agent-sandbox-gymnasium**](./agent-sandbox-gymnasium): A Gymnasium environment backed by Agent Sandbox warm pools for RL agent training and evaluation.
 - [**agent-sandbox-rl**](./agent-sandbox-rl): Generic, multi-cluster batch orchestration for running SWE-bench-style RL/eval workloads on Agent Sandbox warm pools. Includes a namespace-wide `NetworkPolicy` example for fleets with many templates.
+- [**agents-net-dra**](./agents-net-dra): Confine `Sandbox` and `SandboxWarmPool` egress to an mTLS Policy Enforcement Point with [`dra.agents.net`](https://github.com/aojea/agents.net) and DRA, without sidecars or `HTTP_PROXY`.
 - [**aider-sandbox**](./aider-sandbox): An example of running the Aider coding agent in a sandbox using the template/claim pattern.
 - [**aio-sandbox**](./aio-sandbox): An example of running All-in-One (AIO) Sandbox using agent-sandbox.
-- [**analytics-tool**](./analytics-tool): An example of running an analytics workload in a sandbox with a companion service.
 - [**apf-insulation**](./apf-insulation): An opt-in API Priority and Fairness overlay giving the controller dedicated apiserver concurrency for high-rate claim workloads (claim path > bulk refill > events).
 - [**chrome-sandbox**](./chrome-sandbox): An example of running a Chrome browser in a sandbox.
 - [**ci-runner-sandbox**](./ci-runner-sandbox): Run each CI job in its own sandbox — a Python driver claims a warm sandbox per job, runs build/test commands, echoes logs back to the CI system, and destroys the sandbox even if the job crashes.
@@ -23,13 +23,12 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 - [**envd-sandbox**](./envd-sandbox): An example of running E2B's envd daemon as the container entrypoint, providing an E2B-compatible REST and gRPC API for filesystem, process execution, and metrics.
 - [**firecracker-sandbox**](./firecracker-sandbox): An example of running a sandbox on Kata Containers with the Firecracker VMM (`kata-fc`) plus a small Python HTTP runtime for command execution and file transfer.
 - [**gemini-cu-sandbox**](./gemini-cu-sandbox): An example of a Python runtime sandbox for Gemini Computer Use Agent.
-- [**gke-swap**](./gke-swap): Demonstrates how to configure GKE node memory swap with dedicated Local SSDs to drastically increase Chrome pod density from 120 to 200 pods per node.
 - [**gpu-l4-snapshot-sandbox**](./gpu-l4-snapshot-sandbox): Snapshot an L4 GPU sandbox on GKE, suspend it to release the GPU, and resume it with its process and GPU memory restored.
 - [**harbor-terminal-bench**](./harbor-terminal-bench): Terminal-Bench 2.0 through the Harbor evaluation framework with every trial in a `SandboxClaim` (the `clients/integrations/harbor` environment): kind smoke run with the oracle agent, the full benchmark on GKE, and a results report.
 - [**hermes-agents-as-a-service**](./hermes-agents-as-a-service): The multi-user platform pattern distilled from a real agents-as-a-service product: per-user claims over a warm pool, suspend/resume as the cost dial, PVC state survival, and injection-policy enforcement. Also includes a single-`Sandbox` variant that runs one Hermes Agent with persistence and custom skills.
 - [**hyperlight-sandbox**](./hyperlight-sandbox): An example of running the python runtime sandbox in a Hyperlight micro-VM, with a Unikraft guest kernel and no guest agent, in an ordinary pod that gets `/dev/kvm` from a device plugin, resumed from a saved snapshot in tens of milliseconds so warm pools refill quickly.
 - [**irsa-simulation-localstack**](./irsa-simulation-localstack): Simulating IAM Roles for Service Accounts (IRSA) credential flows for sandboxes using LocalStack.
-- [**jupyterlab**](./jupyterlab): An example of running JupyterLab on Agent-Sandbox. It includes a variant that serves JupyterLab through the sandbox-router under a browser path prefix, so the browser needs no wildcard host or custom headers.
+- [**jupyterlab**](./jupyterlab): An example of running JupyterLab on Agent-Sandbox. It includes a variant that serves JupyterLab through the sandbox-router under a browser path prefix, so the browser needs no wildcard host or custom headers. A second variant adds a companion analytics tool Sandbox that runs the code a LangChain agent generates in a notebook.
 - [**kata-aks**](./kata-aks): Full end-to-end example — Python agent, Go client, and sandbox-router — on AKS with Kata Containers (Hyper-V) VM isolation and the warm-pool/claim pattern.
 - [**kata-aks-sandbox**](./kata-aks-sandbox): An example of running a sandbox with Kata Containers hardware-virtualized isolation on AKS, using the built-in Pod Sandboxing feature.
 - [**kata-gke-sandbox**](./kata-gke-sandbox): An example of running a sandbox with Kata Containers hardware-virtualized isolation on GKE.

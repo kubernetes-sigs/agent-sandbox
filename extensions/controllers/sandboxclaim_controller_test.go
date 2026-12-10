@@ -9998,9 +9998,10 @@ func TestCheckExpirationTTLAfterCreated(t *testing.T) {
 		{name: "unbound past ttl expires", lifecycle: &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl}, wantExpired: true},
 		{name: "assigned sandbox in status never expires", lifecycle: &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl}, sandboxName: "sb"},
 		{
-			name:        "assigned sandbox annotation never expires",
+			name:        "reservation annotation without a bound sandbox expires",
 			lifecycle:   &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl},
 			annotations: map[string]string{extensionsv1beta1.AssignedSandboxNameAnnotation: "sb"},
+			wantExpired: true,
 		},
 		{name: "unset ttl does not expire", lifecycle: &extensionsv1beta1.Lifecycle{ShutdownTime: &future}},
 		{name: "earlier ttl wins over shutdownTime", lifecycle: &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl, ShutdownTime: &future}, wantExpired: true},

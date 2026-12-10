@@ -589,8 +589,7 @@ func (r *SandboxClaimReconciler) checkExpiration(claim *extensionsv1beta1.Sandbo
 // if the field is unset or the claim already has a Sandbox assigned.
 func unboundDeadline(claim *extensionsv1beta1.SandboxClaim) *metav1.Time {
 	ttl := claim.Spec.Lifecycle.TTLAfterCreatedSeconds
-	if ttl == nil || claim.Status.SandboxStatus.Name != "" ||
-		claim.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation] != "" {
+	if ttl == nil || claim.Status.SandboxStatus.Name != "" {
 		return nil
 	}
 	deadline := metav1.NewTime(claim.CreationTimestamp.Add(time.Duration(*ttl) * time.Second))

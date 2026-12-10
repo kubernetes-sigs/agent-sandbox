@@ -1011,11 +1011,13 @@ func TestClient_DeleteSandbox_RetrySkipsHandleReopenedDuringRetry(t *testing.T) 
 	sent := len(deletes())
 
 	// Hold the lifecycle lock as a concurrent Open would, start the retry,
-	// and switch the handle to a later claim before releasing the lock.
+	// and switch the handle to a later claim once the retry waits for the lock.
+	waiting := make(chan struct{})
+	sb.closeWaitHook = func() { close(waiting) }
 	sb.lifecycleSem <- struct{}{}
 	done := make(chan error, 1)
 	go func() { done <- c.DeleteSandbox(context.Background(), claimName, "default") }()
-	time.Sleep(50 * time.Millisecond)
+	<-waiting
 	sb.mu.Lock()
 	sb.claimName = "later-claim"
 	sb.claimUID = "uid-later-claim"

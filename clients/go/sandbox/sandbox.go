@@ -60,9 +60,12 @@ type Sandbox struct {
 	terminatingClaim claimRef
 
 	lifecycleSem chan struct{}
-	mu           sync.Mutex
-	inflightOps  *sync.WaitGroup
-	draining     bool // set by Close before drain; checked by trackOp
+	// closeWaitHook, if set, runs when Close finds the lifecycle lock held
+	// and starts waiting for it. Tests use it to act during that wait.
+	closeWaitHook func()
+	mu            sync.Mutex
+	inflightOps   *sync.WaitGroup
+	draining      bool // set by Close before drain; checked by trackOp
 	// lifecycleCancels holds the cancel functions of lifecycle operations:
 	// the one holding the semaphore and any parked waiting for it, so
 	// Close and Disconnect can interrupt them all.
@@ -600,6 +603,9 @@ func (s *Sandbox) close(ctx context.Context, proceed func() bool) error {
 	case s.lifecycleSem <- struct{}{}:
 		defer func() { <-s.lifecycleSem }()
 	default:
+		if s.closeWaitHook != nil {
+			s.closeWaitHook()
+		}
 		select {
 		case s.lifecycleSem <- struct{}{}:
 			defer func() { <-s.lifecycleSem }()

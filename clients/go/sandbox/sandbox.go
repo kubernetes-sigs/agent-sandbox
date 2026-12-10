@@ -915,6 +915,13 @@ func (s *Sandbox) ClaimName() string {
 	return s.claimName
 }
 
+// claimRef returns the name and UID of the claim the handle tracks.
+func (s *Sandbox) claimRef() (string, k8stypes.UID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.claimName, s.claimUID
+}
+
 func (s *Sandbox) SandboxName() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()

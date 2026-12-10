@@ -507,6 +507,13 @@ export class SandboxClient {
    */
   private readonly namedClaims: Set<string> = new Set();
 
+  /**
+   * Handles whose close() failed in deleteSandbox(). A retry resumes their
+   * close, which keeps the UID precondition, rather than sending a plain
+   * DELETE that could remove a same-name replacement.
+   */
+  private readonly failedCloses: Map<string, Sandbox> = new Map();
+
   constructor(options: SandboxClientOptions = {}) {
     validateSandboxReadyTimeout(options.sandboxReadyTimeout);
     if (options.namespace !== undefined && options.namespace.length === 0) {
@@ -1156,12 +1163,18 @@ export class SandboxClient {
     const ns = namespace || this.defaultNamespace;
     const key = `${ns}/${claimName}`;
 
-    const sandbox = this.registry.get(key);
+    const sandbox = this.registry.get(key) ?? this.failedCloses.get(key);
     this.registry.delete(key);
+    this.failedCloses.delete(key);
     this.namedClaims.delete(key);
 
     if (sandbox) {
-      await sandbox.close();
+      try {
+        await sandbox.close();
+      } catch (err) {
+        this.failedCloses.set(key, sandbox);
+        throw err;
+      }
     } else {
       // Not tracked locally; delete the claim directly
       try {

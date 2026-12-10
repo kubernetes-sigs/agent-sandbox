@@ -1355,6 +1355,43 @@ describe("SandboxClient (registry)", () => {
       expect(sandbox.isActive).toBe(false);
     });
 
+    it("resumes the UID-pinned close when deleteSandbox is retried after a timeout", async () => {
+      let claimGone = false;
+      mockCreateNamespacedCustomObject.mockResolvedValueOnce({
+        metadata: { uid: "claim-uid" },
+      });
+      mockDeleteNamespacedCustomObject.mockResolvedValue({});
+      mockGetNamespacedCustomObject.mockImplementation(async ({ plural }) => {
+        if (plural !== CLAIM_PLURAL_NAME) {
+          return {
+            metadata: { name: "sb", uid: "sandbox-uid" },
+            status: { conditions: [{ type: "Ready", status: "True" }] },
+          };
+        }
+        if (claimGone) {
+          throw Object.assign(new Error("Not Found"), { code: 404 });
+        }
+        return {
+          metadata: { uid: "claim-uid" },
+          status: { sandbox: { name: "sb" } },
+        };
+      });
+
+      const client = new SandboxClient({
+        waitForTermination: true,
+        terminationTimeoutMs: 50,
+      });
+      await client.createSandbox("tpl", "default", { claimName: "my-claim" });
+      await expect(client.deleteSandbox("my-claim")).rejects.toBeInstanceOf(
+        SandboxTimeoutError,
+      );
+
+      claimGone = true;
+      await client.deleteSandbox("my-claim");
+      // The retry waited on the original close instead of deleting by name.
+      expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
+    });
+
     it("rejects an invalid terminationTimeoutMs", () => {
       for (const terminationTimeoutMs of [0, -1, 1.5, Number.NaN]) {
         expect(() => new SandboxClient({ terminationTimeoutMs })).toThrow(

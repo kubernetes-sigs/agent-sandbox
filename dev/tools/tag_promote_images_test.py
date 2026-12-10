@@ -662,6 +662,73 @@ class GetLatestDigestTest(_FakeCliTestCase):
         self.assertEqual(digest, _DIGEST)
         self.assertEqual(self.sleep.call_args_list, [mock.call(60)])
 
+    def test_run_crane_uses_empty_temp_docker_config_and_timeout(self):
+        observed = {}
+
+        def fake_run(cmd, **kwargs):
+            env = kwargs["env"]
+            docker_config = env["DOCKER_CONFIG"]
+            observed["cmd"] = cmd
+            observed["timeout"] = kwargs["timeout"]
+            observed["docker_config"] = docker_config
+            observed["is_dir"] = os.path.isdir(docker_config)
+            observed["contents"] = os.listdir(docker_config)
+            return subprocess.CompletedProcess(cmd, 0, stdout=_DIGEST + "\n", stderr="")
+
+        with mock.patch.dict(os.environ, {"DOCKER_CONFIG": "/some/existing/config"}), mock.patch.object(
+            tag_promote.subprocess, "run", side_effect=fake_run
+        ):
+            output = tag_promote.run_crane(["digest", f"{_IMAGE_PATH}:v20261112-v1.0.11-main"])
+            self.assertEqual(os.environ["DOCKER_CONFIG"], "/some/existing/config")
+
+        self.assertEqual(output, _DIGEST)
+        self.assertEqual(observed["timeout"], tag_promote.CRANE_TIMEOUT_SECONDS)
+        self.assertNotEqual(observed["docker_config"], "/some/existing/config")
+        self.assertTrue(observed["is_dir"])
+        self.assertEqual(observed["contents"], [])
+        self.assertFalse(os.path.exists(observed["docker_config"]))
+
+    def test_retries_when_crane_ls_times_out(self):
+        self.cli.script({
+            _CRANE_LS: [
+                subprocess.TimeoutExpired(
+                    list(_CRANE_LS), timeout=tag_promote.CRANE_TIMEOUT_SECONDS
+                ),
+                _ok(_TAGS_AFTER_BUILD),
+            ],
+            _crane_digest("v20261112-v1.0.11-main"): [_ok(_DIGEST)],
+        })
+
+        digest = tag_promote.get_latest_digest(_IMAGE, "v1.0.11")
+
+        self.assertEqual(digest, _DIGEST)
+        self.assertEqual(self.sleep.call_args_list, [mock.call(60)])
+        self.assertIn(
+            f"'crane ls' timed out after {tag_promote.CRANE_TIMEOUT_SECONDS}s, will retry.",
+            self.stdout.getvalue(),
+        )
+
+    def test_retries_when_crane_digest_times_out(self):
+        self.cli.script({
+            _CRANE_LS: [_ok(_TAGS_AFTER_BUILD), _ok(_TAGS_AFTER_BUILD)],
+            _crane_digest("v20261112-v1.0.11-main"): [
+                subprocess.TimeoutExpired(
+                    list(_crane_digest("v20261112-v1.0.11-main")),
+                    timeout=tag_promote.CRANE_TIMEOUT_SECONDS,
+                ),
+                _ok(_DIGEST),
+            ],
+        })
+
+        digest = tag_promote.get_latest_digest(_IMAGE, "v1.0.11")
+
+        self.assertEqual(digest, _DIGEST)
+        self.assertEqual(self.sleep.call_args_list, [mock.call(60)])
+        self.assertIn(
+            f"'crane digest' timed out after {tag_promote.CRANE_TIMEOUT_SECONDS}s, will retry.",
+            self.stdout.getvalue(),
+        )
+
     def test_retries_when_crane_digest_output_is_not_a_sha256_digest(self):
         malformed_outputs = [
             "",

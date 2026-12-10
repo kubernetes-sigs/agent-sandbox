@@ -18,6 +18,7 @@ import re
 import sys
 import argparse
 import subprocess
+import tempfile
 import time
 
 from shared.git_ops import run_command, validate_tag, check_tag_exists, check_local_repo_state, create_and_push_tag
@@ -30,6 +31,8 @@ STAGING_REPO_BASE = "us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox
 IMAGES_YAML_PATH = "registry.k8s.io/images/k8s-staging-agent-sandbox/images.yaml"
 # Format of the manifest (or multi-arch index) digests written to images.yaml
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+# Per-command timeout so a hung registry call retries instead of blocking the job
+CRANE_TIMEOUT_SECONDS = 60
 
 # Git Remotes defaults are controlled by CLI arguments
 
@@ -108,23 +111,35 @@ def get_gh_username():
 
 
 def run_crane(args):
-    """Runs a read-only crane command and returns its stripped stdout.
+    """Runs a read-only crane command anonymously and returns its stripped stdout.
 
-    Returns None if crane exits non-zero. The reason is printed and the output
-    of the failed command is discarded, so that callers can retry. Exits if
-    crane cannot be started, because a retry does not fix that.
+    Points DOCKER_CONFIG at an empty temporary directory so local credential
+    helpers (for example an expired gcloud config) do not break anonymous reads.
+    Returns None if crane exits non-zero or times out. The reason is printed and
+    the output of the failed command is discarded, so that callers can retry.
+    Exits if crane cannot be started, because a retry does not fix that.
     """
-    try:
-        result = subprocess.run(
-            ["crane", *args],
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-    except OSError as e:
-        # Not on PATH (FileNotFoundError) or not executable (PermissionError).
-        print(f"❌ Cannot run 'crane': {e}")
-        sys.exit(1)
+    env = os.environ.copy()
+    with tempfile.TemporaryDirectory() as docker_config:
+        env["DOCKER_CONFIG"] = docker_config
+        try:
+            result = subprocess.run(
+                ["crane", *args],
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                timeout=CRANE_TIMEOUT_SECONDS,
+            )
+        except OSError as e:
+            # Not on PATH (FileNotFoundError) or not executable (PermissionError).
+            print(f"❌ Cannot run 'crane': {e}")
+            sys.exit(1)
+        except subprocess.TimeoutExpired:
+            print(
+                f"   ⚠️  'crane {args[0]}' timed out after {CRANE_TIMEOUT_SECONDS}s, will retry."
+            )
+            return None
     if result.returncode != 0:
         stderr_lines = (result.stderr or "").strip().splitlines()
         reason = stderr_lines[-1] if stderr_lines else f"exit code {result.returncode}"

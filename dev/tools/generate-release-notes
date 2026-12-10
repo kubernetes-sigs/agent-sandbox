@@ -918,9 +918,6 @@ def main():
     pr_numbers = get_pr_numbers(commits)
     prs_data = fetch_prs_data(pr_numbers)
     contributors = get_contributors(prs_data)
-    breaking_changes = get_breaking_changes(prs_data)
-    enriched_commits = enrich_commits(commits, prs_data)
-    release_signals = collect_release_signals(prev_tag, tag, enriched_commits)
     github_generated_notes = fetch_github_generated_notes(prev_tag, tag)
     footer = extract_github_footer(github_generated_notes, prev_tag, tag)
     fallback_changes = extract_github_whats_changed(
@@ -950,10 +947,18 @@ kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/downl
 pip install k8s-agent-sandbox=={tag.lstrip('v')}
 ```"""
 
+    gcp_project = os.getenv("GCP_PROJECT", "").strip()
+    gemini_notes = None
     if not commits:
         print("INFO: No commits found between tags. Skipping release notes generation.")
-        gemini_notes = None
+    elif not gcp_project:
+        print(
+            "INFO: GCP_PROJECT environment variable not set. Skipping Gemini release notes."
+        )
     else:
+        breaking_changes = get_breaking_changes(prs_data)
+        enriched_commits = enrich_commits(commits, prs_data)
+        release_signals = collect_release_signals(prev_tag, tag, enriched_commits)
         gemini_notes = generate_release_notes(
             enriched_commits,
             "\n".join(breaking_changes),

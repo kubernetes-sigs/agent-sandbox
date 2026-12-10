@@ -13,5 +13,6 @@ each resource is available in every selected cluster.
 2. Connect Headlamp to a cluster with [Agent Sandbox installed](../../README.md#installation).
 3. In the Headlamp sidebar, select **Agent Sandbox** and open **Sandboxes**.
 
-To try the views with sample resources, use the [Hello World Sandbox](../hello-world-sandbox/)
-or the [WarmPool quickstart](../warmpool-quickstart/).
+To try the views with sample resources, use the [Sandbox quickstart](../quickstart/)
+or the [WarmPool quickstart](../warmpool-quickstart/). In the Sandbox quickstart,
+inspect the Claim in Step 5.1 or Step 9.2, before the step deletes it.

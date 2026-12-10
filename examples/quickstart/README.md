@@ -73,6 +73,30 @@ kubectl create namespace agent-sandbox-demo
 kubectl config set-context --current --namespace=agent-sandbox-demo
 ```
 
+### 3.2 Try a Single Sandbox
+
+Before the templates and pools, run one bare `Sandbox` to check the controller:
+
+```bash
+kubectl apply -f - <<EOF
+apiVersion: agents.x-k8s.io/v1beta1
+kind: Sandbox
+metadata:
+  name: hello-world
+spec:
+  podTemplate:
+    spec:
+      containers:
+      - name: my-container
+        image: alpine:3
+        command: ["sh", "-c", "echo 'Hello, World from Kubernetes!' && sleep 3600"]
+EOF
+
+kubectl wait --for=condition=Ready sandbox/hello-world --timeout=60s
+kubectl logs hello-world -c my-container
+kubectl delete sandbox hello-world
+```
+
 ## Step 4: Apply SandboxTemplate
 
 The repository includes a ready-made SandboxTemplate at [`clients/python/agentic-sandbox-client/python-sandbox-template.yaml`](../../clients/python/agentic-sandbox-client/python-sandbox-template.yaml). Apply it to the `agent-sandbox-demo` namespace.

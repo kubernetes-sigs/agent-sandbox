@@ -1650,7 +1650,7 @@ export class SandboxClient {
       // Re-list: check if claim is already resolved (initial GET or re-list after clean close).
       let fetchedClaim: unknown;
       try {
-        fetchedClaim = await this.customObjectsApi.getNamespacedCustomObject({
+        fetchedClaim = await this.getBeforeDeadline(deadline, {
           group: CLAIM_API_GROUP,
           version: CLAIM_API_VERSION,
           namespace,
@@ -1725,6 +1725,23 @@ export class SandboxClient {
       );
       backoffMs = Math.min(backoffMs * 2, MAX_BACKOFF_MS);
     }
+  }
+
+  /**
+   * GETs an object for a readiness wait, resolving undefined once `deadline`
+   * passes. The wait loops check their deadline only between requests, so
+   * without this a hung GET could hold them well past their timeout; the
+   * abandoned request is left to the HTTP client's own timeouts.
+   */
+  private getBeforeDeadline(
+    deadline: number,
+    request: Parameters<k8s.CustomObjectsApi["getNamespacedCustomObject"]>[0],
+  ): Promise<unknown> {
+    return raceWithTimeout<unknown>(
+      this.customObjectsApi.getNamespacedCustomObject(request),
+      Math.max(0, deadline - Date.now()),
+      () => undefined,
+    );
   }
 
   private logPodNameSource(ready: ReadySandbox): void {
@@ -1859,14 +1876,14 @@ export class SandboxClient {
     while (true) {
       // Re-list: check if sandbox is already Ready (initial GET or re-list after clean close).
       try {
-        const existing = await this.customObjectsApi.getNamespacedCustomObject({
+        const existing = await this.getBeforeDeadline(deadline, {
           group: SANDBOX_API_GROUP,
           version: SANDBOX_API_VERSION,
           namespace,
           plural: SANDBOX_PLURAL_NAME,
           name: sandboxName,
         });
-        const obj = existing as Record<string, unknown>;
+        const obj = existing as Record<string, unknown> | undefined;
         const objMetadata = (obj?.metadata as Record<string, unknown>) ?? {};
         resourceVersion = objMetadata.resourceVersion as string | undefined;
         const ready = readReadySandbox(obj);

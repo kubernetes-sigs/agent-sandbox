@@ -1587,6 +1587,33 @@ describe("SandboxClient (registry)", () => {
       expect(Date.now() - start).toBeLessThan(5_000);
     });
 
+    it("does not let a hung claim GET outlast resolveTimeout", async () => {
+      // Claim verification answers; the resolve-loop GET never does.
+      mockGetNamespacedCustomObject
+        .mockResolvedValueOnce({})
+        .mockReturnValueOnce(new Promise(() => {}));
+
+      const client = new SandboxClient({ sandboxReadyTimeout: 180 });
+      await expect(
+        client.getSandbox("claim-hung", undefined, { resolveTimeout: 0.2 }),
+      ).rejects.toBeInstanceOf(SandboxTimeoutError);
+      expect(mockWatchFn).not.toHaveBeenCalled();
+    });
+
+    it("does not let a hung Sandbox GET outlast sandboxReadyTimeout", async () => {
+      // Claim verification and resolution answer; the readiness GET never does.
+      mockGetNamespacedCustomObject
+        .mockResolvedValueOnce({})
+        .mockResolvedValueOnce({ status: { sandbox: { name: "sb-hung" } } })
+        .mockReturnValueOnce(new Promise(() => {}));
+
+      const client = new SandboxClient({ sandboxReadyTimeout: 0.3 });
+      await expect(client.getSandbox("claim-ready-hung")).rejects.toThrow(
+        "did not become ready within",
+      );
+      expect(mockWatchFn).not.toHaveBeenCalled();
+    });
+
     it("rejects a non-positive or non-finite resolveTimeout", async () => {
       const client = new SandboxClient();
       for (const resolveTimeout of [

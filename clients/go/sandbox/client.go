@@ -48,7 +48,11 @@ type Client struct {
 	// kept here rather than on the handle because GetSandbox re-attaches
 	// with a fresh handle.
 	namedClaims map[Key]struct{}
-	stopSignal  context.CancelFunc // non-nil when signal handler is active
+	// failedCloses holds handles whose Close failed in DeleteSandbox. A retry
+	// resumes their Close, which keeps the UID precondition, instead of
+	// deleting by name and possibly removing a same-name replacement.
+	failedCloses map[Key]*Sandbox
+	stopSignal   context.CancelFunc // non-nil when signal handler is active
 }
 
 // NewClient creates a Client with shared configuration.
@@ -73,13 +77,14 @@ func NewClient(_ context.Context, opts Options) (*Client, error) {
 	tracer, svcName := newTracer(opts)
 
 	return &Client{
-		opts:        opts,
-		k8s:         k8s,
-		log:         opts.Logger,
-		tracer:      tracer,
-		svcName:     svcName,
-		registry:    make(map[Key]*Sandbox),
-		namedClaims: make(map[Key]struct{}),
+		opts:         opts,
+		k8s:          k8s,
+		log:          opts.Logger,
+		tracer:       tracer,
+		svcName:      svcName,
+		registry:     make(map[Key]*Sandbox),
+		namedClaims:  make(map[Key]struct{}),
+		failedCloses: make(map[Key]*Sandbox),
 	}, nil
 }
 
@@ -269,12 +274,22 @@ func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string)
 
 	c.mu.Lock()
 	sb := c.registry[key]
+	if sb == nil {
+		sb = c.failedCloses[key]
+	}
 	delete(c.registry, key)
+	delete(c.failedCloses, key)
 	delete(c.namedClaims, key)
 	c.mu.Unlock()
 
 	if sb != nil {
-		return sb.Close(ctx)
+		err := sb.Close(ctx)
+		if err != nil {
+			c.mu.Lock()
+			c.failedCloses[key] = sb
+			c.mu.Unlock()
+		}
+		return err
 	}
 	return c.k8s.deleteClaim(ctx, claimName, namespace)
 }

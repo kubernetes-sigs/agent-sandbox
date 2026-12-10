@@ -18,7 +18,10 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"os"
+	"os/signal"
 	"sync"
+	"syscall"
 
 	"github.com/go-logr/logr"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,15 +34,20 @@ import (
 )
 
 // Client creates sandboxes with GKE snapshot support. CreateSandbox and
-// GetSandbox return snapshot-aware handles. The embedded core SDK client
-// serves the remaining methods unchanged.
+// GetSandbox return snapshot-aware handles; DeleteSandbox, DeleteAll, and
+// EnableAutoCleanup also clean up recorded manual triggers. Other methods
+// come from the embedded core SDK client unchanged.
 type Client struct {
 	*sandbox.Client
 	k8s *sandbox.K8sHelper
 	log logr.Logger
+	// namespace is the effective Options.Namespace, used when a call passes
+	// an empty namespace.
+	namespace string
 
-	mu       sync.Mutex
-	wrappers map[wrapperKey]*Sandbox
+	mu         sync.Mutex
+	wrappers   map[wrapperKey]*Sandbox
+	stopSignal context.CancelFunc // non-nil when the signal handler is active
 }
 
 // wrapperKey identifies one claim's wrapper so repeated GetSandbox calls
@@ -71,7 +79,19 @@ func NewClient(ctx context.Context, opts sandbox.Options) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{Client: base, k8s: h, log: h.Log}, nil
+	ns := opts.Namespace
+	if ns == "" {
+		ns = "default"
+	}
+	return &Client{Client: base, k8s: h, log: h.Log, namespace: ns}, nil
+}
+
+// resolveNamespace mirrors the core client's empty-namespace default.
+func (c *Client) resolveNamespace(namespace string) string {
+	if namespace == "" {
+		return c.namespace
+	}
+	return namespace
 }
 
 // CreateSandbox creates a sandbox through the core SDK and wraps it with
@@ -94,17 +114,18 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 	return c.wrap(ctx, sb, namespace), nil
 }
 
-// DeleteSandbox deletes the claim through the core SDK and evicts the
-// cached wrapper so a long-lived client does not retain closed handles.
+// DeleteSandbox cleans up the cached wrapper's manual triggers, deletes the
+// claim through the core SDK, and evicts the wrapper.
 func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string) error {
-	if namespace == "" {
-		namespace = "default"
-	}
+	namespace = c.resolveNamespace(namespace)
 	key := wrapperKey{namespace: namespace, claim: claimName}
 	c.mu.Lock()
 	target := c.wrappers[key]
 	c.mu.Unlock()
 
+	if target != nil {
+		c.cleanupTriggers([]*Sandbox{target})
+	}
 	err := c.Client.DeleteSandbox(ctx, claimName, namespace)
 	if err == nil {
 		c.mu.Lock()
@@ -117,10 +138,9 @@ func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string)
 	return err
 }
 
-// DeleteAll closes the core-client handles and evicts their cached wrappers.
-// It does not close snapshot wrappers: callers must Close each handle to
-// clean up its manual triggers. Wrappers added after the deletion set is
-// captured keep their trigger records.
+// DeleteAll closes the core-client handles, cleans up their manual triggers,
+// and evicts their wrappers. Handles that fail to close keep their wrapper
+// and trigger records.
 func (c *Client) DeleteAll(ctx context.Context) {
 	c.mu.Lock()
 	covered := make(map[wrapperKey]*Sandbox, len(c.wrappers))
@@ -129,6 +149,7 @@ func (c *Client) DeleteAll(ctx context.Context) {
 
 	c.Client.DeleteAll(ctx)
 
+	var closed []*Sandbox
 	c.mu.Lock()
 	for k, w := range covered {
 		// Evict only handles the core actually closed: a successful Close
@@ -136,9 +157,79 @@ func (c *Client) DeleteAll(ctx context.Context) {
 		// wrapper and trigger records.
 		if c.wrappers[k] == w && w.core().ClaimName() == "" {
 			delete(c.wrappers, k)
+			closed = append(closed, w)
 		}
 	}
 	c.mu.Unlock()
+	c.cleanupTriggers(closed)
+}
+
+// EnableAutoCleanup cleans up recorded manual triggers and deletes tracked
+// sandboxes on SIGINT/SIGTERM, keeping caller-owned named claims like the
+// core client. Call the returned function to stop the signal handler.
+func (c *Client) EnableAutoCleanup() (stop func()) {
+	c.mu.Lock()
+	if c.stopSignal != nil {
+		c.mu.Unlock()
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c.stopSignal = cancel
+	c.mu.Unlock()
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+
+	var mu sync.Mutex
+	var coreStop func()
+	go func() {
+		select {
+		case sig := <-ch:
+			signal.Stop(ch)
+			c.mu.Lock()
+			ws := make([]*Sandbox, 0, len(c.wrappers))
+			for _, w := range c.wrappers {
+				ws = append(ws, w)
+			}
+			c.mu.Unlock()
+			c.cleanupTriggers(ws)
+			if ctx.Err() == nil {
+				// Register the core handler after trigger cleanup so its
+				// re-raised signal cannot cut the cleanup short.
+				stop := c.Client.EnableAutoCleanup()
+				mu.Lock()
+				coreStop = stop
+				mu.Unlock()
+			}
+			p, _ := os.FindProcess(os.Getpid())
+			_ = p.Signal(sig)
+		case <-ctx.Done():
+			signal.Stop(ch)
+		}
+	}()
+	return func() {
+		cancel()
+		mu.Lock()
+		defer mu.Unlock()
+		if coreStop != nil {
+			coreStop()
+			coreStop = nil
+		}
+	}
+}
+
+// cleanupTriggers deletes the given wrappers' recorded manual triggers with
+// a detached budget, logging failures without blocking the caller.
+func (c *Client) cleanupTriggers(ws []*Sandbox) {
+	if len(ws) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), closeCleanupBudget)
+	defer cancel()
+	for _, w := range ws {
+		if err := w.Snapshots().CleanupTriggers(ctx); err != nil {
+			c.log.Error(err, "manual trigger cleanup failed", "claim", w.core().ClaimName())
+		}
+	}
 }
 
 // wrap reuses the cached cleanup state while the claim UID and sandbox UID
@@ -148,9 +239,7 @@ func (c *Client) DeleteAll(ctx context.Context) {
 // new wrapper sharing the engine and lifecycle lock. A changed identity
 // gets fresh cleanup state.
 func (c *Client) wrap(ctx context.Context, sb *sandbox.Sandbox, namespace string) *Sandbox {
-	if namespace == "" {
-		namespace = "default"
-	}
+	namespace = c.resolveNamespace(namespace)
 	key := wrapperKey{namespace: namespace, claim: sb.ClaimName()}
 	claimUID, sandboxUID := c.objectUIDs(ctx, sb, namespace)
 

@@ -193,7 +193,7 @@ func newOpenedSandboxExt(t *testing.T, cr *sandboxv1beta1.Sandbox) (*sandbox.San
 		Log:              logr.Discard(),
 	}
 	opts := sandbox.Options{
-		Namespace:           "default",
+		Namespace:           cr.Namespace,
 		WarmPoolName:        "pool-test",
 		APIURL:              "http://localhost:9999",
 		SandboxReadyTimeout: 5 * time.Second,

@@ -61,7 +61,11 @@ func (e *Engine) waitForTrigger(ctx context.Context, name, resourceVersion strin
 			return nil, triggerWaitErr(name, err)
 		}
 		list, err := e.k8s.DynamicClient.Resource(manualTriggerGVR).Namespace(e.namespace).List(ctx, listOpts)
-		if err == nil {
+		if err != nil {
+			if permanentAPIError(err) {
+				return nil, fmt.Errorf("snapshots: list triggers for %s: %w", name, err)
+			}
+		} else {
 			for i := range list.Items {
 				obj := &list.Items[i]
 				if obj.GetName() != name {
@@ -82,6 +86,9 @@ func (e *Engine) waitForTrigger(ctx context.Context, name, resourceVersion strin
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, triggerWaitErr(name, ctx.Err())
+			}
+			if permanentAPIError(err) {
+				return nil, fmt.Errorf("snapshots: watch trigger %s: %w", name, err)
 			}
 			listOpts.ResourceVersion = ""
 			sleepWithContext(ctx, backoff)

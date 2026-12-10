@@ -122,12 +122,34 @@ func (e *Engine) Create(ctx context.Context, name string, opts ...CallOption) (*
 	return snap, nil
 }
 
-// Delete removes one PodSnapshot and waits until the API server confirms
-// it is gone. An already-absent snapshot counts as deleted.
+// Delete removes one of the sandbox's PodSnapshots and waits until the API
+// server confirms it is gone. An already-absent snapshot counts as deleted;
+// another sandbox's snapshot is rejected with ErrSnapshotNotFound.
 func (e *Engine) Delete(ctx context.Context, uid string, opts ...CallOption) error {
 	ctx, cancel := context.WithTimeout(ctx, timeoutOr(opts, defaultSnapshotTimeout))
 	defer cancel()
 
+	obj, err := e.k8s.DynamicClient.Resource(podSnapshotGVR).Namespace(e.namespace).Get(ctx, uid, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("snapshots: read snapshot %s: %w", uid, err)
+	}
+	// Membership check like Restore's List: the grouping label must match
+	// the sandbox's name hash.
+	hash, err := e.nameHash(ctx)
+	if err != nil {
+		return err
+	}
+	if obj.GetLabels()[sandboxv1beta1.SandboxNameHashLabel] != hash {
+		return fmt.Errorf("%w: %s does not belong to sandbox %s", ErrSnapshotNotFound, uid, e.sandboxName)
+	}
+	return e.deleteConfirmed(ctx, uid)
+}
+
+// deleteConfirmed deletes a snapshot already known to belong to the sandbox.
+func (e *Engine) deleteConfirmed(ctx context.Context, uid string) error {
 	err := e.k8s.DynamicClient.Resource(podSnapshotGVR).Namespace(e.namespace).Delete(ctx, uid, metav1.DeleteOptions{})
 	if err != nil && !k8serrors.IsNotFound(err) {
 		return fmt.Errorf("snapshots: delete %s: %w", uid, err)
@@ -155,7 +177,8 @@ func (e *Engine) DeleteAll(ctx context.Context, f *Filter, opts ...CallOption) (
 	var deleted []string
 	var errs []error
 	for _, s := range snaps {
-		if err := e.Delete(ctx, s.UID, opts...); err != nil {
+		// List already established membership; skip Delete's re-check.
+		if err := e.deleteConfirmed(ctx, s.UID); err != nil {
 			errs = append(errs, err)
 			continue
 		}

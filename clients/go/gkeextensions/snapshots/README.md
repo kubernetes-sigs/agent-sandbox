@@ -9,14 +9,14 @@ latest snapshot, and restores it from a specific snapshot. It requires the
 
 - **`Client`** wraps the core SDK client and validates at construction that
   the cluster serves the `PodSnapshot` CRD. `CreateSandbox` and `GetSandbox`
-  return snapshot-aware handles; all other client methods work unchanged.
+  return snapshot-aware handles. `DeleteSandbox`, `DeleteAll`, and
+  `EnableAutoCleanup` clean up the manual triggers their handles recorded
+  before deleting claims; the remaining client methods work unchanged.
 - **`Sandbox`** wraps a core SDK sandbox handle. `Suspend` takes a snapshot
   before terminating the pod (skip it with `WithoutSnapshot()`). `Resume`
   restores from the latest snapshot and verifies the restore. `Restore`
   targets a specific snapshot. `Close` cleans up manual triggers before
-  deleting the claim. Close on the handle is the trigger-cleanup path: the
-  inherited client `DeleteSandbox`/`DeleteAll` delete claims without
-  cleaning up triggers.
+  deleting the claim.
 - **`Engine`** (via `Sandbox.Snapshots()`) manages snapshots directly:
   `Create`, `List`, `Delete`, `DeleteAll`, and `CleanupTriggers`.
 
@@ -82,6 +82,11 @@ core SDK's `sandbox.ErrTimeout` and `sandbox.ErrSandboxDeleted`.
 
 ## Differences from the Python SDK
 
+- `Resume` pins the restore annotation to the latest snapshot's UID and
+  removes the annotation when it returns, on success and on failure. Python
+  clears the annotation and lets the controller choose the snapshot.
+- `Restore` also removes the restore annotation when it returns. Python
+  leaves the annotation on the claim.
 - Suspend/Resume wait on Sandbox conditions (generation-gated) instead of
   polling pods, reusing the core Go SDK lifecycle.
 - Operations return `(result, error)` with sentinel errors instead of

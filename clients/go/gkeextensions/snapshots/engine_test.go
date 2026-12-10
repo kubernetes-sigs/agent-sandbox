@@ -447,3 +447,53 @@ func TestCreate_ReadyPollSurfacesForbidden(t *testing.T) {
 		t.Fatal("Forbidden must not burn the timeout budget")
 	}
 }
+
+func TestDelete_RejectsForeignSnapshot(t *testing.T) {
+	agents := seedEngineSandbox(t)
+	dyn := newFakeDynamic(newPodSnapshot("other", "hash-2", true, time.Now()))
+	e := newTestEngine(engineK8s(agents, dyn))
+
+	err := e.Delete(context.Background(), "other", WithTimeout(5*time.Second))
+	if !errors.Is(err, ErrSnapshotNotFound) {
+		t.Fatalf("err = %v, want ErrSnapshotNotFound for another sandbox's snapshot", err)
+	}
+	if _, err := dyn.Resource(podSnapshotGVR).Namespace("default").Get(context.Background(), "other", metav1.GetOptions{}); err != nil {
+		t.Fatalf("foreign snapshot must survive Delete: %v", err)
+	}
+}
+
+func TestCreate_TriggerListSurfacesForbidden(t *testing.T) {
+	agents := seedEngineSandbox(t)
+	dyn := newFakeDynamic()
+	dyn.PrependReactor("list", "podsnapshotmanualtriggers", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, k8serrors.NewForbidden(schema.GroupResource{Resource: "podsnapshotmanualtriggers"}, "", errors.New("denied"))
+	})
+	e := newTestEngine(engineK8s(agents, dyn))
+
+	start := time.Now()
+	_, err := e.Create(context.Background(), "x", WithTimeout(10*time.Second))
+	if !k8serrors.IsForbidden(err) {
+		t.Fatalf("err = %v, want Forbidden surfaced immediately", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatal("Forbidden must not burn the timeout budget")
+	}
+}
+
+func TestCreate_TriggerWatchSurfacesForbidden(t *testing.T) {
+	agents := seedEngineSandbox(t)
+	dyn := newFakeDynamic()
+	dyn.PrependWatchReactor("podsnapshotmanualtriggers", func(ktesting.Action) (bool, watch.Interface, error) {
+		return true, nil, k8serrors.NewForbidden(schema.GroupResource{Resource: "podsnapshotmanualtriggers"}, "", errors.New("denied"))
+	})
+	e := newTestEngine(engineK8s(agents, dyn))
+
+	start := time.Now()
+	_, err := e.Create(context.Background(), "x", WithTimeout(10*time.Second))
+	if !k8serrors.IsForbidden(err) {
+		t.Fatalf("err = %v, want Forbidden surfaced immediately", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatal("Forbidden must not burn the timeout budget")
+	}
+}

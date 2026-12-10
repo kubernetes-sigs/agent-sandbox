@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
 
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
@@ -192,4 +193,123 @@ func TestClient_DeleteSandboxEvictsWrapper(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("deleted claim's wrapper must be evicted, %d entries remain", n)
 	}
+}
+
+func TestClient_EmptyNamespaceUsesOptionsNamespace(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Namespace = "team-a"
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	_, _, _, _, h := newOpenedSandbox(t, cr)
+	h.RestConfig = discoveryServer(t, 200, podSnapshotResources)
+	c, err := NewClient(context.Background(), sandbox.Options{
+		Namespace: "team-a", WarmPoolName: "pool-test",
+		APIURL: "http://localhost:9999", SandboxReadyTimeout: 5 * time.Second,
+		Quiet: true, K8sHelper: h,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	w, err := c.CreateSandbox(context.Background(), "pool-test", "")
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	if got := w.Snapshots().namespace; got != "team-a" {
+		t.Fatalf("engine namespace = %q, want team-a (the claim's namespace)", got)
+	}
+	// DeleteSandbox with an empty namespace must resolve to the same key.
+	if err := c.DeleteSandbox(context.Background(), w.ClaimName(), ""); err != nil {
+		t.Fatalf("DeleteSandbox: %v", err)
+	}
+	c.mu.Lock()
+	n := len(c.wrappers)
+	c.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("deleted claim's wrapper must be evicted, %d entries remain", n)
+	}
+}
+
+func TestClient_DeleteSandbox_CleansTriggers(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	_, _, dyn, _, h := newOpenedSandbox(t, cr)
+	h.RestConfig = discoveryServer(t, 200, podSnapshotResources)
+	completeTriggerOnCreate(dyn, "snap-1")
+	c, err := NewClient(context.Background(), sandbox.Options{
+		Namespace: "default", WarmPoolName: "pool-test",
+		APIURL: "http://localhost:9999", SandboxReadyTimeout: 5 * time.Second,
+		Quiet: true, K8sHelper: h,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	w, err := c.CreateSandbox(context.Background(), "pool-test", "default")
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	if _, err := w.Snapshots().Create(context.Background(), "t"); err != nil {
+		t.Fatalf("Create snapshot: %v", err)
+	}
+	if err := c.DeleteSandbox(context.Background(), w.ClaimName(), "default"); err != nil {
+		t.Fatalf("DeleteSandbox: %v", err)
+	}
+	list, err := dyn.Resource(manualTriggerGVR).Namespace("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list triggers: %v", err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("DeleteSandbox leaked %d manual triggers", len(list.Items))
+	}
+}
+
+func TestClient_DeleteAll_CleansTriggers(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	_, _, dyn, _, h := newOpenedSandbox(t, cr)
+	h.RestConfig = discoveryServer(t, 200, podSnapshotResources)
+	completeTriggerOnCreate(dyn, "snap-1")
+	c, err := NewClient(context.Background(), sandbox.Options{
+		Namespace: "default", WarmPoolName: "pool-test",
+		APIURL: "http://localhost:9999", SandboxReadyTimeout: 5 * time.Second,
+		Quiet: true, K8sHelper: h,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	w, err := c.CreateSandbox(context.Background(), "pool-test", "default")
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	if _, err := w.Snapshots().Create(context.Background(), "t"); err != nil {
+		t.Fatalf("Create snapshot: %v", err)
+	}
+	c.DeleteAll(context.Background())
+	list, err := dyn.Resource(manualTriggerGVR).Namespace("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list triggers: %v", err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("DeleteAll leaked %d manual triggers", len(list.Items))
+	}
+	c.mu.Lock()
+	n := len(c.wrappers)
+	c.mu.Unlock()
+	if n != 0 {
+		t.Fatalf("closed wrappers must be evicted, %d entries remain", n)
+	}
+}
+
+func TestClient_EnableAutoCleanup_Idempotent(t *testing.T) {
+	h := &sandbox.K8sHelper{RestConfig: discoveryServer(t, 200, podSnapshotResources), Log: logr.Discard()}
+	c, err := NewClient(context.Background(), sandbox.Options{
+		Namespace: "default", WarmPoolName: "pool-test",
+		APIURL: "http://localhost:9999", SandboxReadyTimeout: 5 * time.Second,
+		Quiet: true, K8sHelper: h,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	stop1 := c.EnableAutoCleanup()
+	stop2 := c.EnableAutoCleanup() // should be a no-op
+	stop2()
+	stop1()
 }

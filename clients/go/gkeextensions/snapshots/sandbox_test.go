@@ -49,7 +49,7 @@ func TestSuspend_SnapshotsFirst(t *testing.T) {
 		upsertCondition(cr, suspendedCond())
 	}, stop)
 
-	if err := w.Suspend(context.Background(), SuspendTimeout(10*time.Second)); err != nil {
+	if err := w.Suspend(context.Background(), WithSuspendTimeout(10*time.Second)); err != nil {
 		t.Fatalf("Suspend: %v", err)
 	}
 	if len(w.engine.triggers) != 1 {
@@ -73,13 +73,13 @@ func TestSuspend_AlreadySuspendedSkipsSnapshot(t *testing.T) {
 		upsertCondition(cr, suspendedCond())
 	}, stop)
 
-	if err := w.Suspend(context.Background(), SuspendTimeout(10*time.Second)); err != nil {
+	if err := w.Suspend(context.Background(), WithSuspendTimeout(10*time.Second)); err != nil {
 		t.Fatalf("first Suspend: %v", err)
 	}
 	createsBefore := countCreates(dyn)
 	// A retry after a timed-out Suspend must complete the suspension without
 	// snapshotting a pod that is already gone.
-	if err := w.Suspend(context.Background(), SuspendTimeout(10*time.Second)); err != nil {
+	if err := w.Suspend(context.Background(), WithSuspendTimeout(10*time.Second)); err != nil {
 		t.Fatalf("second Suspend: %v", err)
 	}
 	if len(w.engine.triggers) != 1 {
@@ -111,7 +111,7 @@ func TestSuspend_WithoutSnapshot(t *testing.T) {
 		upsertCondition(cr, suspendedCond())
 	}, stop)
 
-	if err := w.Suspend(context.Background(), WithoutSnapshot(), SuspendTimeout(10*time.Second)); err != nil {
+	if err := w.Suspend(context.Background(), WithoutSnapshot(), WithSuspendTimeout(10*time.Second)); err != nil {
 		t.Fatalf("Suspend: %v", err)
 	}
 	if len(w.engine.triggers) != 0 {
@@ -135,7 +135,7 @@ func TestSuspend_SnapshotFailureAborts(t *testing.T) {
 	failTriggerOnCreate(dyn, "quota exceeded")
 	w := newSandbox(sb, h, "default", logr.Discard())
 
-	err := w.Suspend(context.Background(), SuspendTimeout(10*time.Second))
+	err := w.Suspend(context.Background(), WithSuspendTimeout(10*time.Second))
 	if !errors.Is(err, ErrSnapshotFailed) {
 		t.Fatalf("err = %v, want ErrSnapshotFailed", err)
 	}
@@ -151,7 +151,7 @@ func TestSuspend_MissingNameHashFails(t *testing.T) {
 	// no status.selector
 	sb, _, _, _, h := newOpenedSandbox(t, cr)
 	w := newSandbox(sb, h, "default", logr.Discard())
-	if err := w.Suspend(context.Background(), SuspendTimeout(5*time.Second)); err == nil {
+	if err := w.Suspend(context.Background(), WithSuspendTimeout(5*time.Second)); err == nil {
 		t.Fatal("expected failure without a name hash")
 	}
 }

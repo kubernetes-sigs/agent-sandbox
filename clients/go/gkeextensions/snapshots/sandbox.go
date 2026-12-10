@@ -128,8 +128,8 @@ func WithoutSnapshot() SuspendOption {
 	return func(o *suspendOptions) { o.withoutSnapshot = true }
 }
 
-// SuspendTimeout bounds the whole operation: snapshot plus suspension.
-func SuspendTimeout(d time.Duration) SuspendOption {
+// WithSuspendTimeout bounds the whole operation: snapshot plus suspension.
+func WithSuspendTimeout(d time.Duration) SuspendOption {
 	return func(o *suspendOptions) {
 		if d > 0 {
 			o.timeout = d

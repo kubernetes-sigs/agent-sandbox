@@ -1054,20 +1054,11 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 
 	vettedHashes := make(map[string]bool)
 
-	// One uncached GET per pass, shared by every unowned Sandbox (ReplicaSet
-	// canAdoptOnce). A read error is joined once, not once per orphan.
 	var (
-		adoptOnce      sync.Once
-		canAdopt       bool
-		adoptErr       error
-		adoptErrJoined bool
+		adoptChecked bool
+		canAdopt     bool
+		adoptErr     error
 	)
-	poolCanAdoptOnce := func() (bool, error) {
-		adoptOnce.Do(func() {
-			canAdopt, adoptErr = r.poolCanAdopt(ctx, warmPool)
-		})
-		return canAdopt, adoptErr
-	}
 
 	// Determine the update strategy, defaulting to OnReplenish if not specified or unknown.
 	updateStrategy := resolveUpdateStrategy(warmPool)
@@ -1108,16 +1099,18 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 		}
 
 		if isOrphan {
-			ok, err := poolCanAdoptOnce()
-			if err != nil {
-				if !adoptErrJoined {
-					allErrors = errors.Join(allErrors, err)
-					adoptErrJoined = true
+			if !adoptChecked {
+				canAdopt, adoptErr = r.poolCanAdopt(ctx, warmPool)
+				adoptChecked = true
+				if adoptErr != nil {
+					allErrors = errors.Join(allErrors, adoptErr)
 				}
+			}
+			if adoptErr != nil {
 				inactiveReplicas++
 				continue
 			}
-			if !ok {
+			if !canAdopt {
 				logger.V(4).Info("Refusing to adopt unowned sandbox: WarmPool is gone or being deleted",
 					"sandbox", sb.Name)
 				inactiveReplicas++

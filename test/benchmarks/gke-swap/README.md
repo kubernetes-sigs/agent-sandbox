@@ -1,6 +1,6 @@
 # High-Density Agent Sandbox on GKE with Local SSD Swap
 
-This example demonstrates how to configure Google Kubernetes Engine (GKE) Memory Swap using dedicated Local SSDs to drastically increase the density of `agent-sandbox` workloads (specifically Chromium pods) on a single node.
+This benchmark shows how to configure Google Kubernetes Engine (GKE) Memory Swap using dedicated Local SSDs to drastically increase the density of `agent-sandbox` workloads (specifically Chromium pods) on a single node.
 
 By enabling swap on a dedicated Local SSD, we can ensure 100% workload success up to the **200 pods per node** on a cost-effective `c4-standard-8` instance (8 vCPUs, 30 GB RAM), whereas the baseline pool collapses and experiences severe workload instability starting from 130 pods per node.
 
@@ -104,7 +104,7 @@ The table below compares the baseline and LSSD swap node pools under a 1000ms st
 4.  **CPU isolation is mandatory**: Reserve at least 2 cores (`reservedSystemCPUs: "0,1"`) for Kubelet and OS services. For 768+ active pods on `c4-standard-32` under swap, reserve **8 cores** (`reservedSystemCPUs: "0-7"`).
 
 
-## Run the Example
+## Run the Benchmark
 
 ### Prerequisites
 
@@ -163,7 +163,7 @@ kubectl rollout status daemonset/node-tuner-ds -n kube-system
 
 Kubernetes Limited Swap requires **Burstable QoS** pods. Configure your sandboxes with a memory request and a higher limit. In `LimitedSwap` mode, the swap limit allocated to a container is proportional to its memory request, calculated as:
 `Swap Limit = (Container Memory Request / Node Allocatable Memory) * Node Allocatable Swap`
-This means that pods with larger memory requests will be allocated more swap space (rationed proportionally), while pods with very small requests might not get enough swap to be useful. You can refer to [`test/e2e/extensions/chromesandbox_density_test.go`](../../test/e2e/extensions/chromesandbox_density_test.go) for more details.
+This means that pods with larger memory requests will be allocated more swap space (rationed proportionally), while pods with very small requests might not get enough swap to be useful. You can refer to [`test/e2e/extensions/chromesandbox_density_test.go`](../../e2e/extensions/chromesandbox_density_test.go) for more details.
 
 Example `SandboxTemplate`:
 

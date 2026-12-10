@@ -121,7 +121,7 @@ PYTHON_TEST_SUITES = [
         "name": "gke-swap-python-density",
         # parse_telemetry.py is stdlib-only (csv, json), so the test needs no
         # requirements.txt -- just pytest, installed unconditionally below.
-        "dir": os.path.join("examples", "gke-swap", "python-density"),
+        "dir": os.path.join("test", "benchmarks", "gke-swap", "python-density"),
     },
     {
         "name": "hermes-agents-as-a-service",

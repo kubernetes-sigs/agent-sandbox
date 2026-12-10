@@ -98,4 +98,4 @@ Explore detailed runtime configuration, density sweep data, and setup instructio
 
 - [**gVisor Guide & Benchmarks**](./gVisor/README.md) — Detailed gVisor execution guide, Sentry memory analysis, 60–160 density sweep matrix (180 failure threshold), and node tuner configuration.
 - [**Kata Containers Guide & Benchmarks (`kata-qemu` & `kata-clh`)**](./kata/README.md) — Comprehensive Kata guide covering QEMU vs Cloud Hypervisor VMM comparison, 20–60 density sweeps, and memory limit tuning.
-- [**Default `runc` Baseline Guide**](../README.md) — Main GKE Local SSD Swap example landing page and native container baseline.
+- [**Default `runc` Baseline Guide**](../README.md) — Main GKE Local SSD Swap landing page and native container baseline.

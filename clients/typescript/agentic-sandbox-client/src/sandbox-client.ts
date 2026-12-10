@@ -346,6 +346,19 @@ function assertClaimUid(
   }
 }
 
+/** Fails when the claim is being deleted, so getSandbox() does not attach to it. */
+function assertNotTerminating(claim: unknown, claimName: string): void {
+  const metadata =
+    ((claim as Record<string, unknown> | undefined)?.metadata as
+      | Record<string, unknown>
+      | undefined) ?? {};
+  if (metadata.deletionTimestamp) {
+    throw new SandboxNotFoundError(
+      `SandboxClaim '${claimName}' is terminating.`,
+    );
+  }
+}
+
 /**
  * Checks that an existing claim can be adopted by a createSandbox() call and
  * returns its UID, which pins the wait to this exact claim.
@@ -831,6 +844,8 @@ export class SandboxClient {
           { cause: err },
         );
       }
+      // The claim still exists, so the handle stays registered for cleanup.
+      assertNotTerminating(claimObj, claimName);
 
       // Detect sandboxRef name change since the handle was cached.
       const claimStatus =
@@ -897,8 +912,9 @@ export class SandboxClient {
     }
 
     // Verify the claim exists in Kubernetes
+    let claim: unknown;
     try {
-      await this.customObjectsApi.getNamespacedCustomObject({
+      claim = await this.customObjectsApi.getNamespacedCustomObject({
         group: CLAIM_API_GROUP,
         version: CLAIM_API_VERSION,
         namespace: ns,
@@ -918,6 +934,7 @@ export class SandboxClient {
         { cause: err },
       );
     }
+    assertNotTerminating(claim, claimName);
 
     const { sandboxTracingManager, sandboxTracer } =
       await this.beginSandboxTracing();

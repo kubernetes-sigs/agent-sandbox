@@ -349,7 +349,11 @@ func (r *SandboxClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	// Check Expiration
 	// We calculate this upfront to decide the flow.
-	claimExpired, timeLeft := r.checkExpiration(claim)
+	assignedAtStart := originalClaimStatus.SandboxStatus.Name != ""
+	claimExpired, timeLeft, expErr := r.checkExpiration(ctx, claim, assignedAtStart)
+	if expErr != nil {
+		return ctrl.Result{}, expErr
+	}
 	if claimExpired && !hasClaimExpiredCondition(claim.Status.Conditions) {
 		meta.SetStatusCondition(&claim.Status.Conditions, r.computeReadyCondition(claim, nil, nil, true))
 		if _, updateErr := r.updateStatus(ctx, originalClaimStatus, claim); updateErr != nil {
@@ -423,7 +427,10 @@ func (r *SandboxClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		claim.Status.SandboxStatus = originalClaimStatus.SandboxStatus
 	}
 	r.computeAndSetStatus(claim, sandbox, reconcileErr, claimExpired)
-	postExpiration, postTimeLeft := r.checkExpiration(claim)
+	postExpiration, postTimeLeft, expErr := r.checkExpiration(ctx, claim, assignedAtStart)
+	if expErr != nil {
+		return ctrl.Result{}, errors.Join(reconcileErr, expErr)
+	}
 	if postExpiration && !hasClaimExpiredCondition(claim.Status.Conditions) {
 		meta.SetStatusCondition(&claim.Status.Conditions, r.computeReadyCondition(claim, sandbox, nil, true))
 		if _, updateErr := r.updateStatus(ctx, originalClaimStatus, claim); updateErr != nil {
@@ -575,32 +582,50 @@ func (r *SandboxClaimReconciler) initializeAnnotations(ctx context.Context, clai
 }
 
 // checkExpiration calculates if the claim is expired and how much time is left.
-func (r *SandboxClaimReconciler) checkExpiration(claim *extensionsv1beta1.SandboxClaim) (bool, time.Duration) {
+// assignedAtStart reports whether the claim had a Sandbox when the pass began,
+// so a binding cleared in memory during the pass does not re-arm
+// ttlAfterCreatedSeconds.
+func (r *SandboxClaimReconciler) checkExpiration(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, assignedAtStart bool) (bool, time.Duration, error) {
 	if claim.Spec.Lifecycle == nil {
-		return false, 0
+		return false, 0, nil
 	}
 
+	assigned := assignedAtStart || claim.Status.SandboxStatus.Name != "" ||
+		claim.Annotations[asmetrics.ClaimFirstReadyAnnotation] != ""
+	expired, left := claimTimeLeft(claim, assigned)
+	if !expired || assigned {
+		return expired, left, nil
+	}
+	if otherExpired, _ := claimTimeLeft(claim, true); otherExpired {
+		return true, 0, nil
+	}
+
+	// Only ttlAfterCreatedSeconds elapsed. The cache can predate a binding
+	// written in an earlier pass, so confirm against the API server.
+	fresh := &extensionsv1beta1.SandboxClaim{}
+	if err := r.authoritativeReader().Get(ctx, client.ObjectKeyFromObject(claim), fresh); err != nil {
+		return false, 0, fmt.Errorf("failed to confirm sandbox claim %q is unassigned: %w", client.ObjectKeyFromObject(claim), err)
+	}
+	if fresh.Status.SandboxStatus.Name != "" {
+		expired, left = claimTimeLeft(claim, true)
+		return expired, left, nil
+	}
+	return true, 0, nil
+}
+
+// claimTimeLeft reports expiry from shutdownTime, ttlSecondsAfterFinished and,
+// while the claim has no Sandbox, ttlAfterCreatedSeconds.
+func claimTimeLeft(claim *extensionsv1beta1.SandboxClaim, assigned bool) (bool, time.Duration) {
+	lc := claim.Spec.Lifecycle
+	shutdownTime := lc.ShutdownTime
+	if lc.TTLAfterCreatedSeconds != nil && !assigned {
+		deadline := metav1.NewTime(claim.CreationTimestamp.Add(time.Duration(*lc.TTLAfterCreatedSeconds) * time.Second))
+		if shutdownTime == nil || deadline.Before(shutdownTime) {
+			shutdownTime = &deadline
+		}
+	}
 	finishedCondition := lifecycle.FinishedCondition(claim.Status.Conditions, string(v1beta1.SandboxConditionFinished))
-	shutdownTime := earliestTime(claim.Spec.Lifecycle.ShutdownTime, unboundDeadline(claim))
-	return lifecycle.TimeLeft(time.Now(), shutdownTime, claim.Spec.Lifecycle.TTLSecondsAfterFinished, finishedCondition)
-}
-
-// unboundDeadline returns when ttlAfterCreatedSeconds expires the claim, or nil
-// if the field is unset or the claim already has a Sandbox assigned.
-func unboundDeadline(claim *extensionsv1beta1.SandboxClaim) *metav1.Time {
-	ttl := claim.Spec.Lifecycle.TTLAfterCreatedSeconds
-	if ttl == nil || claim.Status.SandboxStatus.Name != "" {
-		return nil
-	}
-	deadline := metav1.NewTime(claim.CreationTimestamp.Add(time.Duration(*ttl) * time.Second))
-	return &deadline
-}
-
-func earliestTime(a, b *metav1.Time) *metav1.Time {
-	if a == nil || (b != nil && b.Before(a)) {
-		return b
-	}
-	return a
+	return lifecycle.TimeLeft(time.Now(), shutdownTime, lc.TTLSecondsAfterFinished, finishedCondition)
 }
 
 // reconcileActive handles the creation and updates of running sandboxes.

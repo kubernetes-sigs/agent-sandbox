@@ -81,7 +81,7 @@ spec:
                     type: string
                   ttlAfterCreatedSeconds:
                     format: int32
-                    minimum: 0
+                    minimum: 1
                     type: integer
                   ttlSecondsAfterFinished:
                     format: int32

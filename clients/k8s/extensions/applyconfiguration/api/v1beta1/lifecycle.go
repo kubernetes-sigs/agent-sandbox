@@ -45,7 +45,8 @@ type LifecycleApplyConfiguration struct {
 	TTLAfterCreatedSeconds *int32 `json:"ttlAfterCreatedSeconds,omitempty"`
 	// shutdownPolicy determines what happens to the SandboxClaim object when it
 	// expires, either at shutdownTime, after ttlSecondsAfterFinished or after
-	// ttlAfterCreatedSeconds, whichever comes first. The controller always deletes the underlying Sandbox on expiry.
+	// ttlAfterCreatedSeconds, whichever comes first. The controller always deletes
+	// the underlying Sandbox on expiry.
 	// - Retain (default): the controller keeps the SandboxClaim and sets its Ready
 	// condition to False with reason ClaimExpired.
 	// - Delete: the controller deletes the SandboxClaim.

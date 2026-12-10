@@ -80,6 +80,7 @@ The following table lists the configurable parameters and their defaults. For fl
 | `image.pullPolicy` | Image pull policy | `IfNotPresent` |
 | `imagePullSecrets` | List of image pull secrets (e.g. `[{name: my-secret}]`) to add to the Deployment | `[]` |
 | `replicaCount` | Number of controller replicas | `1` |
+| `deploymentLabels` | Extra labels added to the controller Deployment (chart labels take precedence on conflict) | `{}` |
 | `namespace.create` | Create the namespace as part of the release | `true` |
 | `namespace.name` | Namespace to deploy into | `agent-sandbox-system` |
 | `controller.leaderElect` | Enable leader election | `true` |

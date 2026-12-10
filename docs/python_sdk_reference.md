@@ -135,7 +135,9 @@ the underlying infrastructure.
 - `env` - Optional environment variables to inject into the SandboxClaim.
   Setting this populates ``spec.env`` and forces a cold start
   from the warm pool template instead of adopting a pre-warmed
-  pod, which may increase startup latency.
+  pod, which may increase startup latency. SandboxTemplate
+  must set ``envVarsInjectionPolicy: Allowed``, or ``Overrides``
+  to also replace variables the template sets.
   
 
 **Example**:

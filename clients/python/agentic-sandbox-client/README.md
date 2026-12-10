@@ -193,7 +193,9 @@ sandbox = client.create_sandbox(
 
 Setting `env` populates `SandboxClaim.spec.env`, which forces a cold start
 from the warm pool template instead of adopting a pre-warmed pod. This may
-increase startup latency.
+increase startup latency. SandboxTemplate must set
+`envVarsInjectionPolicy: Allowed`, or `Overrides` to also replace variables the
+template sets.
 
 ### 3. Legacy Runtime In-Cluster Mode (Direct Pod Connection)
 

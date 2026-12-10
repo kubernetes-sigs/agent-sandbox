@@ -44,6 +44,21 @@ export interface SandboxClientOptions {
    * every Sandbox handle created or attached by this client uses.
    */
   sandboxd?: SandboxdOptions;
+  /**
+   * Makes every `close()` of a handle this client creates or attaches delete
+   * the SandboxClaim with foreground propagation and wait until the original
+   * claim is gone. That includes the closes done by deleteSandbox(),
+   * deleteAll(), enableAutoCleanup() and `await using`. The caller needs "get"
+   * on SandboxClaims. Mirrors the Go client's Options.WaitForTermination.
+   * Default: false.
+   */
+  waitForTermination?: boolean;
+  /**
+   * Bounds the deletion and wait in `close()` when `waitForTermination` is
+   * set, in milliseconds. Raise it above the Pod's termination grace period.
+   * Default: 180,000.
+   */
+  terminationTimeoutMs?: number;
 }
 
 /**
@@ -167,14 +182,6 @@ export interface SuspendResumeOptions {
   /** Total budget (ms) for the call. Default: 180000. */
   timeoutMs?: number;
   signal?: AbortSignal;
-}
-
-/** Options for sandbox.close(). */
-export interface SandboxCloseOptions {
-  /** Wait for the original SandboxClaim to disappear. Defaults to false. */
-  waitForTermination?: boolean;
-  /** Bounds Kubernetes deletion and waiting after local cleanup. Defaults to 180,000. */
-  timeoutMs?: number;
 }
 
 /**

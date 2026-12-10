@@ -56,10 +56,17 @@ validation.
 
 `sandbox.close()` closes the local handle and returns when the API server
 accepts deletion of the SandboxClaim. To request foreground deletion and wait
-for the original SandboxClaim to disappear, pass the option on the first close.
+for the original SandboxClaim to disappear, set `waitForTermination` on the
+client. It applies to every close of a handle the client creates or attaches,
+including the closes done by `deleteSandbox()`, `deleteAll()`,
+`enableAutoCleanup()` and `await using`. This mirrors the Go client's
+`Options.WaitForTermination`.
 
 ```typescript
-await sandbox.close({ waitForTermination: true, timeoutMs: 60_000 });
+const client = new SandboxClient({
+  waitForTermination: true,
+  terminationTimeoutMs: 60_000,
+});
 ```
 
 The SDK checks the SandboxClaim's UID so it leaves a replacement with the
@@ -68,15 +75,13 @@ deletion and that the garbage collector has seen. The SDK confirms deletion
 of the SandboxClaim, which does not guarantee the Pod has stopped. The wait
 requires permission to get the SandboxClaim.
 
-If a plain close already sent a delete request, a later close with
-`waitForTermination: true` rejects with `SandboxError`. Kubernetes may have
-already started background deletion, even if the plain close timed out.
-
-The timeout defaults to 180,000 ms and covers the Kubernetes deletion and wait
-after local cleanup. A timeout rejects with `SandboxTimeoutError`. If Kubernetes
+`terminationTimeoutMs` defaults to 180,000 ms and covers the Kubernetes
+deletion and wait after local cleanup, so raise it above the Pod's termination
+grace period. A timeout rejects with `SandboxTimeoutError`. If Kubernetes
 already accepted deletion, it can continue after the timeout. Call `close()`
-with the option again to resume waiting. Handles opened directly with
-`getSandboxByName()` release local resources only.
+again to resume waiting without deleting again. `deleteSandbox()` on a claim
+the client does not track deletes it without waiting, and handles opened
+directly with `getSandboxByName()` release local resources only.
 
 ### Automatic expiration
 

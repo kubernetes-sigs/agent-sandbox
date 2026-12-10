@@ -89,7 +89,6 @@ import type {
   ProcessOptions,
   RunOptions,
   RuntimeCallOptions,
-  SandboxCloseOptions,
   SandboxdConnectivity,
   SandboxdOptions,
   SandboxHealth,
@@ -616,6 +615,10 @@ export interface SandboxInit {
   claimUid?: string;
   sandboxName: string;
   sandboxUid?: string;
+  /** From SandboxClientOptions.waitForTermination. */
+  waitForTermination?: boolean;
+  /** From SandboxClientOptions.terminationTimeoutMs. */
+  terminationTimeoutMs?: number;
   podName: string;
   /** Pod IP chosen from status.podIPs; "" when unknown. */
   podIP?: string;
@@ -679,7 +682,8 @@ export class Sandbox {
   private invalidationPromise: Promise<void> | null = null;
   private releaseLocalPromise: Promise<void> | null = null;
   private claimDeletion?: ClaimDeletion;
-  private claimDeletionMode?: "plain" | "foreground";
+  private readonly waitForTermination: boolean;
+  private readonly terminationTimeoutMs: number;
   private readonly claimUid?: string;
   private readonly sandboxUid?: string;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
@@ -695,6 +699,9 @@ export class Sandbox {
     this.claimUid = init.claimUid;
     this.sandboxName = init.sandboxName;
     this.sandboxUid = init.sandboxUid;
+    this.waitForTermination = init.waitForTermination ?? false;
+    this.terminationTimeoutMs =
+      init.terminationTimeoutMs ?? DEFAULT_LIFECYCLE_TIMEOUT_MS;
     this._podName = init.podName;
     this._podIP = init.podIP ?? "";
     this.serviceFQDN = init.serviceFQDN ?? "";
@@ -1296,19 +1303,19 @@ export class Sandbox {
   }
 
   /**
-   * Closes the handle and deletes the SandboxClaim. With
-   * `waitForTermination: true`, requests foreground deletion and waits for the
-   * original SandboxClaim to disappear. Set the option on the first close.
-   * A prior plain close can already have started background deletion.
+   * Closes the handle and deletes the SandboxClaim. When the client was created
+   * with `waitForTermination: true`, requests foreground deletion and waits up
+   * to `terminationTimeoutMs` for the original SandboxClaim to disappear; a
+   * timeout rejects with {@link SandboxTimeoutError}, and calling close() again
+   * resumes the wait without deleting again.
    *
    * A missing claim (404) is treated as success. Any other failure — including
    * the cleanup timeout — is re-thrown as a {@link SandboxError} so callers can
    * retry; the handle is still marked closed and the claim may be re-deleted
    * via {@link SandboxClient.deleteSandbox}.
    */
-  async close(opts?: SandboxCloseOptions): Promise<void> {
-    const wait = this.claimName !== "" && opts?.waitForTermination === true;
-    const timeoutMs = wait ? lifecycleBudget(opts).timeoutMs : undefined;
+  async close(): Promise<void> {
+    const wait = this.claimName !== "" && this.waitForTermination;
     if (wait && !this.claimUid) {
       throw new SandboxError(
         "Cannot wait for termination without the SandboxClaim UID.",
@@ -1336,8 +1343,11 @@ export class Sandbox {
 
     await this.releaseLocal();
 
-    if (timeoutMs !== undefined && this.claimUid) {
-      await this.deleteAndWaitForClaim(this.claimUid, timeoutMs);
+    if (wait && this.claimUid) {
+      await this.deleteAndWaitForClaim(
+        this.claimUid,
+        this.terminationTimeoutMs,
+      );
     } else if (this.claimName) {
       const attempt = this.requestClaimDeletion();
       await raceWithTimeout(attempt.promise, CLEANUP_TIMEOUT_MS, () => {
@@ -1377,7 +1387,7 @@ export class Sandbox {
   ): Promise<void> {
     const controller = new AbortController();
     const { signal } = controller;
-    const attempt = this.requestClaimDeletion(claimUid);
+    const attempt = this.requestClaimDeletion();
 
     const observe = async () => {
       await attempt.promise;
@@ -1401,20 +1411,11 @@ export class Sandbox {
     }
   }
 
-  private requestClaimDeletion(foregroundUid?: string): ClaimDeletion {
-    const mode = foregroundUid === undefined ? "plain" : "foreground";
-    // A failed or timed-out request may already have reached Kubernetes.
-    this.claimDeletionMode ??= mode;
-    const originalMode = this.claimDeletionMode;
-    if (originalMode === "plain" && mode === "foreground") {
-      throw new SandboxError(
-        "Foreground deletion requires waitForTermination on the first close.",
-      );
-    }
+  private requestClaimDeletion(): ClaimDeletion {
     if (this.claimDeletion) return this.claimDeletion;
     const attempt = {
       promise: this.deleteClaim(
-        originalMode === "foreground" ? this.claimUid : undefined,
+        this.waitForTermination ? this.claimUid : undefined,
       ),
       accepted: false,
     };

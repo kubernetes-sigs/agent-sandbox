@@ -221,11 +221,17 @@ describe("Sandbox", () => {
     });
   });
 
-  describe("close({ waitForTermination: true })", () => {
+  describe("close() with waitForTermination", () => {
     const notFound = Object.assign(new Error("not found"), { code: 404 });
     const claim = { metadata: { uid: "claim-uid" } };
-    const makeSandbox = () =>
-      new Sandbox(createTestInit({ claimUid: "claim-uid" }));
+    const makeSandbox = (terminationTimeoutMs?: number) =>
+      new Sandbox(
+        createTestInit({
+          claimUid: "claim-uid",
+          waitForTermination: true,
+          terminationTimeoutMs,
+        }),
+      );
 
     afterEach(() => {
       mockDeleteNamespacedCustomObject.mockReset();
@@ -238,9 +244,9 @@ describe("Sandbox", () => {
       mockDeleteNamespacedCustomObject.mockResolvedValueOnce({});
       const sandbox = makeSandbox();
       const finished = vi.fn();
-      const waiting = sandbox
-        .close({ waitForTermination: true })
-        .then(finished);
+      const waiting = sandbox.close().then(finished);
+      // A concurrent close shares the delete and waits as well.
+      const second = sandbox.close().then(finished);
 
       await vi.advanceTimersByTimeAsync(0);
       expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledExactlyOnceWith(
@@ -251,26 +257,18 @@ describe("Sandbox", () => {
           },
         }),
       );
-      await sandbox.close();
       expect(finished).not.toHaveBeenCalled();
 
       mockGetNamespacedCustomObject.mockRejectedValue(notFound);
       await vi.advanceTimersByTimeAsync(500);
-      await waiting;
-      expect(mockGetNamespacedCustomObject.mock.calls).toEqual([
-        [
-          expect.objectContaining({
-            plural: CLAIM_PLURAL_NAME,
-            name: "test-claim",
-          }),
-        ],
-        [
-          expect.objectContaining({
-            plural: CLAIM_PLURAL_NAME,
-            name: "test-claim",
-          }),
-        ],
-      ]);
+      await Promise.all([waiting, second]);
+      expect(finished).toHaveBeenCalledTimes(2);
+      expect(mockGetNamespacedCustomObject).toHaveBeenCalledWith(
+        expect.objectContaining({
+          plural: CLAIM_PLURAL_NAME,
+          name: "test-claim",
+        }),
+      );
       expect(vi.getTimerCount()).toBe(0);
     });
 
@@ -282,62 +280,24 @@ describe("Sandbox", () => {
         Object.assign(new Error("UID precondition failed"), { code: 409 }),
       );
 
-      await makeSandbox().close({ waitForTermination: true });
+      await makeSandbox().close();
       expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
     });
 
-    it("rejects a foreground wait after a plain close", async () => {
-      mockDeleteNamespacedCustomObject.mockResolvedValueOnce({});
-      mockGetNamespacedCustomObject.mockRejectedValue(notFound);
-      const sandbox = makeSandbox();
-      await sandbox.close();
-
-      await expect(sandbox.close({ waitForTermination: true })).rejects.toThrow(
-        SandboxError,
-      );
-      expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
-      expect(mockGetNamespacedCustomObject).not.toHaveBeenCalled();
-    });
-
-    it("rejects a foreground wait while a plain close is pending and after it times out", async () => {
-      vi.useFakeTimers();
-      mockDeleteNamespacedCustomObject.mockReturnValueOnce(
-        new Promise(() => {}),
-      );
-      const sandbox = makeSandbox();
-      const plainClose = sandbox.close().catch((err: unknown) => err);
-      await vi.advanceTimersByTimeAsync(0);
-
-      const waitOpts = { waitForTermination: true, timeoutMs: 100 };
-      const pending = sandbox.close(waitOpts).catch((err: unknown) => err);
-      await vi.advanceTimersByTimeAsync(100);
-      await vi.advanceTimersByTimeAsync(5000);
-      expect(await pending).toMatchObject({
-        message: expect.stringContaining("Foreground deletion"),
-      });
-      expect(await plainClose).toBeInstanceOf(SandboxError);
-
-      await expect(sandbox.close(waitOpts)).rejects.toThrow(
-        "Foreground deletion",
-      );
-      expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
-      expect(mockGetNamespacedCustomObject).not.toHaveBeenCalled();
-    });
-
-    it("bounds the wait and can retry without deleting the SandboxClaim again", async () => {
+    it("bounds the wait by terminationTimeoutMs and can retry without deleting again", async () => {
       vi.useFakeTimers();
       mockGetNamespacedCustomObject.mockResolvedValue(claim);
       mockDeleteNamespacedCustomObject.mockResolvedValueOnce({});
-      const sandbox = makeSandbox();
-      const timedOut = expect(
-        sandbox.close({ waitForTermination: true, timeoutMs: 100 }),
-      ).rejects.toBeInstanceOf(SandboxTimeoutError);
+      const sandbox = makeSandbox(100);
+      const timedOut = expect(sandbox.close()).rejects.toBeInstanceOf(
+        SandboxTimeoutError,
+      );
       await vi.advanceTimersByTimeAsync(100);
       await timedOut;
       expect(vi.getTimerCount()).toBe(0);
 
       mockGetNamespacedCustomObject.mockRejectedValue(notFound);
-      await sandbox.close({ waitForTermination: true });
+      await sandbox.close();
       expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
     });
 
@@ -346,25 +306,23 @@ describe("Sandbox", () => {
       const forbidden = Object.assign(new Error("forbidden"), { code: 403 });
       mockGetNamespacedCustomObject.mockRejectedValueOnce(forbidden);
 
-      await expect(
-        makeSandbox().close({ waitForTermination: true }),
-      ).rejects.toMatchObject({ cause: forbidden });
+      await expect(makeSandbox().close()).rejects.toMatchObject({
+        cause: forbidden,
+      });
     });
 
-    it("times out a stuck DELETE using the opt-in budget and can retry", async () => {
+    it("times out a stuck DELETE using terminationTimeoutMs and retries it UID-pinned", async () => {
       vi.useFakeTimers();
       mockDeleteNamespacedCustomObject.mockReturnValueOnce(
         new Promise(() => {}),
       );
-      const sandbox = makeSandbox();
-      const waiting = sandbox.close({
-        waitForTermination: true,
-        timeoutMs: 6000,
-      });
+      const sandbox = makeSandbox(6000);
+      const waiting = sandbox.close();
       const timedOut =
         expect(waiting).rejects.toBeInstanceOf(SandboxTimeoutError);
       const finished = vi.fn();
       void waiting.then(finished, finished);
+      // Not bounded by the 5s plain-close cleanup timeout.
       await vi.advanceTimersByTimeAsync(5000);
       expect(finished).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1000);
@@ -372,43 +330,6 @@ describe("Sandbox", () => {
 
       mockDeleteNamespacedCustomObject.mockResolvedValueOnce({});
       mockGetNamespacedCustomObject.mockRejectedValue(notFound);
-      await sandbox.close({ waitForTermination: true });
-      expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledTimes(2);
-    });
-
-    it("keeps waiting when a concurrent plain close hits its shorter timeout", async () => {
-      vi.useFakeTimers();
-      const deletion = Promise.withResolvers<unknown>();
-      mockDeleteNamespacedCustomObject.mockReturnValueOnce(deletion.promise);
-      const sandbox = makeSandbox();
-      const waiting = sandbox.close({
-        waitForTermination: true,
-        timeoutMs: 6000,
-      });
-      const ordinary = sandbox.close().catch((err: unknown) => err);
-      await vi.advanceTimersByTimeAsync(5000);
-      const error = await ordinary;
-      expect(error).toBeInstanceOf(SandboxError);
-      expect(error).not.toBeInstanceOf(SandboxTimeoutError);
-      mockGetNamespacedCustomObject.mockRejectedValue(notFound);
-      deletion.resolve({});
-      await waiting;
-      expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
-    });
-
-    it("keeps a retry UID-pinned after a foreground DELETE times out", async () => {
-      vi.useFakeTimers();
-      mockDeleteNamespacedCustomObject.mockReturnValueOnce(
-        new Promise(() => {}),
-      );
-      const sandbox = makeSandbox();
-      const waiting = sandbox
-        .close({ waitForTermination: true, timeoutMs: 100 })
-        .catch((err: unknown) => err);
-      await vi.advanceTimersByTimeAsync(100);
-      expect(await waiting).toBeInstanceOf(SandboxTimeoutError);
-
-      mockDeleteNamespacedCustomObject.mockResolvedValueOnce({});
       await sandbox.close();
       expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledTimes(2);
       expect(mockDeleteNamespacedCustomObject).toHaveBeenLastCalledWith(
@@ -419,6 +340,12 @@ describe("Sandbox", () => {
           },
         }),
       );
+    });
+
+    it("refuses to wait without the SandboxClaim UID", async () => {
+      const sandbox = new Sandbox(createTestInit({ waitForTermination: true }));
+      await expect(sandbox.close()).rejects.toThrow(SandboxError);
+      expect(mockDeleteNamespacedCustomObject).not.toHaveBeenCalled();
     });
   });
 

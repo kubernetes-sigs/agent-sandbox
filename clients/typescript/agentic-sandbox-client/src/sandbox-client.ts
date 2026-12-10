@@ -14,6 +14,7 @@
 
 import * as crypto from "node:crypto";
 import * as k8s from "@kubernetes/client-node";
+import { validateTimeoutMs } from "./commands.js";
 import { resolveInClusterHost, selectPodIP } from "./connection.js";
 import {
   CLAIM_API_GROUP,
@@ -461,6 +462,8 @@ function loadDefaultKubeConfig(): k8s.KubeConfig {
 export class SandboxClient {
   private readonly defaultNamespace: string;
   private readonly defaultSandboxReadyTimeout: number;
+  private readonly waitForTermination: boolean;
+  private readonly terminationTimeoutMs?: number;
   private readonly enableTracing: boolean;
   private readonly traceServiceName: string;
   private readonly logger: Logger;
@@ -526,6 +529,11 @@ export class SandboxClient {
     this.traceServiceName = options.traceServiceName ?? "sandbox-client";
     this.logger = resolveLogger(options.logger, options.quiet);
     this.sandboxdOptions = normalizeSandboxdOptions(options.sandboxd);
+    this.waitForTermination = options.waitForTermination ?? false;
+    if (options.terminationTimeoutMs !== undefined) {
+      validateTimeoutMs("terminationTimeoutMs", options.terminationTimeoutMs);
+    }
+    this.terminationTimeoutMs = options.terminationTimeoutMs;
 
     this.kubeConfig = options.kubeConfig ?? loadDefaultKubeConfig();
     this.customObjectsApi = this.kubeConfig.makeApiClient(k8s.CustomObjectsApi);
@@ -1436,6 +1444,8 @@ export class SandboxClient {
       claimUid,
       sandboxName: ready.sandboxName,
       sandboxUid: ready.sandboxUid,
+      waitForTermination: this.waitForTermination,
+      terminationTimeoutMs: this.terminationTimeoutMs,
       podName: ready.podName,
       podIP: ready.podIP,
       serviceFQDN: ready.serviceFQDN,

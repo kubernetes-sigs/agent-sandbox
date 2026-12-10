@@ -1295,6 +1295,75 @@ describe("SandboxClient (registry)", () => {
 
   // ===== getSandbox =====
 
+  describe("waitForTermination client option", () => {
+    it.each([
+      "deleteSandbox",
+      "deleteAll",
+    ])("%s deletes in the foreground and waits for the claim", async (method) => {
+      let deleted = false;
+      mockCreateNamespacedCustomObject.mockResolvedValueOnce({
+        metadata: { uid: "claim-uid" },
+      });
+      mockDeleteNamespacedCustomObject.mockImplementation(async () => {
+        deleted = true;
+        return {};
+      });
+      mockGetNamespacedCustomObject.mockImplementation(async ({ plural }) => {
+        if (plural !== CLAIM_PLURAL_NAME) {
+          return {
+            metadata: { name: "sb", uid: "sandbox-uid" },
+            status: { conditions: [{ type: "Ready", status: "True" }] },
+          };
+        }
+        if (deleted) {
+          throw Object.assign(new Error("Not Found"), { code: 404 });
+        }
+        return {
+          metadata: { uid: "claim-uid" },
+          status: { sandbox: { name: "sb" } },
+        };
+      });
+
+      const client = new SandboxClient({ waitForTermination: true });
+      const sandbox = await client.createSandbox("tpl", "default", {
+        claimName: "my-claim",
+      });
+      mockGetNamespacedCustomObject.mockClear();
+
+      if (method === "deleteSandbox") {
+        await client.deleteSandbox("my-claim");
+      } else {
+        await client.deleteAll();
+      }
+
+      expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          name: "my-claim",
+          body: {
+            propagationPolicy: "Foreground",
+            preconditions: { uid: "claim-uid" },
+          },
+        }),
+      );
+      // The claim was read back after the delete to confirm it is gone.
+      expect(mockGetNamespacedCustomObject).toHaveBeenCalledWith(
+        expect.objectContaining({
+          plural: CLAIM_PLURAL_NAME,
+          name: "my-claim",
+        }),
+      );
+      expect(sandbox.isActive).toBe(false);
+    });
+
+    it("rejects an invalid terminationTimeoutMs", () => {
+      for (const terminationTimeoutMs of [0, -1, 1.5, Number.NaN]) {
+        expect(() => new SandboxClient({ terminationTimeoutMs })).toThrow(
+          SandboxError,
+        );
+      }
+    });
+  });
+
   describe("cached resource identity", () => {
     it.each([
       ["createSandbox", "claim"],

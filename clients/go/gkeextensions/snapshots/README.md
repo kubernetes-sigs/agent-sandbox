@@ -9,10 +9,10 @@ latest snapshot, and restores it from a specific snapshot. It requires the
 
 - **`Client`** wraps the core SDK client and validates at construction that
   the cluster serves the `PodSnapshot` CRD. `CreateSandbox` and `GetSandbox`
-  return snapshot-aware handles. `DeleteSandbox` cleans up recorded manual
-  triggers before deleting the claim. `DeleteAll` and `EnableAutoCleanup`
-  delete claims first, then attempt trigger cleanup; cleanup failures are
-  logged without failing the deletion, so triggers may remain. The
+  return snapshot-aware handles. `DeleteSandbox` and `EnableAutoCleanup`
+  clean up recorded manual triggers before deleting claims; `DeleteAll`
+  deletes claims first, then attempts trigger cleanup. Cleanup failures
+  are logged without failing the deletion, so triggers may remain. The
   remaining client methods work unchanged.
 - **`Sandbox`** wraps a core SDK sandbox handle. `Suspend` takes a snapshot
   before terminating the pod (skip it with `WithoutSnapshot()`). `Resume`
@@ -30,44 +30,52 @@ different sandbox from another sandbox's snapshot.
 ## Usage
 
 ```go
-client, err := snapshots.NewClient(ctx, sandbox.Options{Namespace: "sandbox-test"})
-if err != nil {
-    // snapshots.ErrCRDNotInstalled means the controller is absent OR discovery
-    // returned 403: check discovery permissions before reinstalling anything.
-    log.Fatal(err)
-}
-
-sb, err := client.CreateSandbox(ctx, "python-counter-pool", "sandbox-test")
-if err != nil {
-    log.Fatal(err)
-}
-defer func() {
-    if err := sb.Close(context.Background()); err != nil {
-        log.Printf("sandbox close: %v", err)
+// run returns errors instead of calling log.Fatal so the deferred Close
+// also runs when a later operation fails.
+func run(ctx context.Context) error {
+    client, err := snapshots.NewClient(ctx, sandbox.Options{Namespace: "sandbox-test"})
+    if err != nil {
+        // snapshots.ErrCRDNotInstalled means the controller is absent OR discovery
+        // returned 403: check discovery permissions before reinstalling anything.
+        return err
     }
-}()
 
-snap, err := sb.Snapshots().Create(ctx, "my-first-snapshot")
-if err != nil {
-    log.Fatal(err)
-}
-fmt.Println(snap.UID)
+    sb, err := client.CreateSandbox(ctx, "python-counter-pool", "sandbox-test")
+    if err != nil {
+        return err
+    }
+    defer func() {
+        if err := sb.Close(context.Background()); err != nil {
+            log.Printf("sandbox close: %v", err)
+        }
+    }()
 
-if err = sb.Suspend(ctx); err != nil { // snapshots first, then suspends
-    log.Fatal(err)
-}
-res, err := sb.Resume(ctx) // restores from the latest snapshot
-if err != nil {
-    log.Fatal(err)
-}
-fmt.Println(res.RestoredFromSnapshot, res.SnapshotUID)
+    snap, err := sb.Snapshots().Create(ctx, "my-first-snapshot")
+    if err != nil {
+        return err
+    }
+    fmt.Println(snap.UID)
 
-if err = sb.Suspend(ctx, snapshots.WithoutSnapshot()); err != nil {
-    log.Fatal(err)
+    if err = sb.Suspend(ctx); err != nil { // snapshots first, then suspends
+        return err
+    }
+    res, err := sb.Resume(ctx) // restores from the latest snapshot
+    if err != nil {
+        return err
+    }
+    fmt.Println(res.RestoredFromSnapshot, res.SnapshotUID)
+
+    if err = sb.Suspend(ctx, snapshots.WithoutSnapshot()); err != nil {
+        return err
+    }
+    res, err = sb.Restore(ctx, snap.UID) // restores the specific snapshot
+    return err
 }
-res, err = sb.Restore(ctx, snap.UID) // restores the specific snapshot
-if err != nil {
-    log.Fatal(err)
+
+func main() {
+    if err := run(context.Background()); err != nil {
+        log.Fatal(err)
+    }
 }
 ```
 

@@ -14,6 +14,7 @@
 
 export { ProcessHandle, SandboxCommands } from "./commands.js";
 export {
+  RestoreVerificationError,
   SandboxClaimFailedError,
   SandboxClosedError,
   SandboxConnectionError,
@@ -28,8 +29,23 @@ export {
   SandboxTemplateNotFoundError,
   SandboxTimeoutError,
   SandboxWarmPoolNotFoundError,
+  SnapshotCRDNotInstalledError,
+  SnapshotFailedError,
+  SnapshotNotFoundError,
+  SnapshotNotSuspendedError,
+  SnapshotPartialFailureError,
 } from "./exceptions.js";
 export { SandboxFiles } from "./files.js";
+export {
+  PodSnapshotSandboxClient,
+  type RestoreResult,
+  SandboxWithSnapshotSupport,
+  type Snapshot,
+  type SnapshotCallOptions,
+  SnapshotEngine,
+  type SnapshotFilter,
+  type SnapshotSuspendOptions,
+} from "./gke-extensions/snapshots/index.js";
 export { Sandbox } from "./sandbox.js";
 export { SandboxClient } from "./sandbox-client.js";
 export type {

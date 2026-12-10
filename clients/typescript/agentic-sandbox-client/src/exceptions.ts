@@ -98,6 +98,64 @@ export class SandboxClosedError extends SandboxError {
 }
 
 /**
+ * Raised when the cluster does not serve the PodSnapshot CRD, so the GKE Pod
+ * Snapshot Controller is absent (or discovery is forbidden).
+ */
+export class SnapshotCRDNotInstalledError extends SandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, { ...options, telemetryCode: "snapshot_crd_not_installed" });
+  }
+}
+
+/**
+ * Raised when a snapshot does not exist for this sandbox.
+ */
+export class SnapshotNotFoundError extends SandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, { ...options, telemetryCode: "snapshot_not_found" });
+  }
+}
+
+/**
+ * Raised when a snapshot trigger reports Failed or Error.
+ */
+export class SnapshotFailedError extends SandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, { ...options, telemetryCode: "snapshot_failed" });
+  }
+}
+
+/**
+ * Raised when restore() is called on a running sandbox.
+ */
+export class SnapshotNotSuspendedError extends SandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, { ...options, telemetryCode: "snapshot_not_suspended" });
+  }
+}
+
+/**
+ * Raised when the pod came up but not from the expected snapshot.
+ */
+export class RestoreVerificationError extends SandboxError {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, { ...options, telemetryCode: "restore_verification" });
+  }
+}
+
+/**
+ * Raised when deleteAll() deleted some snapshots but failed on others.
+ * `deleted` lists the UIDs that were confirmed deleted.
+ */
+export class SnapshotPartialFailureError extends SandboxError {
+  readonly deleted: string[];
+  constructor(message: string, deleted: string[], options?: ErrorOptions) {
+    super(message, { ...options, telemetryCode: "snapshot_partial_failure" });
+    this.deleted = deleted;
+  }
+}
+
+/**
  * Fixed, low-cardinality classification of a sandboxd connection failure.
  * Never a free-form string: onFactory/tunnel code must map any underlying
  * cause into one of these before constructing SandboxConnectionError.
@@ -215,6 +273,42 @@ export function isK8s409(err: unknown): boolean {
   if (typeof err === "object" && err !== null) {
     const candidate = err as { code?: number; statusCode?: number };
     if (candidate.code === 409 || candidate.statusCode === 409) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true if the error is a Kubernetes 401 (Unauthorized).
+ * Handles both @kubernetes/client-node ApiException (.code / .statusCode).
+ */
+export function isK8s401(err: unknown): boolean {
+  if (typeof err === "object" && err !== null) {
+    const candidate = err as { code?: number; statusCode?: number };
+    if (candidate.code === 401 || candidate.statusCode === 401) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true if the error is a Kubernetes 403 (Forbidden).
+ * Handles both @kubernetes/client-node ApiException (.code / .statusCode).
+ */
+export function isK8s403(err: unknown): boolean {
+  if (typeof err === "object" && err !== null) {
+    const candidate = err as { code?: number; statusCode?: number };
+    if (candidate.code === 403 || candidate.statusCode === 403) return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true if the error is a Kubernetes 422 (Invalid), e.g. a JSON Patch
+ * test op that failed on the API server.
+ */
+export function isK8s422(err: unknown): boolean {
+  if (typeof err === "object" && err !== null) {
+    const candidate = err as { code?: number; statusCode?: number };
+    if (candidate.code === 422 || candidate.statusCode === 422) return true;
   }
   return false;
 }

@@ -24,7 +24,7 @@ To move an image from staging to the production registry, a **promotion process*
 This step can be automated by running `make release-promote TAG=vX.Y.Z`. This calls [`dev/tools/tag-promote-images`](../dev/tools/tag-promote-images) script which handles the promotion process.
 
 > [!IMPORTANT]
-> `make release-promote` by default also creates and pushes the git tag. You can use `SKIP_TAGGING=true` to skip tagging, or `ONLY_TAGGING=true` to only perform tagging. It requires `gh` authentication (`gh auth login`). Unless `ONLY_TAGGING=true` is set, it also requires the [`crane`](https://github.com/google/go-containerregistry/blob/main/cmd/crane/README.md) CLI on your `PATH` (`go install github.com/google/go-containerregistry/cmd/crane@latest`). `crane` reads the image tags and digests from the staging registry. The staging registry is public, so no `gcloud` authentication is required.
+> `make release-promote` by default also creates and pushes the git tag. You can use `SKIP_TAGGING=true` to skip tagging, or `ONLY_TAGGING=true` to only perform tagging. It requires `gh` authentication (`gh auth login`). Unless `ONLY_TAGGING=true` is set, it also requires the [`crane`](https://github.com/google/go-containerregistry/blob/main/cmd/crane/README.md) CLI on your `PATH` (`go install github.com/google/go-containerregistry/cmd/crane@v0.22.1`, the version that the release workflow uses). `crane` reads the image tags and digests from the staging registry. The staging registry is public, so no `gcloud` authentication is required.
 
 ## Automated Release Workflow
 

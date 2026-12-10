@@ -87,7 +87,7 @@ def check_environment(only_tagging=False):
     # so reading tags and digests from it needs no cloud credentials.
     if not only_tagging and not crane_available():
         print("❌ 'crane' CLI not found or not executable. It is required to read the staging registry.")
-        print("   Install it with 'go install github.com/google/go-containerregistry/cmd/crane@latest'")
+        print("   Install it with 'go install github.com/google/go-containerregistry/cmd/crane@v0.22.1'")
         print("   and make sure \"$(go env GOPATH)/bin\" is on your PATH.")
         sys.exit(1)
 

@@ -98,8 +98,9 @@ jobs:
       - name: Install crane
         run: |
           # crane reads image tags and digests from the public staging registry.
-          # This needs no cloud credentials.
-          go install github.com/google/go-containerregistry/cmd/crane@latest
+          # This needs no cloud credentials. The version is pinned so that a
+          # release run does not pick up a new crane without a change here.
+          go install github.com/google/go-containerregistry/cmd/crane@v0.22.1
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Clone k8s.io

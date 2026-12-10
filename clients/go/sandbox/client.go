@@ -283,14 +283,16 @@ func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string)
 	c.mu.Unlock()
 
 	if sb == nil && retry {
-		name, uid := failed.sb.claimRef()
-		if name != claimName || uid != failed.uid {
-			// The caller closed or reopened the handle after the failed
-			// delete, so the claim this call started closing is already
-			// gone. Closing the handle now would delete a later claim.
-			return nil
+		// If the caller closed or reopened the handle after the failed
+		// delete, the claim this call started closing is already gone, and
+		// closing the handle now would delete a later claim.
+		err := failed.sb.closeIfTracking(ctx, claimRef{name: claimName, uid: failed.uid})
+		if err != nil {
+			c.mu.Lock()
+			c.failedCloses[key] = failed
+			c.mu.Unlock()
 		}
-		sb = failed.sb
+		return err
 	}
 	if sb != nil {
 		_, uid := sb.claimRef()

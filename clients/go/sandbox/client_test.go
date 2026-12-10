@@ -966,6 +966,73 @@ func TestClient_DeleteSandbox_RetrySkipsReopenedHandle(t *testing.T) {
 	}
 }
 
+// TestClient_DeleteSandbox_RetrySkipsHandleReopenedDuringRetry checks that a
+// retried DeleteSandbox checks the handle's claim under the lifecycle lock, so
+// a Close and Open that finish while the retry waits for that lock are seen.
+func TestClient_DeleteSandbox_RetrySkipsHandleReopenedDuringRetry(t *testing.T) {
+	c, extensionsCS := newTestClient(t)
+	c.opts.WaitForTermination = true
+	c.opts.CleanupTimeout = 5 * time.Second
+	const claimName = "tracked-claim"
+	uid := types.UID("uid-" + claimName)
+
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default", UID: uid}}, nil
+	})
+	extensionsCS.PrependReactor("delete", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, nil
+	})
+	deletes := recordClaimDeletes(extensionsCS)
+
+	sb := &Sandbox{
+		k8s:  c.k8s,
+		log:  logr.Discard(),
+		opts: c.opts,
+		connector: &connector{
+			strategy:   &DirectStrategy{URL: "http://fake"},
+			httpClient: &http.Client{},
+		},
+		inflightOps:  &sync.WaitGroup{},
+		lifecycleSem: make(chan struct{}, 1),
+	}
+	sb.mu.Lock()
+	sb.claimName = claimName
+	sb.claimUID = uid
+	sb.mu.Unlock()
+	c.mu.Lock()
+	c.registry[Key{Namespace: "default", ClaimName: claimName}] = sb
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := c.DeleteSandbox(ctx, claimName, "default"); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("first DeleteSandbox: expected ErrTimeout, got %v", err)
+	}
+	sent := len(deletes())
+
+	// Hold the lifecycle lock as a concurrent Open would, start the retry,
+	// and switch the handle to a later claim before releasing the lock.
+	sb.lifecycleSem <- struct{}{}
+	done := make(chan error, 1)
+	go func() { done <- c.DeleteSandbox(context.Background(), claimName, "default") }()
+	time.Sleep(50 * time.Millisecond)
+	sb.mu.Lock()
+	sb.claimName = "later-claim"
+	sb.claimUID = "uid-later-claim"
+	sb.mu.Unlock()
+	<-sb.lifecycleSem
+
+	if err := <-done; err != nil {
+		t.Fatalf("retried DeleteSandbox: %v", err)
+	}
+	if got := deletes(); len(got) != sent {
+		t.Fatalf("retry sent %d more deletes, want none: %+v", len(got)-sent, got[sent:])
+	}
+	if name := sb.ClaimName(); name != "later-claim" {
+		t.Fatalf("retry closed the reopened handle; ClaimName = %q", name)
+	}
+}
+
 // TestClient_CreateSandbox_RedundantHandleKeepsSharedClaim guards the registry
 // re-check branch in CreateSandbox. The registry key is the server-assigned
 // (GenerateName) claim name, so a hit under our key means a concurrent

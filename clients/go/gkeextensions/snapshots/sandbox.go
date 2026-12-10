@@ -35,6 +35,10 @@ type Sandbox struct {
 	// onClosed evicts this wrapper from the owning client's cache after a
 	// successful Close; nil for handles built outside a Client.
 	onClosed func()
+	// client/cacheKey track the owning client's cache entry so Open can
+	// re-register after a new claim identity.
+	client   *Client
+	cacheKey wrapperKey
 
 	mu     sync.Mutex // guards engine
 	engine *Engine
@@ -85,10 +89,14 @@ func (s *Sandbox) Open(ctx context.Context) error {
 		s.mu.Lock()
 		// Publish only if no later lifecycle operation replaced the engine
 		// while this Open ran; a stale Open must not clobber it.
-		if s.engine == beforeEngine {
+		rebound := s.engine == beforeEngine
+		if rebound {
 			s.engine = newEngine(beforeEngine.k8s, beforeEngine.namespace, name, s.log)
 		}
 		s.mu.Unlock()
+		if rebound && s.client != nil {
+			s.client.reregister(ctx, s)
+		}
 	}
 	return nil
 }
@@ -100,11 +108,16 @@ const closeCleanupBudget = 30 * time.Second
 // claim through the core SDK. It logs cleanup failures and still deletes
 // the claim.
 func (s *Sandbox) Close(ctx context.Context) error {
+	e := s.Snapshots()
+	// Cancel and drain in-flight Creates so every trigger they recorded is
+	// in the list CleanupTriggers snapshots.
+	e.beginClose()
+	e.inflight.Wait()
 	// Detach from the caller's cancellation: an expired caller context must
 	// not skip trigger deletion, mirroring the core Close's detached cleanup.
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), closeCleanupBudget)
 	defer cancel()
-	if err := s.Snapshots().CleanupTriggers(cleanupCtx); err != nil {
+	if err := e.CleanupTriggers(cleanupCtx); err != nil {
 		s.log.Error(err, "manual trigger cleanup failed before close")
 	}
 	err := s.core().Close(ctx)
@@ -195,12 +208,14 @@ func (s *Sandbox) Resume(ctx context.Context, opts ...CallOption) (*RestoreResul
 	}
 	defer s.lifecycleMu.Unlock()
 	// One deadline covers listing, annotation propagation, the core resume,
-	// and restore verification.
-	if t := callTimeout(opts); t > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, t)
-		defer cancel()
+	// and restore verification. The default matches Restore; a shorter
+	// parent deadline still wins.
+	budget := callTimeout(opts)
+	if budget == 0 {
+		budget = defaultSnapshotTimeout
 	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
 	suspended, err := s.IsSuspended(ctx)
 	if err != nil {
 		return nil, err

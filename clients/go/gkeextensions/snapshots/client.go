@@ -246,6 +246,7 @@ func (c *Client) wrap(ctx context.Context, sb *sandbox.Sandbox, namespace string
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	w := newSandbox(sb, c.k8s, namespace, c.log)
+	w.client, w.cacheKey = c, key
 	w.claimUID, w.sandboxUID = claimUID, sandboxUID
 	if prev := c.wrappers[key]; prev != nil && prev.claimUID == claimUID && prev.sandboxUID == sandboxUID && claimUID != "" {
 		w.engine = prev.engine
@@ -255,8 +256,34 @@ func (c *Client) wrap(ctx context.Context, sb *sandbox.Sandbox, namespace string
 		c.wrappers = make(map[wrapperKey]*Sandbox)
 	}
 	c.wrappers[key] = w
-	// Evict on successful Close, but only this instance: an old handle must
-	// not drop a replacement that reused the claim name.
+	c.installEviction(w, key)
+	return w
+}
+
+// reregister moves a wrapper to the claim identity Open just created, so
+// DeleteAll and auto-cleanup still clean up its triggers.
+func (c *Client) reregister(ctx context.Context, s *Sandbox) {
+	ns := s.Snapshots().namespace
+	claimUID, sandboxUID := c.objectUIDs(ctx, s.core(), ns)
+	key := wrapperKey{namespace: ns, claim: s.ClaimName()}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if old := s.cacheKey; old != key && c.wrappers[old] == s {
+		delete(c.wrappers, old)
+	}
+	s.claimUID, s.sandboxUID = claimUID, sandboxUID
+	s.cacheKey = key
+	if c.wrappers == nil {
+		c.wrappers = make(map[wrapperKey]*Sandbox)
+	}
+	c.wrappers[key] = s
+	c.installEviction(s, key)
+}
+
+// installEviction evicts w on successful Close, but only this instance: an
+// old handle must not drop a replacement that reused the claim name.
+func (c *Client) installEviction(w *Sandbox, key wrapperKey) {
 	w.onClosed = func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -264,7 +291,6 @@ func (c *Client) wrap(ctx context.Context, sb *sandbox.Sandbox, namespace string
 			delete(c.wrappers, key)
 		}
 	}
-	return w
 }
 
 // objectUIDs reads the claim and sandbox UIDs so wrap can tell a reattach

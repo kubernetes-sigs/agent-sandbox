@@ -60,6 +60,8 @@ func TestSanitizeTriggerName(t *testing.T) {
 		{"My_Snapshot", "my-snapshot"},
 		{"", "snap"},
 		{"---", "snap"},
+		{".leading", "leading"},
+		{strings.Repeat("a", 37) + ".b", strings.Repeat("a", 37)}, // truncation leaves a trailing dot
 		{strings.Repeat("a", 80), strings.Repeat("a", 38)},
 	}
 	for _, tt := range tests {

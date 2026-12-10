@@ -9,14 +9,18 @@ latest snapshot, and restores it from a specific snapshot. It requires the
 
 - **`Client`** wraps the core SDK client and validates at construction that
   the cluster serves the `PodSnapshot` CRD. `CreateSandbox` and `GetSandbox`
-  return snapshot-aware handles. `DeleteSandbox`, `DeleteAll`, and
-  `EnableAutoCleanup` clean up the manual triggers their handles recorded
-  before deleting claims; the remaining client methods work unchanged.
+  return snapshot-aware handles. `DeleteSandbox` cleans up recorded manual
+  triggers before deleting the claim. `DeleteAll` and `EnableAutoCleanup`
+  delete claims first, then attempt trigger cleanup; cleanup failures are
+  logged without failing the deletion, so triggers may remain. The
+  remaining client methods work unchanged.
 - **`Sandbox`** wraps a core SDK sandbox handle. `Suspend` takes a snapshot
   before terminating the pod (skip it with `WithoutSnapshot()`). `Resume`
-  restores from the latest snapshot and verifies the restore. `Restore`
-  targets a specific snapshot. `Close` cleans up manual triggers before
-  deleting the claim.
+  restores from the latest snapshot and verifies the restore; with no Ready
+  snapshots it starts fresh and returns `RestoredFromSnapshot=false` without
+  verification, so check the result before assuming state was restored.
+  `Restore` targets a specific snapshot. `Close` cleans up manual triggers
+  before deleting the claim.
 - **`Engine`** (via `Sandbox.Snapshots()`) manages snapshots directly:
   `Create`, `List`, `Delete`, `DeleteAll`, and `CleanupTriggers`.
 
@@ -27,20 +31,44 @@ different sandbox from another sandbox's snapshot.
 
 ```go
 client, err := snapshots.NewClient(ctx, sandbox.Options{Namespace: "sandbox-test"})
-// handle err (snapshots.ErrCRDNotInstalled means the controller is absent)
+if err != nil {
+    // snapshots.ErrCRDNotInstalled means the controller is absent OR discovery
+    // returned 403: check discovery permissions before reinstalling anything.
+    log.Fatal(err)
+}
 
 sb, err := client.CreateSandbox(ctx, "python-counter-pool", "sandbox-test")
-defer sb.Close(context.Background())
+if err != nil {
+    log.Fatal(err)
+}
+defer func() {
+    if err := sb.Close(context.Background()); err != nil {
+        log.Printf("sandbox close: %v", err)
+    }
+}()
 
 snap, err := sb.Snapshots().Create(ctx, "my-first-snapshot")
+if err != nil {
+    log.Fatal(err)
+}
 fmt.Println(snap.UID)
 
-err = sb.Suspend(ctx)              // snapshots first, then suspends
-res, err := sb.Resume(ctx)         // restores from the latest snapshot
+if err = sb.Suspend(ctx); err != nil { // snapshots first, then suspends
+    log.Fatal(err)
+}
+res, err := sb.Resume(ctx) // restores from the latest snapshot
+if err != nil {
+    log.Fatal(err)
+}
 fmt.Println(res.RestoredFromSnapshot, res.SnapshotUID)
 
-err = sb.Suspend(ctx, snapshots.WithoutSnapshot())
+if err = sb.Suspend(ctx, snapshots.WithoutSnapshot()); err != nil {
+    log.Fatal(err)
+}
 res, err = sb.Restore(ctx, snap.UID) // restores the specific snapshot
+if err != nil {
+    log.Fatal(err)
+}
 ```
 
 Errors classify with `errors.Is`: `ErrCRDNotInstalled`, `ErrSnapshotNotFound`,
@@ -83,10 +111,13 @@ core SDK's `sandbox.ErrTimeout` and `sandbox.ErrSandboxDeleted`.
 ## Differences from the Python SDK
 
 - `Resume` pins the restore annotation to the latest snapshot's UID and
-  removes the annotation when it returns, on success and on failure. Python
-  clears the annotation and lets the controller choose the snapshot.
-- `Restore` also removes the restore annotation when it returns. Python
-  leaves the annotation on the claim.
+  removes it best-effort when it returns, on success and on failure.
+  Cleanup failures are logged without changing the operation's result, so
+  the annotation can remain on the claim; operators may need to inspect it.
+  Python clears the annotation and lets the controller choose the snapshot.
+- `Restore` also removes the restore annotation best-effort when it returns,
+  with the same logged-failure caveat. Python leaves the annotation on the
+  claim.
 - Suspend/Resume wait on Sandbox conditions (generation-gated) instead of
   polling pods, reusing the core Go SDK lifecycle.
 - Operations return `(result, error)` with sentinel errors instead of
@@ -99,9 +130,10 @@ core SDK's `sandbox.ErrTimeout` and `sandbox.ErrSandboxDeleted`.
 
 `integration_test.go` runs against a real GKE cluster when
 `INTEGRATION_TEST=1` is set; it is skipped otherwise. Configure the target
-with `SNAPSHOT_WARMPOOL` and `SNAPSHOT_NAMESPACE`:
+with `SNAPSHOT_WARMPOOL` and `SNAPSHOT_NAMESPACE`. The test uses a 15-minute
+context, so pass `-timeout 20m` to leave room for deferred cleanup:
 
 ```bash
 INTEGRATION_TEST=1 SNAPSHOT_WARMPOOL=python-counter-pool SNAPSHOT_NAMESPACE=sandbox-test \
-  go test -race ./clients/go/gkeextensions/snapshots/ -run TestIntegration -v
+  go test -race -timeout 20m ./clients/go/gkeextensions/snapshots/ -run TestIntegration -v
 ```

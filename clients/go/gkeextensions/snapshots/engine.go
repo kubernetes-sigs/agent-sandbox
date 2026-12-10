@@ -46,10 +46,28 @@ type Engine struct {
 
 	mu       sync.Mutex
 	triggers []string // manual triggers this engine created, for cleanup
+	closed   bool     // set by beginClose; rejects new Creates
+	inflight sync.WaitGroup
+
+	closeCtx    context.Context // canceled by beginClose to abort in-flight Creates
+	closeCancel context.CancelFunc
 }
 
 func newEngine(k8s *sandbox.K8sHelper, namespace, sandboxName string, log logr.Logger) *Engine {
-	return &Engine{k8s: k8s, namespace: namespace, sandboxName: sandboxName, log: log}
+	closeCtx, closeCancel := context.WithCancel(context.Background())
+	return &Engine{
+		k8s: k8s, namespace: namespace, sandboxName: sandboxName, log: log,
+		closeCtx: closeCtx, closeCancel: closeCancel,
+	}
+}
+
+// beginClose rejects new Creates and cancels in-flight ones so Close can
+// drain them before cleaning up triggers.
+func (e *Engine) beginClose() {
+	e.mu.Lock()
+	e.closed = true
+	e.mu.Unlock()
+	e.closeCancel()
 }
 
 func (e *Engine) podName(ctx context.Context) (string, error) {
@@ -73,7 +91,9 @@ func sanitizeTriggerName(name string, now time.Time) string {
 	if len(safe) > 38 {
 		safe = safe[:38]
 	}
-	safe = strings.Trim(safe, "-")
+	// Truncation can leave a trailing dot or hyphen; Kubernetes names must
+	// start and end alphanumeric.
+	safe = strings.Trim(safe, "-.")
 	if safe == "" {
 		safe = "snap"
 	}
@@ -86,8 +106,19 @@ func sanitizeTriggerName(name string, now time.Time) string {
 // GKE controller to complete it. The returned Snapshot.UID names the
 // PodSnapshot object.
 func (e *Engine) Create(ctx context.Context, name string, opts ...CallOption) (*Snapshot, error) {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return nil, fmt.Errorf("snapshots: sandbox handle is closed")
+	}
+	e.inflight.Add(1)
+	e.mu.Unlock()
+	defer e.inflight.Done()
+
 	ctx, cancel := context.WithTimeout(ctx, timeoutOr(opts, defaultSnapshotTimeout))
 	defer cancel()
+	stop := context.AfterFunc(e.closeCtx, cancel)
+	defer stop()
 
 	podName, err := e.podName(ctx)
 	if err != nil {

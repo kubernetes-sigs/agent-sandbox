@@ -461,3 +461,116 @@ func TestResume_RejectsConcurrentLifecycle(t *testing.T) {
 		t.Fatalf("err = %v, want concurrent-lifecycle rejection", err)
 	}
 }
+
+func TestOpen_ReregistersWrapperAfterRebind(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	_, agentsCS, extCS, dyn, _, h := newOpenedSandboxExt(t, cr)
+	h.RestConfig = discoveryServer(t, 200, podSnapshotResources)
+	c, err := NewClient(context.Background(), sandbox.Options{
+		Namespace: "default", WarmPoolName: "pool-test",
+		APIURL: "http://localhost:9999", SandboxReadyTimeout: 5 * time.Second,
+		Quiet: true, K8sHelper: h,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	w, err := c.CreateSandbox(context.Background(), "pool-test", "default")
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	if err := w.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// A second Open creates a new claim that resolves to a different sandbox.
+	cr2 := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr2.Name, cr2.UID = "sb-2", "uid-sb-2"
+	cr2.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-2"
+	seedSandbox(t, agentsCS, cr2)
+	extCS.PrependReactor("create", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+		claim := action.(ktesting.CreateAction).GetObject().(*extv1beta1.SandboxClaim)
+		if claim.Name == "" {
+			claim.Name = "claim-test-rebind"
+		}
+		claim.UID = types.UID("uid-claim-rebind")
+		claim.Status.SandboxStatus.Name = "sb-2"
+		if err := extCS.Tracker().Add(claim); err != nil {
+			return true, nil, err
+		}
+		return true, claim, nil // stop the chain: the harness reactor would re-stamp sb-1
+	})
+	if err := w.Open(context.Background()); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	key := wrapperKey{namespace: "default", claim: "claim-test-rebind"}
+	c.mu.Lock()
+	registered := c.wrappers[key] == w
+	c.mu.Unlock()
+	if !registered {
+		t.Fatal("reopened wrapper must be registered under the new claim identity")
+	}
+
+	// DeleteAll must clean up triggers recorded after the rebind.
+	completeTriggerOnCreate(dyn, "uid-2")
+	if _, err := w.Snapshots().Create(context.Background(), "t", WithTimeout(5*time.Second)); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	c.DeleteAll(context.Background())
+	list, err := dyn.Resource(manualTriggerGVR).Namespace("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list triggers: %v", err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("DeleteAll leaked %d triggers after rebind", len(list.Items))
+	}
+}
+
+func TestClose_CancelsAndDrainsInflightCreate(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, _, dyn, _, h := newOpenedSandbox(t, cr)
+	w := newSandbox(sb, h, "default", logr.Discard())
+
+	// The trigger never completes, so Create stays in flight until Close
+	// cancels it.
+	createErr := make(chan error, 1)
+	go func() {
+		_, err := w.Snapshots().Create(context.Background(), "t", WithTimeout(30*time.Second))
+		createErr <- err
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		w.engine.mu.Lock()
+		n := len(w.engine.triggers)
+		w.engine.mu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Create never recorded a trigger")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := w.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case err := <-createErr:
+		if err == nil {
+			t.Fatal("in-flight Create must fail after Close cancels it")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not drain the in-flight Create")
+	}
+	list, err := dyn.Resource(manualTriggerGVR).Namespace("default").List(context.Background(), metav1.ListOptions{})
+	if err != nil {
+		t.Fatalf("list triggers: %v", err)
+	}
+	if len(list.Items) != 0 {
+		t.Fatalf("Close leaked %d triggers from the drained Create", len(list.Items))
+	}
+	if _, err := w.Snapshots().Create(context.Background(), "t2"); err == nil {
+		t.Fatal("Create after Close must be rejected")
+	}
+}

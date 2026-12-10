@@ -581,7 +581,27 @@ func (r *SandboxClaimReconciler) checkExpiration(claim *extensionsv1beta1.Sandbo
 	}
 
 	finishedCondition := lifecycle.FinishedCondition(claim.Status.Conditions, string(v1beta1.SandboxConditionFinished))
-	return lifecycle.TimeLeft(time.Now(), claim.Spec.Lifecycle.ShutdownTime, claim.Spec.Lifecycle.TTLSecondsAfterFinished, finishedCondition)
+	shutdownTime := earliestTime(claim.Spec.Lifecycle.ShutdownTime, unboundDeadline(claim))
+	return lifecycle.TimeLeft(time.Now(), shutdownTime, claim.Spec.Lifecycle.TTLSecondsAfterFinished, finishedCondition)
+}
+
+// unboundDeadline returns when ttlAfterCreatedSeconds expires the claim, or nil
+// if the field is unset or the claim already has a Sandbox assigned.
+func unboundDeadline(claim *extensionsv1beta1.SandboxClaim) *metav1.Time {
+	ttl := claim.Spec.Lifecycle.TTLAfterCreatedSeconds
+	if ttl == nil || claim.Status.SandboxStatus.Name != "" ||
+		claim.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation] != "" {
+		return nil
+	}
+	deadline := metav1.NewTime(claim.CreationTimestamp.Add(time.Duration(*ttl) * time.Second))
+	return &deadline
+}
+
+func earliestTime(a, b *metav1.Time) *metav1.Time {
+	if a == nil || (b != nil && b.Before(a)) {
+		return b
+	}
+	return a
 }
 
 // reconcileActive handles the creation and updates of running sandboxes.

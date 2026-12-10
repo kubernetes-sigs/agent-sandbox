@@ -9981,3 +9981,48 @@ func TestSandboxClaimStatusBindingCacheLag(t *testing.T) {
 	require.Equal(t, "warm-sb-1", updated.Status.SandboxStatus.Name)
 	require.Equal(t, "warm-sb-1", updated.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation])
 }
+
+func TestCheckExpirationTTLAfterCreated(t *testing.T) {
+	ttl := int32(60)
+	created := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	future := metav1.NewTime(time.Now().Add(time.Hour))
+
+	tests := []struct {
+		name        string
+		lifecycle   *extensionsv1beta1.Lifecycle
+		annotations map[string]string
+		sandboxName string
+		wantExpired bool
+		wantPending bool
+	}{
+		{name: "unbound past ttl expires", lifecycle: &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl}, wantExpired: true},
+		{name: "assigned sandbox in status never expires", lifecycle: &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl}, sandboxName: "sb"},
+		{
+			name:        "assigned sandbox annotation never expires",
+			lifecycle:   &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl},
+			annotations: map[string]string{extensionsv1beta1.AssignedSandboxNameAnnotation: "sb"},
+		},
+		{name: "unset ttl does not expire", lifecycle: &extensionsv1beta1.Lifecycle{ShutdownTime: &future}},
+		{name: "earlier ttl wins over shutdownTime", lifecycle: &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl, ShutdownTime: &future}, wantExpired: true},
+		{
+			name:        "ttl not reached is pending",
+			lifecycle:   &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: new(int32(3600))},
+			wantPending: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			claim := &extensionsv1beta1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{CreationTimestamp: created, Annotations: tc.annotations},
+				Spec:       extensionsv1beta1.SandboxClaimSpec{Lifecycle: tc.lifecycle},
+			}
+			claim.Status.SandboxStatus.Name = tc.sandboxName
+
+			expired, left := (&SandboxClaimReconciler{}).checkExpiration(claim)
+			require.Equal(t, tc.wantExpired, expired)
+			if tc.wantPending {
+				require.Positive(t, left)
+			}
+		})
+	}
+}

@@ -31,16 +31,21 @@ type LifecycleApplyConfiguration struct {
 	// underlying Sandbox. Instead, the SandboxClaim controller enforces this
 	// expiration by deleting the Sandbox resources when the time is reached.
 	// If this field is omitted or set to nil, the SandboxClaim does not expire at a
-	// scheduled time. It can still expire through ttlSecondsAfterFinished.
+	// scheduled time. It can still expire through ttlSecondsAfterFinished or
+	// ttlAfterCreatedSeconds.
 	// This implies unsetting a Sandbox's ShutdownTime via SandboxClaim isn't supported.
 	ShutdownTime *v1.Time `json:"shutdownTime,omitempty"`
 	// ttlSecondsAfterFinished is how long after its Sandbox finishes the claim
 	// expires. The shutdownPolicy decides whether expiry deletes the claim.
 	// The timer starts from the mirrored Finished condition's LastTransitionTime.
 	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
+	// ttlAfterCreatedSeconds is how long after its creation the claim expires if it
+	// has no Sandbox assigned. Once the controller assigns a Sandbox, this field no
+	// longer applies. The shutdownPolicy decides whether expiry deletes the claim.
+	TTLAfterCreatedSeconds *int32 `json:"ttlAfterCreatedSeconds,omitempty"`
 	// shutdownPolicy determines what happens to the SandboxClaim object when it
-	// expires, either at shutdownTime or after ttlSecondsAfterFinished, whichever
-	// comes first. The controller always deletes the underlying Sandbox on expiry.
+	// expires, either at shutdownTime, after ttlSecondsAfterFinished or after
+	// ttlAfterCreatedSeconds, whichever comes first. The controller always deletes the underlying Sandbox on expiry.
 	// - Retain (default): the controller keeps the SandboxClaim and sets its Ready
 	// condition to False with reason ClaimExpired.
 	// - Delete: the controller deletes the SandboxClaim.
@@ -68,6 +73,14 @@ func (b *LifecycleApplyConfiguration) WithShutdownTime(value v1.Time) *Lifecycle
 // If called multiple times, the TTLSecondsAfterFinished field is set to the value of the last call.
 func (b *LifecycleApplyConfiguration) WithTTLSecondsAfterFinished(value int32) *LifecycleApplyConfiguration {
 	b.TTLSecondsAfterFinished = &value
+	return b
+}
+
+// WithTTLAfterCreatedSeconds sets the TTLAfterCreatedSeconds field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the TTLAfterCreatedSeconds field is set to the value of the last call.
+func (b *LifecycleApplyConfiguration) WithTTLAfterCreatedSeconds(value int32) *LifecycleApplyConfiguration {
+	b.TTLAfterCreatedSeconds = &value
 	return b
 }
 

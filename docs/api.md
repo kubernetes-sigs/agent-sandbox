@@ -363,6 +363,23 @@ _Appears in:_
 | `egress` _[NetworkPolicyEgressRule](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#networkpolicyegressrule-v1-networking) array_ | egress is a list of egress rules to be applied to the sandbox.<br />Traffic is allowed out of the sandbox if it matches at least one rule.<br />If this list is empty, all egress traffic is blocked (Default Deny). |  | Optional: \{\} <br /> |
 
 
+#### RollingUpdateSandboxWarmPool
+
+
+
+RollingUpdateSandboxWarmPool controls the desired behavior of a rolling update.
+
+
+
+_Appears in:_
+- [SandboxWarmPoolUpdateStrategy](#sandboxwarmpoolupdatestrategy)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `maxUnavailable` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#intorstring-intstr-util)_ | maxUnavailable is the maximum number of sandboxes that can be unavailable<br />during the update. Value can be an absolute number (ex: 5) or a percentage<br />of desired replicas (ex: 10%). Absolute number is calculated from percentage<br />by rounding down. This cannot be 0 if maxSurge is 0.<br />Defaults to 0 so warm capacity is preserved during rollouts. |  | XIntOrString: \{\} <br />Optional: \{\} <br /> |
+| `maxSurge` _[IntOrString](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#intorstring-intstr-util)_ | maxSurge is the maximum number of sandboxes that can be created above the<br />desired number of replicas during a rolling update. Value can be an absolute<br />number (ex: 5) or a percentage of desired replicas (ex: 25%). Absolute number<br />is calculated from percentage by rounding up. This cannot be 0 if maxUnavailable is 0.<br />Defaults to 25%. |  | XIntOrString: \{\} <br />Optional: \{\} <br /> |
+
+
 #### SandboxClaim
 
 
@@ -552,6 +569,7 @@ _Appears in:_
 | `sandboxTemplateRef` _[SandboxTemplateRef](#sandboxtemplateref)_ | sandboxTemplateRef - name of the SandboxTemplate to be used for creating a Sandbox<br />Warning: Any change to the json tag "sandboxTemplateRef" must be synchronized with the TemplateRefField constant. |  | Required: \{\} <br /> |
 | `updateStrategy` _[SandboxWarmPoolUpdateStrategy](#sandboxwarmpoolupdatestrategy)_ | updateStrategy controls how the pool replaces its stale sandboxes. A sandbox is<br />considered stale when the effective SandboxBlueprint derived from the referenced<br />SandboxTemplate (or the sandboxTemplateRef name) changes; metadata-only edits<br />(annotations or labels) do not make a sandbox stale and never trigger replacement.<br />It applies only to sandboxes still owned by the pool (i.e. unclaimed). Once a sandbox<br />is claimed by a SandboxClaim, ownership transfers to the claim and the pool no longer<br />manages or replaces it.<br />Defaults to OnReplenish. |  | Optional: \{\} <br /> |
 | `readinessGracePeriodSeconds` _integer_ | readinessGracePeriodSeconds is how long a sandbox in this pool may stay<br />non-Ready before the controller treats it as stuck and replaces it. The<br />period is counted from the later of the sandbox's creation and its Pod<br />being scheduled, not from when it last lost readiness. A sandbox whose Pod<br />is unschedulable or waiting on scheduling gates is held rather than<br />replaced. Pools backed by slow-starting runtimes generally<br />need a longer grace period than pools backed by fast ones.<br />If unset, the controller-level value is used (the<br />--sandbox-warm-pool-readiness-grace-period flag or the controller<br />ConfigMap), which defaults to 300 seconds.<br />Changing this field does not mark existing sandboxes stale. Shortening it<br />can still replace a non-Ready sandbox that is already older than the new<br />value.<br />The minimum is 30 seconds: a shorter period would delete members before<br />they could start, and the pool would keep recreating them. |  | Minimum: 30 <br />Optional: \{\} <br /> |
+| `minReadySeconds` _integer_ | minReadySeconds is the minimum number of seconds for which a newly Ready<br />warm pool sandbox must remain Ready before it is considered available<br />during a RollingUpdate (allowing stale sandboxes to be deleted and<br />preferring fresh sandboxes over stabilized stale stock during claim adoption).<br />Defaults to 0 (a sandbox is considered available as soon as it is Ready). |  | Minimum: 0 <br />Optional: \{\} <br /> |
 
 
 #### SandboxWarmPoolStatus
@@ -569,6 +587,8 @@ _Appears in:_
 | --- | --- | --- | --- |
 | `replicas` _integer_ | replicas is the total number of sandboxes in the pool. |  | Optional: \{\} <br /> |
 | `readyReplicas` _integer_ | readyReplicas is the total number of sandboxes in the pool that are in a ready state. |  | Optional: \{\} <br /> |
+| `updatedReplicas` _integer_ | updatedReplicas is the total number of active, pool-owned sandboxes that<br />match the referenced SandboxTemplate (both template reference identity and<br />effective SandboxBlueprint, i.e., non-stale per isSandboxStale).<br />Nil when member listing or effective template resolution fails (unknown);<br />explicit 0 when resolved and no active members match. |  | Minimum: 0 <br />Optional: \{\} <br /> |
+| `updatedReadyReplicas` _integer_ | updatedReadyReplicas is the total number of active, pool-owned sandboxes<br />that match the referenced SandboxTemplate (both template reference identity<br />and effective SandboxBlueprint, i.e., non-stale per isSandboxStale) and are<br />in a ready state.<br />Nil when member listing or effective template resolution fails (unknown);<br />explicit 0 when resolved and no active ready members match. |  | Minimum: 0 <br />Optional: \{\} <br /> |
 | `selector` _string_ | selector is the label selector used to find the pods in the pool. |  | Optional: \{\} <br /> |
 | `observedGeneration` _integer_ | observedGeneration is the most recent generation observed by the controller.<br />It corresponds to the SandboxWarmPool's metadata.generation, which is bumped<br />on spec mutations such as replicas changes. Note that SandboxTemplate content<br />changes do not bump the pool's generation, so this does not track template<br />rollout progress. |  | Minimum: 0 <br />Optional: \{\} <br /> |
 
@@ -586,7 +606,8 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `type` _[SandboxWarmPoolUpdateStrategyType](#sandboxwarmpoolupdatestrategytype)_ | type indicates the type of the SandboxWarmPoolUpdateStrategy.<br />Default is OnReplenish. | OnReplenish | Enum: [Recreate OnReplenish] <br />Optional: \{\} <br /> |
+| `type` _[SandboxWarmPoolUpdateStrategyType](#sandboxwarmpoolupdatestrategytype)_ | type indicates the type of the SandboxWarmPoolUpdateStrategy.<br />Default is OnReplenish. | OnReplenish | Enum: [Recreate OnReplenish RollingUpdate] <br />Optional: \{\} <br /> |
+| `rollingUpdate` _[RollingUpdateSandboxWarmPool](#rollingupdatesandboxwarmpool)_ | rollingUpdate specifies parameters used to control the desired behavior<br />of a rolling update. Only valid when type is RollingUpdate. |  | Optional: \{\} <br /> |
 
 
 #### SandboxWarmPoolUpdateStrategyType
@@ -597,7 +618,7 @@ SandboxWarmPoolUpdateStrategyType is a string enumeration type that enumerates
 all possible update strategies for the SandboxWarmPool controller.
 
 _Validation:_
-- Enum: [Recreate OnReplenish]
+- Enum: [Recreate OnReplenish RollingUpdate]
 
 _Appears in:_
 - [SandboxWarmPoolUpdateStrategy](#sandboxwarmpoolupdatestrategy)
@@ -606,6 +627,7 @@ _Appears in:_
 | --- | --- |
 | `Recreate` | RecreateSandboxWarmPoolUpdateStrategyType deletes stale unclaimed sandboxes immediately<br />so the pool only holds fresh sandboxes matching the current template. Already-claimed<br />sandboxes are never touched.<br />Note: This applies to changes in the template's SandboxBlueprint only. Changes to annotations, labels, or template-level policies do not trigger recreate.<br />When the SandboxBlueprint changes, the pool resets the podTemplate labels and annotations of<br />its unclaimed sandboxes to match, dropping any set directly on those sandboxes. The Sandbox<br />controller applies them to the existing Pods without restarting them. Edits that only matter<br />at Pod creation, such as an annotation an admission webhook reads, take effect only on new Pods.<br /> |
 | `OnReplenish` | OnReplenishSandboxWarmPoolUpdateStrategyType leaves stale unclaimed sandboxes in place.<br />A stale sandbox is only replaced with a fresh one when it is manually deleted, or when it<br />is claimed by a SandboxClaim (which removes it from the pool and triggers replenishment).<br />It does not apply podTemplate label and annotation edits to existing unclaimed sandboxes.<br />Already-claimed sandboxes are never touched.<br /> |
+| `RollingUpdate` | RollingUpdateSandboxWarmPoolUpdateStrategyType incrementally replaces stale unclaimed<br />sandboxes with fresh ones matching the current template while preserving warm availability<br />according to rollingUpdate.maxSurge and rollingUpdate.maxUnavailable. Already-claimed<br />sandboxes are never touched.<br /> |
 
 
 #### ShutdownPolicy

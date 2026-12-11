@@ -35,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
@@ -90,6 +91,11 @@ const (
 	// graceRequeueSlack pads the self-scheduled post-grace requeue so the
 	// re-evaluation lands strictly after the deadline despite clock jitter.
 	graceRequeueSlack = 2 * time.Second
+)
+
+var (
+	defaultRollingUpdateMaxSurge       = intstr.FromString("25%")
+	defaultRollingUpdateMaxUnavailable = intstr.FromInt32(0)
 )
 
 // graceRequeueJitterFactor spreads the self-scheduled post-grace requeues of
@@ -296,6 +302,22 @@ func (r *SandboxWarmPoolReconciler) noteReplenishCreates(key types.NamespacedNam
 	defer r.replenishMu.Unlock()
 	if st, ok := r.replenishState[key]; ok {
 		st.lastMembers += created
+	}
+}
+
+// noteReplenishDeletes lowers the pool's member baseline by the number of
+// rollout-initiated stale deletions just issued. Without this adjustment,
+// maxSurge: 0 waves would observe currentReplicas < lastMembers on the next
+// reconcile and arm ReplenishDelay against their own rollout deletions, while
+// concurrent Claim-adoption drops still trigger the hold as before.
+func (r *SandboxWarmPoolReconciler) noteReplenishDeletes(key types.NamespacedName, deleted int32) {
+	if r.ReplenishDelay <= 0 || deleted <= 0 {
+		return
+	}
+	r.replenishMu.Lock()
+	defer r.replenishMu.Unlock()
+	if st, ok := r.replenishState[key]; ok {
+		st.lastMembers = max(0, st.lastMembers-deleted)
 	}
 }
 
@@ -524,6 +546,8 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 		client.MatchingFields{sandboxWarmPoolLabelIndex: poolNameHash},
 	); err != nil {
 		logger.Error(err, "Failed to list sandboxes")
+		warmPool.Status.UpdatedReplicas = nil
+		warmPool.Status.UpdatedReadyReplicas = nil
 		return 0, err
 	}
 
@@ -533,11 +557,16 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	// for external consumer compatibility
 	template, currentPodTemplateHash, currentSandboxBlueprintHash, tmplErr := r.fetchTemplateAndHash(ctx, warmPool)
 
+	// Shared per-reconcile cache of blueprint hash staleness results so both
+	// filterActiveSandboxes and status/rolling-update partitioning avoid
+	// repeating expensive semantic DeepEqual comparisons.
+	vettedHashes := make(map[string]bool)
+
 	// Delete stale pods, filter pods by ownership and adopt orphans.
 	// inactiveReplicas counts members that cannot enter active status or delete
 	// paths but still occupy capacity: terminating members and unadopted
 	// orphans.
-	activeSandboxes, inactiveReplicas, allErrors := r.filterActiveSandboxes(ctx, poolKey, warmPool, sandboxList.Items, template, currentPodTemplateHash, currentSandboxBlueprintHash, tmplErr)
+	activeSandboxes, inactiveReplicas, allErrors := r.filterActiveSandboxes(ctx, poolKey, warmPool, sandboxList.Items, template, currentPodTemplateHash, currentSandboxBlueprintHash, tmplErr, vettedHashes)
 
 	now := r.clockNow()
 	var healthySandboxes []sandboxv1beta1.Sandbox
@@ -635,12 +664,73 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	warmPool.Status.Replicas = currentReplicas
 	warmPool.Status.Selector = labelSelector.String()
 
-	// Calculate ready replicas by checking Sandbox Ready condition
+	// Calculate ready replicas and, when the template is resolved, partition
+	// active members into fresh (matching current effective blueprint) vs.
+	// stale so status.updatedReplicas/updatedReadyReplicas and RollingUpdate
+	// share a single consistent evaluation per reconcile.
 	readyReplicas := int32(0)
-	for i := range activeSandboxes {
-		if isSandboxReady(&activeSandboxes[i]) {
-			readyReplicas++
+	var freshActiveCount int32
+	var freshAvailable int32
+	var unknownAvailable int32
+	var staleActive []sandboxv1beta1.Sandbox
+	var staleAvailable []sandboxv1beta1.Sandbox
+	var staleUnavailable []sandboxv1beta1.Sandbox
+	var nextMinReadyDeadline time.Duration
+	staleByUID := make(map[types.UID]bool)
+	minReadyDuration := minReadyDurationForPool(warmPool)
+
+	if tmplErr == nil {
+		updatedReplicas := int32(0)
+		updatedReadyReplicas := int32(0)
+		for i := range activeSandboxes {
+			sb := activeSandboxes[i]
+			ready := isSandboxReady(&sb)
+			if ready {
+				readyReplicas++
+			}
+			if r.isSandboxStale(ctx, &sb, template, currentSandboxBlueprintHash, vettedHashes) {
+				staleActive = append(staleActive, sb)
+				staleByUID[sb.UID] = true
+				// Any Ready stale sandbox is currently serving warm claims;
+				// minReadySeconds only gates newly created fresh replacements
+				// so recently-replenished Ready stale members are never
+				// bulk-deleted as "unavailable" when a rollout starts.
+				if ready {
+					staleAvailable = append(staleAvailable, sb)
+				} else {
+					staleUnavailable = append(staleUnavailable, sb)
+				}
+			} else {
+				freshActiveCount++
+				updatedReplicas++
+				if ready {
+					updatedReadyReplicas++
+					avail, rem := sandboxAvailability(&sb, minReadyDuration, now)
+					if avail {
+						freshAvailable++
+					} else if rem > 0 {
+						nextMinReadyDeadline = minNonZeroDuration(nextMinReadyDeadline, rem)
+					}
+				}
+			}
 		}
+		warmPool.Status.UpdatedReplicas = &updatedReplicas
+		warmPool.Status.UpdatedReadyReplicas = &updatedReadyReplicas
+	} else {
+		for i := range activeSandboxes {
+			sb := activeSandboxes[i]
+			if isSandboxReady(&sb) {
+				readyReplicas++
+				avail, rem := sandboxAvailability(&sb, minReadyDuration, now)
+				if avail {
+					unknownAvailable++
+				} else if rem > 0 {
+					nextMinReadyDeadline = minNonZeroDuration(nextMinReadyDeadline, rem)
+				}
+			}
+		}
+		warmPool.Status.UpdatedReplicas = nil
+		warmPool.Status.UpdatedReadyReplicas = nil
 	}
 	warmPool.Status.ReadyReplicas = readyReplicas
 
@@ -651,21 +741,54 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 
 	maxBatchSize := int32(r.MaxBatchSize)
 
+	updateStrategy := resolveUpdateStrategy(warmPool)
+	isRollingUpdate := updateStrategy == extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType &&
+		desiredReplicas > 0
+	isRollingOut := isRollingUpdate && tmplErr == nil && len(staleActive) > 0
+
+	maxTotal := desiredReplicas
+	minAvailable := desiredReplicas
+	if isRollingUpdate {
+		maxSurge, maxUnavailable := resolveRollingUpdateBounds(warmPool, desiredReplicas)
+		minAvailable = desiredReplicas - maxUnavailable
+		// Retain maxTotal = desired + maxSurge both while stale members remain
+		// and during transient template resolution errors (tmplErr != nil) so
+		// in-flight surge members are not deleted and recreated when a
+		// template fetch blips mid-rollout.
+		if isRollingOut || tmplErr != nil {
+			maxTotal = desiredReplicas + maxSurge
+		}
+	}
+
 	// Record the observed member count and check whether replacement creation
 	// should yield to a recent member drop (claim adoption burst). No-op when
 	// ReplenishDelay is zero.
 	replenishHold := r.observeMembersForReplenish(poolKey, currentReplicas, desiredReplicas, now)
 
+	// Compute how many fresh sandboxes to create this pass.
+	// - Steady state (!isRollingOut): never exceed desiredReplicas across
+	//   active + inactive members (#1215).
+	// - RollingUpdate active rollout: allow surging up to maxTotal
+	//   (desiredReplicas + maxSurge), while never creating more fresh active
+	//   members than desiredReplicas.
+	var wantCreate int32
+	if tmplErr == nil {
+		if isRollingOut {
+			neededFresh := max(0, desiredReplicas-freshActiveCount)
+			headroom := max(0, maxTotal-totalReplicas)
+			wantCreate = min(neededFresh, headroom)
+		} else if totalReplicas < desiredReplicas {
+			wantCreate = desiredReplicas - totalReplicas
+		}
+	}
+
 	// Create new sandboxes if we need more.
-	// Hard invariant: never create while the existing population (active,
-	// including non-Ready, plus terminating-still-present) already covers
-	// spec.replicas.
-	//
 	// The hold branch is keyed on the ACTIVE deficit (currentReplicas), not
 	// the population deficit (totalReplicas): a drop that is still draining
 	// as terminating members must keep the hold's wake-up armed, so that once
 	// the deletions are observed the remaining hold window (not a watch-event
-	// race) decides when refill starts.
+	// race) decides when refill starts. Pure surge creates (currentReplicas >=
+	// desiredReplicas) are never deferred by ReplenishDelay.
 	if replenishHold > 0 && currentReplicas < desiredReplicas && tmplErr == nil {
 		// Members recently dropped out of the pool (e.g. adopted by a burst
 		// of claims). Defer replacement creation so the burst gets the API
@@ -681,8 +804,8 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 			"deficit", desiredReplicas-currentReplicas,
 			"requeueAfter", replenishHold)
 		requeueAfter = minNonZeroDuration(requeueAfter, replenishHold)
-	} else if totalReplicas < desiredReplicas && tmplErr == nil {
-		deficit := min(desiredReplicas-totalReplicas, maxBatchSize)
+	} else if wantCreate > 0 && tmplErr == nil {
+		deficit := min(wantCreate, maxBatchSize)
 		// Shape first, then gate: the token bucket decides how many creates
 		// this pass may issue, and the expectations gate below decides
 		// whether issuing them against the current cache is safe.
@@ -753,66 +876,162 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 		}
 	}
 
-	// Delete excess sandboxes if we have too many. Like creates, excess
-	// deletes are computed from the cached list, so they are skipped while
-	// expectations are unsatisfied: a stale list could otherwise show a
+	// RollingUpdate stale deletion: delete unavailable stale members first
+	// (they do not reduce availableReplicas), then available stale members
+	// only while keeping availableReplicas >= desiredReplicas - maxUnavailable.
+	// Skipped when currentReplicas > maxTotal (excess deletion below trims
+	// down to maxTotal prioritizing stale members first).
+	if isRollingOut && currentReplicas <= maxTotal {
+		availableReplicas := freshAvailable + int32(len(staleAvailable))
+		deleteAvailableCount := min(int32(len(staleAvailable)), max(0, availableReplicas-minAvailable))
+		deleteStaleCount := min(int32(len(staleUnavailable))+deleteAvailableCount, maxBatchSize)
+		if deleteStaleCount > 0 {
+			if !expectationsSatisfiedBeforeList || !r.exp().SatisfiedExpectations(poolKey) {
+				logger.Info("Skipping rolling update stale deletion: waiting for in-flight creates/deletes to be observed",
+					"poolName", warmPool.Name)
+				requeueAfter = minNonZeroDuration(requeueAfter, expectationsPendingRequeueDelay)
+			} else {
+				// Delete unavailable stale sandboxes newest first, then
+				// available stale sandboxes oldest first so the oldest
+				// template revisions rotate out first.
+				slices.SortFunc(staleUnavailable, func(a, b sandboxv1beta1.Sandbox) int {
+					return b.CreationTimestamp.Compare(a.CreationTimestamp.Time)
+				})
+				slices.SortFunc(staleAvailable, func(a, b sandboxv1beta1.Sandbox) int {
+					return a.CreationTimestamp.Compare(b.CreationTimestamp.Time)
+				})
+				staleToDelete := make([]sandboxv1beta1.Sandbox, 0, deleteStaleCount)
+				staleToDelete = append(staleToDelete, staleUnavailable...)
+				staleToDelete = append(staleToDelete, staleAvailable[:deleteAvailableCount]...)
+				if int32(len(staleToDelete)) > deleteStaleCount {
+					staleToDelete = staleToDelete[:deleteStaleCount]
+				}
+				logger.Info("Deleting stale sandboxes for rolling update", "count", len(staleToDelete))
+				deleted, deleteErr := r.deletePoolSandboxesBatch(ctx, poolKey, staleToDelete)
+				r.noteReplenishDeletes(poolKey, deleted)
+				if deleteErr != nil {
+					logger.Error(deleteErr, "Failed to delete stale sandboxes during rolling update")
+					allErrors = errors.Join(allErrors, deleteErr)
+				}
+			}
+		}
+		if nextMinReadyDeadline > 0 {
+			requeueAfter = minNonZeroDuration(requeueAfter, nextMinReadyDeadline)
+		}
+	}
+
+	// Delete excess sandboxes if we have too many. While rolling out, the
+	// excess threshold is maxTotal (desiredReplicas + maxSurge) so surge
+	// sandboxes are preserved; otherwise it is desiredReplicas. Like creates,
+	// excess deletes are computed from the cached list, so they are skipped
+	// while expectations are unsatisfied: a stale list could otherwise show a
 	// phantom surplus and delete healthy sandboxes.
-	if currentReplicas > desiredReplicas {
+	if currentReplicas > maxTotal {
 		if !expectationsSatisfiedBeforeList || !r.exp().SatisfiedExpectations(poolKey) {
 			logger.Info("Skipping excess sandbox deletion: waiting for in-flight creates/deletes to be observed",
 				"poolName", warmPool.Name)
 			requeueAfter = minNonZeroDuration(requeueAfter, expectationsPendingRequeueDelay)
 		} else {
-			sandboxesToDelete := min(currentReplicas-desiredReplicas, maxBatchSize)
-			logger.Info("Deleting excess sandboxes", "count", sandboxesToDelete)
+			sandboxesToDelete := min(currentReplicas-maxTotal, maxBatchSize)
 
-			// Prioritize deleting unready sandboxes before ready ones,
-			// then newest first within each group.
-			slices.SortFunc(activeSandboxes, func(a, b sandboxv1beta1.Sandbox) int {
-				aReady := isSandboxReady(&a)
-				bReady := isSandboxReady(&b)
-				if aReady != bReady {
-					if aReady {
-						return 1 // a ready, b not ready -> b first (delete unready first)
+			// Classify excess candidates. Under RollingUpdate (whenever
+			// desiredReplicas > 0):
+			// - When tmplErr == nil, prioritize unavailable and stabilizing
+			//   (< minReadySeconds) fresh members ahead of available members,
+			//   and stale ahead of fresh within each tier:
+			//     0: unready stale
+			//     1: unready fresh
+			//     2: stabilizing fresh (Ready, < minReadySeconds)
+			//     3: available stale
+			//     4: available fresh
+			// - When tmplErr != nil, staleness is unknown, so apply a
+			//   conservative availability fallback: only stabilized Ready
+			//   members count toward availableReplicas, while all Ready members
+			//   (rank >= 3) are protected by availableBudget so a recently-Ready
+			//   stale member is never deleted when stabilizedReady <= minAvailable:
+			//     1: unready (unconstrained)
+			//     3: recently-Ready (< minReadySeconds, protected by availableBudget)
+			//     4: stabilized Ready (protected by availableBudget)
+			// Outside RollingUpdate, preserve the existing unready -> ready order.
+			excessRank := func(sb *sandboxv1beta1.Sandbox) int {
+				ready := isSandboxReady(sb)
+				if !isRollingUpdate {
+					if ready {
+						return 1
 					}
-					return -1 // b ready, a not ready -> a first
+					return 0
+				}
+				if tmplErr != nil {
+					if !ready {
+						return 1
+					}
+					if avail, _ := sandboxAvailability(sb, minReadyDuration, now); !avail {
+						return 3
+					}
+					return 4
+				}
+				if staleByUID[sb.UID] {
+					if ready {
+						return 3
+					}
+					return 0
+				}
+				if !ready {
+					return 1
+				}
+				if avail, _ := sandboxAvailability(sb, minReadyDuration, now); !avail {
+					return 2
+				}
+				return 4
+			}
+
+			slices.SortFunc(activeSandboxes, func(a, b sandboxv1beta1.Sandbox) int {
+				ra, rb := excessRank(&a), excessRank(&b)
+				if ra != rb {
+					if ra < rb {
+						return -1
+					}
+					return 1
+				}
+				if isRollingUpdate && tmplErr == nil && ra == 3 {
+					return a.CreationTimestamp.Compare(b.CreationTimestamp.Time) // oldest available stale first
 				}
 				return b.CreationTimestamp.Compare(a.CreationTimestamp.Time) // newest first
 			})
 
-			toDeleteCount := min(sandboxesToDelete, int32(len(activeSandboxes)))
-			// Parallel sandbox deletion with adaptive slow-start batching (starts with 1 and doubles on success)
-			_, deleteErr := slowStartBatch(ctx, int(toDeleteCount), 1, func(idx int) error {
-				sb := &activeSandboxes[idx]
-				r.exp().ExpectDeletion(poolKey, sb.UID)
-				err := r.deletePoolSandbox(ctx, sb)
-				if err == nil {
-					return nil
+			toDelete := make([]sandboxv1beta1.Sandbox, 0, min(sandboxesToDelete, int32(len(activeSandboxes))))
+			availableBudget := int32(0)
+			if isRollingUpdate {
+				availableReplicas := unknownAvailable
+				if tmplErr == nil {
+					availableReplicas = freshAvailable + int32(len(staleAvailable))
 				}
-				// No delete watch event will lower this expectation: on
-				// NotFound the object is already gone (its delete event may
-				// have fired before the expectation was raised), and on any
-				// other error nothing was deleted. Observe synthetically so
-				// the pool is not blocked until the expectations timeout —
-				// the same recovery kube's ReplicaSet controller applies to
-				// failed deletes.
-				r.exp().DeletionObserved(poolKey, sb.UID)
-				if k8serrors.IsNotFound(err) {
-					// Not an error for the batch: the desired outcome
-					// (sandbox gone) already holds.
-					return nil
-				}
-				if k8serrors.IsConflict(err) {
-					logger.V(4).Info("Skipping delete of sandbox changed since it was listed", "sandbox", sb.Name)
-					return nil
-				}
-				logger.Error(err, "Failed to delete sandbox", "sandbox", sb.Name, "namespace", sb.Namespace)
-				return err
-			})
-			if deleteErr != nil {
-				logger.Error(deleteErr, "Failed to delete pool sandboxes")
-				allErrors = errors.Join(allErrors, deleteErr)
+				availableBudget = max(0, availableReplicas-minAvailable)
 			}
+			for i := range activeSandboxes {
+				if int32(len(toDelete)) >= sandboxesToDelete {
+					break
+				}
+				sb := activeSandboxes[i]
+				if isRollingUpdate && excessRank(&sb) >= 3 {
+					if availableBudget <= 0 {
+						break
+					}
+					availableBudget--
+				}
+				toDelete = append(toDelete, sb)
+			}
+
+			if len(toDelete) > 0 {
+				logger.Info("Deleting excess sandboxes", "count", len(toDelete))
+				if _, deleteErr := r.deletePoolSandboxesBatch(ctx, poolKey, toDelete); deleteErr != nil {
+					logger.Error(deleteErr, "Failed to delete pool sandboxes")
+					allErrors = errors.Join(allErrors, deleteErr)
+				}
+			}
+		}
+		if isRollingUpdate && nextMinReadyDeadline > 0 {
+			requeueAfter = minNonZeroDuration(requeueAfter, nextMinReadyDeadline)
 		}
 	}
 
@@ -994,9 +1213,112 @@ func resolveUpdateStrategy(warmPool *extensionsv1beta1.SandboxWarmPool) extensio
 	switch warmPool.Spec.UpdateStrategy.Type {
 	case extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType:
 		return extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType
+	case extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType:
+		return extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType
 	default:
 		return extensionsv1beta1.OnReplenishSandboxWarmPoolUpdateStrategyType
 	}
+}
+
+// resolveRollingUpdateBounds computes the effective maxSurge and maxUnavailable
+// counts for a RollingUpdate on a pool with desired > 0 replicas.
+// Percentages follow Kubernetes Deployment rounding semantics (maxSurge rounds
+// up; maxUnavailable rounds down). If both resolve to 0 for a positive desired
+// replica count (for example, maxSurge: 0 with a small maxUnavailable percentage
+// on a small pool), maxUnavailable is clamped to 1 to prevent rollout deadlock.
+func resolveRollingUpdateBounds(warmPool *extensionsv1beta1.SandboxWarmPool, desired int32) (maxSurge, maxUnavailable int32) {
+	if desired <= 0 {
+		return 0, 0
+	}
+	surgeParam := &defaultRollingUpdateMaxSurge
+	unavailParam := &defaultRollingUpdateMaxUnavailable
+	if warmPool.Spec.UpdateStrategy != nil && warmPool.Spec.UpdateStrategy.RollingUpdate != nil {
+		if warmPool.Spec.UpdateStrategy.RollingUpdate.MaxSurge != nil {
+			surgeParam = warmPool.Spec.UpdateStrategy.RollingUpdate.MaxSurge
+		}
+		if warmPool.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable != nil {
+			unavailParam = warmPool.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable
+		}
+	}
+
+	surgeVal, err := intstr.GetScaledValueFromIntOrPercent(surgeParam, int(desired), true)
+	if err != nil || surgeVal < 0 {
+		surgeVal = 0
+	}
+	unavailVal, err := intstr.GetScaledValueFromIntOrPercent(unavailParam, int(desired), false)
+	if err != nil || unavailVal < 0 {
+		unavailVal = 0
+	}
+
+	maxSurge = int32(min(surgeVal, math.MaxInt32-int(desired)))
+	maxUnavailable = int32(min(unavailVal, int(desired)))
+	if maxSurge == 0 && maxUnavailable == 0 {
+		maxUnavailable = 1
+	}
+	return maxSurge, maxUnavailable
+}
+
+// minReadyDurationForPool returns the configured spec.minReadySeconds as a
+// time.Duration (0 when unset or non-positive).
+func minReadyDurationForPool(warmPool *extensionsv1beta1.SandboxWarmPool) time.Duration {
+	if warmPool == nil || warmPool.Spec.MinReadySeconds == nil || *warmPool.Spec.MinReadySeconds <= 0 {
+		return 0
+	}
+	return time.Duration(*warmPool.Spec.MinReadySeconds) * time.Second
+}
+
+// sandboxAvailability reports whether sb is Ready and has remained Ready for at
+// least minReadyDuration. When Ready but still within the stabilization window,
+// it returns (false, remaining) so the reconciler can schedule a deterministic
+// requeue.
+func sandboxAvailability(sb *sandboxv1beta1.Sandbox, minReadyDuration time.Duration, now time.Time) (bool, time.Duration) {
+	cond := meta.FindStatusCondition(sb.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		return false, 0
+	}
+	if minReadyDuration <= 0 || cond.LastTransitionTime.IsZero() {
+		return true, 0
+	}
+	elapsed := now.Sub(cond.LastTransitionTime.Time)
+	if elapsed >= minReadyDuration {
+		return true, 0
+	}
+	return false, minReadyDuration - elapsed
+}
+
+// deletePoolSandboxesBatch deletes the given pool-owned sandboxes in parallel
+// via slowStartBatch with deletion expectations and optimistic concurrency
+// preconditions (skipping NotFound and Conflict). It returns the number of
+// sandboxes whose delete call succeeded (excluding NotFound, Conflict, and
+// other errors).
+func (r *SandboxWarmPoolReconciler) deletePoolSandboxesBatch(ctx context.Context, poolKey types.NamespacedName, sandboxes []sandboxv1beta1.Sandbox) (int32, error) {
+	logger := log.FromContext(ctx)
+	var deleted atomic.Int32
+	_, deleteErr := slowStartBatch(ctx, len(sandboxes), 1, func(idx int) error {
+		sb := &sandboxes[idx]
+		r.exp().ExpectDeletion(poolKey, sb.UID)
+		err := r.deletePoolSandbox(ctx, sb)
+		if err == nil {
+			deleted.Add(1)
+			return nil
+		}
+		// No delete watch event will lower this expectation: on NotFound the
+		// object is already gone (its delete event may have fired before the
+		// expectation was raised), and on any other error nothing was deleted.
+		// Observe synthetically so the pool is not blocked until the
+		// expectations timeout.
+		r.exp().DeletionObserved(poolKey, sb.UID)
+		if k8serrors.IsNotFound(err) {
+			return nil
+		}
+		if k8serrors.IsConflict(err) {
+			logger.V(4).Info("Skipping delete of sandbox changed since it was listed", "sandbox", sb.Name)
+			return nil
+		}
+		logger.Error(err, "Failed to delete sandbox", "sandbox", sb.Name, "namespace", sb.Namespace)
+		return err
+	})
+	return deleted.Load(), deleteErr
 }
 
 // adoptSandbox sets this warmpool as the owner of an orphaned sandbox.
@@ -1048,13 +1370,15 @@ func setWarmLaunchTypeLabelIfNeeded(sb *sandboxv1beta1.Sandbox) bool {
 // could not be deleted, and orphans that could not be adopted. Non-active
 // members are excluded from status and delete paths, but the create path must
 // count them against spec.replicas (#1215).
-func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, poolKey types.NamespacedName, warmPool *extensionsv1beta1.SandboxWarmPool, sandboxes []sandboxv1beta1.Sandbox, template *extensionsv1beta1.SandboxTemplate, currentPodTemplateHash, currentSandboxBlueprintHash string, tmplErr error) ([]sandboxv1beta1.Sandbox, int32, error) {
+func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, poolKey types.NamespacedName, warmPool *extensionsv1beta1.SandboxWarmPool, sandboxes []sandboxv1beta1.Sandbox, template *extensionsv1beta1.SandboxTemplate, currentPodTemplateHash, currentSandboxBlueprintHash string, tmplErr error, vettedHashes map[string]bool) ([]sandboxv1beta1.Sandbox, int32, error) {
 	logger := log.FromContext(ctx)
 	var activeSandboxes []sandboxv1beta1.Sandbox
 	inactiveReplicas := int32(0)
 	var allErrors error
 
-	vettedHashes := make(map[string]bool)
+	if vettedHashes == nil {
+		vettedHashes = make(map[string]bool)
+	}
 
 	var (
 		adoptChecked bool
@@ -1067,7 +1391,8 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 	if raw := warmPool.Spec.UpdateStrategy; raw != nil &&
 		raw.Type != "" &&
 		raw.Type != extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType &&
-		raw.Type != extensionsv1beta1.OnReplenishSandboxWarmPoolUpdateStrategyType {
+		raw.Type != extensionsv1beta1.OnReplenishSandboxWarmPoolUpdateStrategyType &&
+		raw.Type != extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType {
 		logger.Info("Unknown update strategy, defaulting to OnReplenish", "strategy", raw.Type)
 	}
 
@@ -1278,6 +1603,51 @@ func computePodTemplateHash(template *extensionsv1beta1.SandboxTemplate) (string
 		return "", fmt.Errorf("failed to marshal pod template for hashing: %w", err)
 	}
 	return sandboxcontrollers.NameHash(string(specJSON)), nil
+}
+
+type semanticBlueprintForHash struct {
+	PodSpec              corev1.PodSpec                       `json:"podSpec"`
+	VolumeClaimTemplates []semanticVolumeClaimTemplateForHash `json:"volumeClaimTemplates,omitempty"`
+	Service              *bool                                `json:"service,omitempty"`
+	FailedPodPolicy      sandboxv1beta1.FailedPodPolicy       `json:"failedPodPolicy"`
+}
+
+type semanticVolumeClaimTemplateForHash struct {
+	Name string                           `json:"name"`
+	Spec corev1.PersistentVolumeClaimSpec `json:"spec"`
+}
+
+// computeSemanticBlueprintHash hashes the semantic fields compared by
+// compareSandboxBlueprint (PodTemplate.Spec, VolumeClaimTemplates name+spec,
+// Service, and normalized FailedPodPolicy), excluding PodTemplate and PVC
+// ObjectMeta.
+func computeSemanticBlueprintHash(blueprint *sandboxv1beta1.SandboxBlueprint) (string, error) {
+	vcts := make([]semanticVolumeClaimTemplateForHash, 0, len(blueprint.VolumeClaimTemplates))
+	for _, vct := range blueprint.VolumeClaimTemplates {
+		vcts = append(vcts, semanticVolumeClaimTemplateForHash{
+			Name: vct.Name,
+			Spec: vct.Spec,
+		})
+	}
+	payload := semanticBlueprintForHash{
+		PodSpec:              blueprint.PodTemplate.Spec,
+		VolumeClaimTemplates: vcts,
+		Service:              blueprint.Service,
+		FailedPodPolicy:      normalizeFailedPodPolicy(blueprint.FailedPodPolicy),
+	}
+	specJSON, err := json.Marshal(payload)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal semantic sandbox blueprint for hashing: %w", err)
+	}
+	return sandboxcontrollers.NameHash(string(specJSON)), nil
+}
+
+// computeTemplateSemanticBlueprintHash computes the semantic blueprint hash for
+// template after applying ApplySandboxSecureDefaults to match pool-created Sandboxes.
+func computeTemplateSemanticBlueprintHash(template *extensionsv1beta1.SandboxTemplate) (string, error) {
+	bp := template.Spec.SandboxBlueprint.DeepCopy()
+	ApplySandboxSecureDefaults(template, &bp.PodTemplate.Spec)
+	return computeSemanticBlueprintHash(bp)
 }
 
 // computeSandboxBlueprintHash computes a hash of the sandbox template's Spec.SandboxBlueprint.

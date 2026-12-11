@@ -17,6 +17,7 @@ package v1beta1
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // NOTE: json tags are required. Any new fields you add must have json tags for the fields to be serialized.
@@ -79,11 +80,20 @@ type SandboxWarmPoolSpec struct {
 	// +kubebuilder:validation:Minimum=30
 	// +optional
 	ReadinessGracePeriodSeconds *int32 `json:"readinessGracePeriodSeconds,omitempty"`
+
+	// minReadySeconds is the minimum number of seconds for which a newly Ready
+	// warm pool sandbox must remain Ready before it is considered available
+	// during a RollingUpdate (allowing stale sandboxes to be deleted and
+	// preferring fresh sandboxes over stabilized stale stock during claim adoption).
+	// Defaults to 0 (a sandbox is considered available as soon as it is Ready).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MinReadySeconds *int32 `json:"minReadySeconds,omitempty"`
 }
 
 // SandboxWarmPoolUpdateStrategyType is a string enumeration type that enumerates
 // all possible update strategies for the SandboxWarmPool controller.
-// +kubebuilder:validation:Enum=Recreate;OnReplenish
+// +kubebuilder:validation:Enum=Recreate;OnReplenish;RollingUpdate
 type SandboxWarmPoolUpdateStrategyType string
 
 const (
@@ -102,15 +112,50 @@ const (
 	// It does not apply podTemplate label and annotation edits to existing unclaimed sandboxes.
 	// Already-claimed sandboxes are never touched.
 	OnReplenishSandboxWarmPoolUpdateStrategyType SandboxWarmPoolUpdateStrategyType = "OnReplenish"
+	// RollingUpdateSandboxWarmPoolUpdateStrategyType incrementally replaces stale unclaimed
+	// sandboxes with fresh ones matching the current template while preserving warm availability
+	// according to rollingUpdate.maxSurge and rollingUpdate.maxUnavailable. Already-claimed
+	// sandboxes are never touched.
+	RollingUpdateSandboxWarmPoolUpdateStrategyType SandboxWarmPoolUpdateStrategyType = "RollingUpdate"
 )
 
 // SandboxWarmPoolUpdateStrategy defines the update strategy for the SandboxWarmPool.
+// +kubebuilder:validation:XValidation:rule="(has(self.type) && self.type == 'RollingUpdate') || !has(self.rollingUpdate)",message="rollingUpdate may only be specified when type is RollingUpdate"
 type SandboxWarmPoolUpdateStrategy struct {
 	// type indicates the type of the SandboxWarmPoolUpdateStrategy.
 	// Default is OnReplenish.
 	// +kubebuilder:default=OnReplenish
 	// +optional
 	Type SandboxWarmPoolUpdateStrategyType `json:"type,omitempty"`
+
+	// rollingUpdate specifies parameters used to control the desired behavior
+	// of a rolling update. Only valid when type is RollingUpdate.
+	// +optional
+	RollingUpdate *RollingUpdateSandboxWarmPool `json:"rollingUpdate,omitempty"`
+}
+
+// RollingUpdateSandboxWarmPool controls the desired behavior of a rolling update.
+// +kubebuilder:validation:XValidation:rule="!((!has(self.maxUnavailable) || (type(self.maxUnavailable) == int ? self.maxUnavailable == 0 : self.maxUnavailable == '0%')) && (has(self.maxSurge) && (type(self.maxSurge) == int ? self.maxSurge == 0 : self.maxSurge == '0%')))",message="maxUnavailable and maxSurge cannot both be 0"
+type RollingUpdateSandboxWarmPool struct {
+	// maxUnavailable is the maximum number of sandboxes that can be unavailable
+	// during the update. Value can be an absolute number (ex: 5) or a percentage
+	// of desired replicas (ex: 10%). Absolute number is calculated from percentage
+	// by rounding down. This cannot be 0 if maxSurge is 0.
+	// Defaults to 0 so warm capacity is preserved during rollouts.
+	// +optional
+	// +kubebuilder:validation:XIntOrString
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self >= 0 : self.matches('^(100|[1-9]?[0-9])%$')",message="maxUnavailable must be a non-negative integer or a percentage between 0% and 100%"
+	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
+
+	// maxSurge is the maximum number of sandboxes that can be created above the
+	// desired number of replicas during a rolling update. Value can be an absolute
+	// number (ex: 5) or a percentage of desired replicas (ex: 25%). Absolute number
+	// is calculated from percentage by rounding up. This cannot be 0 if maxUnavailable is 0.
+	// Defaults to 25%.
+	// +optional
+	// +kubebuilder:validation:XIntOrString
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self >= 0 : self.matches('^(0|[1-9][0-9]*)%$')",message="maxSurge must be a non-negative integer or a non-negative percentage"
+	MaxSurge *intstr.IntOrString `json:"maxSurge,omitempty"`
 }
 
 // SandboxWarmPoolStatus defines the observed state of SandboxWarmPool.
@@ -122,6 +167,25 @@ type SandboxWarmPoolStatus struct {
 	// readyReplicas is the total number of sandboxes in the pool that are in a ready state.
 	// +optional
 	ReadyReplicas int32 `json:"readyReplicas,omitempty"`
+
+	// updatedReplicas is the total number of active, pool-owned sandboxes that
+	// match the referenced SandboxTemplate (both template reference identity and
+	// effective SandboxBlueprint, i.e., non-stale per isSandboxStale).
+	// Nil when member listing or effective template resolution fails (unknown);
+	// explicit 0 when resolved and no active members match.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	UpdatedReplicas *int32 `json:"updatedReplicas,omitempty"`
+
+	// updatedReadyReplicas is the total number of active, pool-owned sandboxes
+	// that match the referenced SandboxTemplate (both template reference identity
+	// and effective SandboxBlueprint, i.e., non-stale per isSandboxStale) and are
+	// in a ready state.
+	// Nil when member listing or effective template resolution fails (unknown);
+	// explicit 0 when resolved and no active ready members match.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	UpdatedReadyReplicas *int32 `json:"updatedReadyReplicas,omitempty"`
 
 	// selector is the label selector used to find the pods in the pool.
 	// +optional

@@ -80,8 +80,10 @@ func main() {
 ```
 
 Errors classify with `errors.Is`: `ErrCRDNotInstalled`, `ErrSnapshotNotFound`,
-`ErrSnapshotFailed`, `ErrNotSuspended`, `ErrRestoreVerification`, plus the
-core SDK's `sandbox.ErrTimeout` and `sandbox.ErrSandboxDeleted`.
+`ErrSnapshotFailed`, `ErrNotSuspended`, `ErrRestoreVerification`,
+`ErrLifecycleBusy` (another suspend/resume/restore is running; retry after it
+completes), plus the core SDK's `sandbox.ErrTimeout` and
+`sandbox.ErrSandboxDeleted`.
 
 ## Prerequisites
 

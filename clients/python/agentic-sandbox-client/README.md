@@ -36,11 +36,13 @@ Before using the client in Gateway Mode or Tunnel Mode, deploy the `sandbox-rout
 
 2.  **Create a Sandbox Warmpool:**
 
-    Ensure a `SandboxWarmPool` exists in your target namespace. The test_client.py
+    Create a `SandboxTemplate` and `SandboxWarmPool` in your target namespace. The test_client.py
     uses the [python-runtime-sandbox](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/python-runtime-sandbox) image.
 
     ```bash
-    kubectl apply -f python-sandbox-warmpool.yaml
+    export SANDBOX_NAMESPACE=default SANDBOX_TEMPLATE_NAME=python-sandbox-template SANDBOX_WARMPOOL_NAME=python-sandbox-warmpool
+    envsubst < python-sandbox-template.yaml | kubectl apply -f -
+    envsubst < python-sandbox-warmpool.yaml | kubectl apply -f -
     ```
 
 ## Installation
@@ -193,7 +195,9 @@ sandbox = client.create_sandbox(
 
 Setting `env` populates `SandboxClaim.spec.env`, which forces a cold start
 from the warm pool template instead of adopting a pre-warmed pod. This may
-increase startup latency.
+increase startup latency. SandboxTemplate must set
+`envVarsInjectionPolicy: Allowed`, or `Overrides` to also replace variables the
+template sets.
 
 ### 3. Legacy Runtime In-Cluster Mode (Direct Pod Connection)
 
@@ -625,8 +629,8 @@ since [#2164](https://github.com/kubernetes-sigs/agent-sandbox/pull/2164).
 sandbox = client.create_sandbox(
     warmpool="python-sandbox-warmpool",
     namespace="default",
-    labels={"team": "platform"},            # on the SandboxClaim object
-    pod_labels={"client-id": "tenant-a"},   # on the running Pod
+    labels={"team": "platform"},  # on the SandboxClaim object
+    pod_labels={"sandbox.users.io/client-id": "tenant-a"},  # on the running Pod
     pod_annotations={"owner": "tenant-a"},  # on the running Pod
 )
 ```
@@ -641,7 +645,8 @@ Behavioral notes:
   Overrides" rule, and the reconcile errors.
 - Client-side validation only checks RFC-1123 label syntax. The controller's
   domain allow-list and system-label restrictions are enforced server-side and
-  are not replicated client-side.
+  are not replicated client-side. `pod_labels` keys need a domain prefix from
+  that allow-list, which defaults to `sandbox.users.io`.
 
 ### 11. Deterministic, Retry-Safe Claim Creation
 

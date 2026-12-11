@@ -39,6 +39,7 @@ class ExecuteResponse(BaseModel):
 
 
 ALLOWED_COMMANDS = {"ls", "echo", "cat", "grep", "pwd", "zip", "unzip", "mv", "curl"}
+EXECUTE_COMMAND_TIMEOUT_SECONDS = 120
 
 WORKING_DIR = "/app" if os.path.isdir("/app") else os.getcwd()
 
@@ -92,7 +93,7 @@ async def execute_command(request: ExecuteRequest):
             capture_output=True,
             text=True,
             cwd=WORKING_DIR,
-            timeout=30,
+            timeout=EXECUTE_COMMAND_TIMEOUT_SECONDS,
         )
         return ExecuteResponse(
             stdout=process.stdout,

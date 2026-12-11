@@ -56,7 +56,22 @@ def test_execute_allowed_command_success(mock_run, working_dir):
     called_args, called_kwargs = mock_run.call_args
     assert called_args[0] == ["echo", "hi"]
     assert called_kwargs["cwd"] == str(working_dir)
-    assert called_kwargs["timeout"] == 30
+    assert called_kwargs["timeout"] == main.EXECUTE_COMMAND_TIMEOUT_SECONDS
+
+
+
+@patch("main.subprocess.run")
+def test_execute_success_can_include_stderr(mock_run):
+    mock_run.return_value = MagicMock(stdout="downloaded\n", stderr="curl progress", returncode=0)
+
+    response = client.post("/execute", json={"command": "curl -L -o /tmp/data https://example.test/data"})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "stdout": "downloaded\n",
+        "stderr": "curl progress",
+        "exit_code": 0,
+    }
 
 
 @patch("main.subprocess.run")
@@ -92,7 +107,7 @@ def test_execute_empty_command_is_rejected(mock_run):
 
 @patch("main.subprocess.run")
 def test_execute_timeout_is_reported(mock_run):
-    mock_run.side_effect = subprocess.TimeoutExpired(cmd=["ls"], timeout=30)
+    mock_run.side_effect = subprocess.TimeoutExpired(cmd=["ls"], timeout=main.EXECUTE_COMMAND_TIMEOUT_SECONDS)
 
     response = client.post("/execute", json={"command": "ls"})
 

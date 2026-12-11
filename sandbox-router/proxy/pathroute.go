@@ -219,7 +219,10 @@ func splitHostLoose(host string) (name, port string) {
 	if h, p, err := net.SplitHostPort(host); err == nil {
 		return h, p
 	}
-	return strings.Trim(host, "[]"), ""
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		return host[1 : len(host)-1], ""
+	}
+	return host, ""
 }
 
 // rewriteSetCookiePath rescopes every Path attribute of one upstream

@@ -664,6 +664,18 @@ async def test_lookup_of_a_missing_claim_fails_without_watching(sdk_client):
 
 
 @pytest.mark.asyncio
+async def test_lookup_of_a_terminating_claim_fails(sdk_client):
+    api, client, _ = sdk_client
+    seed_claim(api)
+    claim = api.objects[(C.CLAIM_PLURAL_NAME, 'default', 'workflow-a')]
+    claim['metadata']['deletionTimestamp'] = '2026-12-06T00:00:00Z'
+    with pytest.raises(SandboxNotFoundError, match='terminating'):
+        await invoke(client.get_sandbox, 'workflow-a')
+    assert client._active_connection_sandboxes == {}
+    assert api.deletes == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('tracked_by', ['create_sandbox', 'get_sandbox'])
 async def test_terminate_stops_tracking_the_handle(sdk_client, tracked_by):
     _, client, _ = sdk_client

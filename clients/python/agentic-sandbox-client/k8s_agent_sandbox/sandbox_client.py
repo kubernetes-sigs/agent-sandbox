@@ -331,7 +331,12 @@ class SandboxClient(Generic[T]):
             claim_object = self.k8s_helper.get_sandbox_claim(claim_name, namespace)
             if not claim_object:
                 raise SandboxNotFoundError(f"SandboxClaim '{claim_name}' not found in namespace '{namespace}'.")
-            sandbox_id = self.k8s_helper.resolve_sandbox_name(claim_name, namespace, timeout=resolve_timeout, initial_claim=claim_object)
+            # The claim's UID makes the lookup reject a terminating claim.
+            claim_uid = (claim_object.get("metadata") or {}).get("uid")
+            sandbox_id = self.k8s_helper.resolve_sandbox_name(
+                claim_name, namespace, timeout=resolve_timeout,
+                expected_uid=claim_uid, initial_claim=claim_object,
+            )
             sandbox_object = self.k8s_helper.get_sandbox(sandbox_id, namespace)
             if not sandbox_object:
                 raise SandboxNotFoundError(f"Underlying Sandbox '{sandbox_id}' not found.")

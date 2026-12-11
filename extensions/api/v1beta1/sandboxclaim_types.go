@@ -61,7 +61,7 @@ type Lifecycle struct {
 	// underlying Sandbox. Instead, the SandboxClaim controller enforces this
 	// expiration by deleting the Sandbox resources when the time is reached.
 	// If this field is omitted or set to nil, the SandboxClaim does not expire at a
-	// scheduled time. It can still expire through ttlSecondsAfterFinished.
+	// scheduled time. Either TTL can still cause expiry.
 	// This implies unsetting a Sandbox's ShutdownTime via SandboxClaim isn't supported.
 	// +kubebuilder:validation:Format="date-time"
 	// +optional
@@ -74,9 +74,18 @@ type Lifecycle struct {
 	// +optional
 	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
 
+	// ttlSecondsAfterCreated is how long after its creation the claim expires.
+	// The timer starts from the SandboxClaim's metadata.creationTimestamp.
+	// The controller derives the deadline on each reconciliation without
+	// modifying the spec, so changes to the TTL take effect on the next reconcile.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	TTLSecondsAfterCreated *int32 `json:"ttlSecondsAfterCreated,omitempty"`
+
 	// shutdownPolicy determines what happens to the SandboxClaim object when it
-	// expires, either at shutdownTime or after ttlSecondsAfterFinished, whichever
-	// comes first. The controller always deletes the underlying Sandbox on expiry.
+	// expires. The earliest deadline from shutdownTime, ttlSecondsAfterFinished,
+	// or ttlSecondsAfterCreated wins. The controller always deletes the
+	// underlying Sandbox on expiry.
 	//   - Retain (default): the controller keeps the SandboxClaim and sets its Ready
 	//     condition to False with reason ClaimExpired.
 	//   - Delete: the controller deletes the SandboxClaim.

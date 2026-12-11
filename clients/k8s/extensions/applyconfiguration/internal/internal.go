@@ -2568,6 +2568,9 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: shutdownTime
       type:
         namedType: Time.v1.meta.apis.pkg.apimachinery.k8s.io
+    - name: ttlSecondsAfterCreated
+      type:
+        scalar: numeric
     - name: ttlSecondsAfterFinished
       type:
         scalar: numeric
@@ -2757,6 +2760,9 @@ var schemaYAML = typed.YAMLObject(`types:
       type:
         namedType: io.k8s.sigs.agent-sandbox.extensions.api.v1beta1.SandboxTemplateRef
       default: {}
+    - name: ttlSecondsAfterCreated
+      type:
+        scalar: numeric
     - name: updateStrategy
       type:
         namedType: io.k8s.sigs.agent-sandbox.extensions.api.v1beta1.SandboxWarmPoolUpdateStrategy

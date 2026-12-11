@@ -32,6 +32,10 @@ const (
 	deploymentName   = "agent-sandbox-controller"
 	metricsService   = "agent-sandbox-controller"
 	podLabelSelector = "app=agent-sandbox-controller"
+
+	routerDeployment = "sandbox-router"
+	routerService    = "sandbox-router-svc"
+	routerSelector   = "app.kubernetes.io/name=sandbox-router"
 )
 
 var _ = Describe("Operator manifests", Ordered, func() {
@@ -44,14 +48,14 @@ var _ = Describe("Operator manifests", Ordered, func() {
 		Expect(err).NotTo(HaveOccurred(), "Failed to install CRDs")
 
 		By("deploying the controller")
-		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", controllerImage))
+		cmd = exec.Command("make", "deploy", fmt.Sprintf("IMG=%s", controllerImage), fmt.Sprintf("ROUTER_IMG=%s", routerImage))
 		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred(), "Failed to deploy the controller")
 	})
 
 	AfterAll(func() {
-		By("cleaning up the curl pod for metrics")
-		cmd := exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", namespace, "--ignore-not-found")
+		By("cleaning up the curl pods")
+		cmd := exec.Command("kubectl", "delete", "pod", "curl-metrics", "curl-router", "-n", namespace, "--ignore-not-found")
 		_, _ = utils.Run(cmd)
 
 		By("undeploying the controller")
@@ -147,4 +151,60 @@ var _ = Describe("Operator manifests", Ordered, func() {
 		}
 		Eventually(verifyCurlSucceeded, 5*time.Minute).Should(Succeed())
 	})
+
+	It("should run the sandbox-router Deployment and Service", func() {
+		By("waiting for both router replicas")
+		Eventually(func(g Gomega) {
+			cmd := exec.Command("kubectl", "get", "deployment", routerDeployment,
+				"-o", "jsonpath={.status.readyReplicas}", "-n", namespace)
+			output, err := utils.Run(cmd)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(output).To(Equal("2"))
+		}).Should(Succeed())
+
+		By("waiting for the router Service endpoints")
+		Eventually(func(g Gomega) {
+			g.Expect(routerEndpointCount(g)).To(Equal(2))
+		}).Should(Succeed())
+
+		By("reaching the router through the Service")
+		Eventually(curlRouterService).Should(Succeed())
+
+		By("deleting one router Pod")
+		cmd := exec.Command("kubectl", "get", "pods", "-l", routerSelector, "-n", namespace,
+			"-o", "jsonpath={.items[0].metadata.name}")
+		podName, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+		cmd = exec.Command("kubectl", "delete", "pod", podName, "-n", namespace, "--wait=false")
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+
+		By("still reaching the router through the Service")
+		Eventually(curlRouterService).Should(Succeed())
+	})
 })
+
+// routerEndpointCount returns the number of ready router addresses on port 8080.
+func routerEndpointCount(g Gomega) int {
+	cmd := exec.Command("kubectl", "get", "endpointslices", "-n", namespace,
+		"-l", "kubernetes.io/service-name="+routerService,
+		"-o", "jsonpath={range .items[*].endpoints[?(@.conditions.ready==true)]}{.addresses[0]}{\"\\n\"}{end}")
+	output, err := utils.Run(cmd)
+	g.Expect(err).NotTo(HaveOccurred())
+	return len(utils.GetNonEmptyLines(output))
+}
+
+// curlRouterService succeeds when the router answers through its Service.
+// A request without X-Sandbox-ID reaches the router and gets a 400 from it.
+func curlRouterService(g Gomega) {
+	_, _ = utils.Run(exec.Command("kubectl", "delete", "pod", "curl-router", "-n", namespace, "--ignore-not-found"))
+	url := fmt.Sprintf("http://%s.%s.svc.cluster.local:8080/", routerService, namespace)
+	cmd := exec.Command("kubectl", "run", "curl-router", "--restart=Never", "--rm", "-i",
+		"--namespace", namespace,
+		"--image=curlimages/curl:8.8.0",
+		"--command", "--", "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", url,
+	)
+	output, err := utils.Run(cmd)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(output).To(ContainSubstring("400"))
+}

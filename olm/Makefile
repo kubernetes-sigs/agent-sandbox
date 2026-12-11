@@ -195,6 +195,10 @@ lint-config: golangci-lint ## Verify golangci-lint linter configuration
 controller-image-build: ## Build the upstream agent-sandbox-controller image.
 	$(CONTAINER_TOOL) build -f $(REPO_ROOT)/Dockerfile -t ${IMG} $(REPO_ROOT)
 
+.PHONY: router-image-build
+router-image-build: ## Build the sandbox-router image.
+	$(CONTAINER_TOOL) build -f $(REPO_ROOT)/sandbox-router/Dockerfile -t ${ROUTER_IMG} $(REPO_ROOT)
+
 .PHONY: docker-build
 docker-build: controller-image-build ## Alias for controller-image-build (used by e2e and README).
 
@@ -225,6 +229,7 @@ uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified 
 .PHONY: deploy
 deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
+	cd config/default && $(KUSTOMIZE) edit set image registry.k8s.io/agent-sandbox/sandbox-router-go=$(ROUTER_IMG)
 	$(KUSTOMIZE) build config/default | $(KUBECTL) apply -f -
 
 .PHONY: undeploy

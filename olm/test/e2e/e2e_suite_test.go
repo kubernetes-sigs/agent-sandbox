@@ -30,6 +30,8 @@ import (
 var (
 	// controllerImage is built from the parent repo Dockerfile and loaded into Kind.
 	controllerImage = "example.com/agent-sandbox-controller:e2e"
+	// routerImage is built from sandbox-router/Dockerfile and loaded into Kind.
+	routerImage = "example.com/sandbox-router-go:e2e"
 )
 
 // TestE2E runs smoke tests that install the operator manifests and verify the
@@ -50,4 +52,13 @@ var _ = BeforeSuite(func() {
 	By("loading the controller image into Kind")
 	err = utils.LoadImageToKindClusterWithName(controllerImage)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the controller image into Kind")
+
+	By("building the sandbox-router image")
+	cmd = exec.Command("make", "router-image-build", fmt.Sprintf("ROUTER_IMG=%s", routerImage))
+	_, err = utils.Run(cmd)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to build the router image")
+
+	By("loading the router image into Kind")
+	err = utils.LoadImageToKindClusterWithName(routerImage)
+	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to load the router image into Kind")
 })

@@ -134,7 +134,7 @@ class MemoryApi:
 @pytest.fixture
 def environment():
     api = MemoryApi()
-    core_api = SimpleNamespace(read_namespaced_pod=lambda *_: SimpleNamespace(
+    core_api = SimpleNamespace(read_namespaced_pod=lambda *_a, **_k: SimpleNamespace(
         metadata=SimpleNamespace(deletion_timestamp=None),
         status=SimpleNamespace(conditions=[
             SimpleNamespace(type='Ready', status='True'),

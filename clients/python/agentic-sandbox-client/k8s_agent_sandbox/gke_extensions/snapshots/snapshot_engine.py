@@ -31,6 +31,7 @@ from k8s_agent_sandbox.constants import (
     PODSNAPSHOTMANUALTRIGGER_PLURAL,
 )
 from .utils import (
+    wait_for_snapshot_ready,
     wait_for_snapshot_to_be_completed,
     wait_for_snapshot_deletion,
     normalize_datetime,
@@ -102,8 +103,8 @@ class SnapshotEngine:
         self,
         namespace: str,
         k8s_helper: Any,
-        get_pod_name_func: Callable[[], str],
-        get_sandbox_name_hash_func: Callable[[], str | None],
+        get_pod_name_func: Callable[..., str],
+        get_sandbox_name_hash_func: Callable[..., str | None],
     ) -> None:
         self.namespace = namespace
         self.k8s_helper = k8s_helper
@@ -117,6 +118,7 @@ class SnapshotEngine:
         """
         Creates a snapshot of the Sandbox.
         """
+        deadline = time.time() + podsnapshot_timeout
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         suffix = uuid.uuid4().hex[:8]
         # Sanitize to comply with Kubernetes resource name rules
@@ -130,11 +132,26 @@ class SnapshotEngine:
 
         trigger_name = f"{safe_trigger_name}-{timestamp}-{suffix}"
 
+        try:
+            target_pod = self.get_pod_name_func(request_timeout=podsnapshot_timeout)
+        except Exception as e:
+            logger.exception(
+                f"Failed to resolve target pod for PodSnapshotManualTrigger '{trigger_name}': {e}"
+            )
+            return SnapshotResponse(
+                success=False,
+                trigger_name=trigger_name,
+                snapshot_uid=None,
+                snapshot_timestamp=None,
+                error_reason=f"Failed to resolve target pod: {e}",
+                error_code=SNAPSHOT_ERROR_CODE,
+            )
+
         manifest = {
             "apiVersion": f"{PODSNAPSHOT_API_GROUP}/{PODSNAPSHOT_API_VERSION}",
             "kind": f"{PODSNAPSHOTMANUALTRIGGER_API_KIND}",
             "metadata": {"name": trigger_name, "namespace": self.namespace},
-            "spec": {"targetPod": self.get_pod_name_func()},
+            "spec": {"targetPod": target_pod},
         }
 
         try:
@@ -145,6 +162,7 @@ class SnapshotEngine:
                     namespace=self.namespace,
                     plural=PODSNAPSHOTMANUALTRIGGER_PLURAL,
                     body=manifest,
+                    _request_timeout=podsnapshot_timeout,
                 )
             )
             self.created_manual_triggers.append(trigger_name)
@@ -165,6 +183,22 @@ class SnapshotEngine:
                 error_reason=error_message,
                 error_code=SNAPSHOT_ERROR_CODE,
             )
+        except Exception as e:
+            # Transport timeouts and other unexpected errors must surface as
+            # a failure response, not raise past the lifecycle handlers.
+            # Keep the name: the server may have created the trigger (cleanup ignores 404).
+            self.created_manual_triggers.append(trigger_name)
+            logger.exception(
+                f"Failed to create PodSnapshotManualTrigger '{trigger_name}': {e}"
+            )
+            return SnapshotResponse(
+                success=False,
+                trigger_name=trigger_name,
+                snapshot_uid=None,
+                snapshot_timestamp=None,
+                error_reason=f"Failed to create PodSnapshotManualTrigger: {e}",
+                error_code=SNAPSHOT_ERROR_CODE,
+            )
 
         try:
             # Start watching from the version we just created to avoid missing updates
@@ -178,6 +212,24 @@ class SnapshotEngine:
                 podsnapshot_timeout=podsnapshot_timeout,
                 resource_version=resource_version,
             )
+
+            # Triggered=Complete only names the PodSnapshot; wait for its Ready
+            # condition so Create never reports a snapshot the controller has
+            # not finished storing (Suspend terminates the pod right after).
+            remaining = int(deadline - time.time())
+            if remaining <= 0 or not wait_for_snapshot_ready(
+                self.k8s_helper, self.namespace, snapshot_result.snapshot_uid, remaining
+            ):
+                return SnapshotResponse(
+                    success=False,
+                    trigger_name=trigger_name,
+                    snapshot_uid=snapshot_result.snapshot_uid,
+                    snapshot_timestamp=snapshot_result.snapshot_timestamp,
+                    error_reason=(
+                        f"Snapshot '{snapshot_result.snapshot_uid}' did not become ready in time."
+                    ),
+                    error_code=SNAPSHOT_ERROR_CODE,
+                )
 
             return SnapshotResponse(
                 success=True,
@@ -272,7 +324,8 @@ class SnapshotEngine:
             )
 
     def list(
-        self, filter_by: SnapshotFilter | dict[str, Any] | None = None
+        self, filter_by: SnapshotFilter | dict[str, Any] | None = None,
+        request_timeout: int | None = None,
     ) -> ListSnapshotResult:
         """
         Checks for existing snapshots associated with the sandbox.
@@ -295,7 +348,17 @@ class SnapshotEngine:
                 )
 
         valid_snapshots = []
-        pod_name = self.get_pod_name_func()
+        try:
+            pod_name = self.get_pod_name_func(request_timeout=request_timeout)
+            sandbox_name_hash = self.get_sandbox_name_hash_func(request_timeout=request_timeout)
+        except Exception as e:
+            logger.error(f"Failed to resolve sandbox labels for snapshot list: {e}")
+            return ListSnapshotResult(
+                success=False,
+                snapshots=[],
+                error_reason=f"Failed to resolve sandbox labels: {e}",
+                error_code=SNAPSHOT_ERROR_CODE,
+            )
 
         selectors = []
         if not pod_name:
@@ -307,7 +370,6 @@ class SnapshotEngine:
                 error_code=SNAPSHOT_ERROR_CODE,
             )
 
-        sandbox_name_hash = self.get_sandbox_name_hash_func()
         if not sandbox_name_hash:
             logger.warning(f"Sandbox name hash not found for pod {pod_name}.")
             return ListSnapshotResult(
@@ -330,6 +392,7 @@ class SnapshotEngine:
                 namespace=self.namespace,
                 plural=PODSNAPSHOT_PLURAL,
                 label_selector=label_selector,
+                _request_timeout=request_timeout,
             )
 
             for snapshot in response.get("items") or []:

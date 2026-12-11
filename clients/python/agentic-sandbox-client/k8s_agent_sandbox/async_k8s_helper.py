@@ -468,7 +468,10 @@ class AsyncK8sHelper:
             **request_options,
         ))
 
-    async def get_sandbox(self, name: str, namespace: str) -> dict[str, Any] | None:
+    async def get_sandbox(
+        self, name: str, namespace: str,
+        _request_timeout: float | tuple[float, float] | None = None,
+    ) -> dict[str, Any] | None:
         """Gets a Sandbox custom resource."""
         await self._ensure_initialized()
 
@@ -479,6 +482,7 @@ class AsyncK8sHelper:
                 namespace=namespace,
                 plural=SANDBOX_PLURAL_NAME,
                 name=name,
+                _request_timeout=_request_timeout,
             ))
         except client.ApiException as e:
             if e.status == 404:

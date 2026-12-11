@@ -11,11 +11,11 @@ replace sigs.k8s.io/agent-sandbox => ../..
 
 require (
 	github.com/google/go-cmp v0.7.0
-	k8s.io/api v0.37.2
-	k8s.io/apimachinery v0.37.2
-	k8s.io/client-go v0.37.2
+	k8s.io/api v0.37.3
+	k8s.io/apimachinery v0.37.3
+	k8s.io/client-go v0.37.3
 	k8s.io/klog/v2 v2.140.0
-	k8s.io/streaming v0.37.2
+	k8s.io/streaming v0.37.3
 	sigs.k8s.io/agent-sandbox v0.0.0-00010101000000-000000000000
 )
 

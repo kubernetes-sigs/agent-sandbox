@@ -216,9 +216,25 @@ var _ = Describe("Operator manifests", Ordered, func() {
 			"-n", namespace)
 		_, err := utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred())
+
+		cmd = exec.Command("kubectl", "get", "deployment", routerDeployment,
+			"-o", "jsonpath={.spec.template.spec.containers[0].args}", "-n", namespace)
+		output, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(output).To(ContainSubstring("--cache-enabled=false"))
+		Expect(output).NotTo(ContainSubstring("--cache-enabled=true"))
+
 		_, err = utils.Run(exec.Command("kubectl", "rollout", "status",
 			"deployment/"+routerDeployment, "-n", namespace, "--timeout=2m"))
 		Expect(err).NotTo(HaveOccurred())
+
+		cmd = exec.Command("kubectl", "get", "pods",
+			"-l", "app.kubernetes.io/name=sandbox-router",
+			"-o", "json", "-n", namespace)
+		output, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(output).To(ContainSubstring("--cache-enabled=false"))
+		Expect(output).NotTo(ContainSubstring("--cache-enabled=true"))
 
 		By("waiting for the sandbox-router Deployment and Service endpoints")
 		verifyEndpoints := func(g Gomega) {

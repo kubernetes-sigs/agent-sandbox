@@ -11,7 +11,7 @@ Agent Sandbox is a quick and easy way to start secure containers that will let a
 ## Prerequisites
 
 - A running Kubernetes cluster with the [Agent Sandbox Controller]({{< ref "/docs/getting_started/overview/_index.md#installation" >}}) installed.
-- The [Sandbox Router](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/sandbox-router/README.md) deployed in your cluster.
+- The [Sandbox Router]({{< ref "/docs/getting_started/install_prerequisites" >}}) deployed in your cluster.
 - A `SandboxWarmPool` in the target namespace (for example `python-sandbox-pool` backed by `python-sandbox-template`). See the [Filesystem]({{< ref "/docs/filesystem" >}}) guide for a minimal `kubectl apply` example, or apply [python-sandbox-template.yaml](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/python-sandbox-template.yaml) and create a matching `SandboxWarmPool` whose `spec.sandboxTemplateRef.name` is `python-sandbox-template`.
 - Go 1.26+ and Agent Sandbox Go client: `go get sigs.k8s.io/agent-sandbox/clients/go/sandbox`.
 

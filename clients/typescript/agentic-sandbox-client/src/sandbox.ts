@@ -12,8 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-import type * as k8s from "@kubernetes/client-node";
-import { Watch } from "@kubernetes/client-node";
+import {
+  CoreV1Api,
+  type CustomObjectsApi,
+  type KubeConfig,
+  PatchStrategy,
+  setHeaderOptions,
+  type V1OwnerReference,
+  Watch,
+} from "@kubernetes/client-node";
 import {
   ProcessHandle,
   type ProcessSession,
@@ -48,6 +55,7 @@ import {
 } from "./constants.js";
 import {
   isK8s404,
+  isK8s409,
   SandboxClosedError,
   SandboxConnectionError,
   SandboxdApiError,
@@ -77,6 +85,7 @@ import type {
   DeleteOptions,
   DirectoryListing,
   ExecutionResult,
+  ExpandVolumeOptions,
   FileCallOptions,
   FileEntry,
   FileEvent,
@@ -95,10 +104,35 @@ import type {
   SandboxStatus,
   StartOptions,
   SuspendResumeOptions,
+  VolumeExpansionResult,
   WatchOptions,
   WriteOptions,
 } from "./types.js";
+import {
+  compareStorageQuantities,
+  parseStorageQuantity,
+  validateExpansionClaim,
+  volumeExpansionResult,
+} from "./volume-expansion.js";
 import { SandboxWatcher } from "./watcher.js";
+
+/** @internal The SandboxClaim that controls this Sandbox, if any. */
+export function sandboxClaimOwnerUid(
+  obj: Record<string, unknown>,
+): string | undefined {
+  const metadata = obj.metadata as
+    | { ownerReferences?: V1OwnerReference[] }
+    | undefined;
+  const owner = metadata?.ownerReferences?.find(
+    (ref) => ref.controller === true,
+  );
+  if (
+    owner?.kind === "SandboxClaim" &&
+    owner.apiVersion?.startsWith(`${CLAIM_API_GROUP}/`)
+  ) {
+    return owner.uid || undefined;
+  }
+}
 
 /**
  * `status.conditions` of a Kubernetes object, or [] when it has none.
@@ -142,7 +176,7 @@ export function isWatchCleanClose(err: unknown): boolean {
  * @internal Not part of the public API.
  */
 export function watchSandboxOnce<R>(args: {
-  kubeConfig: k8s.KubeConfig;
+  kubeConfig: KubeConfig;
   namespace: string;
   sandboxName: string;
   /** The watch reports changes made after this version. */
@@ -606,15 +640,18 @@ interface ConnectionGeneration {
  */
 export interface SandboxInit {
   claimName: string;
+  claimUid?: string;
   sandboxName: string;
+  sandboxUid?: string;
   podName: string;
   /** Pod IP chosen from status.podIPs; "" when unknown. */
   podIP?: string;
   /** status.serviceFQDN; "" when the Sandbox has no headless Service. */
   serviceFQDN?: string;
   namespace: string;
-  customObjectsApi: k8s.CustomObjectsApi;
-  kubeConfig: k8s.KubeConfig;
+  customObjectsApi: CustomObjectsApi;
+  coreV1Api?: CoreV1Api;
+  kubeConfig: KubeConfig;
   sandboxdOptions: ResolvedSandboxdOptions;
   tracingManager: TracerManager | null;
   traceServiceName: string;
@@ -637,7 +674,9 @@ export interface SandboxInit {
  */
 export class Sandbox {
   readonly claimName: string;
+  private readonly claimUid?: string;
   readonly sandboxName: string;
+  private readonly sandboxUid?: string;
   private _podName: string;
   private _podIP: string;
   /**
@@ -648,11 +687,12 @@ export class Sandbox {
   readonly namespace: string;
 
   protected readonly tracingManager: TracerManager | null;
-  protected readonly customObjectsApi: k8s.CustomObjectsApi;
+  protected readonly customObjectsApi: CustomObjectsApi;
   protected readonly logger: Logger;
 
   private connectionStrategy: SandboxdConnectionStrategy;
-  private readonly kubeConfig: k8s.KubeConfig;
+  private readonly kubeConfig: KubeConfig;
+  private coreApi?: CoreV1Api;
   private readonly sandboxdOptions: ResolvedSandboxdOptions;
   private readonly traceServiceName: string;
   private readonly metrics: MetricsManager;
@@ -672,6 +712,7 @@ export class Sandbox {
   private deletionPromise: Promise<void> | null = null;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
   private lastModePatch: Promise<unknown> = Promise.resolve();
+  private lastVolumePatch: Promise<unknown> = Promise.resolve();
   private lifecycleUid?: string;
 
   private _files?: SandboxFiles;
@@ -680,12 +721,15 @@ export class Sandbox {
 
   constructor(init: SandboxInit) {
     this.claimName = init.claimName;
+    this.claimUid = init.claimUid;
     this.sandboxName = init.sandboxName;
+    this.sandboxUid = init.sandboxUid;
     this._podName = init.podName;
     this._podIP = init.podIP ?? "";
     this.serviceFQDN = init.serviceFQDN ?? "";
     this.namespace = init.namespace;
     this.customObjectsApi = init.customObjectsApi;
+    this.coreApi = init.coreV1Api;
     this.kubeConfig = init.kubeConfig;
     this.sandboxdOptions = init.sandboxdOptions;
     this.tracingManager = init.tracingManager;
@@ -853,6 +897,133 @@ export class Sandbox {
   async isSuspended(): Promise<boolean> {
     const obj = await this.readLiveSandbox();
     return operatingModeOf(obj) === "Suspended";
+  }
+
+  /**
+   * Requests a storage increase for the existing PVC created from a named
+   * volume claim template. Kubernetes and the storage driver apply the change
+   * asynchronously. Calling again with an equal or smaller target reads the
+   * current PVC state. A replacement Pod that mounts the same PVC keeps the
+   * expanded capacity; if the PVC itself is deleted and recreated, the
+   * controller uses the storage request in `Sandbox.spec.volumeClaimTemplates`.
+   */
+  async expandVolume(
+    templateName: string,
+    target: string,
+    opts?: ExpandVolumeOptions,
+  ): Promise<VolumeExpansionResult> {
+    const targetCapacity = parseStorageQuantity(target);
+    if (templateName.length === 0 || targetCapacity.coefficient === 0n) {
+      throw new SandboxError(
+        "Volume expansion requires a volume claim template name and a positive capacity.",
+      );
+    }
+    const sandboxUid = this.sandboxUid;
+    if (!sandboxUid) {
+      throw new SandboxMetadataError(
+        `Sandbox '${this.sandboxName}' has no UID from attachment.`,
+      );
+    }
+    const claimUid = this.claimUid;
+    if (!claimUid) {
+      throw new SandboxMetadataError(
+        `Sandbox '${this.sandboxName}' has no SandboxClaim UID from attachment.`,
+      );
+    }
+    const budget = lifecycleBudget(opts);
+    const { signal, dispose } = this.lifecycleSignal(
+      opts,
+      budget,
+      "expand volume",
+    );
+    const name = `${templateName}-${this.sandboxName}`;
+    const namespace = this.namespace;
+    try {
+      return await this.serializeLifecycle(signal, async () => {
+        // An abandoned PATCH can still land after the caller stops waiting.
+        await this.abortable(signal, this.lastVolumePatch);
+        let pvcUid: string | undefined;
+        const maxAttempts = 5;
+        for (let attempt = 1; ; attempt++) {
+          signal.throwIfAborted();
+          const obj = await this.abortable(
+            signal,
+            this.readLiveSandbox(sandboxUid),
+          );
+          if (sandboxClaimOwnerUid(obj) !== claimUid) {
+            throw new SandboxNotFoundError(
+              `Sandbox '${this.sandboxName}' is no longer controlled by SandboxClaim '${this.claimName}'.`,
+            );
+          }
+          const spec = obj.spec as
+            | { volumeClaimTemplates?: Array<{ metadata?: { name?: string } }> }
+            | undefined;
+          if (
+            !spec?.volumeClaimTemplates?.some(
+              (template) => template.metadata?.name === templateName,
+            )
+          ) {
+            throw new SandboxError(
+              `Sandbox '${this.sandboxName}' has no volume claim template '${templateName}'.`,
+            );
+          }
+          signal.throwIfAborted();
+          this.coreApi ??= this.kubeConfig.makeApiClient(CoreV1Api);
+          const core = this.coreApi;
+          const pvc = await this.abortable(
+            signal,
+            core.readNamespacedPersistentVolumeClaim({ name, namespace }),
+          );
+          pvcUid = validateExpansionClaim(pvc, name, sandboxUid, pvcUid);
+          const current = parseStorageQuantity(
+            pvc.spec?.resources?.requests?.storage ?? "0",
+          );
+          if (compareStorageQuantities(targetCapacity, current) <= 0) {
+            return volumeExpansionResult(pvc);
+          }
+          const resourceVersion = pvc.metadata?.resourceVersion;
+          if (!resourceVersion) {
+            throw new SandboxMetadataError(
+              `PVC '${name}' has no resource version.`,
+            );
+          }
+          // Reject a concurrent write before an older target can replace it.
+          signal.throwIfAborted();
+          if (Date.now() >= budget.deadline) {
+            throw new SandboxTimeoutError(
+              `Sandbox '${this.sandboxName}' did not expand volume within ${budget.timeoutMs}ms.`,
+            );
+          }
+          try {
+            const patch = core.patchNamespacedPersistentVolumeClaim(
+              {
+                name,
+                namespace,
+                body: {
+                  metadata: { uid: pvcUid, resourceVersion },
+                  spec: { resources: { requests: { storage: target } } },
+                },
+              },
+              setHeaderOptions("Content-Type", PatchStrategy.MergePatch),
+            );
+            this.lastVolumePatch = patch.catch(() => {});
+            const updated = await this.abortable(signal, patch);
+            return volumeExpansionResult(updated);
+          } catch (err) {
+            if (!isK8s409(err) || attempt === maxAttempts) throw err;
+          }
+        }
+      });
+    } catch (err) {
+      signal.throwIfAborted();
+      if (err instanceof SandboxError) throw err;
+      throw new SandboxError(
+        `Failed to expand PVC '${name}' in namespace '${namespace}'.`,
+        { cause: err },
+      );
+    } finally {
+      dispose();
+    }
   }
 
   /**

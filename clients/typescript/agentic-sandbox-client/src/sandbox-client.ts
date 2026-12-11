@@ -47,6 +47,7 @@ import {
   raceWithTimeout,
   readConditions,
   Sandbox,
+  sandboxClaimOwnerUid,
   watchSandboxOnce,
 } from "./sandbox.js";
 import type { Tracer } from "./trace-manager.js";
@@ -385,6 +386,8 @@ type WatchPassResult<V> =
 /** What a Ready Sandbox object tells us about how to reach it. */
 interface ReadySandbox {
   sandboxName: string;
+  sandboxUid?: string;
+  claimOwnerUid?: string;
   podName: string;
   /** True when podName came from the pod-name annotation. */
   podNameFromAnnotation: boolean;
@@ -418,8 +421,12 @@ function readSandbox(
   const annotations = (metadata.annotations as Record<string, string>) ?? {};
   const podNameAnnotation = annotations[POD_NAME_ANNOTATION];
   const podIPs = Array.isArray(status.podIPs) ? status.podIPs : [];
+  const sandboxUid =
+    typeof metadata.uid === "string" && metadata.uid ? metadata.uid : undefined;
   return {
     sandboxName,
+    sandboxUid,
+    claimOwnerUid: obj && sandboxClaimOwnerUid(obj),
     podName: podNameAnnotation || sandboxName,
     podNameFromAnnotation: Boolean(podNameAnnotation),
     podIP: selectPodIP(podIPs),
@@ -470,6 +477,7 @@ export class SandboxClient {
 
   protected readonly kubeConfig: k8s.KubeConfig;
   protected readonly customObjectsApi: k8s.CustomObjectsApi;
+  protected readonly coreV1Api: k8s.CoreV1Api;
 
   private readonly registry: Map<string, Sandbox> = new Map();
 
@@ -527,6 +535,7 @@ export class SandboxClient {
 
     this.kubeConfig = options.kubeConfig ?? loadDefaultKubeConfig();
     this.customObjectsApi = this.kubeConfig.makeApiClient(k8s.CustomObjectsApi);
+    this.coreV1Api = this.kubeConfig.makeApiClient(k8s.CoreV1Api);
   }
 
   /**
@@ -1409,12 +1418,15 @@ export class SandboxClient {
   ): SandboxInit {
     return {
       claimName,
+      claimUid: claimName ? ready.claimOwnerUid : undefined,
       sandboxName: ready.sandboxName,
+      sandboxUid: ready.sandboxUid,
       podName: ready.podName,
       podIP: ready.podIP,
       serviceFQDN: ready.serviceFQDN,
       namespace,
       customObjectsApi: this.customObjectsApi,
+      coreV1Api: this.coreV1Api,
       kubeConfig: this.kubeConfig,
       sandboxdOptions: this.sandboxdOptions,
       tracingManager,

@@ -15,7 +15,12 @@
 """Public clients, configuration models, and errors for Agent Sandbox."""
 
 from .sandbox_client import SandboxClient
-from .models import SandboxdInClusterConnectionConfig, SandboxdRouterTunnelConnectionConfig
+from .models import (
+    SandboxdInClusterConnectionConfig,
+    SandboxdRouterTunnelConnectionConfig,
+    VolumeExpansionCondition,
+    VolumeExpansionResult,
+)
 from .metrics_utils import get_metrics, print_metrics
 from .exceptions import (
     SandboxError,

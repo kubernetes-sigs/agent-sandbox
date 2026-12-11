@@ -17,11 +17,22 @@ import math
 import time
 from itertools import chain
 from datetime import UTC, datetime
-from typing import Any, List, cast
+from typing import Any, Callable, List, cast
 from kubernetes import client, config, watch
 import urllib3.exceptions
 from .exceptions import SandboxClaimFailedError, SandboxMetadataError, SandboxNotFoundError, SandboxTemplateNotFoundError, SandboxWarmPoolNotFoundError
-from .models import AdditionalPodMetadata
+from .models import AdditionalPodMetadata, VolumeExpansionResult
+from ._volume_expansion import (
+    EXPANSION_RETRY_DELAY,
+    MAX_EXPANSION_ATTEMPTS,
+    MERGE_PATCH_CONTENT_TYPE,
+    expansion_patch,
+    expansion_result,
+    sandbox_identity_for_expansion,
+    validate_expansion_target,
+    validate_volume_template,
+    volume_claim_uid,
+)
 from .claim_adoption import is_valid_dns_subdomain
 from .utils import (
     construct_sandbox_claim_env_spec,
@@ -426,6 +437,72 @@ class K8sHelper:
             plural=SANDBOX_PLURAL_NAME,
             name=name,
             body={"metadata": {"uid": uid}, "spec": {"operatingMode": mode}},
+        ))
+
+    def _expand_volume(
+        self,
+        sandbox_name: str,
+        namespace: str,
+        sandbox_uid: str | None,
+        claim_name: str,
+        claim_uid: str | None,
+        template_name: str,
+        target: str,
+        *,
+        ensure_open: Callable[[], None],
+        pin_identity: Callable[[str, str], None],
+    ) -> VolumeExpansionResult:
+        target_quantity = validate_expansion_target(template_name, target)
+        pvc_name = f"{template_name}-{sandbox_name}"
+        pvc_uid = None
+        attempts_remaining = MAX_EXPANSION_ATTEMPTS
+        while True:
+            ensure_open()
+            sandbox = self.get_sandbox(sandbox_name, namespace)
+            sandbox_uid, claim_uid = sandbox_identity_for_expansion(
+                sandbox, sandbox_name, sandbox_uid, claim_name, claim_uid,
+            )
+            pin_identity(sandbox_uid, claim_uid)
+            assert sandbox is not None
+            validate_volume_template(sandbox, sandbox_name, template_name)
+            pvc = self.core_v1_api.read_namespaced_persistent_volume_claim(pvc_name, namespace)
+            pvc_uid = volume_claim_uid(pvc, pvc_name, sandbox_uid, pvc_uid)
+            patch = expansion_patch(pvc, pvc_uid, target, target_quantity)
+            if patch is None:
+                return expansion_result(pvc)
+            ensure_open()
+            try:
+                updated = self._patch_volume_request(pvc_name, namespace, patch)
+            except client.ApiException as error:
+                attempts_remaining -= 1
+                if error.status != 409 or attempts_remaining == 0:
+                    raise
+                time.sleep(EXPANSION_RETRY_DELAY)
+            else:
+                return expansion_result(updated)
+
+    def _patch_volume_request(
+        self, name: str, namespace: str, patch: dict[str, Any],
+    ) -> client.V1PersistentVolumeClaim:
+        try:
+            return self.core_v1_api.patch_namespaced_persistent_volume_claim(
+                name, namespace, patch, _content_type=MERGE_PATCH_CONTENT_TYPE,
+            )
+        except client.ApiTypeError as error:
+            if not str(error).startswith("Got an unexpected keyword argument '_content_type'"):
+                raise
+        # Older generated clients reject the content type option before sending
+        # a request. Their ApiClient exposes the same authenticated transport.
+        api_client: Any = self.core_v1_api.api_client
+        return cast(client.V1PersistentVolumeClaim, api_client.call_api(
+            "/api/v1/namespaces/{namespace}/persistentvolumeclaims/{name}",
+            "PATCH",
+            path_params={"namespace": namespace, "name": name},
+            header_params={"Content-Type": MERGE_PATCH_CONTENT_TYPE, "Accept": "application/json"},
+            body=patch,
+            response_type="V1PersistentVolumeClaim",
+            auth_settings=["BearerToken"],
+            _return_http_data_only=True,
         ))
 
     def get_sandbox(self, name: str, namespace: str) -> dict[str, Any] | None:

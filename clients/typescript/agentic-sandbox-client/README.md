@@ -144,6 +144,34 @@ These populate `spec.volumeClaimTemplates`, matching the Python SDK's
 this forces a cold start. The controller validates the templates against the
 SandboxTemplate's volume policy.
 
+Use `expandVolume()` on a SandboxClaim-backed handle to expand the existing
+PVC created from a named volume claim template:
+
+```typescript
+const result = await sandbox.expandVolume("my-volume", "3Gi");
+console.log(result.requestedCapacity, result.observedCapacity, result.isComplete);
+```
+
+The call returns the PVC state from Kubernetes. Expansion requires a
+StorageClass with `allowVolumeExpansion` and a storage driver that supports
+expansion. If the driver supports online expansion, the running Sandbox can
+see the additional capacity without restarting its Pod.
+The result includes `resizeStatus` and the PVC conditions. `observedCapacity`
+and `resizeStatus` are `undefined` until Kubernetes reports them. Call again
+with the same target to check progress. An equal or smaller target leaves an
+existing request in place.
+
+`expandVolume()` expands the existing PVC. A replacement Pod that mounts the
+same PVC keeps the expanded capacity. If the PVC itself is deleted and
+recreated, the controller uses the storage request in
+`Sandbox.spec.volumeClaimTemplates` for the new claim.
+
+The Kubernetes credentials supplied to the client need permission to get the
+Sandbox and get and patch the PVC. Kubernetes RBAC cannot scope `patch` on
+`persistentvolumeclaims` to PVCs owned by a Sandbox, so granting it lets the
+caller patch any PVC in the namespace unless the Role restricts
+`resourceNames`. Grant it narrowly.
+
 ### Environment variables
 
 Use `env` to inject environment variables into the sandbox's first container:

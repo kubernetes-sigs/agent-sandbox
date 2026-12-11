@@ -169,6 +169,27 @@ export interface SuspendResumeOptions {
   signal?: AbortSignal;
 }
 
+/** Options for sandbox.expandVolume(). */
+export interface ExpandVolumeOptions {
+  /** Total budget (ms) for submitting the request. Default: 180000. */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/** The PVC state reported by Kubernetes when sandbox.expandVolume() returns. */
+export interface VolumeExpansionResult {
+  /** Effective storage request, as a Kubernetes quantity. */
+  requestedCapacity: string;
+  /** Capacity reported by Kubernetes, or undefined if it has not reported one. */
+  observedCapacity?: string;
+  /** Kubernetes resize status for storage, or undefined if absent. */
+  resizeStatus?: string;
+  /** PVC conditions, including resize progress and errors. */
+  conditions: k8s.V1PersistentVolumeClaimCondition[];
+  /** Whether the PVC has reached the request with no reported resize in progress or error. */
+  isComplete: boolean;
+}
+
 /**
  * Options accepted by every sandbox.files.* method. Kept as an alias of
  * {@link RuntimeCallOptions} so existing callers keep compiling.

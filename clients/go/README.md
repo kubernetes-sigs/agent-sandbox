@@ -535,6 +535,32 @@ snapshots). Data survives only on persistent storage such as a
 PersistentVolumeClaim whose volume is retained; ephemeral storage, including
 `emptyDir` volumes, is deleted together with the pod.
 
+## Expanding an Existing Workspace Volume
+
+`ExpandVolume` requests a storage increase for the existing
+PersistentVolumeClaim created from a named volume claim template on the
+Sandbox. Pass the template name and an absolute target capacity:
+
+```go
+result, err := sb.ExpandVolume(ctx, "workspace", resource.MustParse("2Gi"))
+if err != nil { log.Fatal(err) }
+fmt.Println(result.RequestedCapacity.String(), result.ObservedCapacity, result.IsComplete())
+```
+
+The caller needs Kubernetes permission to get the Sandbox and get and patch its
+PVC. Kubernetes RBAC cannot scope `patch` on `persistentvolumeclaims` to PVCs
+owned by a Sandbox, so granting it lets the caller patch any PVC in the
+namespace unless the Role restricts `resourceNames`. Grant it narrowly. The
+StorageClass must allow volume expansion, and the storage driver must support
+it. Kubernetes and the driver apply the expansion asynchronously. Call
+`ExpandVolume` again with the same target to read progress without issuing
+another patch; an equal or smaller target leaves the current request in place.
+
+`ExpandVolume` expands the existing PVC. A replacement Pod that mounts the same
+PVC keeps the expanded capacity. If the PVC itself is deleted and recreated,
+the controller uses the storage request in `Sandbox.spec.volumeClaimTemplates`
+for the new claim.
+
 ## Timeouts and Context
 
 `Client.CreateSandbox()` opens the returned Sandbox before returning.

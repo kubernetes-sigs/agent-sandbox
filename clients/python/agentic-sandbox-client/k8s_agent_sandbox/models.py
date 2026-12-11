@@ -17,6 +17,7 @@
 import re
 import warnings
 from datetime import datetime, timezone
+from decimal import Context, Decimal, ROUND_UP
 from typing import Annotated, Any, Literal, Optional, Union
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ModelWrapValidatorHandler, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_core import InitErrorDetails
@@ -27,6 +28,52 @@ _DEPRECATED_IN_CLUSTER_MODES = {
     "service-dns": "in-cluster-service",
     "pod-ip": "in-cluster-pod-ip",
 }
+
+_STORAGE_QUANTITY = re.compile(
+    r"([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))([eE][+-]?[0-9]+|[KMGTPE]i|[numkMGTPE])?"
+)
+_DECIMAL_STORAGE_EXPONENTS = {
+    "n": -9, "u": -6, "m": -3, "": 0, "k": 3, "M": 6, "G": 9, "T": 12, "P": 15, "E": 18,
+}
+_BINARY_STORAGE_FACTORS = {
+    f"{suffix}i": 1 << (10 * exponent)
+    for exponent, suffix in enumerate("KMGTPE", start=1)
+}
+_NANO = Decimal("1e-9")
+_MAX_BINARY_QUANTITY = Decimal((1 << 63) - 1)
+
+
+def _parse_storage_quantity(value: str) -> Decimal:
+    """Compare Kubernetes quantities independently of the ambient decimal context."""
+    match = _STORAGE_QUANTITY.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError(f"Invalid Kubernetes storage quantity {value!r}")
+    coefficient, suffix = match.groups(default="")
+    if suffix in _BINARY_STORAGE_FACTORS:
+        number = Decimal(coefficient)
+        factor = _BINARY_STORAGE_FACTORS[suffix]
+        context = Context(prec=len(number.as_tuple().digits) + len(str(factor)))
+        quantity = context.multiply(number, Decimal(factor))
+        if quantity.copy_abs() > _MAX_BINARY_QUANTITY:
+            return _MAX_BINARY_QUANTITY.copy_sign(quantity)
+    else:
+        if len(suffix) > 1:
+            exponent = Decimal(suffix[1:])
+            if not -(1 << 31) <= exponent < (1 << 31):
+                raise ValueError(f"Storage quantity exponent is out of range in {value!r}")
+            decimal_exponent = int(exponent)
+        else:
+            decimal_exponent = _DECIMAL_STORAGE_EXPONENTS[suffix]
+        quantity = Decimal(f"{coefficient}e{decimal_exponent}")
+    if quantity.is_zero():
+        return Decimal(0)
+    if quantity.copy_abs() < _NANO:
+        return _NANO.copy_sign(quantity)
+    parts = quantity.as_tuple()
+    if isinstance(parts.exponent, int) and parts.exponent < -9:
+        context = Context(prec=len(parts.digits), rounding=ROUND_UP, traps=[])
+        return quantity.quantize(_NANO, context=context)
+    return quantity
 
 
 def _validate_sandboxd_auth_token(token: SecretStr) -> SecretStr:
@@ -61,6 +108,40 @@ class ExecutionResult(BaseModel):
     stderr: str = ""  # Standard error from the command.
     exit_code: int = -1  # Exit code of the command.
     timed_out: bool = False  # True if the runtime killed the command for exceeding its time limit.
+
+class VolumeExpansionCondition(BaseModel):
+    """A condition reported on the PersistentVolumeClaim."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    type: str
+    status: str
+    reason: str | None = None
+    message: str | None = None
+    last_probe_time: datetime | None = None
+    last_transition_time: datetime | None = None
+
+
+class VolumeExpansionResult(BaseModel):
+    """The effective storage request and the capacity and resize status Kubernetes reported."""
+
+    requested_capacity: str
+    observed_capacity: str | None = None
+    resize_status: str = ""
+    conditions: list[VolumeExpansionCondition] = Field(default_factory=list)
+
+    def is_complete(self) -> bool:
+        """Report whether the PVC reached its request with no active resize or resize error."""
+        if self.observed_capacity is None or self.resize_status:
+            return False
+        if _parse_storage_quantity(self.observed_capacity) < _parse_storage_quantity(self.requested_capacity):
+            return False
+        return not any(
+            condition.status == "True"
+            and condition.type in {"Resizing", "FileSystemResizePending", "ControllerResizeError", "NodeResizeError"}
+            for condition in self.conditions
+        )
+
 
 class LegacyExecuteRequest(BaseModel):
     """Request body for the legacy python-runtime /execute endpoint."""

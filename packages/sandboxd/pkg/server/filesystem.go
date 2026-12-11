@@ -151,13 +151,15 @@ func (s *RESTServer) writeError(w http.ResponseWriter, httpCode int, code, messa
 }
 
 // writeUnexpectedFSError answers a filesystem error that no more specific
-// case matched. A full disk or exhausted quota, and a path or path component
-// longer than the filesystem allows, are the caller's to act on, so they get
-// their own codes; anything else is an internal error.
+// case matched. A full disk or exhausted quota, a read-only mount, and a path
+// or path component longer than the filesystem allows, are the caller's to act
+// on, so they get their own codes; anything else is an internal error.
 func (s *RESTServer) writeUnexpectedFSError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 		s.writeError(w, http.StatusInsufficientStorage, "RESOURCE_EXHAUSTED", "no space left in the sandbox filesystem")
+	case errors.Is(err, syscall.EROFS):
+		s.writeError(w, http.StatusForbidden, "PERMISSION_DENIED", "path is on a read-only filesystem")
 	case errors.Is(err, syscall.ENAMETOOLONG):
 		s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "path or path component is too long for the sandbox filesystem")
 	default:

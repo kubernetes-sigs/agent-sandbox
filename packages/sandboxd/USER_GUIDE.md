@@ -217,7 +217,7 @@ during iteration (TypeScript).
 
 All `{path}` values are resolved against the sandbox root (`/workspace` by
 default) via symlink-aware sanitization; traversal attempts return
-`403 {"code":"PERMISSION_DENIED"}`.
+`403 {"code":"PERMISSION_DENIED"}`, as does a write into a read-only mount.
 A write that finds the sandbox filesystem full (or its quota exhausted)
 returns `507 {"code":"RESOURCE_EXHAUSTED"}`, and a path or path component
 longer than the filesystem allows returns `400 {"code":"INVALID_ARGUMENT"}`; other

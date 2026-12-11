@@ -1118,6 +1118,7 @@ func TestUnexpectedFSErrorCodes(t *testing.T) {
 	}{
 		{"disk full", &os.PathError{Op: "write", Path: "/workspace/.sandboxd-tmp-1", Err: syscall.ENOSPC}, http.StatusInsufficientStorage, "RESOURCE_EXHAUSTED"},
 		{"quota exceeded", fmt.Errorf("failed to write file contents: %w", &os.PathError{Op: "write", Path: "x", Err: syscall.EDQUOT}), http.StatusInsufficientStorage, "RESOURCE_EXHAUSTED"},
+		{"read-only mount", fmt.Errorf("failed to create temp file: %w", &os.PathError{Op: "open", Path: "/workspace/ro/.sandboxd-tmp-1", Err: syscall.EROFS}), http.StatusForbidden, "PERMISSION_DENIED"},
 		{"anything else", &os.PathError{Op: "read", Path: "x", Err: syscall.EIO}, http.StatusInternalServerError, "INTERNAL"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

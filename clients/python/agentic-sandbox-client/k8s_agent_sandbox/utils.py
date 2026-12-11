@@ -31,6 +31,7 @@ import time
 from typing import Any, Callable, Literal, ParamSpec, TypeVar, cast
 
 from .constants import SANDBOX_NAME_HASH_LABEL
+from .exceptions import SandboxClosedError
 from .models import (
     SandboxClaimEnvVar,
     SandboxConnectionConfig,
@@ -473,3 +474,26 @@ def _on_sigterm(signum: int, frame: Any) -> None:
                         print(f"[agent-sandbox] Warning: SIGTERM cleanup failed: {e}", file=sys.stderr)
     finally:
         _terminate(signum)
+
+
+class ClosableClient:
+    """Closed-state guard shared by the Sandbox's command, file and watch clients.
+
+    ``Sandbox.close_connection()`` marks each sub-client closed before it drops
+    its reference to them. A caller that kept a reference from before the close
+    then gets a ``SandboxClosedError`` naming the cause, rather than an error
+    from a half-torn-down connector.
+    """
+
+    # A class attribute so every sub-client inherits the open state without
+    # having to thread it through its own constructor.
+    _closed = False
+
+    def _mark_closed(self) -> None:
+        self._closed = True
+
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise SandboxClosedError(
+                "the sandbox connection is closed; this handle cannot be reused"
+            )

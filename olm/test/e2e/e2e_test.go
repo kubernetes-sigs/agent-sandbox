@@ -209,6 +209,17 @@ var _ = Describe("Operator manifests", Ordered, func() {
 		if os.Getenv("OLM_BUNDLE_IMAGE") == "" {
 			Skip("set OLM_BUNDLE_IMAGE to run the OLM bundle E2E")
 		}
+		By("disabling the router Pod-IP cache so the request must use the Sandbox Service")
+		cmd := exec.Command("kubectl", "patch", "deployment", routerDeployment,
+			"--type=json",
+			"-p", `[{"op":"replace","path":"/spec/template/spec/containers/0/args/6","value":"--cache-enabled=false"}]`,
+			"-n", namespace)
+		_, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = utils.Run(exec.Command("kubectl", "rollout", "status",
+			"deployment/"+routerDeployment, "-n", namespace, "--timeout=2m"))
+		Expect(err).NotTo(HaveOccurred())
+
 		By("waiting for the sandbox-router Deployment and Service endpoints")
 		verifyEndpoints := func(g Gomega) {
 			cmd := exec.Command("kubectl", "get", "deployment", routerDeployment,
@@ -246,9 +257,9 @@ spec:
         - name: http
           containerPort: 8000
 `
-		cmd := exec.Command("kubectl", "apply", "-f", "-", "-n", namespace)
+		cmd = exec.Command("kubectl", "apply", "-f", "-", "-n", namespace)
 		cmd.Stdin = strings.NewReader(sandboxManifest)
-		_, err := utils.Run(cmd)
+		_, err = utils.Run(cmd)
 		Expect(err).NotTo(HaveOccurred())
 
 		DeferCleanup(func() {

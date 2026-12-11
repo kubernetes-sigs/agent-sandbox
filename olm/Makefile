@@ -178,6 +178,7 @@ test-e2e-olm: setup-test-e2e manifests fmt vet operator-sdk ## Run the OLM bundl
 		echo "OLM_BUNDLE_IMAGE must name a bundle image reachable by the test cluster."; \
 		exit 1; \
 	}
+	@$(OPERATOR_SDK) olm install --timeout=5m
 	@$(KUBECTL) create namespace agent-sandbox-system --dry-run=client -o yaml | $(KUBECTL) apply -f -
 	@status=0; \
 	OLM_BUNDLE_IMAGE="$(OLM_BUNDLE_IMAGE)" \

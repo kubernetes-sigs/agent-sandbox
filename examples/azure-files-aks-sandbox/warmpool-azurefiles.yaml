@@ -1,0 +1,53 @@
+# Pre-mounted SandboxWarmPool + SandboxClaim backed by an Azure Files SSD (NFS 4.1) RWX PVC.
+# Warm pods mount /workspaces ahead of time so claimed sessions can immediately use /workspaces/<agent-id>.
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: af-sandbox-template
+  namespace: default
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        app: af-warmpool-agent
+    spec:
+      enableServiceLinks: false
+      # Uncomment when targeting an AKS Kata node pool:
+      # runtimeClassName: kata-vm-isolation
+      containers:
+        - name: agent
+          image: python:3.12-slim
+          command: ["sleep", "3600"]
+          volumeMounts:
+            - name: workspaces
+              mountPath: /workspaces
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+      volumes:
+        - name: workspaces
+          persistentVolumeClaim:
+            claimName: agent-workspace-af
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: af-warmpool
+  namespace: default
+spec:
+  replicas: 2
+  sandboxTemplateRef:
+    name: af-sandbox-template
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxClaim
+metadata:
+  name: agent-session-claim-1
+  namespace: default
+spec:
+  warmPoolRef:
+    name: af-warmpool

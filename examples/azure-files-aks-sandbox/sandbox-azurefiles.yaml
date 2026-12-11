@@ -1,0 +1,34 @@
+# Persistent Agent Sandbox mounting an Azure Files SSD (NFS 4.1) RWX PVC at /workspace.
+# Works on standard AKS (containerd) or AKS Pod Sandboxing (uncomment runtimeClassName).
+apiVersion: agents.x-k8s.io/v1beta1
+kind: Sandbox
+metadata:
+  name: agent-af-turn1
+  namespace: default
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        app: agent-af-demo
+    spec:
+      enableServiceLinks: false
+      # Uncomment when targeting an AKS Kata node pool (see examples/kata-aks-sandbox):
+      # runtimeClassName: kata-vm-isolation
+      containers:
+        - name: agent
+          image: python:3.12-slim
+          command: ["sleep", "3600"]
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+      volumes:
+        - name: workspace
+          persistentVolumeClaim:
+            claimName: agent-workspace-af

@@ -1,0 +1,20 @@
+title: Support RollingUpdate Strategy for SandboxWarmPool
+kep-number: 426
+authors:
+  - "@vicentefb"
+status: provisional
+creation-date: "2026-12-07"
+last-updated: "2026-12-07"
+stage: alpha
+reviewers:
+  - "@janetkuo"
+  - "@barney-s"
+  - "@aditya-shantanu"
+approvers:
+  - "@janetkuo"
+  - "@aditya-shantanu"
+see-also:
+  - "https://github.com/kubernetes-sigs/agent-sandbox/issues/426"
+  - "https://github.com/kubernetes-sigs/agent-sandbox/pull/2204"
+  - "https://github.com/kubernetes-sigs/agent-sandbox/issues/1326"
+  - "https://github.com/kubernetes-sigs/agent-sandbox/issues/1327"

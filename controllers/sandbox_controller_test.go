@@ -3262,6 +3262,55 @@ func TestReconcilePod(t *testing.T) {
 			},
 		},
 		{
+			name: "propagates empty-valued template labels and annotations to an existing Pod",
+			initialObjs: []runtime.Object{
+				&corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            sandboxName,
+						Namespace:       sandboxNs,
+						ResourceVersion: "1",
+						Labels: map[string]string{
+							sandboxv1beta1.SandboxNameHashLabel: nameHash,
+							"custom-label":                      "label-val",
+						},
+						Annotations: map[string]string{
+							"custom-annotation":                      "anno-val",
+							"agents.x-k8s.io/propagated-labels":      "custom-label",
+							"agents.x-k8s.io/propagated-annotations": "custom-annotation",
+						},
+						OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
+					},
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container"}}},
+				},
+			},
+			sandbox: func() *sandboxv1beta1.Sandbox {
+				sb := sandboxObj.DeepCopy()
+				sb.Spec.PodTemplate.ObjectMeta.Labels["empty-label"] = ""
+				sb.Spec.PodTemplate.ObjectMeta.Annotations["empty-annotation"] = ""
+				return sb
+			}(),
+			wantPod: &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            sandboxName,
+					Namespace:       sandboxNs,
+					ResourceVersion: "2",
+					Labels: map[string]string{
+						sandboxv1beta1.SandboxNameHashLabel: nameHash,
+						"custom-label":                      "label-val",
+						"empty-label":                       "",
+					},
+					Annotations: map[string]string{
+						"custom-annotation":                      "anno-val",
+						"empty-annotation":                       "",
+						"agents.x-k8s.io/propagated-labels":      "custom-label,empty-label",
+						"agents.x-k8s.io/propagated-annotations": "custom-annotation,empty-annotation",
+					},
+					OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
+				},
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container"}}},
+			},
+		},
+		{
 			name:    "reconcilePod creates a new Pod",
 			sandbox: sandboxObj,
 			wantPod: &corev1.Pod{

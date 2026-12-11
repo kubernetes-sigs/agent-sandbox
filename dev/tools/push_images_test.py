@@ -19,7 +19,9 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from importlib.machinery import SourceFileLoader
 from unittest import mock
 from unittest.mock import patch, MagicMock
@@ -68,7 +70,8 @@ class BuildxDockerfileArgTest(unittest.TestCase):
     """
 
     def _captured_build_cmd(
-        self, srcdir, dockerfile_path, service_name="svc", **arg_overrides
+        self, srcdir, dockerfile_path, service_name="svc",
+        stub_image_name=True, **arg_overrides
     ):
         captured = {}
 
@@ -81,13 +84,15 @@ class BuildxDockerfileArgTest(unittest.TestCase):
         orig_image_name = push_images.utils.get_full_image_name
         push_images.subprocess.run = fake_run
         push_images._get_version_build_args = lambda: []
-        push_images.utils.get_full_image_name = (
-            lambda args, service_name, tag: f"example.local/{service_name}:{tag}"
-        )
+        if stub_image_name:
+            push_images.utils.get_full_image_name = (
+                lambda args, service_name, tag: f"example.local/{service_name}:{tag}"
+            )
         try:
             args = argparse.Namespace(
                 docker_build_output_type="docker",
                 extra_image_tags=[],
+                image_prefix=None,
                 platform=None,
             )
             for k, v in arg_overrides.items():
@@ -125,6 +130,21 @@ class BuildxDockerfileArgTest(unittest.TestCase):
             os.path.join("sandbox-router", "Dockerfile"),
         )
         self.assertEqual(captured["cwd"], ".")
+
+    def test_build_only_exports_nothing(self):
+        cmd = self._captured_build_cmd(
+            srcdir=".",
+            dockerfile_path=os.path.join(".", "Dockerfile"),
+            docker_build_output_type="cacheonly",
+            # The real helper raises without an image prefix.
+            stub_image_name=False,
+            extra_image_tags=["latest"],
+        )["cmd"]
+        self.assertIn("--output=type=cacheonly", cmd)
+        self.assertNotIn("-t", cmd)
+        # Registry cache and multi-platform builds belong to registry pushes.
+        self.assertEqual(
+            [a for a in cmd if a.startswith(("--cache-", "--platform="))], [])
 
     def _platform_args(self, service_name="svc", **arg_overrides):
         cmd = self._captured_build_cmd(
@@ -599,6 +619,57 @@ class BuildOrderAndFailureTest(unittest.TestCase):
         self.assertIn("1 of 5", exit_message)
         self.assertIn("aider-sandbox", exit_message)
 
+    def test_junit_report_has_one_case_per_image(self):
+        def fail_aider(args, service_name, *rest):
+            if service_name == "aider-sandbox":
+                raise subprocess.CalledProcessError(1, ["docker", "buildx", "build"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # The report directory does not exist yet.
+            path = os.path.join(tmp, "artifacts", "junit_build-images.xml")
+            args = self._args("cacheonly")
+            args.junit_report = path
+            with (
+                mock.patch.object(push_images.os, "walk", return_value=self._DISCOVERED),
+                mock.patch.object(push_images, "create_buildx_builder_if_not_exists"),
+                mock.patch.object(push_images, "build_and_push_image", side_effect=fail_aider),
+                mock.patch("builtins.print"),
+                mock.patch.object(push_images.sys, "stderr"),
+            ):
+                # The report must exist even though the run exits with an error.
+                with self.assertRaises(SystemExit):
+                    push_images.main(args)
+            suite = ET.parse(path).getroot()
+
+        self.assertEqual(suite.get("tests"), "5")
+        self.assertEqual(suite.get("failures"), "1")
+        failed = {
+            case.get("name") for case in suite.iter("testcase")
+            if case.find("failure") is not None
+        }
+        self.assertEqual(failed, {"aider-sandbox"})
+        self.assertEqual(len(list(suite.iter("testcase"))), 5)
+
+    def test_junit_report_for_a_clean_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "junit_build-images.xml")
+            args = self._args("cacheonly")
+            args.junit_report = path
+            with (
+                mock.patch.object(push_images.os, "walk", return_value=self._DISCOVERED),
+                mock.patch.object(push_images, "create_buildx_builder_if_not_exists"),
+                mock.patch.object(push_images, "build_and_push_image"),
+                mock.patch("builtins.print"),
+            ):
+                push_images.main(args)
+            suite = ET.parse(path).getroot()
+
+            leftovers = os.listdir(tmp)
+
+        self.assertEqual(suite.get("tests"), "5")
+        self.assertEqual(suite.get("failures"), "0")
+        self.assertEqual(leftovers, ["junit_build-images.xml"])
+
     def test_failed_registry_push_is_retried_once(self):
         # The first aider-sandbox attempt fails the way an expired Cloud Build
         # credential does; the retry succeeds and the run is clean.
@@ -634,6 +705,16 @@ class BuildOrderAndFailureTest(unittest.TestCase):
 
         built, exit_message = self._run(build_side_effect=fail_aider, output_type="docker")
         self.assertEqual(built.count("aider-sandbox"), 1)
+        self.assertIsNotNone(exit_message)
+
+    def test_build_only_builds_are_retried(self):
+        def fail_aider(args, service_name, *rest):
+            if service_name == "aider-sandbox":
+                raise subprocess.CalledProcessError(1, ["docker", "buildx", "build"])
+
+        with mock.patch.object(push_images.sys, "stderr"):
+            built, exit_message = self._run(build_side_effect=fail_aider, output_type="cacheonly")
+        self.assertEqual(built.count("aider-sandbox"), 2)
         self.assertIsNotNone(exit_message)
 
     def test_failed_builder_setup_does_not_stop_later_images(self):
@@ -893,6 +974,36 @@ class CLITest(unittest.TestCase):
     def test_published_only_flag(self):
         self.assertFalse(self._make_parser().parse_args([]).published_only)
         self.assertTrue(self._make_parser().parse_args(["--published-only"]).published_only)
+
+    def test_output_type_follows_the_destination(self):
+        # The parser reads these variables when it is built.
+        os.environ.pop("KIND_CLUSTER_NAME", None)
+        os.environ.pop("CONTAINER_ENGINE", None)
+        parser = self._make_parser()
+        cases = [
+            ([], "registry"),
+            (["--kind-cluster-name", "kind"], "docker"),
+            (["--build-only"], "cacheonly"),
+            (["--build-only", "--published-only"], "cacheonly"),
+        ]
+        for argv, want in cases:
+            with self.subTest(argv=argv):
+                args = parser.parse_args(argv)
+                self.assertEqual(push_images.docker_build_output_type(args), want)
+
+    def test_build_only_rejects_kind_cluster(self):
+        os.environ.pop("CONTAINER_ENGINE", None)
+        args = self._make_parser().parse_args(
+            ["--build-only", "--kind-cluster-name", "kind"])
+        with self.assertRaisesRegex(SystemExit, "--build-only cannot be combined"):
+            push_images.docker_build_output_type(args)
+
+    def test_build_only_rejects_podman(self):
+        os.environ.pop("KIND_CLUSTER_NAME", None)
+        args = self._make_parser().parse_args(
+            ["--build-only", "--container-engine", "podman"])
+        with self.assertRaisesRegex(SystemExit, "--build-only requires"):
+            push_images.docker_build_output_type(args)
 
     def test_podman_requires_kind_cluster(self):
         """main() exits with an error when podman is used without --kind-cluster-name."""

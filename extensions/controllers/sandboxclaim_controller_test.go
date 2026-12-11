@@ -10034,6 +10034,23 @@ func TestCheckExpirationTTLAfterCreated(t *testing.T) {
 	}
 }
 
+func TestCheckExpirationUsesFreshTTL(t *testing.T) {
+	created := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	newClaim := func(ttl int32) *extensionsv1beta1.SandboxClaim {
+		return &extensionsv1beta1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", CreationTimestamp: created},
+			Spec:       extensionsv1beta1.SandboxClaimSpec{Lifecycle: &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl}},
+		}
+	}
+	cached := newClaim(60)
+	r := &SandboxClaimReconciler{Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(newClaim(3600)).Build()}
+
+	expired, left, err := r.checkExpiration(context.Background(), cached, false)
+	require.NoError(t, err)
+	require.False(t, expired)
+	require.Positive(t, left)
+}
+
 func TestSandboxClaimTTLAfterCreatedReconcile(t *testing.T) {
 	expiredTTL := int32(60)
 	pendingTTL := int32(130)

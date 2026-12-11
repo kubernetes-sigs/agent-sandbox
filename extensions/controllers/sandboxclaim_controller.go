@@ -610,7 +610,11 @@ func (r *SandboxClaimReconciler) checkExpiration(ctx context.Context, claim *ext
 		expired, left = claimTimeLeft(claim, true)
 		return expired, left, nil
 	}
-	return true, 0, nil
+	if fresh.Spec.Lifecycle == nil {
+		return false, 0, nil
+	}
+	expired, left = claimTimeLeft(fresh, false)
+	return expired, left, nil
 }
 
 // claimTimeLeft reports expiry from shutdownTime, ttlSecondsAfterFinished and,

@@ -12,15 +12,26 @@ spec:
         app: agent-af-demo
     spec:
       enableServiceLinks: false
+      automountServiceAccountToken: false
       # Uncomment when targeting an AKS Kata node pool (see examples/kata-aks-sandbox):
       # runtimeClassName: kata-vm-isolation
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
       containers:
         - name: agent
           image: python:3.12-slim
           command: ["sleep", "3600"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
           volumeMounts:
             - name: workspace
               mountPath: /workspace
+              subPath: agents/agent-1
           resources:
             requests:
               cpu: "500m"

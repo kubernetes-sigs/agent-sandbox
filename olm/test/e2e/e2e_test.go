@@ -19,6 +19,7 @@ package e2e
 import (
 	"fmt"
 	"os/exec"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2" //nolint:revive // Ginkgo and Gomega require dot-imports.
@@ -28,10 +29,13 @@ import (
 )
 
 const (
-	namespace        = "agent-sandbox-system"
-	deploymentName   = "agent-sandbox-controller"
-	metricsService   = "agent-sandbox-controller"
-	podLabelSelector = "app=agent-sandbox-controller"
+	namespace         = "agent-sandbox-system"
+	deploymentName    = "agent-sandbox-controller"
+	metricsService    = "agent-sandbox-controller"
+	routerDeployment  = "sandbox-router"
+	routerServiceName = "sandbox-router-svc"
+	routerBackendName = "olm-router-service-e2e"
+	podLabelSelector  = "app=agent-sandbox-controller"
 )
 
 var _ = Describe("Operator manifests", Ordered, func() {
@@ -50,8 +54,12 @@ var _ = Describe("Operator manifests", Ordered, func() {
 	})
 
 	AfterAll(func() {
-		By("cleaning up the curl pod for metrics")
-		cmd := exec.Command("kubectl", "delete", "pod", "curl-metrics", "-n", namespace, "--ignore-not-found")
+		By("cleaning up the curl pods and router backend")
+		for _, podName := range []string{"curl-metrics", "curl-router"} {
+			cmd := exec.Command("kubectl", "delete", "pod", podName, "-n", namespace, "--ignore-not-found")
+			_, _ = utils.Run(cmd)
+		}
+		cmd := exec.Command("kubectl", "delete", "sandbox", routerBackendName, "-n", namespace, "--ignore-not-found")
 		_, _ = utils.Run(cmd)
 
 		By("undeploying the controller")
@@ -146,5 +154,85 @@ var _ = Describe("Operator manifests", Ordered, func() {
 			g.Expect(output).To(Equal("Succeeded"))
 		}
 		Eventually(verifyCurlSucceeded, 5*time.Minute).Should(Succeed())
+	})
+	It("should route requests through the OLM-installed sandbox-router Service", func() {
+		By("waiting for the sandbox-router Deployment and Service endpoints")
+		verifyEndpoints := func(g Gomega) {
+			cmd := exec.Command("kubectl", "get", "deployment", routerDeployment,
+				"-o", "jsonpath={.status.readyReplicas}", "-n", namespace)
+			output, err := utils.Run(cmd)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(strings.TrimSpace(output)).To(Equal("2"))
+
+			cmd = exec.Command("kubectl", "get", "endpoints", routerServiceName,
+				"-o", "jsonpath={.subsets[*].addresses[*].ip}", "-n", namespace)
+			output, err = utils.Run(cmd)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(strings.TrimSpace(output)).NotTo(BeEmpty())
+		}
+		Eventually(verifyEndpoints).Should(Succeed())
+
+		By("creating a Sandbox backend")
+		const sandboxManifest = `apiVersion: agents.x-k8s.io/v1beta1
+kind: Sandbox
+metadata:
+  name: olm-router-service-e2e
+spec:
+  service: true
+  podTemplate:
+    spec:
+      containers:
+      - name: app
+        image: registry.k8s.io/e2e-test-images/agnhost:2.53
+        args:
+        - netexec
+        - --http-port=8000
+        - --udp-port=-1
+        - --http-override=/hostname
+        ports:
+        - name: http
+          containerPort: 8000
+`
+		cmd := exec.Command("kubectl", "apply", "-f", "-", "-n", namespace)
+		cmd.Stdin = strings.NewReader(sandboxManifest)
+		_, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+
+		DeferCleanup(func() {
+			cmd := exec.Command("kubectl", "delete", "sandbox", routerBackendName,
+				"-n", namespace, "--ignore-not-found")
+			_, _ = utils.Run(cmd)
+		})
+
+		cmd = exec.Command("kubectl", "wait", "--for=condition=Ready",
+			"sandbox/"+routerBackendName, "-n", namespace, "--timeout=2m")
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+
+		By("calling the backend through sandbox-router-svc")
+		_, _ = utils.Run(exec.Command("kubectl", "delete", "pod", "curl-router",
+			"-n", namespace, "--ignore-not-found"))
+		routerURL := fmt.Sprintf("http://%s.%s.svc.cluster.local:8080/hostname",
+			routerServiceName, namespace)
+		curlCommand := fmt.Sprintf(
+			"curl -fsS --connect-timeout 5 --max-time 15 "+
+				"-H 'X-Sandbox-ID: %s' "+
+				"-H 'X-Sandbox-Namespace: %s' "+
+				"-H 'X-Sandbox-Port: 8000' %s | grep -q .",
+			routerBackendName, namespace, routerURL)
+		cmd = exec.Command("kubectl", "run", "curl-router", "--restart=Never",
+			"--namespace", namespace, "--image=curlimages/curl:8.8.0",
+			"--command", "--", "/bin/sh", "-c", curlCommand)
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+
+		verifyCurlSucceeded := func(g Gomega) {
+			cmd := exec.Command("kubectl", "get", "pod", "curl-router",
+				"-o", "jsonpath={.status.phase}", "-n", namespace)
+			output, err := utils.Run(cmd)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(output).To(Equal("Succeeded"))
+		}
+		Eventually(verifyCurlSucceeded).Should(Succeed())
 	})
 })

@@ -320,6 +320,7 @@ def kubeconfig_from_configuration(
     headers = {k.lower(): v for k, v in (default_headers or {}).items()}
     # An ApiClient built with header_name/header_value has no api_key token.
     scheme, _, credential = (authorization or headers.get("authorization") or "").partition(" ")
+    credential = credential.strip()
     if scheme.lower() == "bearer" and credential:
         user["token"] = credential
     if headers.get("impersonate-user"):

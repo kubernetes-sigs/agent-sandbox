@@ -78,6 +78,10 @@ GCP_PROJECT=<your-gcp-project> ./dev/tools/generate-release-notes --tag vX.Y.Z
 
 This requires `gh` authentication and a Google Cloud project with access to Gemini on Vertex AI. The script prints the notes and saves them to `release_notes_preview.md`. `GCP_LOCATION` (default: `global`) and `--model` are optional.
 
+### Curating Release Notes with a Coding Agent
+
+Maintainers can also curate and fact-check draft release notes locally with any coding agent using [`.agents/skills/release-notes/SKILL.md`](../.agents/skills/release-notes/SKILL.md), without configuring Google Cloud credentials. The skill delegates deterministic steps to `dev/tools/generate-release-notes`: `--check-draft` inspects draft status, manifest assets, and PyPI availability; `--dump-prompt` assembles the diff-grounded prompt, release signals, and GitHub footer; and `--update-draft` verifies `isDraft == true` before updating the GitHub Draft Release body (`gh release edit --draft`) for final review before publishing.
+
 ### Information Used by Gemini
 
 When the script calls Gemini, Gemini uses the following information to generate release notes:

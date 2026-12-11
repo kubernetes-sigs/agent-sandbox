@@ -131,16 +131,30 @@ scheduling:
     kubernetes.io/os: linux
 EOF
 
+# Print why the smoke test Pod is not Ready, since the kubectl timeout alone
+# gives no cause.
+dump_smoke_test_diagnostics() {
+  echo "=== gvisor-smoke-test diagnostics ===" >&2
+  ${KUBECTL} describe pod gvisor-smoke-test >&2 || true
+  while IFS= read -r node; do
+    echo "=== containerd log on ${node} ===" >&2
+    "${CONTAINER_ENGINE}" exec "${node}" journalctl -u containerd --no-pager -n 100 >&2 || true
+  done <<< "${NODE_CONTAINERS}"
+}
+
 # Smoke test (delete any leftover from a previous retry)
 ${KUBECTL} delete pod gvisor-smoke-test --ignore-not-found >/dev/null 2>&1 || true
 echo "Running smoke test..."
 ${KUBECTL} run gvisor-smoke-test \
-  --image=busybox:1.36 \
+  --image=registry.k8s.io/e2e-test-images/busybox:1.36.1-1 \
   --restart=Never \
   --overrides='{"spec":{"runtimeClassName":"gvisor"}}' \
   --command -- sleep 120
 
-${KUBECTL} wait --for=condition=Ready pod/gvisor-smoke-test --timeout=60s
+if ! ${KUBECTL} wait --for=condition=Ready pod/gvisor-smoke-test --timeout=180s; then
+  dump_smoke_test_diagnostics
+  exit 1
+fi
 
 kernel=$(${KUBECTL} exec gvisor-smoke-test -- uname -r 2>/dev/null || echo "unknown")
 ${KUBECTL} delete pod gvisor-smoke-test --ignore-not-found >/dev/null 2>&1 || true

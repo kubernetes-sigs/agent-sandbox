@@ -63,6 +63,8 @@ spec:
         image: registry.k8s.io/agent-sandbox/sandbox-router-go:latest
         imagePullPolicy: IfNotPresent
         args:
+        # Uncomment to load flag overrides from the router-config ConfigMap:
+        # - --config=/etc/sandbox-router/config.yaml
         - --http-bind-address=:8080
         # Uncomment to enable TLS:
         # - --https-bind-address=:8443
@@ -100,6 +102,11 @@ spec:
         - name: kubernetes-api-access
           mountPath: /var/run/secrets/kubernetes.io/serviceaccount
           readOnly: true
+        # Uncomment to mount flag overrides from the router-config ConfigMap.
+        # Flags passed explicitly in args win over values in the file.
+        # - name: router-config
+        #   mountPath: /etc/sandbox-router
+        #   readOnly: true
         # Uncomment to enable TLS mounts:
         # - name: tls-certs
         #   mountPath: /tls
@@ -156,6 +163,12 @@ spec:
                   apiVersion: v1
                   fieldPath: metadata.namespace
                 path: namespace
+      # Uncomment to provide flag overrides via a ConfigMap. Create the
+      # ConfigMap first: the router fails to start when --config names a file
+      # that does not exist. Flags passed explicitly in args still win.
+      # - name: router-config
+      #   configMap:
+      #     name: sandbox-router-config
       # Uncomment to provide TLS certificates via Secret:
       # - name: tls-certs
       #   secret:

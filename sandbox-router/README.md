@@ -503,6 +503,8 @@ One structured log line per request is emitted to the `sandbox-router.access` lo
 
 In addition to flags and env vars, the router accepts a YAML config file via `--config FILE` or the `SANDBOX_ROUTER_CONFIG` environment variable. Keys are kebab-case and match flag names one-to-one. Unknown keys cause startup failure (no silent typos).
 
+A configured file that does not exist is also a startup failure. The router does not fall back to defaults, so a typo in the path or a deleted ConfigMap stops the pod instead of silently dropping authz or mTLS settings. The OLM bundle ships an empty `sandbox-router-config` ConfigMap and mounts it, so `--config` always has a file to read.
+
 ```yaml
 # /etc/sandbox-router/config.yaml
 http-bind-address: ":8080"
@@ -523,6 +525,10 @@ enable-otel-metrics: true
 ```
 
 **Precedence (highest wins):** CLI flags > file > env vars > built-in defaults.
+
+An explicit flag always beats the file, so a key for a flag the Deployment already passes on the command line has no effect. The sample [Deployment](deploy/deployment.yaml) passes `--http-bind-address`, `--metrics-bind-address`, `--health-probe-bind-address`, `--cluster-domain`, `--proxy-timeout`, `--upstream-max-retries`, and `--cache-enabled`; to control one of those from `sandbox-router-config`, remove the corresponding argument from the Deployment. Keys for flags the Deployment does not set, such as `mtls-mode` or `tls-min-version`, do take effect.
+
+The sample Deployment ships the `--config` flag, the `router-config` mount, and the ConfigMap volume commented out. Uncomment all three to load overrides from `sandbox-router-config`.
 
 ## Deployment
 

@@ -42,7 +42,7 @@ func TestGRPCProxyTimeoutConfig(t *testing.T) {
 			cfg := Defaults()
 			fs := flag.NewFlagSet("test", flag.ContinueOnError)
 			RegisterFlags(fs, &cfg, nil)
-			if err := LoadFromFile(writeYAML(t, "grpc-proxy-timeout: "+tc.value+"\n"), fs); err != nil {
+			if _, err := LoadFromFile(writeYAML(t, "grpc-proxy-timeout: "+tc.value+"\n"), fs); err != nil {
 				t.Fatal(err)
 			}
 			if err := fs.Parse(nil); err != nil {
@@ -57,7 +57,7 @@ func TestGRPCProxyTimeoutConfig(t *testing.T) {
 	cfg := Defaults()
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	RegisterFlags(fs, &cfg, nil)
-	if err := LoadFromFile(writeYAML(t, "grpc-proxy-timeout: 1s\n"), fs); err != nil {
+	if _, err := LoadFromFile(writeYAML(t, "grpc-proxy-timeout: 1s\n"), fs); err != nil {
 		t.Fatal(err)
 	}
 	if err := fs.Parse([]string{"--grpc-proxy-timeout=2s"}); err != nil {
@@ -114,7 +114,7 @@ access-log: false
 enable-tracing: true
 grpc-web-allowed-origins: "https://app.example.com,https://admin.example.com:8443"
 `)
-	if err := LoadFromFile(path, fs); err != nil {
+	if _, err := LoadFromFile(path, fs); err != nil {
 		t.Fatalf("LoadFromFile: %v", err)
 	}
 
@@ -151,7 +151,7 @@ func TestLoadFromFile_CLIOverridesFile(t *testing.T) {
 	RegisterFlags(fs, &cfg, func(string) (string, bool) { return "", false })
 
 	path := writeYAML(t, `cluster-domain: "file.local"`)
-	if err := LoadFromFile(path, fs); err != nil {
+	if _, err := LoadFromFile(path, fs); err != nil {
 		t.Fatalf("LoadFromFile: %v", err)
 	}
 	// Now simulate CLI flag parsing that overrides the file's value.
@@ -170,7 +170,7 @@ func TestLoadFromFile_UnknownKeyRejected(t *testing.T) {
 	RegisterFlags(fs, &cfg, func(string) (string, bool) { return "", false })
 
 	path := writeYAML(t, `bogus-key: "x"`)
-	err := LoadFromFile(path, fs)
+	_, err := LoadFromFile(path, fs)
 	if err == nil || !strings.Contains(err.Error(), "unknown config key") {
 		t.Fatalf("expected unknown-key error, got: %v", err)
 	}
@@ -183,7 +183,7 @@ func TestLoadFromFile_BadYAML(t *testing.T) {
 	RegisterFlags(fs, &cfg, func(string) (string, bool) { return "", false })
 
 	path := writeYAML(t, `cluster-domain: [not, a, scalar]`)
-	err := LoadFromFile(path, fs)
+	_, err := LoadFromFile(path, fs)
 	if err == nil || !strings.Contains(err.Error(), "scalar") {
 		t.Fatalf("expected composite-value error, got: %v", err)
 	}
@@ -195,8 +195,78 @@ func TestLoadFromFile_MissingFile(t *testing.T) {
 	cfg := Defaults()
 	RegisterFlags(fs, &cfg, func(string) (string, bool) { return "", false })
 
-	err := LoadFromFile("/no/such/file.yaml", fs)
+	_, err := LoadFromFile("/no/such/file.yaml", fs)
 	if err == nil {
 		t.Fatalf("expected error for missing file")
+	}
+}
+
+func TestLoadFromFile_ReportsChanges(t *testing.T) {
+	cfg := Defaults()
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(&strings.Builder{})
+	RegisterFlags(fs, &cfg, func(string) (string, bool) { return "", false })
+
+	// cluster-domain differs from the default; proxy-timeout restates the
+	// default (180s == 3m0s), so only cluster-domain is reported.
+	path := writeYAML(t, `
+cluster-domain: "prod.local"
+proxy-timeout: "180s"
+`)
+	changes, err := LoadFromFile(path, fs)
+	if err != nil {
+		t.Fatalf("LoadFromFile: %v", err)
+	}
+	want := []Change{{Key: "cluster-domain", Old: "cluster.local", New: "prod.local"}}
+	if !reflect.DeepEqual(changes, want) {
+		t.Fatalf("changes = %v, want %v", changes, want)
+	}
+}
+
+// TestLoadFromFile_EmptyConfig pins the shipped sandbox-router-config
+// ConfigMap: a file with only comments applies no overrides and is not an
+// error, so --config can point at it and still start the router.
+func TestLoadFromFile_EmptyConfig(t *testing.T) {
+	cfg := Defaults()
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(&strings.Builder{})
+	RegisterFlags(fs, &cfg, func(string) (string, bool) { return "", false })
+
+	path := writeYAML(t, "# only comments\n# no settings\n")
+	changes, err := LoadFromFile(path, fs)
+	if err != nil {
+		t.Fatalf("LoadFromFile: %v", err)
+	}
+	if len(changes) != 0 {
+		t.Fatalf("changes = %v, want none", changes)
+	}
+}
+
+// TestLoadFromFile_ReportsChangesSorted pins the order of the returned
+// changes. raw is a map, so without sorting the order would vary between
+// starts and the startup log line would be nondeterministic.
+func TestLoadFromFile_ReportsChangesSorted(t *testing.T) {
+	cfg := Defaults()
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.SetOutput(&strings.Builder{})
+	RegisterFlags(fs, &cfg, func(string) (string, bool) { return "", false })
+
+	// Written in an order that is not sorted, to prove the loop sorts.
+	path := writeYAML(t, `
+proxy-timeout: "45s"
+cluster-domain: "prod.local"
+access-log: false
+`)
+	changes, err := LoadFromFile(path, fs)
+	if err != nil {
+		t.Fatalf("LoadFromFile: %v", err)
+	}
+	want := []Change{
+		{Key: "access-log", Old: "true", New: "false"},
+		{Key: "cluster-domain", Old: "cluster.local", New: "prod.local"},
+		{Key: "proxy-timeout", Old: "3m0s", New: "45s"},
+	}
+	if !reflect.DeepEqual(changes, want) {
+		t.Fatalf("changes = %v, want %v", changes, want)
 	}
 }

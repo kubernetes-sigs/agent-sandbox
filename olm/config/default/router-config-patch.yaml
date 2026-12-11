@@ -1,0 +1,18 @@
+# Enable the sandbox-router-config ConfigMap in the OLM bundle only. The plain
+# sandbox-router/deploy sample leaves the --config flag, mount, and volume
+# commented out; the bundle ships the ConfigMap, so it can turn them on.
+- op: add
+  path: /spec/template/spec/containers/0/args/0
+  value: --config=/etc/sandbox-router/config.yaml
+- op: add
+  path: /spec/template/spec/containers/0/volumeMounts/-
+  value:
+    name: router-config
+    mountPath: /etc/sandbox-router
+    readOnly: true
+- op: add
+  path: /spec/template/spec/volumes/-
+  value:
+    name: router-config
+    configMap:
+      name: sandbox-router-config

@@ -41,8 +41,10 @@ type SandboxBlueprintApplyConfiguration struct {
 	// Sandbox is resumed.
 	// - On a SandboxTemplate, pod spec changes do not update existing Sandboxes directly.
 	// A SandboxWarmPool using Recreate deletes stale, unclaimed Sandboxes and creates
-	// replacements from the updated template. OnReplenish leaves stale, unclaimed
-	// Sandboxes in place. Claimed Sandboxes are never replaced.
+	// replacements from the updated template. The pool also applies label and annotation
+	// changes in podTemplate.metadata to its unclaimed Sandboxes in place, and the Sandbox
+	// controller propagates them to the existing Pods. OnReplenish leaves unclaimed
+	// Sandboxes unchanged, even when they are stale. Claimed Sandboxes are never replaced.
 	PodTemplate *PodTemplateApplyConfiguration `json:"podTemplate,omitempty"`
 	// volumeClaimTemplates is a list of claims that the sandbox pod is allowed to reference.
 	// When creating a sandbox, PVCs will be created from these templates.

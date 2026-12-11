@@ -18,6 +18,7 @@ package e2e
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -29,19 +30,37 @@ import (
 )
 
 const (
-	namespace         = "agent-sandbox-system"
-	deploymentName    = "agent-sandbox-controller"
-	metricsService    = "agent-sandbox-controller"
-	routerDeployment  = "sandbox-router"
-	routerServiceName = "sandbox-router-svc"
-	routerBackendName = "olm-router-service-e2e"
-	podLabelSelector  = "app=agent-sandbox-controller"
+	namespace           = "agent-sandbox-system"
+	deploymentName      = "agent-sandbox-controller"
+	metricsService      = "agent-sandbox-controller"
+	routerDeployment    = "sandbox-router"
+	routerServiceName   = "sandbox-router-svc"
+	routerBackendName   = "olm-router-service-e2e"
+	operatorPackageName = "agent-sandbox-operator"
+	podLabelSelector    = "app=agent-sandbox-controller"
 )
+
+func operatorSDKCommand() string {
+	if value := os.Getenv("OPERATOR_SDK"); value != "" {
+		return value
+	}
+	return "operator-sdk"
+}
 
 var _ = Describe("Operator manifests", Ordered, func() {
 	var controllerPodName string
 
 	BeforeAll(func() {
+		bundleImage := os.Getenv("OLM_BUNDLE_IMAGE")
+		if bundleImage != "" {
+			By("installing the operator bundle through OLM")
+			cmd := exec.Command(operatorSDKCommand(), "run", "bundle", bundleImage,
+				"--namespace", namespace, "--install-mode", "AllNamespaces", "--timeout", "5m")
+			_, err := utils.Run(cmd)
+			Expect(err).NotTo(HaveOccurred(), "Failed to install the operator bundle")
+			return
+		}
+
 		By("installing CRDs")
 		cmd := exec.Command("make", "install")
 		_, err := utils.Run(cmd)
@@ -61,6 +80,14 @@ var _ = Describe("Operator manifests", Ordered, func() {
 		}
 		cmd := exec.Command("kubectl", "delete", "sandbox", routerBackendName, "-n", namespace, "--ignore-not-found")
 		_, _ = utils.Run(cmd)
+
+		if os.Getenv("OLM_BUNDLE_IMAGE") != "" {
+			By("cleaning up the OLM operator")
+			cmd = exec.Command(operatorSDKCommand(), "cleanup", operatorPackageName,
+				"--namespace", namespace, "--delete-all", "--timeout", "5m")
+			_, _ = utils.Run(cmd)
+			return
+		}
 
 		By("undeploying the controller")
 		cmd = exec.Command("make", "undeploy")
@@ -155,7 +182,33 @@ var _ = Describe("Operator manifests", Ordered, func() {
 		}
 		Eventually(verifyCurlSucceeded, 5*time.Minute).Should(Succeed())
 	})
+	It("should manage the router through OLM", func() {
+		if os.Getenv("OLM_BUNDLE_IMAGE") == "" {
+			Skip("set OLM_BUNDLE_IMAGE to run the OLM bundle E2E")
+		}
+
+		cmd := exec.Command("kubectl", "get", "deployment", routerDeployment,
+			"-o", "jsonpath={.metadata.ownerReferences[?(@.kind==\"ClusterServiceVersion\")].name}",
+			"-n", namespace)
+		output, err := utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+		csvName := strings.TrimSpace(output)
+		Expect(csvName).NotTo(BeEmpty(), "router Deployment is not owned by a ClusterServiceVersion")
+
+		cmd = exec.Command("kubectl", "get", "csv", csvName,
+			"-o", "jsonpath={.status.phase}", "-n", namespace)
+		output, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(strings.TrimSpace(output)).To(Equal("Succeeded"))
+
+		cmd = exec.Command("kubectl", "get", "service", routerServiceName, "-n", namespace)
+		_, err = utils.Run(cmd)
+		Expect(err).NotTo(HaveOccurred())
+	})
 	It("should route requests through the OLM-installed sandbox-router Service", func() {
+		if os.Getenv("OLM_BUNDLE_IMAGE") == "" {
+			Skip("set OLM_BUNDLE_IMAGE to run the OLM bundle E2E")
+		}
 		By("waiting for the sandbox-router Deployment and Service endpoints")
 		verifyEndpoints := func(g Gomega) {
 			cmd := exec.Command("kubectl", "get", "deployment", routerDeployment,

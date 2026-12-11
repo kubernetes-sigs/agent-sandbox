@@ -18,6 +18,7 @@ package e2e
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"testing"
 
@@ -41,6 +42,10 @@ func TestE2E(t *testing.T) {
 }
 
 var _ = BeforeSuite(func() {
+	if os.Getenv("OLM_BUNDLE_IMAGE") != "" {
+		return
+	}
+
 	By("building the upstream agent-sandbox-controller image")
 	// controller-image-build uses $(REPO_ROOT)/Dockerfile (parent repo), not a local Dockerfile.
 	cmd := exec.Command("make", "controller-image-build", fmt.Sprintf("IMG=%s", controllerImage))

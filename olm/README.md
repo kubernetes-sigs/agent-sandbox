@@ -129,6 +129,21 @@ operator-sdk run bundle ${BUNDLE_IMG}
 
 `operator-sdk run bundle` installs the bundle into the cluster’s OLM namespace so you can subscribe and verify the operator before publishing. Use the same `VERSION`, `IMG`, and `BUNDLE_IMG` you intend to ship.
 
+### Running the OLM bundle E2E tests
+
+Use `make test-e2e-olm` to install OLM into a disposable Kind cluster, install the
+bundle through `operator-sdk run bundle`, and verify the CSV-managed router
+Deployment and `sandbox-router-svc` route traffic to a Sandbox backend:
+
+```sh
+OLM_BUNDLE_IMAGE=quay.io/example/agent-sandbox-operator-bundle:v1.0.9 \
+  make test-e2e-olm
+```
+
+The bundle image must be reachable by the cluster, and its related controller
+and router images must also be pullable. The test deletes the Kind cluster after
+the run.
+
 ## Contributing
 Please read our [Contributing Guidelines](../CONTRIBUTING.md) for our full code review and PR policies.
 

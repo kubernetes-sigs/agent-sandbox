@@ -39,8 +39,11 @@ export type {
   ExecutionResult,
   FileCallOptions,
   FileEntry,
+  FileEvent,
+  FileEventType,
   GetSandboxByNameOptions,
   GetSandboxOptions,
+  ListOptions,
   Logger,
   MkdirOptions,
   MoveCopyOptions,
@@ -58,7 +61,11 @@ export type {
   SandboxHealth,
   SandboxMetadata,
   SandboxStatus,
+  ShutdownPolicy,
   StartOptions,
+  SuspendResumeOptions,
   VolumeClaimTemplate,
+  WatchOptions,
   WriteOptions,
 } from "./types.js";
+export { SandboxWatcher } from "./watcher.js";

@@ -189,6 +189,34 @@ type Config struct {
 	// browser tab.
 	PathRoutingPrefix string
 
+	// PathRoutingPreservePrefix, when true, forwards a path-routed request
+	// to the sandbox with its full original path intact —
+	// <PathRoutingPrefix>/<namespace>/<id>/<port>/<rest...> — instead of
+	// the stripped <rest...>. Use it for a sandbox UI that is configured
+	// to serve under its own base path (for example JupyterLab started
+	// with --ServerApp.base_url=<prefix>/<namespace>/<id>/<port>/): such an
+	// app emits prefixed Location, Set-Cookie, asset and WebSocket URLs
+	// itself, so the router must not strip the prefix from what it
+	// forwards. Its Location headers are left alone too, though Set-Cookie
+	// Path is still rescoped under the prefix (see PathRoutingRewriteResponses).
+	//
+	// Off by default, which keeps the stripped form for apps that have no
+	// base-path setting. In that default mode the router rewrites
+	// upstream Location and Set-Cookie Path attributes for path-routed
+	// requests so they stay under the prefix. Requires
+	// PathRoutingPrefix.
+	PathRoutingPreservePrefix bool
+
+	// PathRoutingRewriteResponses, when true (the default), rewrites the
+	// Location and Set-Cookie Path of path-routed responses so they stay under
+	// the routing prefix. Set-Cookie Path is rewritten in both modes. Location
+	// is rewritten only in the default strip mode: under
+	// PathRoutingPreservePrefix the sandbox already emits prefixed redirects,
+	// and the router leaves them alone. Turn this off only for an upstream that
+	// must see its redirects and cookies unmodified, accepting that apps with
+	// no base-path setting will redirect the browser outside the prefix.
+	PathRoutingRewriteResponses bool
+
 	// EnableTracing enables OTel tracing via the OTLP gRPC exporter. The
 	// exporter endpoint is read from OTEL_EXPORTER_OTLP_ENDPOINT.
 	EnableTracing bool
@@ -229,6 +257,9 @@ type Config struct {
 	// to enforce Bearer-token authentication via the K8s TokenReview
 	// API.
 	AuthzMode AuthzMode
+	// legacyAuthTokenSet records that ROUTER_AUTH_TOKEN is set. Set by
+	// applyEnvDefaults and checked by Validate.
+	legacyAuthTokenSet bool
 	// AuthzTokenReviewTTL bounds how long a TokenReview decision is
 	// cached. Shorter values catch revocations sooner; longer values
 	// reduce apiserver load.
@@ -326,29 +357,37 @@ type Config struct {
 	// same-origin check this exists to make actually match reality.
 	// Has no effect without AuthzCookieName.
 	AuthzTrustForwardedProto bool
+	// GRPCWebAllowedOrigins is the allowlist of browser origins permitted
+	// to call the router with gRPC-Web. A same-origin request is always
+	// allowed regardless of this list. When the list is empty (the
+	// default), only same-origin browser callers receive CORS headers;
+	// cross-origin requests are still proxied but the browser blocks the
+	// response. Each entry has the form scheme://host[:port].
+	GRPCWebAllowedOrigins []string
 }
 
 // Defaults returns a Config populated with the default values used when no
 // flag overrides are present.
 func Defaults() Config {
 	return Config{
-		HTTPAddr:                  ":8080",
-		HTTPSAddr:                 "",
-		MetricsAddr:               ":9090",
-		ProbeAddr:                 ":8081",
-		MTLSMode:                  MTLSOff,
-		ClusterDomain:             "cluster.local",
-		ProxyTimeout:              180 * time.Second,
-		ResponseHeaderTimeout:     30 * time.Second,
-		ShutdownTimeout:           30 * time.Second,
-		UpstreamMaxRetries:        3,
-		UpstreamRetryInitialDelay: 200 * time.Millisecond,
-		UpstreamRetryMaxDelay:     800 * time.Millisecond,
-		AccessLog:                 true,
-		AuthzMode:                 AuthzAllowAll,
-		AuthzTokenReviewTTL:       30 * time.Second,
-		AuthzTokenReviewCacheSize: 2048,
-		AuthzCookieSameSite:       CookieSameSiteLax,
+		PathRoutingRewriteResponses: true,
+		HTTPAddr:                    ":8080",
+		HTTPSAddr:                   "",
+		MetricsAddr:                 ":9090",
+		ProbeAddr:                   ":8081",
+		MTLSMode:                    MTLSOff,
+		ClusterDomain:               "cluster.local",
+		ProxyTimeout:                180 * time.Second,
+		ResponseHeaderTimeout:       30 * time.Second,
+		ShutdownTimeout:             30 * time.Second,
+		UpstreamMaxRetries:          3,
+		UpstreamRetryInitialDelay:   200 * time.Millisecond,
+		UpstreamRetryMaxDelay:       800 * time.Millisecond,
+		AccessLog:                   true,
+		AuthzMode:                   AuthzAllowAll,
+		AuthzTokenReviewTTL:         30 * time.Second,
+		AuthzTokenReviewCacheSize:   2048,
+		AuthzCookieSameSite:         CookieSameSiteLax,
 	}
 }
 
@@ -433,6 +472,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("--path-routing-prefix must not contain whitespace or control characters, got %q", c.PathRoutingPrefix)
 		}
 	}
+	if c.PathRoutingPreservePrefix && c.PathRoutingPrefix == "" {
+		return errors.New("--path-routing-preserve-prefix requires --path-routing-prefix")
+	}
 	if c.UpstreamMaxRetries < 0 {
 		return fmt.Errorf("--upstream-max-retries must be non-negative, got %d", c.UpstreamMaxRetries)
 	}
@@ -447,6 +489,12 @@ func (c *Config) Validate() error {
 	case AuthzAllowAll, AuthzTokenReview, AuthzScopedToken:
 	default:
 		return fmt.Errorf("invalid --authz-mode %q (want allow-all, tokenreview, or scoped-token)", c.AuthzMode)
+	}
+	if c.legacyAuthTokenSet && (c.AuthzMode == AuthzAllowAll ||
+		c.AuthzMode == AuthzTokenReview && !c.AuthzTokenReviewRequireToken) {
+		return fmt.Errorf("%s is set but this router does not enforce it and --authz-mode=%s would accept requests without credentials; "+
+			"use --authz-mode=scoped-token, or tokenreview with --authz-tokenreview-require-token, or unset %s",
+			EnvAuthToken, c.AuthzMode, EnvAuthToken)
 	}
 	if c.AuthzTokenReviewTTL <= 0 {
 		return fmt.Errorf("--authz-tokenreview-ttl must be positive, got %s", c.AuthzTokenReviewTTL)
@@ -509,6 +557,11 @@ func (c *Config) Validate() error {
 	}
 	if len(c.AuthzCookieAllowedOrigins) > 0 && c.AuthzCookieName == "" {
 		return errors.New("--authz-cookie-allowed-origins has no effect without --authz-cookie-name, which is what runs the same-origin check it configures")
+	}
+	for _, origin := range c.GRPCWebAllowedOrigins {
+		if !validOriginPattern(origin) {
+			return fmt.Errorf("--grpc-web-allowed-origins entry %q must have the form scheme://host[:port], with no path/query/fragment", origin)
+		}
 	}
 	if c.AuthzTrustForwardedProto && c.AuthzCookieName == "" {
 		return errors.New("--authz-trust-forwarded-proto has no effect without --authz-cookie-name, which is what runs the same-origin check it affects")

@@ -72,7 +72,7 @@ Since Agent Sandboxes are often used to run untrusted, LLM-generated code, the m
 | :--- | :--- | :--- | :--- |
 | **Traffic Hijacking via Label Spoofing:** A tenant spoofs system labels to hijack traffic destined for another Sandbox. | Sandbox Service / Router | Only the controller may set system-reserved labels. | **Mitigation:** The controller filters out system-reserved keys (e.g., `agents.x-k8s.io/*`) from user-supplied templates. (Detailed in [System Label and Annotation Protection](#detailed-control-system-label-and-annotation-protection) below). |
 | **Unauthorized Sandbox Creation:** An unauthorized user creates Sandboxes to consume resources or run malicious code. | Cluster Resources | Only authorized users can create Sandbox resources. | **Mitigation:** Secure the Kubernetes API using RBAC. Restrict access to `Sandbox`, `SandboxClaim`, and `SandboxTemplate` CRDs. |
-| **Router Proxy Abuse:** An attacker bypasses the Router to access Sandboxes directly, or uses the Router to proxy to unauthorized destinations. | Sandbox Pods / Internal Network | The Router must only proxy to authorized Sandboxes. | **Mitigation:** **Architecture:** Enforce routing of all tenant traffic through the Sandbox Router. The Router validates the `X-Sandbox-ID` and constructs the target destination using a strict format (`<id>.<namespace>.svc.<cluster-domain>`) where the cluster domain is configurable. <br>**SSRF Prevention:** The Router validates that `X-Sandbox-Pod-IP` is a valid IP literal and not in a local/restricted class (blocking access to metadata services like `169.254.169.254`). However, since the default authorizer is `AllowAll` (for Python client compatibility), this IP-class check is currently the *only* SSRF defense. It is **recommended** that operators configure a custom authorizer to restrict access to authorized IPs/namespaces. |
+| **Router Proxy Abuse:** An attacker bypasses the Router to access Sandboxes directly, or uses the Router to proxy to unauthorized destinations. | Sandbox Pods / Internal Network | The Router must only proxy to authorized Sandboxes. | **Mitigation:** **Architecture:** Enforce routing of all tenant traffic through the Sandbox Router. The Router validates the `X-Sandbox-ID` and constructs the target destination using a strict format (`<id>.<namespace>.svc.<cluster-domain>`) where the cluster domain is configurable. <br>**SSRF Prevention:** The Router dials `X-Sandbox-Pod-IP` only when it is a loopback address and the operator set `--allow-loopback-pod-ip` for a sidecar deployment. For any other value, it dials the cached Pod IP of the named Sandbox or the DNS name built from `X-Sandbox-ID` and `X-Sandbox-Namespace`, so the header cannot redirect it to an arbitrary address. That DNS name can resolve to any Service, not only a Sandbox, and the default authorizer is `AllowAll` (for Python client compatibility). It is **recommended** that operators configure a custom authorizer to restrict access to authorized Sandboxes. |
 | **Router Denial of Service:** An attacker floods the Router with requests or WebSockets, exhausting its resources. | Sandbox Router | The Router must protect itself from resource exhaustion. | **Mitigation:** Rate limiting and connection limits must be enforced at the Ingress/Gateway/Envoy proxy tier. The Go router does not currently implement connection-level limits or timeouts for upgraded connections (like WebSockets); these are roadmap items. |
 
 ---
@@ -87,7 +87,8 @@ A `Sandbox` lets a tenant supply a `spec.podTemplate`, including arbitrary `meta
 
 The controller also relies on a set of **system-reserved** label and annotation keys to implement core behavior:
 
-- `agents.x-k8s.io/sandbox-name-hash` — the selector label used by the per-Sandbox headless `Service`. Traffic for a Sandbox is routed to the Pod(s) carrying the matching value.
+- `agents.x-k8s.io/sandbox-uid` — the selector label used by the per-Sandbox headless `Service`. Its value is the owning Sandbox's `metadata.uid`.
+- `agents.x-k8s.io/sandbox-name-hash` — retained for discovery and cache indexing, PVC tracking, and snapshot discovery. It is not the Service selector label.
 - `agents.x-k8s.io/propagated-labels`, `agents.x-k8s.io/propagated-annotations`, `agents.x-k8s.io/claim-name`, and `opentelemetry.io/trace-context` — controller-managed annotations.
 
 Extension controllers (warm pool, claim) may set additional system-prefixed labels on the **Sandbox CR** (`metadata.labels`, `spec.podTemplate`, etc.). The core Sandbox reconciler does not propagate those to Pods; extension controllers own that lifecycle separately.
@@ -98,8 +99,8 @@ Extension controllers (warm pool, claim) may set additional system-prefixed labe
 
 If user-supplied template metadata is propagated verbatim, a tenant can set a system-reserved key to a value of their choosing. The highest-impact case is the Service selector label:
 
-1. Tenant A creates `Sandbox A`; its Service selects Pods labeled `agents.x-k8s.io/sandbox-name-hash=<hash(A)>`.
-2. Tenant B (malicious) creates `Sandbox B` with `spec.podTemplate.metadata.labels["agents.x-k8s.io/sandbox-name-hash"] = <hash(A)>`.
+1. Tenant A creates `Sandbox A`; its Service selects Pods labeled `agents.x-k8s.io/sandbox-uid=<uid(A)>`.
+2. Tenant B (malicious) creates `Sandbox B` with `spec.podTemplate.metadata.labels["agents.x-k8s.io/sandbox-uid"] = <uid(A)>`.
 3. Tenant B's Pod now also matches Sandbox A's Service selector, so traffic intended for Sandbox A can be delivered to the attacker's Pod (a network-isolation bypass / traffic-hijack primitive).
 
 Related abuses: forging system-prefixed labels or overwriting controller-managed annotations.
@@ -109,12 +110,12 @@ Related abuses: forging system-prefixed labels or overwriting controller-managed
 The core controller treats any label/annotation key under `agents.x-k8s.io/` or `extensions.agents.x-k8s.io/` (and the trace-context annotation) as **system-reserved** and never lets user-supplied `PodTemplate` metadata set them:
 
 - **Create path (`reconcilePod`)** and **adoption path (`updatePodMetadata`)** filter out system-reserved keys from the user template before applying them.
-- The Service selector label `agents.x-k8s.io/sandbox-name-hash` is assigned by the controller **after** merging user labels, so it cannot be overridden.
-- On adoption/update, system-reserved keys that an older (vulnerable) controller recorded in the `propagated-labels` / `propagated-annotations` lists are scrubbed from the Pod — except the controller-owned name-hash label and the controller-managed annotations (`propagated-labels`, `propagated-annotations`, `claim-name`). Combined with always (re)setting the name-hash label to the controller's value, this prevents a stale or spoofed Service-selector label from surviving adoption.
+- The controller sets `agents.x-k8s.io/sandbox-uid` to the owning Sandbox's UID and `agents.x-k8s.io/sandbox-name-hash` to its name hash. User-supplied template metadata cannot override either label.
+- On adoption/update, system-reserved keys that an older (vulnerable) controller recorded in the `propagated-labels` / `propagated-annotations` lists are scrubbed from the Pod — except the controller-owned `sandbox-uid` and `sandbox-name-hash` labels and the controller-managed annotations (`propagated-labels`, `propagated-annotations`, `claim-name`). The controller resets both labels to their correct values, so stale or spoofed routing and discovery values do not survive adoption.
 - System labels on `Sandbox.metadata.labels` are **not** copied to Pods by the core controller. Only non-system keys from `spec.podTemplate` are propagated.
 
 ### Out of Scope
 
 - Extension controllers manage their own labels on Sandbox CRs and may patch Pod metadata through separate reconciliation paths. The core controller intentionally does not encode extension owner-reference or warm-pool tracking logic.
-- The value of the name hash is still derived with FNV-1a. The label-protection controls above hold regardless of the hash algorithm; strengthening the hash (e.g. to a truncated SHA-256) is tracked separately.
+- The name hash is still derived with FNV-1a for discovery and tracking, not Service routing. The label-protection controls above hold regardless of the hash algorithm; strengthening the hash (e.g. to a truncated SHA-256) is tracked separately.
 - Network policy is the primary, defense-in-depth control for tenant isolation; this mitigation removes a control-plane bypass of the Service-based routing.

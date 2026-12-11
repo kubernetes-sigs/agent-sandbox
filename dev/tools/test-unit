@@ -61,11 +61,12 @@ PYTHON_TEST_SUITES = [
         "dir": os.path.join("examples", "harbor-terminal-bench"),
     },
     {
-        "name": "hermes-agent",
+        "name": "hermes-agents-as-a-service-single-sandbox",
         # chat_hermes.py only uses stdlib (urllib.request, json), so the test
         # needs no requirements.txt -- just pytest, installed unconditionally
         # below.
-        "dir": os.path.join("examples", "hermes-agent"),
+        "dir": os.path.join(
+            "examples", "hermes-agents-as-a-service", "single-sandbox"),
     },
     {
         "name": "demo-cilium-egress-exec-sandbox",
@@ -89,13 +90,15 @@ PYTHON_TEST_SUITES = [
         "dir": os.path.join("examples", "deer-flow-sandbox"),
     },
     {
-        "name": "hpa-swp-scaling",
-        "dir": os.path.join("examples", "hpa-swp-scaling"),
+        "name": "keda-scale-to-zero",
+        "dir": os.path.join("examples", "keda-scale-to-zero"),
         "requirements": "requirements.txt",
     },
     {
-        "name": "keda-scale-to-zero",
-        "dir": os.path.join("examples", "keda-scale-to-zero"),
+        "name": "ci-runner-sandbox",
+        # run_ci_job.py drives the Python SDK; the test mocks SandboxClient,
+        # so only the SDK wheel (requirements.txt) is needed, no cluster.
+        "dir": os.path.join("examples", "ci-runner-sandbox"),
         "requirements": "requirements.txt",
     },
     {
@@ -118,7 +121,7 @@ PYTHON_TEST_SUITES = [
         "name": "gke-swap-python-density",
         # parse_telemetry.py is stdlib-only (csv, json), so the test needs no
         # requirements.txt -- just pytest, installed unconditionally below.
-        "dir": os.path.join("examples", "gke-swap", "python-density"),
+        "dir": os.path.join("test", "benchmarks", "gke-swap", "python-density"),
     },
     {
         "name": "hermes-agents-as-a-service",
@@ -129,14 +132,6 @@ PYTHON_TEST_SUITES = [
         "name": "kata-aks-agent",
         "dir": os.path.join("examples", "kata-aks", "agent"),
         "requirements": "requirements.txt",
-    },
-    {
-        "name": "n8n-mcp",
-        # server.py's deps are declared inline in its Dockerfile rather than a
-        # requirements.txt; httpx is additionally needed for FastAPI's
-        # TestClient, which the Dockerfile has no reason to install.
-        "dir": os.path.join("examples", "n8n-mcp", "source"),
-        "extra_packages": ["fastapi", "httpx"],
     },
     {
         "name": "agent-sandbox-rl",
@@ -246,6 +241,18 @@ PYTHON_TEST_SUITES = [
         "editable_installs": [
             (PYTHON_SDK_DIR, ""),
             (os.path.join("clients", "integrations", "openhands"), "[test]"),
+        ],
+    },
+    {
+        "name": "integrations-harbor",
+        "dir": os.path.join("clients", "integrations", "harbor"),
+        # Harbor itself requires Python >= 3.12. The harness is a test
+        # dependency: the suite exercises the environment against Harbor's
+        # real BaseEnvironment, so a Harbor signature change fails here.
+        "min_python": (3, 12),
+        "editable_installs": [
+            (os.path.join("clients", "python", "agentic-sandbox-client"), "[async]"),
+            (os.path.join("clients", "integrations", "harbor"), "[test]"),
         ],
     },
 ]

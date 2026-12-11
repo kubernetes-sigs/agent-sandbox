@@ -28,6 +28,10 @@ For the benchmark data and sizing rationale behind these settings — including 
 * `--sandbox-warm-pool-replenish-delay` (default: `0`): How long the SandboxWarmPool controller defers creating replacement sandboxes after pool members drop out of the pool (e.g. a burst of SandboxClaims adopting warm sandboxes), so the burst gets API server priority. The hold re-arms while members keep dropping. `0` (default) replenishes immediately. Caution: while refill is deferred, a failed claim create can leave the pool drained — see the fragility warning in [Performance Tuning](performance-tuning.md#warm-pool-refill-shaping) before enabling.
 * `--enable-warm-pool-eviction` (default: `true`): Mark pods created by a warm pool as ready-to-evict by default.
 
+## Warm Pool Readiness
+
+A `SandboxWarmPool` can override the readiness grace period for its own sandboxes with `spec.readinessGracePeriodSeconds`, for example for a pool backed by a slower runtime. The effective value is the pool field, then an explicitly set `--sandbox-warm-pool-readiness-grace-period` flag, then the value from the [agent-sandbox-config ConfigMap](#agent-sandbox-config-configmap), then the built-in default. The unschedulable re-check interval stays controller-level.
+
 ## API Write and Cache Optimization
 
 * `--disable-sandbox-events` (default: `false`): Disable Kubernetes Event emission from the Sandbox controller (its `Eventf` calls become no-ops), reducing API server and etcd write volume during large warm-pool fills and high-churn workloads.
@@ -35,6 +39,28 @@ For the benchmark data and sizing rationale behind these settings — including 
 * `--disable-claim-observability-annotations` (default: `false`): Skip persisting the SandboxClaim observability annotations (controller first-observed timestamp, trace context), removing one API write per claim. The values are still stamped on the in-memory object, so startup-latency metrics and trace propagation keep working within the controller process.
 * `--cache-label-selectors` (default: `false`): Scope the manager's Pod and Service informer caches to objects carrying the sandbox tracking label (`agents.x-k8s.io/sandbox-name-hash`). The controller only ever creates/looks up Pods and Services it labeled itself, so on shared or high-churn clusters this cuts informer list/watch volume, JSON decode CPU, and cache memory from O(cluster) to O(sandboxes). CAVEAT: externally pre-provisioned resources that rely on the `agents.x-k8s.io/adoptable=true` adoption path MUST also carry the tracking label (value = the owning sandbox's name hash) to remain visible to the controller when this flag is enabled.
 * `--sandbox-write-behind-window` (default: `0`): Coalescing window for the Sandbox controller's recoverable metadata-only writes. `0` disables coalescing.
+
+## Sandbox Service routing upgrades
+
+For clusters using the [GKE Dataplane V2 identity exclusions](../examples/agent-sandbox-rl/examples/network_policy/README.md#gke-dataplane-v2-identities), add the `agents.x-k8s.io/sandbox-uid` exclusion to `labels` in `cilium-config` before upgrading the controller. First follow the guide's checks to confirm no network policy selects this label.
+
+The controller selects backing Pods with `agents.x-k8s.io/sandbox-uid=<Sandbox metadata.uid>`. The Sandbox's `status.selector` is `agents.x-k8s.io/sandbox-name-hash=<hash>,agents.x-k8s.io/sandbox-uid=<Sandbox metadata.uid>`; both labels must match. Pod replacement, suspend/resume, and warm-pool Claim adoption preserve this identity because the Sandbox UID does not change. Deleting and recreating a Sandbox gives it a new identity. The controller retains the name-hash label for discovery and cache compatibility.
+
+`status.selector` can be set even when no matching Pod exists or is ready. The controller does not add the Sandbox UID label to Pods owned by another controller. Such a Pod may match the old name-hash selector but not the new UID selector. Clients must handle no matching Pods and check Sandbox conditions before connecting to the workload.
+
+On upgrade, reconciliation adds the UID label to an existing backing Pod while retaining its name-hash label, then updates the owned Service's selector. It preserves the Service object, name, ClusterIP, and DNS name, and does not recreate running workload Pods. If Pod reconciliation fails, the controller preserves existing Service selectors and defers Service adoption, but still reconciles owned-Service ports and tracking labels and creates missing Services with UID selectors. The controller publishes the combined `status.selector` only after Pod and Service reconciliation succeed. If the Service update fails, the Pod has both labels, so the legacy Service still selects it. An interrupted migration retries on subsequent reconciliations. Routing-label writes are synchronous even when write-behind is enabled. Existing orphan adoption rules still apply; Services owned by other controllers are not migrated.
+
+Service migration and deletion errors do not block Pod creation, failed-Pod recreation, or suspension. The controller reconciles the Pod first, then reconciles the Service once, including deleting an owned Service when `spec.service: false`. A failed Service deletion is reported and retried. Suspension and failed-Pod recreation can leave a Service with no matching Pod.
+
+If multiple owned Pods make the backing-Pod mapping ambiguous, the controller reports `Ready=False` with reason `MultiplePods` and does not choose or modify a backing Pod. For enabled or unset Services, it leaves the existing Service and `status.selector` unchanged and does not create a missing Service. Migration resumes after the ambiguity is resolved. Resolve these invalid states before upgrading where possible; otherwise, the affected Sandboxes retain their existing routing and their migration remains incomplete until resolution.
+
+**This ordering reduces disruption but does not guarantee zero downtime.** It avoids switching a healthy Pod's Service to a label that has not been written yet. EndpointSlice and DNS propagation remain asynchronous, so successful API writes do not establish an atomic traffic cutover. Existing name-hash routing, including its collision risk, remains in effect until each Service migrates successfully. Verify convergence for every Sandbox before considering the upgrade complete, including suspended Sandboxes and warm-pool members.
+
+Clients that read `status.selector` must refresh it after upgrade and use the full selector when selecting Pods. Custom Services or policies that independently select by name hash are not migrated by this controller.
+
+Python SDK v1.0.0 and later can still read the name hash from `status.selector`, so they do not need to be upgraded before the controller. Users on Python SDK versions older than v1.0.0 must upgrade the SDK to v1.0.0 or later before upgrading the controller.
+
+Do not run old and new controller writers concurrently. Downgrading to a controller that uses name-hash selectors can restore the old routing behavior. Keep this change in any rollback image, or treat a downgrade as a routing behavior rollback requiring separate qualification.
 
 ## Manager Settings
 

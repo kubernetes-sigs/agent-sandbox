@@ -113,6 +113,11 @@ const (
 // SandboxWarmPoolReconciler reconciles a SandboxWarmPool object.
 type SandboxWarmPoolReconciler struct {
 	client.Client
+	// APIReader reads directly from the API server, bypassing the informer
+	// cache. Used only to confirm that a WarmPool still exists and is not
+	// being deleted before it adopts or deletes an unowned Sandbox. When
+	// unset, the in-memory WarmPool is used.
+	APIReader              client.Reader
 	Scheme                 *runtime.Scheme
 	MaxBatchSize           int
 	EnableWarmPoolEviction bool
@@ -386,9 +391,15 @@ func (r *SandboxWarmPoolReconciler) clockNow() time.Time {
 	return time.Now()
 }
 
-// readinessGracePeriod returns the configured readiness grace period, falling
-// back to the default for zero-value construction (tests, bare literals).
-func (r *SandboxWarmPoolReconciler) readinessGracePeriod() time.Duration {
+// readinessGracePeriod returns the readiness grace period for warmPool: its
+// spec.readinessGracePeriodSeconds when set, otherwise the controller-level
+// value (flag or ConfigMap, already merged into r.ReadinessGracePeriod),
+// otherwise the default for zero-value construction (tests, bare literals).
+// The CRD enforces a minimum on the field, so a set value is used as is.
+func (r *SandboxWarmPoolReconciler) readinessGracePeriod(warmPool *extensionsv1beta1.SandboxWarmPool) time.Duration {
+	if warmPool != nil && warmPool.Spec.ReadinessGracePeriodSeconds != nil {
+		return time.Duration(*warmPool.Spec.ReadinessGracePeriodSeconds) * time.Second
+	}
 	if r.ReadinessGracePeriod > 0 {
 		return r.ReadinessGracePeriod
 	}
@@ -497,6 +508,11 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	// Compute hash of the warm pool name for the pool label
 	poolNameHash := sandboxcontrollers.NameHash(warmPool.Name)
 
+	// Read the expectations before the List, as the ReplicaSet controller
+	// does. An add or delete event that arrives after the List would otherwise
+	// satisfy the gates below while the list still predates that write.
+	expectationsSatisfiedBeforeList := r.exp().SatisfiedExpectations(poolKey)
+
 	// List all Sandbox CRs with the warm pool label
 	sandboxList := &sandboxv1beta1.SandboxList{}
 	labelSelector := labels.SelectorFromSet(labels.Set{
@@ -518,10 +534,10 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	template, currentPodTemplateHash, currentSandboxBlueprintHash, tmplErr := r.fetchTemplateAndHash(ctx, warmPool)
 
 	// Delete stale pods, filter pods by ownership and adopt orphans.
-	// terminatingReplicas counts pool-owned sandboxes that are deleting (or
-	// were deleted by us but not yet observed by the cache): they are not
-	// active, but they still occupy capacity until fully gone.
-	activeSandboxes, terminatingReplicas, allErrors := r.filterActiveSandboxes(ctx, poolKey, warmPool, sandboxList.Items, template, currentSandboxBlueprintHash, tmplErr)
+	// inactiveReplicas counts members that cannot enter active status or delete
+	// paths but still occupy capacity: terminating members and unadopted
+	// orphans.
+	activeSandboxes, inactiveReplicas, allErrors := r.filterActiveSandboxes(ctx, poolKey, warmPool, sandboxList.Items, template, currentPodTemplateHash, currentSandboxBlueprintHash, tmplErr)
 
 	now := r.clockNow()
 	var healthySandboxes []sandboxv1beta1.Sandbox
@@ -530,10 +546,11 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	// nextGraceDeadline is the time remaining until the earliest readiness
 	// grace deadline among not-yet-Ready sandboxes (0 = none pending).
 	var nextGraceDeadline time.Duration
+	graceWindow := r.readinessGracePeriod(warmPool)
 	for _, sb := range activeSandboxes {
 		if !isSandboxReady(&sb) && !sb.CreationTimestamp.IsZero() {
 			age := now.Sub(readinessGraceStart(&sb))
-			if age <= r.readinessGracePeriod() {
+			if age <= graceWindow {
 				// Not Ready but still within the grace period. In a quiet
 				// cluster nothing else touches the Sandbox objects of a pool
 				// that settles at Ready=False (pod FailedScheduling events do
@@ -543,7 +560,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 				// unschedulable-hold/NotProgressing signal unreachable.
 				// Requeue for the earliest grace deadline so the evaluation
 				// is deterministic.
-				if remaining := r.readinessGracePeriod() - age + graceRequeueSlack; nextGraceDeadline == 0 || remaining < nextGraceDeadline {
+				if remaining := graceWindow - age + graceRequeueSlack; nextGraceDeadline == 0 || remaining < nextGraceDeadline {
 					nextGraceDeadline = remaining
 				}
 				healthySandboxes = append(healthySandboxes, sb)
@@ -572,8 +589,13 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 				"sandbox", sb.Name,
 				"age", age.Round(time.Second))
 			r.exp().ExpectDeletion(poolKey, sb.UID)
-			if err := r.Delete(ctx, &sb); err != nil {
+			if err := r.deletePoolSandbox(ctx, &sb); err != nil {
 				r.exp().DeletionObserved(poolKey, sb.UID)
+				if k8serrors.IsConflict(err) {
+					logger.V(4).Info("Skipping delete of sandbox changed since it was listed", "sandbox", sb.Name)
+					inactiveReplicas++
+					continue
+				}
 				logger.Error(err, "Failed to delete stuck sandbox", "sandbox", sb.Name)
 				allErrors = errors.Join(allErrors, err)
 				// The sandbox still exists; keep counting it as active so the
@@ -584,7 +606,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 			// Successfully deleted: it now occupies capacity as terminating
 			// until the deletion is observed; the replacement is created on a
 			// later reconcile once it no longer counts against the target.
-			terminatingReplicas++
+			inactiveReplicas++
 			continue
 		}
 		healthySandboxes = append(healthySandboxes, sb)
@@ -597,14 +619,14 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	}
 	currentReplicas := int32(len(activeSandboxes))
 	// totalReplicas is the pool's whole live population: active plus
-	// terminating-but-still-present. Creates are gated on this so the
-	// population can never balloon past spec.replicas while deletes lag (#1215).
-	totalReplicas := currentReplicas + terminatingReplicas
+	// capacity-only members. Creates are gated on this so the population can
+	// never balloon past spec.replicas while deletes lag (#1215).
+	totalReplicas := currentReplicas + inactiveReplicas
 
 	logger.Info("Pool status",
 		"desired", desiredReplicas,
 		"current", currentReplicas,
-		"terminating", terminatingReplicas,
+		"inactive", inactiveReplicas,
 		"unschedulable", unschedulableReplicas,
 		"gated", gatedReplicas,
 		"poolName", warmPool.Name,
@@ -702,7 +724,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 			// creating against it would overshoot the target (the #1215 runaway),
 			// so we skip and let the watch (or a fallback requeue) retrigger us.
 			// The granted tokens are refunded: no POST was issued for them.
-			case !r.exp().TryExpectCreations(poolKey, int(sandboxesToCreate)):
+			case !expectationsSatisfiedBeforeList || !r.exp().TryExpectCreations(poolKey, int(sandboxesToCreate)):
 				logger.Info("Skipping sandbox creation: waiting for in-flight creates/deletes to be observed",
 					"poolName", warmPool.Name)
 				r.refundRefillTokens(poolKey, sandboxesToCreate)
@@ -736,7 +758,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	// expectations are unsatisfied: a stale list could otherwise show a
 	// phantom surplus and delete healthy sandboxes.
 	if currentReplicas > desiredReplicas {
-		if !r.exp().SatisfiedExpectations(poolKey) {
+		if !expectationsSatisfiedBeforeList || !r.exp().SatisfiedExpectations(poolKey) {
 			logger.Info("Skipping excess sandbox deletion: waiting for in-flight creates/deletes to be observed",
 				"poolName", warmPool.Name)
 			requeueAfter = minNonZeroDuration(requeueAfter, expectationsPendingRequeueDelay)
@@ -763,7 +785,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 			_, deleteErr := slowStartBatch(ctx, int(toDeleteCount), 1, func(idx int) error {
 				sb := &activeSandboxes[idx]
 				r.exp().ExpectDeletion(poolKey, sb.UID)
-				err := r.Delete(ctx, sb)
+				err := r.deletePoolSandbox(ctx, sb)
 				if err == nil {
 					return nil
 				}
@@ -778,6 +800,10 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 				if k8serrors.IsNotFound(err) {
 					// Not an error for the batch: the desired outcome
 					// (sandbox gone) already holds.
+					return nil
+				}
+				if k8serrors.IsConflict(err) {
+					logger.V(4).Info("Skipping delete of sandbox changed since it was listed", "sandbox", sb.Name)
 					return nil
 				}
 				logger.Error(err, "Failed to delete sandbox", "sandbox", sb.Name, "namespace", sb.Namespace)
@@ -802,7 +828,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	} else {
 		r.setNotProgressing(warmPool, poolKey, reasonSandboxTemplateError, "", "")
 	}
-	cause, message := notProgressingSignal(unschedulableReplicas, gatedReplicas, desiredReplicas, r.readinessGracePeriod())
+	cause, message := notProgressingSignal(unschedulableReplicas, gatedReplicas, desiredReplicas, graceWindow)
 	r.setNotProgressing(warmPool, poolKey, reasonWarmPoolNotProgressing, cause, message)
 	if cause != "" {
 		requeueAfter = minNonZeroDuration(requeueAfter, r.unschedulableRecheckInterval())
@@ -982,6 +1008,26 @@ func (r *SandboxWarmPoolReconciler) adoptSandbox(ctx context.Context, warmPool *
 	return r.Update(ctx, sb)
 }
 
+// poolCanAdopt reports whether the WarmPool may take ownership of an
+// unowned Sandbox. It reads the WarmPool from the API server because the
+// informer cache can show a Sandbox released by an orphan delete before it
+// shows the WarmPool's deletionTimestamp. The garbage collector orphans
+// dependents only after the deletion is recorded, so a read made after the
+// child was seen unowned observes it.
+func (r *SandboxWarmPoolReconciler) poolCanAdopt(ctx context.Context, warmPool *extensionsv1beta1.SandboxWarmPool) (bool, error) {
+	if r.APIReader == nil {
+		return warmPool.DeletionTimestamp.IsZero(), nil
+	}
+	live := &extensionsv1beta1.SandboxWarmPool{}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(warmPool), live); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to read WarmPool before adopting a Sandbox: %w", err)
+	}
+	return live.UID == warmPool.UID && live.DeletionTimestamp.IsZero(), nil
+}
+
 func setWarmLaunchTypeLabelIfNeeded(sb *sandboxv1beta1.Sandbox) bool {
 	if sb.Labels == nil {
 		sb.Labels = make(map[string]string)
@@ -994,19 +1040,27 @@ func setWarmLaunchTypeLabelIfNeeded(sb *sandboxv1beta1.Sandbox) bool {
 }
 
 // filterActiveSandboxes filters the list of sandboxes, deleting stale ones and adopting orphans.
-// It returns the pool's active sandboxes plus the number of pool-owned
-// terminating sandboxes: ones with a deletion timestamp, ones this controller
-// deleted but whose deletion the cache has not observed yet, and ones deleted
-// as stale in this pass. Terminating sandboxes are excluded from active (and
-// so from Ready accounting), but still occupy capacity, so the create path
-// must count them against spec.replicas (#1215).
-func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, poolKey types.NamespacedName, warmPool *extensionsv1beta1.SandboxWarmPool, sandboxes []sandboxv1beta1.Sandbox, template *extensionsv1beta1.SandboxTemplate, currentSandboxBlueprintHash string, tmplErr error) ([]sandboxv1beta1.Sandbox, int32, error) {
+// Under the Recreate strategy it also syncs the pod labels and annotations of the pool's
+// sandboxes with the template.
+// It returns the pool's active sandboxes plus a count of members that are not
+// active but still occupy capacity: terminating sandboxes, ones this controller
+// deleted but whose deletion the cache has not observed yet, stale members that
+// could not be deleted, and orphans that could not be adopted. Non-active
+// members are excluded from status and delete paths, but the create path must
+// count them against spec.replicas (#1215).
+func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, poolKey types.NamespacedName, warmPool *extensionsv1beta1.SandboxWarmPool, sandboxes []sandboxv1beta1.Sandbox, template *extensionsv1beta1.SandboxTemplate, currentPodTemplateHash, currentSandboxBlueprintHash string, tmplErr error) ([]sandboxv1beta1.Sandbox, int32, error) {
 	logger := log.FromContext(ctx)
 	var activeSandboxes []sandboxv1beta1.Sandbox
-	terminatingReplicas := int32(0)
+	inactiveReplicas := int32(0)
 	var allErrors error
 
 	vettedHashes := make(map[string]bool)
+
+	var (
+		adoptChecked bool
+		canAdopt     bool
+		adoptErr     error
+	)
 
 	// Determine the update strategy, defaulting to OnReplenish if not specified or unknown.
 	updateStrategy := resolveUpdateStrategy(warmPool)
@@ -1017,17 +1071,24 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 		logger.Info("Unknown update strategy, defaulting to OnReplenish", "strategy", raw.Type)
 	}
 
+	var desiredPodMetadata *sandboxv1beta1.PodMetadata
+	if tmplErr == nil && updateStrategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType {
+		desiredPodMetadata = template.Spec.PodTemplate.ObjectMeta.DeepCopy()
+		r.applyPoolPodMetadata(desiredPodMetadata, warmPool, sandboxcontrollers.NameHash(warmPool.Name), currentPodTemplateHash, currentSandboxBlueprintHash)
+	}
+
 	for _, sb := range sandboxes {
 		controllerRef := metav1.GetControllerOf(&sb)
 		isOrphan := controllerRef == nil
 		isControlledByPool := controllerRef != nil && controllerRef.UID == warmPool.UID
 
 		if !sb.DeletionTimestamp.IsZero() {
-			// Terminating pool members are no longer active, but they still
-			// occupy capacity until fully gone: count them so create gating
-			// cannot balloon the population while deletes lag (#1215).
-			if isControlledByPool {
-				terminatingReplicas++
+			// Terminating pool members and orphans are no longer active, but
+			// they still occupy capacity until fully gone: count them so
+			// create gating cannot balloon the population while deletes lag
+			// (#1215).
+			if isControlledByPool || isOrphan {
+				inactiveReplicas++
 			}
 			continue
 		}
@@ -1036,7 +1097,7 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 		// (lagging) cache without a deletion timestamp; treat it as
 		// terminating, not active.
 		if isControlledByPool && r.exp().IsPendingDeletion(poolKey, sb.UID) {
-			terminatingReplicas++
+			inactiveReplicas++
 			continue
 		}
 
@@ -1045,23 +1106,65 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 			continue
 		}
 
+		if isOrphan {
+			if !adoptChecked {
+				canAdopt, adoptErr = r.poolCanAdopt(ctx, warmPool)
+				adoptChecked = true
+				if adoptErr != nil {
+					allErrors = errors.Join(allErrors, adoptErr)
+				}
+			}
+			if adoptErr != nil {
+				inactiveReplicas++
+				continue
+			}
+			if !canAdopt {
+				logger.V(4).Info("Refusing to adopt unowned sandbox: WarmPool is gone or being deleted",
+					"sandbox", sb.Name)
+				inactiveReplicas++
+				continue
+			}
+		}
+
 		if tmplErr == nil && (updateStrategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType || isOrphan) {
 			if r.isSandboxStale(ctx, &sb, template, currentSandboxBlueprintHash, vettedHashes) {
 				logger.Info("Deleting stale sandbox", "sandbox", sb.Name, "isOrphan", isOrphan)
 				// Only pool-owned sandboxes get deletion expectations: the
 				// watch handler can only map owned delete events back to the
 				// pool, and only owned sandboxes count against the target.
+				// Orphans use a plain delete, because a SandboxClaim only
+				// adopts Sandboxes controlled by a SandboxWarmPool.
+				var err error
 				if isControlledByPool {
 					r.exp().ExpectDeletion(poolKey, sb.UID)
+					err = r.deletePoolSandbox(ctx, &sb)
+				} else {
+					err = r.Delete(ctx, &sb)
 				}
-				if err := r.Delete(ctx, &sb); err != nil {
+				if err != nil {
 					if isControlledByPool {
 						r.exp().DeletionObserved(poolKey, sb.UID)
+						if k8serrors.IsConflict(err) {
+							logger.V(4).Info("Skipping delete of sandbox changed since it was listed", "sandbox", sb.Name)
+							inactiveReplicas++
+							continue
+						}
 					}
 					logger.Error(err, "Failed to delete stale sandbox", "sandbox", sb.Name)
 					allErrors = errors.Join(allErrors, err)
-				} else if isControlledByPool {
-					terminatingReplicas++
+					if isControlledByPool {
+						// The delete failed, so the owned Sandbox still uses
+						// capacity. Keep it in active accounting so later
+						// delete paths can consume their expectations.
+						activeSandboxes = append(activeSandboxes, sb)
+					} else {
+						// Orphan deletes cannot be mapped back to the pool.
+						// Count the failed orphan as capacity, but keep it out
+						// of active paths that register deletion expectations.
+						inactiveReplicas++
+					}
+				} else {
+					inactiveReplicas++
 				}
 				continue
 			}
@@ -1071,7 +1174,16 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 			if err := r.Update(ctx, &sb); err != nil {
 				logger.Error(err, "Failed to update sandbox launch type label", "sandbox", sb.Name)
 				allErrors = errors.Join(allErrors, err)
-				continue
+			}
+		}
+
+		// Under Recreate, a sandbox that reaches this point is not stale, so its blueprint
+		// differs from the template at most in labels and annotations.
+		if desiredPodMetadata != nil && isControlledByPool &&
+			sb.Labels[sandboxv1beta1.SandboxTemplateHashLabel] != currentSandboxBlueprintHash {
+			if err := r.syncPoolPodMetadata(ctx, &sb, desiredPodMetadata); err != nil {
+				logger.Error(err, "Failed to update pool sandbox pod metadata", "sandbox", sb.Name)
+				allErrors = errors.Join(allErrors, err)
 			}
 		}
 
@@ -1080,13 +1192,83 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 			if err := r.adoptSandbox(ctx, warmPool, &sb); err != nil {
 				logger.Error(err, "Failed to adopt sandbox", "sandbox", sb.Name)
 				allErrors = errors.Join(allErrors, err)
+				// The adoption failed, so the Sandbox is still unowned. Count
+				// its capacity without exposing it to active delete paths.
+				inactiveReplicas++
 				continue
 			}
 		}
 
+		// A failed metadata update on a pool-owned Sandbox leaves it running
+		// and consuming capacity. Include it in active accounting so the create
+		// gate waits for the next reconcile to retry rather than replacing it
+		// in this pass.
 		activeSandboxes = append(activeSandboxes, sb)
 	}
-	return activeSandboxes, terminatingReplicas, allErrors
+	return activeSandboxes, inactiveReplicas, allErrors
+}
+
+// applyPoolPodMetadata adds the labels and annotations the pool sets on every pool sandbox
+// to podMeta.
+func (r *SandboxWarmPoolReconciler) applyPoolPodMetadata(
+	podMeta *sandboxv1beta1.PodMetadata,
+	warmPool *extensionsv1beta1.SandboxWarmPool,
+	poolNameHash string,
+	currentPodTemplateHash string,
+	currentSandboxBlueprintHash string,
+) {
+	// Propagate pool and template labels to pod template for consistency and targeting
+	if podMeta.Labels == nil {
+		podMeta.Labels = make(map[string]string)
+	}
+	podMeta.Labels[warmPoolSandboxLabel] = poolNameHash
+	podMeta.Labels[sandboxTemplateRefHash] = SandboxTemplateRefHash(warmPool.Spec.TemplateRef.Name)
+	podMeta.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel] = currentPodTemplateHash
+	podMeta.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = currentSandboxBlueprintHash
+
+	// Respect the template's custom eviction annotation if explicitly specified.
+	// Only apply the default eviction behavior if the annotation is not defined.
+	if _, exists := podMeta.Annotations[autoscalerSafeToEvictAnnotation]; !exists {
+		if r.EnableWarmPoolEviction {
+			if podMeta.Annotations == nil {
+				podMeta.Annotations = make(map[string]string)
+			}
+			podMeta.Annotations[autoscalerSafeToEvictAnnotation] = "true"
+		}
+	}
+}
+
+// syncPoolPodMetadata applies the pool's current pod template metadata to an existing pool
+// sandbox and stamps the current blueprint hash on it. The Sandbox controller then updates
+// the existing Pod's labels and annotations without restarting it.
+func (r *SandboxWarmPoolReconciler) syncPoolPodMetadata(ctx context.Context, sb *sandboxv1beta1.Sandbox, desired *sandboxv1beta1.PodMetadata) error {
+	// Ignore the hash labels so that a hash change alone, such as one caused by a
+	// controller upgrade, does not rewrite every sandbox.
+	if podMetadataEqualIgnoreHash(desired, &sb.Spec.PodTemplate.ObjectMeta) {
+		return nil
+	}
+	desired.DeepCopyInto(&sb.Spec.PodTemplate.ObjectMeta)
+	sb.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel] = desired.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel]
+	sb.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = desired.Labels[sandboxv1beta1.SandboxTemplateHashLabel]
+	if err := r.Update(ctx, sb); err != nil {
+		// A conflict means a newer version of the sandbox exists, for example because a claim
+		// adopted it. The watch event for that version requeues the pool.
+		if k8serrors.IsConflict(err) {
+			return nil
+		}
+		return err
+	}
+	log.FromContext(ctx).Info("Updated pool sandbox pod metadata from template", "sandbox", sb.Name)
+	return nil
+}
+
+func podMetadataEqualIgnoreHash(a, b *sandboxv1beta1.PodMetadata) bool {
+	a, b = a.DeepCopy(), b.DeepCopy()
+	for _, m := range []map[string]string{a.Labels, b.Labels} {
+		delete(m, sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel)
+		delete(m, sandboxv1beta1.SandboxTemplateHashLabel)
+	}
+	return equality.Semantic.DeepEqual(a, b)
 }
 
 // computePodTemplateHash computes a hash of the sandbox template's Spec.PodTemplate.
@@ -1166,25 +1348,7 @@ func (r *SandboxWarmPoolReconciler) buildSandboxCR(
 		},
 	}
 
-	// Propagate pool and template labels to pod template for consistency and targeting
-	if sandbox.Spec.PodTemplate.ObjectMeta.Labels == nil {
-		sandbox.Spec.PodTemplate.ObjectMeta.Labels = make(map[string]string)
-	}
-	sandbox.Spec.PodTemplate.ObjectMeta.Labels[warmPoolSandboxLabel] = poolNameHash
-	sandbox.Spec.PodTemplate.ObjectMeta.Labels[sandboxTemplateRefHash] = SandboxTemplateRefHash(warmPool.Spec.TemplateRef.Name)
-	sandbox.Spec.PodTemplate.ObjectMeta.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel] = currentPodTemplateHash
-	sandbox.Spec.PodTemplate.ObjectMeta.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = currentSandboxBlueprintHash
-
-	// Respect the template's custom eviction annotation if explicitly specified.
-	// Only apply the default eviction behavior if the annotation is not defined.
-	if _, exists := sandbox.Spec.PodTemplate.ObjectMeta.Annotations[autoscalerSafeToEvictAnnotation]; !exists {
-		if r.EnableWarmPoolEviction {
-			if sandbox.Spec.PodTemplate.ObjectMeta.Annotations == nil {
-				sandbox.Spec.PodTemplate.ObjectMeta.Annotations = make(map[string]string)
-			}
-			sandbox.Spec.PodTemplate.ObjectMeta.Annotations[autoscalerSafeToEvictAnnotation] = "true"
-		}
-	}
+	r.applyPoolPodMetadata(&sandbox.Spec.PodTemplate.ObjectMeta, warmPool, poolNameHash, currentPodTemplateHash, currentSandboxBlueprintHash)
 
 	// Apply secure defaults to the sandbox pod spec
 	ApplySandboxSecureDefaults(template, &sandbox.Spec.PodTemplate.Spec)
@@ -1208,6 +1372,15 @@ func (r *SandboxWarmPoolReconciler) createPoolSandbox(ctx context.Context, warmP
 
 	logger.Info("Created new pool sandbox", "sandbox", sandbox.Name, "poolName", warmPool.Name)
 	return nil
+}
+
+// deletePoolSandbox deletes a pool-owned Sandbox only if the API server still
+// holds the version this pass decided on. A SandboxClaim can adopt the Sandbox
+// after that read, and the precondition then fails the DELETE with a Conflict
+// instead of deleting the claim's workload. Callers skip a Conflict instead of
+// returning it, because the watch event for the newer version requeues the pool.
+func (r *SandboxWarmPoolReconciler) deletePoolSandbox(ctx context.Context, sb *sandboxv1beta1.Sandbox) error {
+	return r.Delete(ctx, sb, client.Preconditions{UID: &sb.UID, ResourceVersion: &sb.ResourceVersion})
 }
 
 // updateStatus updates the status of the SandboxWarmPool if it has changed.

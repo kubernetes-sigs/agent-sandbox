@@ -89,10 +89,11 @@ const (
 	// CI path for Kata and gVisor sandboxes, which pod port-forward cannot
 	// reach.
 	//
-	// The router strips the Authorization header, so sandboxd rejects every
-	// routed call except GET /v1/health when it runs with --auth-token-*
-	// (#2102). The router also caps each REST request at its ProxyTimeout
-	// (default 180s), so raise ProxyTimeout for longer file transfers.
+	// The router strips the Authorization header, so with --auth-token-* the
+	// SDK sends SandboxdAuthToken as X-Sandboxd-Token instead (sandboxd
+	// accepts both). The router also caps each REST request at its
+	// ProxyTimeout (default 180s), so raise ProxyTimeout for longer file
+	// transfers.
 	ConnectivityRouterPortForward Connectivity = "router-port-forward"
 	// ConnectivityInClusterService dials the Sandbox's headless Service by
 	// its in-cluster DNS name (Status.ServiceFQDN), taking the apiserver —
@@ -179,6 +180,27 @@ type Options struct {
 	// Only used with RuntimeSandboxd. Default: 9090.
 	SandboxdGRPCPort int
 
+	// SandboxdAuthToken is the token for a sandboxd started with
+	// --auth-token-sha256 or --auth-token-file. The SDK sends it on every
+	// REST request and gRPC call, as "Authorization: Bearer <token>" or, with
+	// ConnectivityRouterPortForward, as "X-Sandboxd-Token" because the router
+	// strips Authorization. Only used with RuntimeSandboxd. Must be printable
+	// ASCII with no spaces. The SDK never logs it. It is not encrypted on the
+	// wire. Default: none.
+	SandboxdAuthToken string
+
+	// RouterAuthToken is the token for a sandbox-router started with
+	// --authz-mode=tokenreview, or scoped-token with a v1 or sandbox-scoped v2
+	// token. The SDK sends it as "Authorization: Bearer <token>" on every REST
+	// request and gRPC call. A scoped token binds one Sandbox, so mint it after
+	// the SandboxClaim binds, attach with GetSandbox on a Client of its own,
+	// and set DisablePodIPRouting because the router rejects X-Sandbox-Pod-IP.
+	// The token can't change after New or NewClient, so calls fail as
+	// unauthenticated once it expires. Requires ConnectivityRouterPortForward.
+	// Must be printable ASCII with no spaces. The SDK never logs it.
+	// Default: none.
+	RouterAuthToken string
+
 	// Namespace where the SandboxClaim will be created. Default: "default".
 	// Must be a valid Kubernetes DNS label (lowercase, [a-z0-9-]).
 	Namespace string
@@ -209,6 +231,8 @@ type Options struct {
 
 	// Env is the list of environment variables to inject into the SandboxClaim.
 	// Setting Env forces a cold start from the warm pool template.
+	// SandboxTemplate must set envVarsInjectionPolicy to Allowed, or Overrides
+	// to also replace variables the template sets.
 	Env []extv1beta1.EnvVar
 
 	// Labels are added to every SandboxClaim this client creates, so they can
@@ -221,6 +245,16 @@ type Options struct {
 	// gets spec.lifecycle.shutdownTime and the Delete shutdown policy; the
 	// deadline is rounded up to a whole second. Zero (the default) means no expiry.
 	ShutdownAfter time.Duration
+
+	// ShutdownPolicy sets spec.lifecycle.shutdownPolicy on every SandboxClaim
+	// this client creates: Delete, DeleteForeground, or Retain. Empty means
+	// Delete when ShutdownAfter or TTLSecondsAfterFinished is set. The API's own
+	// default for an omitted policy is Retain.
+	ShutdownPolicy extv1beta1.ShutdownPolicy
+
+	// TTLSecondsAfterFinished sets spec.lifecycle.ttlSecondsAfterFinished on
+	// every SandboxClaim this client creates. Nil (the default) leaves it unset.
+	TTLSecondsAfterFinished *int32
 
 	// PodLabels are propagated to the backing Sandbox Pod via
 	// spec.additionalPodMetadata.labels (unlike Labels, which are placed on the
@@ -251,6 +285,14 @@ type Options struct {
 	// rollback and Close. Uses a detached context so cleanup succeeds even if
 	// the caller's context is already cancelled. Default: 30s.
 	CleanupTimeout time.Duration
+
+	// WaitForTermination makes Close delete the claim with foreground
+	// propagation and wait until the claim is gone. The wait shares
+	// CleanupTimeout, so raise it above the Pod's termination grace period.
+	// Cancelling the context passed to Close stops the wait. The caller needs
+	// "get" on SandboxClaims. Client.DeleteSandbox on a claim this client does
+	// not track deletes it without waiting. Default: false.
+	WaitForTermination bool
 
 	// RequestTimeout is the total timeout for a single SDK method call
 	// (e.g., Run, Read, Write), encompassing all retry attempts and backoff
@@ -311,13 +353,15 @@ type Options struct {
 	// service meshes, or secure overlays where direct pod-to-pod IP routing is
 	// restricted but service-based DNS routing works correctly.
 	//
-	// ConnectivityRouterPortForward sends X-Sandbox-Pod-IP by default, which
-	// makes the router dial the stored pod IP directly and skip its cache and
-	// DNS lookup. If the sandbox pod was rescheduled, that stale IP may now
-	// belong to another pod. Set DisablePodIPRouting: true when the router runs
-	// with --cache-enabled or the Sandbox has a headless Service
-	// (spec.service: true), so the router resolves the live pod by cache or
-	// DNS instead.
+	// ConnectivityRouterPortForward sends X-Sandbox-Pod-IP by default. Current
+	// routers dial it only when it is a loopback address and otherwise route
+	// by the Sandbox name. Older routers dial the stored pod IP directly and
+	// skip their cache and DNS lookup. If the sandbox pod was rescheduled,
+	// that stale IP may now belong to another pod. Set DisablePodIPRouting:
+	// true when an older router runs with --cache-enabled or the Sandbox has a
+	// headless Service (spec.service: true), so the router resolves the live
+	// pod by cache or DNS instead. Also set it with --authz-mode=scoped-token,
+	// which rejects requests that carry the header.
 	// Note: this only affects router-based transports that send X-Sandbox-* headers.
 	// Default: false (header is sent when router headers are enabled and a pod IP is present).
 	DisablePodIPRouting bool
@@ -493,6 +537,14 @@ func (o *Options) validateCommon() error {
 	if o.ShutdownAfter < 0 {
 		return fmt.Errorf("sandbox: ShutdownAfter must not be negative, got %s", o.ShutdownAfter)
 	}
+	switch o.ShutdownPolicy {
+	case "", extv1beta1.ShutdownPolicyDelete, extv1beta1.ShutdownPolicyDeleteForeground, extv1beta1.ShutdownPolicyRetain:
+	default:
+		return fmt.Errorf("sandbox: ShutdownPolicy must be Delete, DeleteForeground, or Retain, got %q", o.ShutdownPolicy)
+	}
+	if o.TTLSecondsAfterFinished != nil && *o.TTLSecondsAfterFinished < 0 {
+		return fmt.Errorf("sandbox: TTLSecondsAfterFinished must not be negative, got %d", *o.TTLSecondsAfterFinished)
+	}
 	if o.ClaimName != "" && !isValidDNSSubdomain(o.ClaimName) {
 		return fmt.Errorf("sandbox: ClaimName %q is not a valid Kubernetes DNS subdomain name", o.ClaimName)
 	}
@@ -560,6 +612,23 @@ func (o *Options) validateCommon() error {
 			return fmt.Errorf("sandbox: SandboxdRESTPort and SandboxdGRPCPort must differ (both %d)", o.SandboxdRESTPort)
 		}
 	}
+	if o.SandboxdAuthToken != "" {
+		if o.Runtime != RuntimeSandboxd {
+			return fmt.Errorf("sandbox: SandboxdAuthToken requires %s", RuntimeSandboxd)
+		}
+		// The error omits the token so a mistyped secret never reaches a log.
+		if !validToken(o.SandboxdAuthToken) {
+			return fmt.Errorf("sandbox: SandboxdAuthToken must be printable ASCII with no spaces")
+		}
+	}
+	if o.RouterAuthToken != "" {
+		if o.Connectivity != ConnectivityRouterPortForward {
+			return fmt.Errorf("sandbox: RouterAuthToken requires %s", ConnectivityRouterPortForward)
+		}
+		if !validToken(o.RouterAuthToken) {
+			return fmt.Errorf("sandbox: RouterAuthToken must be printable ASCII with no spaces")
+		}
+	}
 	if o.SandboxReadyTimeout <= 0 {
 		return fmt.Errorf("sandbox: SandboxReadyTimeout must be positive")
 	}
@@ -585,4 +654,14 @@ func (o *Options) validateCommon() error {
 		return fmt.Errorf("sandbox: MaxUploadSize must be positive")
 	}
 	return nil
+}
+
+// validToken reports whether token is printable ASCII with no spaces.
+func validToken(token string) bool {
+	for i := range len(token) {
+		if c := token[i]; c <= ' ' || c > '~' {
+			return false
+		}
+	}
+	return true
 }

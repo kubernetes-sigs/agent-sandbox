@@ -530,6 +530,7 @@ func main() {
 
 	if err = (&controllers.SandboxReconciler{
 		Client:            mgr.GetClient(),
+		APIReader:         mgr.GetAPIReader(),
 		Scheme:            mgr.GetScheme(),
 		Recorder:          sandboxRecorder,
 		Tracer:            instrumenter,
@@ -608,6 +609,7 @@ func main() {
 
 		if err = (&extensionscontrollers.SandboxWarmPoolReconciler{
 			Client:                       mgr.GetClient(),
+			APIReader:                    mgr.GetAPIReader(),
 			Scheme:                       mgr.GetScheme(),
 			MaxBatchSize:                 sandboxWarmPoolMaxBatchSize,
 			EnableWarmPoolEviction:       enableWarmPoolEviction,

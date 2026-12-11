@@ -16,6 +16,8 @@ import type {
   DeleteOptions,
   DirectoryListing,
   FileCallOptions,
+  FileEntry,
+  ListOptions,
   MkdirOptions,
   MoveCopyOptions,
   WriteOptions,
@@ -45,8 +47,9 @@ export interface FilesOperations {
     content: ReadableStream<Uint8Array>,
     opts?: WriteOptions,
   ): Promise<void>;
+  stat(path: string, opts?: FileCallOptions): Promise<FileEntry>;
   exists(path: string, opts?: FileCallOptions): Promise<boolean>;
-  list(path: string, opts?: FileCallOptions): Promise<DirectoryListing>;
+  list(path: string, opts?: ListOptions): Promise<DirectoryListing>;
   delete(path: string, opts?: DeleteOptions): Promise<void>;
   mkdir(path: string, opts?: MkdirOptions): Promise<void>;
   move(
@@ -58,6 +61,11 @@ export interface FilesOperations {
     source: string,
     destination: string,
     opts?: MoveCopyOptions,
+  ): Promise<void>;
+  extract(
+    path: string,
+    archive: ReadableStream<Uint8Array>,
+    opts?: FileCallOptions,
   ): Promise<void>;
 }
 
@@ -96,7 +104,8 @@ export class SandboxFiles {
    *
    * With `opts.append`, sandboxd adds `content` to the end of the file instead
    * of replacing it. This is not atomic. With `opts.createOnly`, the call
-   * fails with `FAILED_PRECONDITION` if `path` already exists.
+   * fails with `FAILED_PRECONDITION` if `path` already exists. The two
+   * options cannot be combined; the call is rejected before any request.
    */
   write(
     path: string,
@@ -137,7 +146,8 @@ export class SandboxFiles {
    * have committed the write if the acknowledgement was lost, and retrying
    * may overwrite concurrent updates. With `append`, the write is not atomic:
    * an oversized or interrupted stream can leave a prefix in the target, and a
-   * retry appends it again. `sandboxd.maxUploadSize` is enforced
+   * retry appends it again. `append` and `createOnly` cannot be combined; the
+   * call is rejected before any request. `sandboxd.maxUploadSize` is enforced
    * before forwarding each chunk; the server may receive a prefix within the
    * limit before an oversized upload is aborted. `opts.timeoutMs` covers
    * connection setup until the server acknowledges the write, including time
@@ -154,13 +164,27 @@ export class SandboxFiles {
     return this.ops.writeStream(path, content, opts);
   }
 
+  /**
+   * Returns metadata for one file or directory. Accepts "." or "" for the
+   * sandbox root and follows symlinks within that root. modifiedAt preserves
+   * sub-second precision. Requires sandboxd support for the stat query.
+   */
+  stat(path: string, opts?: FileCallOptions): Promise<FileEntry> {
+    return this.ops.stat(path, opts);
+  }
+
   /** Returns whether `path` exists (file or directory). */
   exists(path: string, opts?: FileCallOptions): Promise<boolean> {
     return this.ops.exists(path, opts);
   }
 
-  /** Lists a directory's immediate entries. Errors if `path` names a file. */
-  list(path: string, opts?: FileCallOptions): Promise<DirectoryListing> {
+  /**
+   * Lists a directory's immediate entries, or its descendants when
+   * `opts.recursive` is true. `opts.maxDepth` limits recursive traversal;
+   * entry names are relative to `path`. Errors if `path` names a file.
+   * Older sandboxd versions ignore these options and return a flat listing.
+   */
+  list(path: string, opts?: ListOptions): Promise<DirectoryListing> {
     return this.ops.list(path, opts);
   }
 
@@ -200,5 +224,22 @@ export class SandboxFiles {
     opts?: MoveCopyOptions,
   ): Promise<void> {
     return this.ops.copy(source, destination, opts);
+  }
+
+  /**
+   * Unpacks a tar archive, optionally gzipped, into the directory at `path`,
+   * creating it when missing. `""` or `"."` names the sandbox root. The
+   * archive is streamed once and bounded by `sandboxd.maxUploadSize`. The
+   * SDK never retries automatically, and the unpack is not atomic, so a
+   * failed call leaves the entries written so far. To retry, provide a fresh
+   * stream. Streaming, timeout, and cancellation behave like `writeStream()`.
+   * Requires the sandboxd runtime.
+   */
+  extract(
+    path: string,
+    archive: ReadableStream<Uint8Array>,
+    opts?: FileCallOptions,
+  ): Promise<void> {
+    return this.ops.extract(path, archive, opts);
   }
 }

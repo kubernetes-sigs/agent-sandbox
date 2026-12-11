@@ -51,6 +51,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	"sigs.k8s.io/agent-sandbox/internal/version"
+	"sigs.k8s.io/agent-sandbox/packages/sandboxd/pkg/processmanager"
 	"sigs.k8s.io/agent-sandbox/packages/sandboxd/pkg/server"
 )
 
@@ -239,13 +240,23 @@ func run(cfg *config, log logr.Logger) error {
 		}
 		return nil
 	})
+	if os.Getpid() == 1 {
+		if !processmanager.ProcChildrenAvailable() {
+			log.Info("orphaned processes will not be reaped: /proc/<pid>/task/<tid>/children is unavailable")
+		}
+		g.Go(func() error {
+			srv.RunReaper(gctx)
+			return nil
+		})
+	}
 	g.Go(func() error {
 		<-gctx.Done()
 		log.Info("shutting down")
 
 		// Flip readiness first so Kubernetes stops routing, then end child
 		// processes and active watches — that closes their Start and
-		// WatchDir streams, which is what allows GracefulStop to complete.
+		// WatchDir streams and ends Execute calls, which is what allows
+		// GracefulStop to complete.
 		// Without ShutdownWatches an open watch would ride out the full
 		// shutdown timeout and then be force-closed by Stop, which the
 		// client observes as UNAVAILABLE instead of a clean end of stream.

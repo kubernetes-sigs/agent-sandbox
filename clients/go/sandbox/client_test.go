@@ -41,10 +41,10 @@ import (
 	extv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 )
 
-func newTestClient(t *testing.T) (*Client, *fakeextensions.Clientset) {
+func newTestClient(t *testing.T, claims ...runtime.Object) (*Client, *fakeextensions.Clientset) {
 	t.Helper()
-	agentsCS := fakeagents.NewSimpleClientset()         //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
-	extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+	agentsCS := fakeagents.NewClientset()
+	extensionsCS := fakeextensions.NewClientset(claims...)
 	opts := Options{
 		WarmPoolName:        "test-warmpool",
 		Namespace:           "default",
@@ -91,8 +91,8 @@ func TestClient_Registry(t *testing.T) {
 		t.Errorf("expected test-claim, got %s", active[0].ClaimName)
 	}
 
-	// Inactive sandboxes (baseURL=="") are pruned from the registry.
-	inactive := &Sandbox{log: logr.Discard()}
+	// A handle the caller disconnected is pruned from the registry.
+	inactive := &Sandbox{log: logr.Discard(), released: true}
 	inactive.connector = &connector{} // baseURL="" -> IsReady() = false
 	key = Key{Namespace: "default", ClaimName: "inactive-claim"}
 	c.mu.Lock()
@@ -112,14 +112,22 @@ func TestClient_Registry(t *testing.T) {
 }
 
 func TestClient_DeleteAll(t *testing.T) {
-	c, extensionsCS := newTestClient(t)
+	names := []string{"claim-a", "claim-b"}
+	var claims []runtime.Object
+	for _, name := range names {
+		claims = append(claims, &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}})
+	}
+	c, extensionsCS := newTestClient(t, claims...)
+	c.opts.WaitForTermination = true
+	c.opts.CleanupTimeout = 500 * time.Millisecond
 
+	// Deletes are accepted but never remove the claim, so every wait times out.
 	extensionsCS.PrependReactor("delete", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
 		return true, nil, nil
 	})
+	deletes := recordClaimDeletes(extensionsCS)
 
-	// Track two fake sandboxes with claim names.
-	for _, name := range []string{"claim-a", "claim-b"} {
+	for _, name := range names {
 		sb := &Sandbox{
 			k8s:  c.k8s,
 			log:  logr.Discard(),
@@ -143,6 +151,7 @@ func TestClient_DeleteAll(t *testing.T) {
 		c.mu.Unlock()
 	}
 
+	start := time.Now()
 	c.DeleteAll(context.Background())
 
 	c.mu.Lock()
@@ -150,6 +159,96 @@ func TestClient_DeleteAll(t *testing.T) {
 	c.mu.Unlock()
 	if remaining != 0 {
 		t.Errorf("expected empty registry after DeleteAll, got %d", remaining)
+	}
+	got := deletes()
+	if len(got) != len(names) {
+		t.Fatalf("expected %d deletes, got %d", len(names), len(got))
+	}
+	// Closing one handle at a time would send the second delete only
+	// after the first wait timed out.
+	firstWaitTimesOut := start.Add(c.opts.CleanupTimeout)
+	for _, d := range got {
+		if !d.at.Before(firstWaitTimesOut) {
+			t.Errorf("delete of %s was sent %v after DeleteAll started, after the first wait timed out", d.name, d.at.Sub(start))
+		}
+	}
+}
+
+// trackConnectedHandle registers a connected handle that owns claimName.
+func trackConnectedHandle(c *Client, claimName string) *Sandbox {
+	sb := &Sandbox{
+		k8s:  c.k8s,
+		log:  logr.Discard(),
+		opts: c.opts,
+		connector: &connector{
+			strategy:   &DirectStrategy{URL: "http://fake"},
+			httpClient: &http.Client{},
+		},
+		inflightOps:  &sync.WaitGroup{},
+		lifecycleSem: make(chan struct{}, 1),
+	}
+	sb.connector.baseURL = "http://fake"
+	sb.claimName = claimName
+	sb.sandboxName = "sb-" + claimName
+	c.mu.Lock()
+	c.registry[Key{Namespace: "default", ClaimName: claimName}] = sb
+	c.mu.Unlock()
+	return sb
+}
+
+func TestClient_DeleteAllAfterPortForwardDied(t *testing.T) {
+	// A dead port-forward makes IsReady false while the handle still owns
+	// its claim. ListActiveSandboxes must keep tracking that handle so
+	// DeleteAll deletes the claim. A handle the caller disconnected is
+	// still pruned, and DeleteAll leaves its claim alone.
+	c, extensionsCS := newTestClient(t,
+		&extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "died-claim", Namespace: "default"}},
+		&extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "disconnected-claim", Namespace: "default"}},
+	)
+	deletes := recordClaimDeletes(extensionsCS)
+	died := trackConnectedHandle(c, "died-claim")
+	disconnected := trackConnectedHandle(c, "disconnected-claim")
+
+	// The port-forward monitor reports a dead tunnel through SetLastError.
+	died.connector.SetLastError(ErrPortForwardDied)
+	if err := disconnected.Disconnect(context.Background()); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+
+	if got := c.ListActiveSandboxes(); len(got) != 0 {
+		t.Errorf("ListActiveSandboxes = %v, want no usable handles", got)
+	}
+	c.DeleteAll(context.Background())
+
+	var deleted []string
+	for _, d := range deletes() {
+		deleted = append(deleted, d.name)
+	}
+	if want := []string{"died-claim"}; !reflect.DeepEqual(deleted, want) {
+		t.Fatalf("DeleteAll deleted claims %v, want %v", deleted, want)
+	}
+}
+
+func TestClient_DisconnectedHandleStaysPrunedAfterLateTunnelDeath(t *testing.T) {
+	// The port-forward monitor can report a dead tunnel after the caller's
+	// Disconnect has already closed the connector. The late report must not
+	// make DeleteAll delete the claim the caller disconnected from.
+	c, extensionsCS := newTestClient(t,
+		&extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "disconnected-claim", Namespace: "default"}},
+	)
+	deletes := recordClaimDeletes(extensionsCS)
+	sb := trackConnectedHandle(c, "disconnected-claim")
+
+	if err := sb.Disconnect(context.Background()); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	sb.connector.SetLastError(ErrPortForwardDied)
+
+	c.ListActiveSandboxes()
+	c.DeleteAll(context.Background())
+
+	if got := deletes(); len(got) != 0 {
+		t.Fatalf("DeleteAll sent %d claim deletes, want none", len(got))
 	}
 }
 
@@ -198,6 +297,44 @@ func TestClient_ListAllSandboxes_LabelSelector(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Errorf("label selector = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A Client built with Options.Namespace uses it when a call passes an empty
+// namespace.
+func TestClient_EmptyNamespaceUsesOptionsNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		verb string
+		call func(*Client) error
+	}{
+		{"create", func(c *Client) error { _, err := c.CreateSandbox(context.Background(), "pool", ""); return err }},
+		{"get", func(c *Client) error { _, err := c.GetSandbox(context.Background(), "claim", ""); return err }},
+		{"list", func(c *Client) error { _, err := c.ListAllSandboxes(context.Background(), ""); return err }},
+		{"delete", func(c *Client) error { return c.DeleteSandbox(context.Background(), "claim", "") }},
+	} {
+		t.Run(tc.verb, func(t *testing.T) {
+			extensionsCS := fakeextensions.NewClientset()
+			var got string
+			extensionsCS.PrependReactor(tc.verb, "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+				got = action.GetNamespace()
+				return true, nil, errors.New("stop after recording the namespace")
+			})
+			opts := Options{Namespace: "team-a", Quiet: true}
+			opts.K8sHelper = &K8sHelper{
+				AgentsClient:     fakeagents.NewClientset().AgentsV1beta1(),
+				ExtensionsClient: extensionsCS.ExtensionsV1beta1(),
+				Log:              logr.Discard(),
+			}
+			c, err := NewClient(context.Background(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_ = tc.call(c)
+			if got != "team-a" {
+				t.Fatalf("%s request namespace = %q, want %q", tc.verb, got, "team-a")
 			}
 		})
 	}
@@ -254,8 +391,8 @@ func TestClient_CreateSandbox_InvalidWarmPoolName(t *testing.T) {
 }
 
 func TestClient_CreateSandbox_CreateOptions(t *testing.T) {
-	agentsCS := fakeagents.NewSimpleClientset()         //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
-	extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+	agentsCS := fakeagents.NewClientset()
+	extensionsCS := fakeextensions.NewClientset()
 
 	baseOpts := Options{
 		Namespace:           "default",
@@ -371,8 +508,8 @@ func TestClient_CreateSandbox_CreateOptions(t *testing.T) {
 }
 
 func TestClient_CreateSandbox_WithClaimName_AdoptsExisting(t *testing.T) {
-	agentsCS := fakeagents.NewSimpleClientset()         //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
-	extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+	agentsCS := fakeagents.NewClientset()
+	extensionsCS := fakeextensions.NewClientset()
 
 	opts := Options{
 		Namespace:           "default",
@@ -446,8 +583,8 @@ func TestClient_CreateSandbox_InvalidCreateOptions(t *testing.T) {
 }
 
 func TestClient_GetSandbox_Reattach_WithoutClientWarmPoolName(t *testing.T) {
-	agentsCS := fakeagents.NewSimpleClientset()         //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
-	extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+	agentsCS := fakeagents.NewClientset()
+	extensionsCS := fakeextensions.NewClientset()
 
 	const (
 		claimName   = "reattach-claim"
@@ -457,7 +594,7 @@ func TestClient_GetSandbox_Reattach_WithoutClientWarmPoolName(t *testing.T) {
 	extensionsCS.PrependReactor("get", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
 		ga := action.(ktesting.GetAction)
 		return true, &extv1beta1.SandboxClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: ga.GetName(), Namespace: ga.GetNamespace()},
+			ObjectMeta: metav1.ObjectMeta{Name: ga.GetName(), Namespace: ga.GetNamespace(), UID: testClaimUID(ga.GetName())},
 			Status: extv1beta1.SandboxClaimStatus{
 				SandboxStatus: extv1beta1.SandboxStatus{Name: sandboxName},
 			},
@@ -497,6 +634,146 @@ func TestClient_GetSandbox_Reattach_WithoutClientWarmPoolName(t *testing.T) {
 	}
 	if sb.SandboxName() != sandboxName {
 		t.Errorf("expected sandbox %q, got %q", sandboxName, sb.SandboxName())
+	}
+	if sb.claimUID != testClaimUID(claimName) {
+		t.Errorf("expected claim UID %q, got %q", testClaimUID(claimName), sb.claimUID)
+	}
+}
+
+func TestClient_GetSandbox_TerminatingClaim(t *testing.T) {
+	agentsCS := fakeagents.NewClientset()
+	extensionsCS := fakeextensions.NewClientset()
+	deleting := metav1.Now()
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+		ga := action.(ktesting.GetAction)
+		return true, &extv1beta1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: ga.GetName(), Namespace: ga.GetNamespace(), UID: testClaimUID(ga.GetName()),
+				DeletionTimestamp: &deleting, Finalizers: []string{metav1.FinalizerDeleteDependents},
+			},
+			Status: extv1beta1.SandboxClaimStatus{SandboxStatus: extv1beta1.SandboxStatus{Name: "sb"}},
+		}, nil
+	})
+	agentsCS.PrependReactor("get", "sandboxes", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, readySandbox("sb"), nil
+	})
+	opts := Options{
+		Namespace:           "default",
+		APIURL:              "http://localhost:9999",
+		SandboxReadyTimeout: 2 * time.Second,
+		Quiet:               true,
+	}
+	opts.setDefaults()
+	opts.K8sHelper = &K8sHelper{
+		AgentsClient:     agentsCS.AgentsV1beta1(),
+		ExtensionsClient: extensionsCS.ExtensionsV1beta1(),
+		Log:              logr.Discard(),
+	}
+	c, err := NewClient(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = c.GetSandbox(context.Background(), "my-claim", "default")
+	if !errors.Is(err, ErrSandboxDeleted) {
+		t.Fatalf("expected ErrSandboxDeleted for a terminating claim, got: %v", err)
+	}
+}
+
+func TestSandbox_Open_Reconnect_RejectsTerminatingOrReplacedClaim(t *testing.T) {
+	deleting := metav1.Now()
+	tests := []struct {
+		name  string
+		claim extv1beta1.SandboxClaim
+	}{
+		{"terminating", extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{
+			UID: testClaimUID("my-claim"), DeletionTimestamp: &deleting, Finalizers: []string{metav1.FinalizerDeleteDependents},
+		}}},
+		{"replaced", extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{UID: "other-uid"}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			agentsCS := fakeagents.NewClientset()
+			extensionsCS := fakeextensions.NewClientset()
+			extensionsCS.PrependReactor("get", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+				ga := action.(ktesting.GetAction)
+				claim := tt.claim.DeepCopy()
+				claim.Name, claim.Namespace = ga.GetName(), ga.GetNamespace()
+				return true, claim, nil
+			})
+			agentsCS.PrependReactor("get", "sandboxes", func(ktesting.Action) (bool, runtime.Object, error) {
+				return true, readySandbox("sb"), nil
+			})
+			opts := Options{
+				Namespace:           "default",
+				APIURL:              "http://localhost:9999",
+				SandboxReadyTimeout: 2 * time.Second,
+				Quiet:               true,
+			}
+			opts.setDefaults()
+			opts.K8sHelper = &K8sHelper{
+				AgentsClient:     agentsCS.AgentsV1beta1(),
+				ExtensionsClient: extensionsCS.ExtensionsV1beta1(),
+				Log:              logr.Discard(),
+			}
+			sb, err := New(context.Background(), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sb.claimName = "my-claim"
+			sb.claimUID = testClaimUID("my-claim")
+			sb.sandboxName = "sb"
+
+			if err := sb.Open(context.Background()); !errors.Is(err, ErrSandboxDeleted) {
+				t.Fatalf("expected ErrSandboxDeleted, got: %v", err)
+			}
+		})
+	}
+}
+
+// After re-attach finds a replaced claim, the handle must forget it. It must
+// not report itself as suspended, and Close must not delete the replacement,
+// which now owns the name.
+func TestSandbox_Open_Reconnect_ReplacedClaim_ForgetsClaim(t *testing.T) {
+	agentsCS := fakeagents.NewClientset()
+	extensionsCS := fakeextensions.NewClientset(&extv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "my-claim", Namespace: "default", UID: "other-uid"},
+	})
+	agentsCS.PrependReactor("get", "sandboxes", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, readySandbox("sb"), nil
+	})
+	opts := Options{
+		Namespace:           "default",
+		APIURL:              "http://localhost:9999",
+		SandboxReadyTimeout: 2 * time.Second,
+		Quiet:               true,
+	}
+	opts.setDefaults()
+	opts.K8sHelper = &K8sHelper{
+		AgentsClient:     agentsCS.AgentsV1beta1(),
+		ExtensionsClient: extensionsCS.ExtensionsV1beta1(),
+		Log:              logr.Discard(),
+	}
+	sb, err := New(context.Background(), opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb.claimName = "my-claim"
+	sb.claimUID = testClaimUID("my-claim")
+	sb.sandboxName = "sb"
+	sb.setSuspendedLocally(true)
+
+	if err := sb.Open(context.Background()); !errors.Is(err, ErrSandboxDeleted) {
+		t.Fatalf("expected ErrSandboxDeleted, got: %v", err)
+	}
+	if sb.suspendedLocally() {
+		t.Error("handle is still tracked as suspended after its claim was replaced")
+	}
+	if err := sb.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := extensionsCS.ExtensionsV1beta1().SandboxClaims("default").Get(context.Background(), "my-claim", metav1.GetOptions{}); err != nil {
+		t.Fatalf("replacement claim was deleted: %v", err)
 	}
 }
 
@@ -570,8 +847,8 @@ func TestClient_DeleteSandbox_Tracked(t *testing.T) {
 // redundant transport (Disconnect) and NOT delete the shared claim — otherwise
 // it deletes the sandbox out from under the tracked handle it returns.
 func TestClient_CreateSandbox_RedundantHandleKeepsSharedClaim(t *testing.T) {
-	agentsCS := fakeagents.NewSimpleClientset()         //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
-	extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+	agentsCS := fakeagents.NewClientset()
+	extensionsCS := fakeextensions.NewClientset()
 
 	opts := Options{
 		WarmPoolName:        "test-warmpool",
@@ -663,8 +940,8 @@ func TestClient_CreateSandbox_RedundantHandleKeepsSharedClaim(t *testing.T) {
 // attaching), so by the time it reaches trackOrAdoptRace the adopt branch is
 // guaranteed to fire.
 func TestClient_GetSandbox_AdoptsRacingHandleKeepsSharedClaim(t *testing.T) {
-	agentsCS := fakeagents.NewSimpleClientset()         //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
-	extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+	agentsCS := fakeagents.NewClientset()
+	extensionsCS := fakeextensions.NewClientset()
 
 	opts := Options{
 		WarmPoolName:        "test-warmpool",
@@ -830,7 +1107,7 @@ func TestNewClient_RejectsPerSandboxClaimOptions(t *testing.T) {
 func TestClient_CreateSandbox_PerCallLifetimeAndTimeout(t *testing.T) {
 	c, extensionsCS := newTestClient(t)
 	c.opts.ShutdownAfter = time.Hour
-	agentsCS := fakeagents.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+	agentsCS := fakeagents.NewClientset()
 	c.k8s.AgentsClient = agentsCS.AgentsV1beta1()
 	setupWatchWithReactor(agentsCS, extensionsCS, readySandbox("placeholder"))
 	extensionsCS.PrependReactor("get", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
@@ -877,8 +1154,8 @@ func TestClient_CreateSandbox_PerCallLifetimeAndTimeout(t *testing.T) {
 
 // TestResolveSandboxName_FromClaimStatus verifies the new resolution path.
 func TestResolveSandboxName_FromClaimStatus(t *testing.T) {
-	agentsCS := fakeagents.NewSimpleClientset()         //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
-	extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+	agentsCS := fakeagents.NewClientset()
+	extensionsCS := fakeextensions.NewClientset()
 	k8s := &K8sHelper{
 		AgentsClient:     agentsCS.AgentsV1beta1(),
 		ExtensionsClient: extensionsCS.ExtensionsV1beta1(),
@@ -909,7 +1186,7 @@ func TestResolveSandboxName_FromClaimStatus(t *testing.T) {
 // claimNotReady returns a claim whose Ready condition is False for reason.
 func claimNotReady(name, reason string) *extv1beta1.SandboxClaim {
 	return &extv1beta1.SandboxClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: testClaimUID(name)},
 		Status: extv1beta1.SandboxClaimStatus{
 			Conditions: []metav1.Condition{{
 				Type:    string(sandboxv1beta1.SandboxConditionReady),
@@ -941,6 +1218,8 @@ func TestClaimFailure(t *testing.T) {
 		{"SandboxMissing", nil},
 		{"SandboxNotReady", nil},
 		{"ReconcilerError", nil},
+		// Transient while the Pod is being deleted. The outcome is on Finished.
+		{sandboxv1beta1.SandboxReasonPodTerminating, nil},
 	} {
 		t.Run(tc.reason, func(t *testing.T) {
 			err := claimFailure(claimNotReady("c", tc.reason))
@@ -986,7 +1265,7 @@ func TestClaimFailure(t *testing.T) {
 // the timeout, whether it is seen by the initial get or by the watch.
 func TestResolveSandboxName_FailsFastOnTerminalClaim(t *testing.T) {
 	newHelper := func() (*K8sHelper, *fakeextensions.Clientset) {
-		extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+		extensionsCS := fakeextensions.NewClientset()
 		return &K8sHelper{ExtensionsClient: extensionsCS.ExtensionsV1beta1(), Log: logr.Discard()}, extensionsCS
 	}
 	tracer := noop.NewTracerProvider().Tracer("test")
@@ -1046,7 +1325,7 @@ func TestResolveSandboxName_PinnedUID(t *testing.T) {
 	} {
 		for _, path := range []string{"get", "watch"} {
 			t.Run(tc.name+"/"+path, func(t *testing.T) {
-				extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+				extensionsCS := fakeextensions.NewClientset()
 				k8s := &K8sHelper{ExtensionsClient: extensionsCS.ExtensionsV1beta1(), Log: logr.Discard()}
 				if path == "get" {
 					extensionsCS.PrependReactor("get", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
@@ -1094,6 +1373,9 @@ func TestSandboxFailure(t *testing.T) {
 	if err := sandboxFailure(notReady("DependenciesNotReady")); err != nil {
 		t.Fatalf("expected no failure for a transient reason, got: %v", err)
 	}
+	if err := sandboxFailure(notReady(sandboxv1beta1.SandboxReasonPodTerminating)); err != nil {
+		t.Fatalf("expected no failure while the Pod is terminating, got: %v", err)
+	}
 	stale := notReady("PodFailed")
 	stale.Status.Conditions[0].ObservedGeneration = 1
 	if err := sandboxFailure(stale); err != nil {
@@ -1114,7 +1396,7 @@ func TestWaitForSandboxReady_FailsFastOnTerminalSandbox(t *testing.T) {
 	}
 	for _, scenario := range []string{"list", "watch"} {
 		t.Run(scenario, func(t *testing.T) {
-			agentsCS := fakeagents.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+			agentsCS := fakeagents.NewClientset()
 			k8s := &K8sHelper{AgentsClient: agentsCS.AgentsV1beta1(), Log: logr.Discard()}
 			agentsCS.PrependReactor("list", "sandboxes", func(_ ktesting.Action) (bool, runtime.Object, error) {
 				list := &sandboxv1beta1.SandboxList{}
@@ -1130,7 +1412,7 @@ func TestWaitForSandboxReady_FailsFastOnTerminalSandbox(t *testing.T) {
 				return true, fw, nil
 			})
 
-			_, err := k8s.waitForSandboxReady(context.Background(), "target", "default", 5*time.Second, noop.NewTracerProvider().Tracer("test"), "test")
+			_, err := k8s.waitForSandboxReady(context.Background(), "target", "default", 5*time.Second, 0, "", "", noop.NewTracerProvider().Tracer("test"), "test")
 			if !errors.Is(err, ErrClaimFailed) {
 				t.Fatalf("expected ErrClaimFailed, got: %v", err)
 			}
@@ -1141,8 +1423,8 @@ func TestWaitForSandboxReady_FailsFastOnTerminalSandbox(t *testing.T) {
 // TestWaitForSandboxReady_UsesSandboxName verifies the ready check uses the
 // resolved sandbox name, not the claim name.
 func TestWaitForSandboxReady_UsesSandboxName(t *testing.T) {
-	agentsCS := fakeagents.NewSimpleClientset()         //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
-	extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+	agentsCS := fakeagents.NewClientset()
+	extensionsCS := fakeextensions.NewClientset()
 	k8s := &K8sHelper{
 		AgentsClient:     agentsCS.AgentsV1beta1(),
 		ExtensionsClient: extensionsCS.ExtensionsV1beta1(),
@@ -1168,7 +1450,7 @@ func TestWaitForSandboxReady_UsesSandboxName(t *testing.T) {
 		}, nil
 	})
 
-	state, err := k8s.waitForSandboxReady(context.Background(), "warm-pool-sandbox-xyz", "default", 5*time.Second, noop.NewTracerProvider().Tracer("test"), "test")
+	state, err := k8s.waitForSandboxReady(context.Background(), "warm-pool-sandbox-xyz", "default", 5*time.Second, 0, "", "", noop.NewTracerProvider().Tracer("test"), "test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1204,4 +1486,23 @@ func TestStampClientRequestTime(t *testing.T) {
 			t.Error("expected client annotation to be stamped alongside existing keys")
 		}
 	})
+}
+
+func TestClient_GetSandbox_ForbiddenIsNotNotFound(t *testing.T) {
+	c, extensionsCS := newTestClient(t)
+	forbidden := k8serrors.NewForbidden(schema.GroupResource{Group: "extensions.agents.x-k8s.io", Resource: "sandboxclaims"}, "my-claim", errors.New("no RBAC"))
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, forbidden
+	})
+
+	_, err := c.GetSandbox(context.Background(), "my-claim", "default")
+	if err == nil {
+		t.Fatal("GetSandbox() succeeded, want error")
+	}
+	if strings.Contains(err.Error(), "not found") {
+		t.Errorf("error says not found for a Forbidden lookup: %v", err)
+	}
+	if !k8serrors.IsForbidden(err) {
+		t.Errorf("error does not wrap the Forbidden error: %v", err)
+	}
 }

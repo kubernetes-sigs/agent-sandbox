@@ -20,6 +20,7 @@ import gc
 import json
 import os
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -167,9 +168,11 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
     async def test_get_sandbox_existing_active(self):
         mock_sandbox = MagicMock()
         mock_sandbox.is_active = True
+        mock_sandbox.sandbox_id = "resolved-id"
         mock_sandbox.terminate = AsyncMock()
         self.client._active_connection_sandboxes[("test-namespace", "test-claim")] = mock_sandbox
 
+        self.mock_k8s_helper.get_sandbox_claim = AsyncMock(return_value={"metadata": {}})
         self.mock_k8s_helper.resolve_sandbox_name = AsyncMock(return_value="resolved-id")
         self.mock_k8s_helper.get_sandbox = AsyncMock(return_value={"metadata": {}})
 
@@ -180,9 +183,12 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
     async def test_get_sandbox_inactive_reattaches(self):
         mock_inactive = MagicMock()
         mock_inactive.is_active = False
+        mock_inactive.sandbox_id = "resolved-id"
         mock_inactive.terminate = AsyncMock()
+        mock_inactive.close_connection = AsyncMock()
         self.client._active_connection_sandboxes[("test-namespace", "test-claim")] = mock_inactive
 
+        self.mock_k8s_helper.get_sandbox_claim = AsyncMock(return_value={"metadata": {}})
         self.mock_k8s_helper.resolve_sandbox_name = AsyncMock(return_value="resolved-id")
         self.mock_k8s_helper.get_sandbox = AsyncMock(return_value={"metadata": {}})
 
@@ -191,6 +197,81 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
 
         sandbox = await self.client.get_sandbox("test-claim", "test-namespace")
         self.assertEqual(sandbox, mock_new)
+
+    async def test_get_sandbox_replaces_handle_when_claim_rebinds(self):
+        """A claim deleted and re-created under the same name binds to a new
+        sandbox, so get_sandbox must not return the old sandbox's handle."""
+        self.mock_k8s_helper.get_sandbox_claim = AsyncMock(return_value={"metadata": {}})
+        self.mock_k8s_helper.resolve_sandbox_name = AsyncMock(return_value="python-aaaaa")
+        self.mock_k8s_helper.get_sandbox = AsyncMock(return_value={"metadata": {}})
+        self.mock_k8s_helper.delete_sandbox_claim = AsyncMock()
+        old_handle = MagicMock()
+        old_handle.is_active = True
+        old_handle.sandbox_id = "python-aaaaa"
+        old_handle.close_connection = AsyncMock()
+        old_handle.terminate = AsyncMock()
+        new_handle = MagicMock()
+        self.mock_sandbox_class.side_effect = [old_handle, new_handle]
+
+        self.assertIs(await self.client.get_sandbox("c1", "ns"), old_handle)
+
+        # The claim is deleted and re-created; the warm pool binds it to a new sandbox.
+        self.mock_k8s_helper.resolve_sandbox_name.return_value = "python-bbbbb"
+
+        sandbox = await self.client.get_sandbox("c1", "ns")
+
+        self.assertIs(sandbox, new_handle)
+        self.assertEqual(self.mock_sandbox_class.call_args.kwargs["sandbox_id"], "python-bbbbb")
+        self.assertIs(self.client._active_connection_sandboxes[("ns", "c1")], new_handle)
+        # The stale handle is closed locally; nothing is deleted server-side.
+        old_handle.close_connection.assert_awaited_once_with()
+        old_handle.terminate.assert_not_awaited()
+        self.mock_k8s_helper.delete_sandbox_claim.assert_not_awaited()
+
+    async def test_get_sandbox_replaces_stale_handle_when_close_fails(self):
+        """A stale handle that fails to close is still replaced, so the caller
+        gets a handle for the claim's current sandbox."""
+        self.mock_k8s_helper.get_sandbox_claim = AsyncMock(return_value={"metadata": {}})
+        self.mock_k8s_helper.resolve_sandbox_name = AsyncMock(return_value="python-bbbbb")
+        self.mock_k8s_helper.get_sandbox = AsyncMock(return_value={"metadata": {}})
+        stale_handle = MagicMock()
+        stale_handle.is_active = True
+        stale_handle.sandbox_id = "python-aaaaa"
+        stale_handle.close_connection = AsyncMock(side_effect=RuntimeError("socket already gone"))
+        stale_handle.terminate = AsyncMock()
+        self.client._active_connection_sandboxes[("ns", "c1")] = stale_handle
+        new_handle = MagicMock()
+        self.mock_sandbox_class.return_value = new_handle
+
+        with self.assertLogs("k8s_agent_sandbox.async_sandbox_client", level="ERROR") as logs:
+            sandbox = await self.client.get_sandbox("c1", "ns")
+
+        self.assertIs(sandbox, new_handle)
+        self.assertEqual(self.mock_sandbox_class.call_args.kwargs["sandbox_id"], "python-bbbbb")
+        self.assertIs(self.client._active_connection_sandboxes[("ns", "c1")], new_handle)
+        stale_handle.close_connection.assert_awaited_once_with()
+        self.assertIn("socket already gone", logs.output[0])
+
+    async def test_concurrent_get_sandbox_shares_one_handle(self):
+        async def resolve(*_args, **_kwargs):
+            await asyncio.sleep(0)
+            return "resolved-id"
+
+        self.mock_k8s_helper.get_sandbox_claim = AsyncMock(return_value={"metadata": {}})
+        self.mock_k8s_helper.resolve_sandbox_name = AsyncMock(side_effect=resolve)
+        self.mock_k8s_helper.get_sandbox = AsyncMock(return_value={"metadata": {}})
+        handles = [MagicMock(is_active=True, sandbox_id="resolved-id", close_connection=AsyncMock()) for _ in range(2)]
+        self.mock_sandbox_class.side_effect = handles
+
+        first, second = await asyncio.gather(
+            self.client.get_sandbox("c1", "ns"), self.client.get_sandbox("c1", "ns")
+        )
+
+        self.assertIs(first, handles[0])
+        self.assertIs(second, handles[0])
+        self.assertIs(self.client._active_connection_sandboxes[("ns", "c1")], handles[0])
+        handles[0].close_connection.assert_not_awaited()
+        handles[1].close_connection.assert_awaited_once_with()
 
     async def test_get_sandbox_not_found(self):
         self.mock_k8s_helper.resolve_sandbox_name = AsyncMock(
@@ -1316,6 +1397,7 @@ class TestAsyncTLSContextReuse(unittest.IsolatedAsyncioTestCase):
         helper = client.k8s_helper
         helper.create_sandbox_claim = AsyncMock(return_value={"metadata": {"uid": "u"}})
         helper.wait_for_claim_ready = AsyncMock(side_effect=lambda name, *a, **kw: name)
+        helper.get_sandbox_claim = AsyncMock(return_value={"metadata": {}})
         helper.resolve_sandbox_name = AsyncMock(side_effect=lambda name, *a, **kw: name)
         helper.get_sandbox = AsyncMock(return_value={"metadata": {"name": "sandbox"}})
         return client
@@ -2092,6 +2174,7 @@ class TestAsyncSandboxClientInClusterConnectionConfig(unittest.IsolatedAsyncioTe
         self.assertEqual(call_kwargs["connection_config"], self.config)
 
     async def test_get_sandbox_passes_connection_config(self):
+        self.mock_k8s_helper.get_sandbox_claim = AsyncMock(return_value={"metadata": {}})
         self.mock_k8s_helper.resolve_sandbox_name = AsyncMock(return_value="sandbox-123")
         self.mock_k8s_helper.get_sandbox = AsyncMock(return_value={"metadata": {}})
 
@@ -2107,6 +2190,7 @@ class TestAsyncSandboxClientInClusterConnectionConfig(unittest.IsolatedAsyncioTe
         """Verify connection_config is passed through for non-InCluster configs."""
         config = SandboxDirectConnectionConfig(api_url="http://test", server_port=8888)
         client = AsyncSandboxClient(connection_config=config, cleanup=False)
+        client.k8s_helper.get_sandbox_claim = AsyncMock(return_value={"metadata": {}})
         client.k8s_helper.resolve_sandbox_name = AsyncMock(return_value="sandbox-123")
         client.k8s_helper.get_sandbox = AsyncMock(return_value={"metadata": {}})
 
@@ -2385,10 +2469,20 @@ users:
         self.addCleanup(os.remove, path)
         return path
 
-    def _run_atexit_script(self, kubeconfig_path: str, tmpdir: str | None = None) -> None:
+    def _run_atexit_script(self, kubeconfig_path: str, tmpdir: str | None = None, sigterm: bool = False) -> None:
         """Runs a client that never closes, so only its atexit hook can delete the claim."""
-        script = """
+        # A live non-daemon thread would block a SystemExit-based shutdown before atexit runs.
+        send_sigterm = (
+            "    client.enable_auto_cleanup()\n"
+            "    threading.Thread(target=threading.Event().wait).start()\n"
+            "    os.kill(os.getpid(), signal.SIGTERM)\n"
+            "    await asyncio.sleep(30)\n"
+        ) if sigterm else ""
+        script = f"""
 import asyncio
+import os
+import signal
+import threading
 from k8s_agent_sandbox.async_sandbox_client import AsyncSandboxClient
 from k8s_agent_sandbox.models import SandboxDirectConnectionConfig
 
@@ -2398,7 +2492,7 @@ async def main():
         cleanup=True,
     )
     client._active_connection_sandboxes[("default", "claim-abc")] = object()
-
+{send_sigterm}
 asyncio.run(main())
 # No explicit close()/delete_all() — relying entirely on the atexit hook.
 """
@@ -2424,8 +2518,16 @@ asyncio.run(main())
             env=env,
         )
 
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, -signal.SIGTERM if sigterm else 0, result.stderr)
         self.assertNotIn("Traceback", result.stderr, result.stderr)
+
+    def test_atexit_cleanup_deletes_claim_on_sigterm(self):
+        self._run_atexit_script(self._write_fake_kubeconfig(), sigterm=True)
+
+        self.assertEqual(
+            SandboxClaimDeleteHandler.received_deletes,
+            ["/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/default/sandboxclaims/claim-abc"],
+        )
 
     def test_atexit_cleanup_deletes_claim_on_real_process_exit(self):
         self._run_atexit_script(self._write_fake_kubeconfig())
@@ -2449,6 +2551,18 @@ asyncio.run(main())
         self._run_atexit_script(kubeconfig_path, tmpdir=leak_dir)
 
         self.assertEqual(os.listdir(leak_dir), [])
+
+
+def test_default_client_does_not_install_sigterm_handler():
+    # Start from the default action, since the handler is only installed over it.
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        with patch("k8s_agent_sandbox.async_sandbox_client.AsyncK8sHelper"), \
+                patch("k8s_agent_sandbox.async_sandbox_client.atexit"):
+            AsyncSandboxClient(connection_config=SandboxDirectConnectionConfig(api_url="http://sandbox.invalid"))
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 @pytest.mark.asyncio

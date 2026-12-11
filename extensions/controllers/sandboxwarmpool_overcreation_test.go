@@ -26,19 +26,26 @@ package controllers
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	sandboxcontrollers "sigs.k8s.io/agent-sandbox/controllers"
 	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
+	asmetrics "sigs.k8s.io/agent-sandbox/internal/metrics"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 )
@@ -96,11 +103,18 @@ func (c *laggingClient) List(ctx context.Context, list client.ObjectList, opts .
 	return nil
 }
 
-// catchUp makes all previous creates cache-visible (the informer caught up).
-func (c *laggingClient) catchUp() {
+// catchUp makes all previous creates cache-visible (the informer caught up)
+// and returns the keys it revealed.
+func (c *laggingClient) catchUp() []types.NamespacedName {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	revealed := make([]types.NamespacedName, 0, len(c.hidden))
+	for key := range c.hidden {
+		namespace, name, _ := strings.Cut(key, "/")
+		revealed = append(revealed, types.NamespacedName{Namespace: namespace, Name: name})
+	}
 	c.hidden = map[string]struct{}{}
+	return revealed
 }
 
 func (c *laggingClient) createCount() int {
@@ -180,6 +194,52 @@ func TestReconcilePool_NoOverCreationWithStaleCache(t *testing.T) {
 	}
 	require.Equal(t, int(replicas), lc.createCount(), "steady state must not create more sandboxes")
 	require.Equal(t, replicas, warmPool.Status.Replicas)
+}
+
+// TestReconcilePool_AddEventBetweenListAndGateDoesNotDuplicateCreate: the add
+// event for one pass's create lands between the next pass's List and its
+// expectations gate, so the gate reads satisfied while the List still lacks
+// the new member.
+func TestReconcilePool_AddEventBetweenListAndGateDoesNotDuplicateCreate(t *testing.T) {
+	const replicas = int32(1)
+	warmPool, template := newOverCreationFixture(replicas)
+	scheme := newTestScheme()
+	lc := newLaggingClient(newFakeClient(scheme, template, warmPool))
+
+	var h *warmPoolSandboxEventHandler
+	// The List hook returns the lagging snapshot (own creates hidden), then
+	// lets the informer catch up and deliver those creates' add events through
+	// the real handler before reconcilePool reaches its gate.
+	c := interceptor.NewClient(lc, interceptor.Funcs{
+		List: func(ctx context.Context, inner client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := inner.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			for _, key := range lc.catchUp() {
+				sb := &sandboxv1beta1.Sandbox{}
+				if err := inner.Get(ctx, key, sb); err != nil {
+					return err
+				}
+				h.Create(ctx, event.CreateEvent{Object: sb}, nil)
+			}
+			return nil
+		},
+	})
+	r := SandboxWarmPoolReconciler{Client: c, Scheme: scheme, MaxBatchSize: sandboxCreateDeleteMaxBatchSize}
+	h = &warmPoolSandboxEventHandler{EventHandler: handler.Funcs{}, expectations: r.exp()}
+	ctx := context.Background()
+
+	// Pass 1: empty pool, one create.
+	_, err := r.reconcilePool(ctx, warmPool)
+	require.NoError(t, err)
+	require.Equal(t, 1, lc.createCount())
+
+	// Pass 2: the List misses the new member, and its add event lands right
+	// after the List.
+	_, err = r.reconcilePool(ctx, warmPool)
+	require.NoError(t, err)
+	require.Equal(t, int(replicas), lc.createCount(),
+		"a pass whose List predates the add event must not create again")
 }
 
 // TestReconcilePool_NoOverCreationConcurrent asserts the create gate is
@@ -296,6 +356,56 @@ func TestReconcilePool_TerminatingCountsAgainstTarget(t *testing.T) {
 	require.Equal(t, 1, lc.createCount(), "replacement is created once the terminating sandbox is gone")
 }
 
+// TestReconcilePool_OrphanTerminatingCountsAgainstTarget verifies that an
+// orphan that is already terminating still blocks replacement creation. It
+// occupies capacity, but must not enter the owned active set.
+func TestReconcilePool_OrphanTerminatingCountsAgainstTarget(t *testing.T) {
+	const poolName = "test-pool"
+	const poolNamespace = "default"
+	replicas := int32(1)
+	template := createTemplate(poolNamespace)
+	poolNameHash := sandboxcontrollers.NameHash(poolName)
+
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      poolName,
+			Namespace: poolNamespace,
+			UID:       "warmpool-uid",
+		},
+		Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+			Replicas:    &replicas,
+			TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: template.Name},
+		},
+	}
+	orphan := createPoolSandbox(poolName, poolNamespace, poolNameHash, template, "-terminating")
+	orphan.UID = "uid-terminating"
+	orphan.Finalizers = []string{"test.agents.x-k8s.io/drain"}
+	now := metav1.Now()
+	orphan.DeletionTimestamp = &now
+
+	scheme := newTestScheme()
+	fakeClient := newFakeClient(scheme, template, warmPool, orphan)
+	r := &SandboxWarmPoolReconciler{
+		Client:       fakeClient,
+		Scheme:       scheme,
+		MaxBatchSize: sandboxCreateDeleteMaxBatchSize,
+	}
+	poolKey := types.NamespacedName{Namespace: poolNamespace, Name: poolName}
+
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: poolKey})
+	require.NoError(t, err)
+	require.True(t, r.exp().SatisfiedExpectations(poolKey))
+
+	var sandboxes sandboxv1beta1.SandboxList
+	require.NoError(t, r.List(context.Background(), &sandboxes, client.InNamespace(poolNamespace)))
+	require.Len(t, sandboxes.Items, 1, "terminating orphan must remain counted against the replica target")
+
+	var updated extensionsv1beta1.SandboxWarmPool
+	require.NoError(t, r.Get(context.Background(), poolKey, &updated))
+	require.Zero(t, updated.Status.Replicas, "terminating orphan must not count as an active owned replica")
+	require.Zero(t, updated.Status.ReadyReplicas)
+}
+
 // nextEvent returns the next event recorded by recorder, or "" if none is pending.
 func nextEvent(recorder *events.FakeRecorder) string {
 	select {
@@ -303,6 +413,275 @@ func nextEvent(recorder *events.FakeRecorder) string {
 		return e
 	default:
 		return ""
+	}
+}
+
+// TestReconcilePool_FailedMemberMutationKeepsPopulation covers the accounting
+// boundary between observing a pool member and successfully mutating it. A
+// failed Update or Delete does not remove the Sandbox from the cluster or free
+// its capacity, so it must remain in the population used by the create gate.
+// Only owned members may enter active status or deletion paths.
+func TestReconcilePool_FailedMemberMutationKeepsPopulation(t *testing.T) {
+	const (
+		poolName  = "test-pool"
+		namespace = "default"
+	)
+	replicas := int32(1)
+	template := createTemplate(namespace)
+	scheme := newTestScheme()
+	poolNameHash := sandboxcontrollers.NameHash(poolName)
+	operationErr := errors.New("injected sandbox mutation failure")
+
+	newWarmPool := func(staleDelete bool) *extensionsv1beta1.SandboxWarmPool {
+		warmPool := &extensionsv1beta1.SandboxWarmPool{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      poolName,
+				Namespace: namespace,
+				UID:       "warmpool-uid",
+			},
+			Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+				Replicas:    &replicas,
+				TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: template.Name},
+			},
+		}
+		if staleDelete {
+			warmPool.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
+				Type: extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType,
+			}
+		}
+		return warmPool
+	}
+	newSandbox := func(controlledByPool, staleDelete bool) *sandboxv1beta1.Sandbox {
+		sb := createPoolSandbox(poolName, namespace, poolNameHash, template, "-existing")
+		sb.UID = "sandbox-uid"
+		sb.Status.Conditions = []metav1.Condition{{
+			Type:   string(sandboxv1beta1.SandboxConditionReady),
+			Status: metav1.ConditionTrue,
+		}}
+		if controlledByPool {
+			sb.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: extensionsv1beta1.GroupVersion.String(),
+				Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+				Name:       poolName,
+				UID:        "warmpool-uid",
+				Controller: new(true),
+			}}
+		}
+		if staleDelete {
+			sb.Labels[sandboxTemplateRefHash] = "stale-template-hash"
+		}
+		return sb
+	}
+
+	testCases := []struct {
+		name               string
+		controlledByPool   bool
+		staleDelete        bool
+		wantStatusReplicas int32
+		wantReadyReplicas  int32
+		failureDoc         string
+	}{
+		{
+			name:               "launch type label update fails",
+			controlledByPool:   true,
+			wantStatusReplicas: 1,
+			wantReadyReplicas:  1,
+			failureDoc:         "controlled pool members must survive a failed launch type normalization update",
+		},
+		{
+			name:             "orphan adoption update fails",
+			controlledByPool: false,
+			failureDoc:       "orphaned pool members must remain part of the population when adoption fails",
+		},
+		{
+			name:               "controlled stale member delete fails",
+			controlledByPool:   true,
+			staleDelete:        true,
+			wantStatusReplicas: 1,
+			wantReadyReplicas:  1,
+			failureDoc:         "controlled stale pool members must remain part of the population when cleanup fails",
+		},
+		{
+			name:             "orphan stale member delete fails",
+			controlledByPool: false,
+			staleDelete:      true,
+			failureDoc:       "orphan stale pool members must remain capacity-only when cleanup fails",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			warmPool := newWarmPool(tc.staleDelete)
+			existing := newSandbox(tc.controlledByPool, tc.staleDelete)
+			poolKey := types.NamespacedName{Namespace: namespace, Name: poolName}
+
+			fakeClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithStatusSubresource(&extensionsv1beta1.SandboxWarmPool{}).
+				WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
+				WithIndex(&extensionsv1beta1.SandboxWarmPool{}, extensionsv1beta1.TemplateRefField, sandboxTemplateRefNameIndexer).
+				WithRuntimeObjects(warmPool, template, existing).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						if !tc.staleDelete {
+							if _, ok := obj.(*sandboxv1beta1.Sandbox); ok {
+								return operationErr
+							}
+						}
+						return c.Update(ctx, obj, opts...)
+					},
+					Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+						if tc.staleDelete {
+							if _, ok := obj.(*sandboxv1beta1.Sandbox); ok {
+								return operationErr
+							}
+						}
+						return c.Delete(ctx, obj, opts...)
+					},
+				}).
+				Build()
+
+			r := &SandboxWarmPoolReconciler{
+				Client:       fakeClient,
+				Scheme:       scheme,
+				MaxBatchSize: sandboxCreateDeleteMaxBatchSize,
+			}
+
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: poolKey})
+			require.ErrorIs(t, err, operationErr)
+			require.True(t, r.exp().SatisfiedExpectations(poolKey),
+				"failed mutations must not leave a deletion expectation for an orphan")
+
+			var sandboxes sandboxv1beta1.SandboxList
+			require.NoError(t, r.List(ctx, &sandboxes, client.InNamespace(namespace)))
+			poolMembers := 0
+			for i := range sandboxes.Items {
+				if sandboxes.Items[i].Labels[warmPoolSandboxLabel] == poolNameHash {
+					poolMembers++
+				}
+			}
+			require.Equal(t, int(replicas), poolMembers, tc.failureDoc)
+
+			var updated extensionsv1beta1.SandboxWarmPool
+			require.NoError(t, r.Get(ctx, poolKey, &updated))
+			require.Equal(t, tc.wantStatusReplicas, updated.Status.Replicas,
+				"only owned active members may count in status.replicas")
+			require.Equal(t, tc.wantReadyReplicas, updated.Status.ReadyReplicas,
+				"only owned active members may count in status.readyReplicas")
+		})
+	}
+}
+
+func TestReconcilePool_RoutingConflictDoesNotEvictReadyMember(t *testing.T) {
+	for _, kind := range []string{"service", "pod"} {
+		t.Run(kind, func(t *testing.T) {
+			template := createTemplate("default")
+			template.Spec.Service = new(true)
+			pool := &extensionsv1beta1.SandboxWarmPool{
+				ObjectMeta: metav1.ObjectMeta{Name: "conflict-pool", Namespace: "default", UID: "pool-uid"},
+				Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+					Replicas: new(int32(1)), TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: template.Name},
+				},
+			}
+			sb := createPoolSandbox(pool.Name, pool.Namespace, sandboxcontrollers.NameHash(pool.Name), template, "-old")
+			sb.UID = "sandbox-uid"
+			sb.Spec.Service = new(true)
+			sb.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+			sb.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: extensionsv1beta1.GroupVersion.String(), Kind: "SandboxWarmPool",
+				Name: pool.Name, UID: pool.UID, Controller: new(true),
+			}}
+			sb.Status.Conditions = []metav1.Condition{
+				{Type: "Ready", Status: metav1.ConditionTrue, Reason: sandboxv1beta1.SandboxReasonDependenciesReady,
+					LastTransitionTime: sb.CreationTimestamp},
+				{Type: "PodScheduled", Status: metav1.ConditionTrue, Reason: sandboxv1beta1.SandboxReasonPodScheduled,
+					LastTransitionTime: sb.CreationTimestamp},
+			}
+			owner := metav1.OwnerReference{
+				APIVersion: sandboxv1beta1.GroupVersion.String(), Kind: "Sandbox",
+				Name: sb.Name, UID: sb.UID, Controller: new(true),
+			}
+			hash := sandboxcontrollers.NameHash(sb.Name)
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: sb.Name, Namespace: sb.Namespace, UID: "pod-uid",
+					Labels: map[string]string{sandboxv1beta1.SandboxNameHashLabel: hash}, OwnerReferences: []metav1.OwnerReference{owner},
+				},
+				Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "test-container", Image: "test-image"}}},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning, PodIPs: []corev1.PodIP{{IP: "10.0.0.9"}},
+					Conditions: []corev1.PodCondition{
+						{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+						{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+					},
+				},
+			}
+			service := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: sb.Name, Namespace: sb.Namespace, OwnerReferences: []metav1.OwnerReference{owner}},
+				Spec:       corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: map[string]string{sandboxv1beta1.SandboxNameHashLabel: hash}},
+			}
+			scheme := newTestScheme()
+			cl := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&sandboxv1beta1.Sandbox{}, &extensionsv1beta1.SandboxWarmPool{}).
+				WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
+				WithIndex(&corev1.Pod{}, ".metadata.labels["+sandboxv1beta1.SandboxNameHashLabel+"]", func(obj client.Object) []string {
+					return []string{obj.GetLabels()[sandboxv1beta1.SandboxNameHashLabel]}
+				}).
+				WithObjects(template, pool, sb, pod, service).Build()
+			var cachedPod *corev1.Pod
+			var cachedService *corev1.Service
+			stale := false
+			cachedClient := interceptor.NewClient(cl, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					switch obj := obj.(type) {
+					case *corev1.Pod:
+						if stale && kind == "pod" {
+							cachedPod.DeepCopyInto(obj)
+							return nil
+						}
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						cachedPod = obj.DeepCopy()
+						return nil
+					case *corev1.Service:
+						if stale && kind == "service" {
+							cachedService.DeepCopyInto(obj)
+							return nil
+						}
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						cachedService = obj.DeepCopy()
+						return nil
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			core := sandboxcontrollers.SandboxReconciler{
+				Client: cachedClient, Scheme: scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local",
+			}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+			_, err := core.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			before := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, before))
+			stale = true
+			warm := SandboxWarmPoolReconciler{
+				Client: cl, Scheme: scheme, MaxBatchSize: 1, Recorder: events.NewFakeRecorder(20),
+			}
+			for range 3 {
+				_, err = core.Reconcile(t.Context(), req)
+				require.True(t, k8serrors.IsConflict(err), "stale routing write must retry: %v", err)
+				_, err = warm.reconcilePool(t.Context(), pool)
+				require.NoError(t, err)
+				after := &sandboxv1beta1.Sandbox{}
+				require.NoError(t, cl.Get(t.Context(), req.NamespacedName, after), "routing conflict must not cause stuck-member deletion")
+				require.Equal(t, before.Status, after.Status)
+				require.Equal(t, int32(1), pool.Status.ReadyReplicas)
+			}
+		})
 	}
 }
 
@@ -470,7 +849,7 @@ func TestReconcilePool_UnschedulableStuckGC(t *testing.T) {
 
 	t.Run("stuck sandbox with missing pod is still replaced", func(t *testing.T) {
 		warmPool := newPool()
-		sb := agedSandbox("-nopod")
+		sb := withPodScheduled(agedSandbox("-nopod"), metav1.ConditionFalse, sandboxv1beta1.SandboxReasonPodAbsent)
 
 		lc := newLaggingClient(newFakeClient(newTestScheme(), template, warmPool, sb))
 		r := SandboxWarmPoolReconciler{
@@ -588,10 +967,10 @@ func TestReconcilePool_UnschedulableStuckGC(t *testing.T) {
 // TestSandboxPodHoldPredicates pins the decision table of the mirrored-condition
 // reads directly, independent of reconcilePool. PodScheduled=False with reason
 // Unschedulable or SchedulingGated is a hold signal, and each reason belongs to
-// exactly one predicate so a held member is counted once. A missing condition and
-// an Unknown status are the two shapes the mirror uses for "Pod absent" and "Pod
-// state unknown", so both fall through to the stuck-sandbox path, as does any
-// other False reason.
+// exactly one predicate so a held member is counted once. False with reason
+// PodAbsent and an Unknown status are the shapes the mirror uses for "Pod absent"
+// and "Pod state unknown", so both fall through to the stuck-sandbox path, as do
+// any other False reason and a missing condition.
 func TestSandboxPodHoldPredicates(t *testing.T) {
 	deleting := metav1.Now()
 
@@ -612,8 +991,12 @@ func TestSandboxPodHoldPredicates(t *testing.T) {
 		wantGated         bool
 	}{
 		{
-			name:       "no PodScheduled condition (mirror removed: Pod confirmed absent)",
+			name:       "no PodScheduled condition (sandbox controller predates the mirror)",
 			conditions: nil,
+		},
+		{
+			name:       "False/PodAbsent (Pod confirmed absent)",
+			conditions: cond(metav1.ConditionFalse, sandboxv1beta1.SandboxReasonPodAbsent),
 		},
 		{
 			name:       "other conditions but no PodScheduled",
@@ -1197,6 +1580,175 @@ func TestReconcilePool_ConfigurableGraceAndRecheck(t *testing.T) {
 	}
 }
 
+// newGraceTestPool builds a one-replica pool whose single sandbox is non-Ready
+// and was created age before base, so tests can place it on either side of a
+// grace period. unschedulable adds the PodScheduled=False/Unschedulable signal
+// the sandbox controller mirrors onto Sandbox.status.
+func newGraceTestPool(base time.Time, age time.Duration, graceSeconds *int32, unschedulable bool) (*extensionsv1beta1.SandboxWarmPool, *sandboxv1beta1.Sandbox, *extensionsv1beta1.SandboxTemplate) {
+	const poolName = "test-pool"
+	const poolNamespace = "default"
+	replicas := int32(1)
+	template := createTemplate(poolNamespace)
+	poolNameHash := sandboxcontrollers.NameHash(poolName)
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: poolName, Namespace: poolNamespace, UID: "warmpool-uid-1293"},
+		Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+			Replicas:                    &replicas,
+			TemplateRef:                 extensionsv1beta1.SandboxTemplateRef{Name: template.Name},
+			ReadinessGracePeriodSeconds: graceSeconds,
+		},
+	}
+	controller := true
+	sb := createPoolSandbox(poolName, poolNamespace, poolNameHash, template, "-grace")
+	sb.UID = "uid-grace"
+	sb.CreationTimestamp = metav1.Time{Time: base.Add(-age)}
+	sb.Status.Conditions = []metav1.Condition{{
+		Type:   string(sandboxv1beta1.SandboxConditionReady),
+		Status: metav1.ConditionFalse,
+	}}
+	if unschedulable {
+		sb.Status.Conditions = append(sb.Status.Conditions, metav1.Condition{
+			Type:               string(sandboxv1beta1.SandboxConditionPodScheduled),
+			Status:             metav1.ConditionFalse,
+			Reason:             corev1.PodReasonUnschedulable,
+			LastTransitionTime: metav1.Now(),
+		})
+	}
+	sb.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: extensionsv1beta1.GroupVersion.String(),
+		Kind:       "SandboxWarmPool",
+		Name:       poolName,
+		UID:        warmPool.UID,
+		Controller: &controller,
+	}}
+	return warmPool, sb, template
+}
+
+// TestReconcilePool_PerPoolReadinessGracePeriod: spec.readinessGracePeriodSeconds
+// wins over the controller-level value in both directions (#1293), and leaves
+// the controller-level unschedulable recheck interval alone.
+func TestReconcilePool_PerPoolReadinessGracePeriod(t *testing.T) {
+	zeroGraceJitter(t)
+	const controllerGrace = 5 * time.Minute
+	const controllerRecheck = 45 * time.Second
+
+	tests := []struct {
+		name          string
+		age           time.Duration
+		poolGraceSecs *int32
+		unschedulable bool
+		wantDeleted   bool
+		wantRequeue   time.Duration
+	}{
+		{
+			name:          "longer pool grace keeps a sandbox the controller value would replace",
+			age:           6 * time.Minute,
+			poolGraceSecs: new(int32(600)),
+			wantRequeue:   10*time.Minute - 6*time.Minute + graceRequeueSlack,
+		},
+		{
+			name:          "shorter pool grace replaces a sandbox the controller value would keep",
+			age:           90 * time.Second,
+			poolGraceSecs: new(int32(60)),
+			wantDeleted:   true,
+		},
+		{
+			name:        "unset pool grace uses the controller value",
+			age:         90 * time.Second,
+			wantRequeue: controllerGrace - 90*time.Second + graceRequeueSlack,
+		},
+		{
+			name:          "unschedulable past the pool grace is held and rechecked at the controller interval",
+			age:           90 * time.Second,
+			poolGraceSecs: new(int32(60)),
+			unschedulable: true,
+			wantRequeue:   controllerRecheck,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			base := time.Now().Truncate(time.Second)
+			warmPool, sb, template := newGraceTestPool(base, tc.age, tc.poolGraceSecs, tc.unschedulable)
+			scheme := newTestScheme()
+			recorder := events.NewFakeRecorder(16)
+			r := SandboxWarmPoolReconciler{
+				Client:                       newLaggingClient(newFakeClient(scheme, template, warmPool, sb)),
+				Scheme:                       scheme,
+				MaxBatchSize:                 sandboxCreateDeleteMaxBatchSize,
+				Recorder:                     recorder,
+				ReadinessGracePeriod:         controllerGrace,
+				UnschedulableRecheckInterval: controllerRecheck,
+				now:                          func() time.Time { return base },
+			}
+			ctx := context.Background()
+
+			requeueAfter, err := r.reconcilePool(ctx, warmPool)
+			require.NoError(t, err)
+
+			getErr := r.Get(ctx, types.NamespacedName{Namespace: sb.Namespace, Name: sb.Name}, &sandboxv1beta1.Sandbox{})
+			if tc.wantDeleted {
+				require.True(t, k8serrors.IsNotFound(getErr), "sandbox past the pool grace must be deleted, got: %v", getErr)
+				return
+			}
+			require.NoError(t, getErr, "sandbox must be kept")
+			require.Equal(t, tc.wantRequeue, requeueAfter)
+
+			if tc.unschedulable {
+				// The hold event quotes the grace period it used, so it proves the
+				// message reads the pool value and not the controller-level one.
+				select {
+				case e := <-recorder.Events:
+					require.Contains(t, e, reasonWarmPoolNotProgressing)
+					require.Contains(t, e, "past the 1m0s readiness grace period")
+					require.NotContains(t, e, controllerGrace.String())
+				default:
+					t.Fatal("expected a WarmPoolNotProgressing event for the held sandbox")
+				}
+			}
+		})
+	}
+}
+
+// TestReconcilePool_ReadinessGracePeriodEditDoesNotChurn: editing
+// spec.readinessGracePeriodSeconds must not mark sandboxes stale (staleness is
+// derived from the template only), and shortening it takes effect on the very
+// next reconcile for a sandbox that is already past the new value.
+func TestReconcilePool_ReadinessGracePeriodEditDoesNotChurn(t *testing.T) {
+	zeroGraceJitter(t)
+	base := time.Now().Truncate(time.Second)
+	warmPool, sb, template := newGraceTestPool(base, 4*time.Minute, nil, false)
+	scheme := newTestScheme()
+	lc := newLaggingClient(newFakeClient(scheme, template, warmPool, sb))
+	r := SandboxWarmPoolReconciler{
+		Client:       lc,
+		Scheme:       scheme,
+		MaxBatchSize: sandboxCreateDeleteMaxBatchSize,
+		Recorder:     events.NewFakeRecorder(16),
+		now:          func() time.Time { return base },
+	}
+	ctx := context.Background()
+	key := types.NamespacedName{Namespace: sb.Namespace, Name: sb.Name}
+
+	// 4m old, inside the 5m default: kept.
+	_, err := r.reconcilePool(ctx, warmPool)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, key, &sandboxv1beta1.Sandbox{}))
+
+	// Lengthening the grace changes nothing: no delete, no create.
+	warmPool.Spec.ReadinessGracePeriodSeconds = new(int32(1800))
+	_, err = r.reconcilePool(ctx, warmPool)
+	require.NoError(t, err)
+	require.NoError(t, r.Get(ctx, key, &sandboxv1beta1.Sandbox{}), "editing the field must not replace a healthy-in-grace sandbox")
+	require.Equal(t, 0, lc.createCount())
+
+	// Shortening it below the sandbox's age takes effect immediately.
+	warmPool.Spec.ReadinessGracePeriodSeconds = new(int32(120))
+	_, err = r.reconcilePool(ctx, warmPool)
+	require.NoError(t, err)
+	require.True(t, k8serrors.IsNotFound(r.Get(ctx, key, &sandboxv1beta1.Sandbox{})),
+		"a sandbox older than the new, shorter grace must be replaced on the next reconcile")
+}
+
 // TestWarmPoolDefaults pins the exported defaults behind the
 // --sandbox-warm-pool-readiness-grace-period and
 // --sandbox-warm-pool-unschedulable-recheck-interval flags. These are the
@@ -1216,7 +1768,7 @@ func TestWarmPoolDefaults(t *testing.T) {
 	// rejects explicit non-positive flag values, so a zero field can only come
 	// from a programmatically constructed reconciler (or a test).
 	var r SandboxWarmPoolReconciler
-	require.Equal(t, DefaultWarmPoolReadinessGracePeriod, r.readinessGracePeriod(),
+	require.Equal(t, DefaultWarmPoolReadinessGracePeriod, r.readinessGracePeriod(nil),
 		"zero ReadinessGracePeriod must fall back to the default")
 	require.Equal(t, DefaultUnschedulableRecheckInterval, r.unschedulableRecheckInterval(),
 		"zero UnschedulableRecheckInterval must fall back to the default")

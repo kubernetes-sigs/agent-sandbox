@@ -17,14 +17,18 @@
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import datetime, timedelta, timezone
+import _thread
 import functools
 import inspect
 import ipaddress
 import json
 import os
+import signal
+import sys
 import tempfile
+import threading
 import time
-from typing import Any, Callable, ParamSpec, TypeVar, cast
+from typing import Any, Callable, Literal, ParamSpec, TypeVar, cast
 
 from .constants import SANDBOX_NAME_HASH_LABEL
 from .models import (
@@ -32,11 +36,20 @@ from .models import (
     SandboxConnectionConfig,
     SandboxdInClusterConnectionConfig,
     SandboxdPodTunnelConnectionConfig,
+    SandboxdRouterTunnelConnectionConfig,
 )
 
 
 def sandboxd_auth_headers(config: SandboxConnectionConfig) -> dict[str, str]:
-    """Share the runtime credential across REST headers and gRPC metadata."""
+    """Return the transport credential for REST headers and gRPC metadata."""
+    if isinstance(config, SandboxdRouterTunnelConnectionConfig):
+        headers = {}
+        if config.router_auth_token is not None:
+            headers["authorization"] = f"Bearer {config.router_auth_token.get_secret_value()}"
+        # The router strips Authorization, so sandboxd gets its token here.
+        if config.auth_token is not None:
+            headers["x-sandboxd-token"] = config.auth_token.get_secret_value()
+        return headers
     if isinstance(config, (SandboxdPodTunnelConnectionConfig, SandboxdInClusterConnectionConfig)):
         if config.auth_token is not None:
             return {"authorization": f"Bearer {config.auth_token.get_secret_value()}"}
@@ -87,34 +100,50 @@ def record_latency(metric: Any) -> Callable[[Callable[P, R]], Callable[P, R]]:
         return cast(Callable[P, R], wrapper)
     return decorator
 
-def construct_sandbox_claim_lifecycle_spec(shutdown_after_seconds: int) -> dict[str, str]:
-    """Construct a SandboxClaim lifecycle spec dict from a TTL in seconds.
+def construct_sandbox_claim_lifecycle_spec(
+    shutdown_after_seconds: int | None = None,
+    *,
+    shutdown_policy: Literal["Delete", "DeleteForeground", "Retain"] | None = None,
+    ttl_seconds_after_finished: int | None = None,
+) -> dict[str, Any]:
+    """Construct spec.lifecycle from optional timers and shutdownPolicy.
 
-    Returns a dict suitable for inclusion as ``spec.lifecycle`` in a
-    SandboxClaim manifest, with ``shutdownTime`` set to *now + TTL* (UTC)
-    and ``shutdownPolicy`` set to ``"Delete"``.
-
-    Raises ``ValueError`` if the input is not a positive integer or is
-    too large for datetime arithmetic.
+    When a timer is set and no policy is given, the SDK sends Delete; the API's
+    own default for an omitted policy is Retain. Omitted options produce an
+    empty dict. Invalid policies or timer values raise ValueError.
     """
-    if type(shutdown_after_seconds) is not int:
-        raise ValueError(
-            f"shutdown_after_seconds must be an integer, got {type(shutdown_after_seconds).__name__}"
-        )
-    if shutdown_after_seconds <= 0:
-        raise ValueError(
-            f"shutdown_after_seconds must be positive, got {shutdown_after_seconds}"
-        )
-    try:
-        shutdown_time = datetime.now(timezone.utc) + timedelta(seconds=shutdown_after_seconds)
-    except OverflowError:
-        raise ValueError(
-            f"shutdown_after_seconds is too large: {shutdown_after_seconds}"
-        ) from None
-    return {
-        "shutdownTime": shutdown_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "shutdownPolicy": "Delete",
-    }
+    lifecycle: dict[str, Any] = {}
+    if shutdown_policy is not None:
+        if shutdown_policy not in ("Delete", "DeleteForeground", "Retain"):
+            raise ValueError(
+                f"shutdown_policy must be Delete, DeleteForeground, or Retain, got {shutdown_policy!r}"
+            )
+        lifecycle["shutdownPolicy"] = shutdown_policy
+    if ttl_seconds_after_finished is not None:
+        if not (type(ttl_seconds_after_finished) is int and 0 <= ttl_seconds_after_finished <= 2147483647):
+            raise ValueError(
+                f"ttl_seconds_after_finished must be a nonnegative 32-bit integer, got {ttl_seconds_after_finished!r}"
+            )
+        lifecycle["ttlSecondsAfterFinished"] = ttl_seconds_after_finished
+    if shutdown_after_seconds is not None:
+        if type(shutdown_after_seconds) is not int:
+            raise ValueError(
+                f"shutdown_after_seconds must be an integer, got {type(shutdown_after_seconds).__name__}"
+            )
+        if shutdown_after_seconds <= 0:
+            raise ValueError(
+                f"shutdown_after_seconds must be positive, got {shutdown_after_seconds}"
+            )
+        try:
+            shutdown_time = datetime.now(timezone.utc) + timedelta(seconds=shutdown_after_seconds)
+        except OverflowError:
+            raise ValueError(
+                f"shutdown_after_seconds is too large: {shutdown_after_seconds}"
+            ) from None
+        lifecycle["shutdownTime"] = shutdown_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if lifecycle:
+        lifecycle.setdefault("shutdownPolicy", "Delete")
+    return lifecycle
 
 
 def select_pod_ip(ips: Sequence[object] | None) -> str | None:
@@ -224,6 +253,26 @@ def extract_sandbox_name_hash(sandbox_object: dict[str, Any]) -> str | None:
         if sep and key.strip() == SANDBOX_NAME_HASH_LABEL:
             return value.strip() or None
 
+    return None
+
+
+def current_not_ready(obj: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Return the object's Ready=False condition, or None if Ready is absent,
+    not False, or describes an older generation than the object's current spec.
+
+    A failure reported for an older generation may already be fixed by the
+    current spec, so it must not end a wait.
+    """
+    generation = (obj.get("metadata") or {}).get("generation")
+    for cond in (obj.get("status") or {}).get("conditions") or []:
+        if cond.get("type") != "Ready":
+            continue
+        if cond.get("status") != "False":
+            return None
+        observed = cond.get("observedGeneration")
+        if observed and generation is not None and observed < generation:
+            return None
+        return cast(Mapping[str, Any], cond)
     return None
 
 
@@ -354,3 +403,73 @@ async def async_kubectl_kubeconfig_args(api_client: Any | None) -> AsyncIterator
             break
     with _temporary_kubeconfig(api_client, authorization) as args:
         yield args
+
+
+# Total time SIGTERM cleanup may take, kept well inside the Kubernetes default 30 s grace period.
+_SIGTERM_CLEANUP_TIMEOUT_SECONDS = 10
+
+# Keyed by a token per registration, so a stale stop function cannot remove a later one.
+_sigterm_cleanups: dict[object, tuple[int, Callable[[], None]]] = {}
+
+
+def run_cleanup_on_sigterm(cleanup: Callable[[], None]) -> Callable[[], None]:
+    """Runs cleanup on SIGTERM, then terminates the process as SIGTERM normally would.
+
+    Returns a function that stops it, and the last one stopped restores the default
+    SIGTERM action. Registering the same cleanup again returns a no-op. Only the main
+    thread can install the handler. An existing SIGTERM handler or an ignored SIGTERM
+    is left alone.
+    """
+    if any(registered is cleanup for _, registered in _sigterm_cleanups.values()):
+        return lambda: None
+    token = object()
+    _sigterm_cleanups[token] = (os.getpid(), cleanup)
+    _swap_sigterm_handler(signal.SIG_DFL, _on_sigterm)
+
+    def stop() -> None:
+        _sigterm_cleanups.pop(token, None)
+        if not _sigterm_cleanups:
+            _swap_sigterm_handler(_on_sigterm, signal.SIG_DFL)
+
+    return stop
+
+
+def _swap_sigterm_handler(old: Any, new: Any) -> None:
+    # signal.signal() only works on the main thread.
+    if threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGTERM) is old:
+        signal.signal(signal.SIGTERM, new)
+
+
+def _terminate(signum: int) -> None:
+    # raise_signal() signals the calling thread, so the default action ends the
+    # process before it returns, also when called from the timeout thread.
+    signal.raise_signal(signum)
+    # PID 1 does not get the default SIGTERM action, so exit explicitly.
+    os._exit(128 + signum)
+
+
+def _terminate_after_timeout(signum: int) -> None:
+    time.sleep(_SIGTERM_CLEANUP_TIMEOUT_SECONDS)
+    _terminate(signum)
+
+
+def _on_sigterm(signum: int, frame: Any) -> None:
+    # Clean up here rather than raising SystemExit: interpreter exit waits for
+    # non-daemon threads before atexit runs, so it may never get there.
+    signal.signal(signum, signal.SIG_DFL)
+    try:
+        # Ends the process if cleanup takes too long, for example on a stalled API server.
+        # Not threading.Timer, which can deadlock or never fire if the signal interrupted
+        # the main thread while it held one of threading's internal locks.
+        _thread.start_new_thread(_terminate_after_timeout, (signum,))
+        pid = os.getpid()
+        for owner, cleanup in list(_sigterm_cleanups.values()):
+            # A forked child must not delete sandboxes its parent still uses.
+            if owner == pid:
+                try:
+                    cleanup()
+                except Exception as e:
+                    if sys.stderr is not None:
+                        print(f"[agent-sandbox] Warning: SIGTERM cleanup failed: {e}", file=sys.stderr)
+    finally:
+        _terminate(signum)

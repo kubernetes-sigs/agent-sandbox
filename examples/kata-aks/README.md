@@ -583,7 +583,7 @@ az aks nodepool delete \
   is exactly why the `SandboxWarmPool` matters here. For bursty
   workloads, drive `replicas` from an HPA on the
   `agent_sandbox_claim_creation_total` metric (the project's
-  `examples/hpa-swp-scaling/` directory shows the wiring).
+  `examples/keda-scale-to-zero/` directory shows the wiring).
 - **VM SKU matters.** AKS Pod Sandboxing requires Gen2 VMs with
   nested virtualisation. D-series v3/v4/v5 work; B-series burstable
   SKUs and most ARM SKUs do not. If pods stay `Pending` with a

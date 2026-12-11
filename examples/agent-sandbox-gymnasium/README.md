@@ -60,13 +60,13 @@ kubectl apply -f jupyter/jupyter.yaml
 To access the jupyter instance, get a generated access token by running this command:
 
 ```bash
-kubectl logs deployment/jupyter-l4-gpu
+kubectl logs deployment/jupyter-l4-gpu -n gymnasium
 ```
 
 Copy the token and port-forward the jupyter service:
 
 ```bash
-kubectl port-forward svc/jupyter-service 8888:80
+kubectl port-forward svc/jupyter-service 8888:80 -n gymnasium
 ```
 
 Open `localhost:8888` and go to the `rl_training.ipynb` to see the example.

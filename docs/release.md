@@ -9,7 +9,7 @@ The project uses Google Artifact Registry (GAR) for container image storage and 
 ### Registries
 
 -   **Staging Registry**: `us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox`.
-    This is where all intermediate and development images are pushed as postsubmits. See [post-agent-sandbox-push-images job history](https://prow.k8s.io/job-history/gs/kubernetes-ci-logs/logs/post-agent-sandbox-push-images).
+    The postsubmit pushes the published images here on every merge: the images promoted on release, plus the staging-only images listed in `dev/tools/push-images`. It does not push the other example images. See [post-agent-sandbox-push-images job history](https://prow.k8s.io/job-history/gs/kubernetes-ci-logs/logs/post-agent-sandbox-push-images).
 -   **Production Registry**: `registry.k8s.io/agent-sandbox`.
     Official releases are served from this registry.
 
@@ -24,7 +24,7 @@ To move an image from staging to the production registry, a **promotion process*
 This step can be automated by running `make release-promote TAG=vX.Y.Z`. This calls [`dev/tools/tag-promote-images`](../dev/tools/tag-promote-images) script which handles the promotion process.
 
 > [!IMPORTANT]
-> `make release-promote` by default also creates and pushes the git tag. You can use `SKIP_TAGGING=true` to skip tagging, or `ONLY_TAGGING=true` to only perform tagging. It requires `gh` and `gcloud` authentication.
+> `make release-promote` by default also creates and pushes the git tag. You can use `SKIP_TAGGING=true` to skip tagging, or `ONLY_TAGGING=true` to only perform tagging. It requires `gh` authentication (`gh auth login`). Unless `ONLY_TAGGING=true` is set, it also requires the [`crane`](https://github.com/google/go-containerregistry/blob/main/cmd/crane/README.md) CLI on your `PATH` (`go install github.com/google/go-containerregistry/cmd/crane@v0.22.1`, the version that the release workflow uses). `crane` reads the image tags and digests from the staging registry. The staging registry is public, so no `gcloud` authentication is required.
 
 ## Automated Release Workflow
 
@@ -60,15 +60,37 @@ The workflow is triggered manually via `workflow_dispatch` (requires write acces
 
 ## Release Notes Generation
 
-The release process automatically generates release notes using the Gemini API. The script [`dev/tools/generate-release-notes`](../dev/tools/generate-release-notes) gathers information and sends it to Gemini to create a summary.
+The script [`dev/tools/generate-release-notes`](../dev/tools/generate-release-notes) writes the release notes for the draft release. When Google Cloud credentials are available, it gathers information and sends it to Gemini (through Vertex AI) to create a curated summary.
+
+### Release Notes in the Automated Workflow
+
+The automated [`release.yml`](../.github/workflows/release.yml) workflow intentionally has no Google Cloud credentials, so that the repository does not have to store a long-lived service account key. `GCP_PROJECT` is not set in the workflow, so the script skips Gemini. The draft release then falls back to the standard GitHub-generated release notes (`What's Changed`, `New Contributors`, and the `Full Changelog` link), together with the announcement header and the installation instructions.
+
+### Adding Gemini-Curated Highlights
+
+Maintainers can still generate the Gemini-curated highlights locally and paste them into the draft release before they publish it:
+
+```bash
+gcloud auth application-default login
+pip install google-genai==1.51.0
+GCP_PROJECT=<your-gcp-project> ./dev/tools/generate-release-notes --tag vX.Y.Z
+```
+
+This requires `gh` authentication and a Google Cloud project with access to Gemini on Vertex AI. The script prints the notes and saves them to `release_notes_preview.md`. `GCP_LOCATION` (default: `global`) and `--model` are optional.
+
+### Curating Release Notes with a Coding Agent
+
+Maintainers can also curate and fact-check draft release notes locally with any coding agent using [`.agents/skills/release-notes/SKILL.md`](../.agents/skills/release-notes/SKILL.md), without configuring Google Cloud credentials. The skill delegates deterministic steps to `dev/tools/generate-release-notes`: `--check-draft` inspects draft status, manifest assets, and PyPI availability; `--dump-prompt` assembles the diff-grounded prompt, release signals, and GitHub footer; and `--update-draft` verifies `isDraft == true` before updating the GitHub Draft Release body (`gh release edit --draft`) for final review before publishing.
 
 ### Information Used by Gemini
 
-Gemini uses the following information to generate release notes:
+When the script calls Gemini, Gemini uses the following information to generate release notes:
 
--   **Commit Titles and Messages**: All commits between the previous release and the current release.
--   **PR Descriptions**: The body/description of all merged Pull Requests associated with those commits (fetched via `gh pr view`).
--   **Breaking Changes**: Specifically, the body of PRs labeled with `release-note-action-required`.
+-   **Commits and Filtered Code Diffs**: Commit titles, messages, `git show --stat` changed-file lists, and filtered non-test/non-generated diffs between the previous release and the target release so the summary reflects the merged code even when a PR description is stale.
+-   **PR Metadata**: Pull Request descriptions, labels, and human author handles (fetched via `gh pr view`).
+-   **Deterministic Release Signals**: CRD schema changes (`k8s/crds/`, `helm/crds/`), `helm/Chart.yaml` version bumps, and per-commit scope tags (`docs-only`, `tests-only`, `ci-or-tooling-only`, `bot-dependency-update`).
+-   **Breaking Changes**: PRs labeled with `release-note-action-required`, plus any breaking or default changes detected directly in the diffs.
+-   **Release Footer**: The script fetches `New Contributors` and the `Full Changelog` link from GitHub's `generate-notes` API while omitting the raw `What's Changed` PR list.
 
 ### Guidance for PR Authors
 

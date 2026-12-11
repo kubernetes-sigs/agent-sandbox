@@ -43,7 +43,7 @@ When in doubt about ownership, check the nearest `OWNERS` file.
 
 ## Agent Skills
 
-This repository provides specialized instructions for AI agents in [`.agents/skills/`](.agents/skills/), following the Agent Skills specification (`dev-rules`, `k8s-api-conventions`, `bump-go-version`, `fix-flakes`, `test-pyramid`, `triage-issues`). Note that [CLAUDE.md](CLAUDE.md) imports this file via `@AGENTS.md`.
+This repository provides specialized instructions for AI agents in [`.agents/skills/`](.agents/skills/), following the Agent Skills specification (`dev-rules`, `k8s-api-conventions`, `bump-go-version`, `fix-flakes`, `release-notes`, `review-pr`, `test-pyramid`, `triage-issues`). Note that [CLAUDE.md](CLAUDE.md) imports this file via `@AGENTS.md`.
 
 ## Build, test, lint
 
@@ -99,7 +99,7 @@ If you change one of these, preview the rendered output (`hugo server` from [sit
 - API changes & breaking changes: API changes are versioned (`v1beta1`). Whenever proposing or reviewing changes that alter existing default runtime behaviors, API fields, labels, or annotations, flag them as breaking changes requiring deprecation cycles and migration paths — discuss in an issue or KEP first ([docs/keps/](docs/keps/)).
 - API design & schema minimization: do not use annotations for alpha/preview features (use API fields instead); avoid toggle proliferation (overlapping configuration mechanisms); keep tenant workload behaviors declarative in Custom Resources rather than global controller CLI flags.
 - Match existing kubebuilder marker style; required vs optional, default values, and validation belong on the type, not in the controller. Use pointers for optional fields where distinguishing between zero and unset is important; prefer `conditions` instead of a `phase` enum; avoid booleans for fields that might evolve to have more states in the future.
-- Status conditions: once set, a condition stays on the object and changes `status` (`True`/`False`/`Unknown`) rather than being removed, so `lastTransitionTime` keeps its history and `kubectl wait --for=condition=X=False` works. Don't copy the remove-when-not-applicable handling of `Finished` and `PodScheduled` in `controllers/sandbox_controller.go`; it predates this rule and is tracked in #2080.
+- Status conditions: once set, a condition stays on the object and changes `status` (`True`/`False`/`Unknown`) rather than being removed, so `lastTransitionTime` keeps its history and `kubectl wait --for=condition=X=False` works.
 - When modifying CRDs, APIs, or controller logic that interacts with APIs, adhere to the guidelines in [.agents/skills/k8s-api-conventions/SKILL.md](.agents/skills/k8s-api-conventions/SKILL.md).
 
 ## Writing

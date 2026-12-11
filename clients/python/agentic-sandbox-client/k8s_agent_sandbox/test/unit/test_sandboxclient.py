@@ -15,6 +15,7 @@
 import ast
 import gc
 import json
+import signal
 import subprocess
 import sys
 import threading
@@ -116,9 +117,21 @@ class TestSandboxClient(unittest.TestCase):
             # Ensure delete_sandbox_claim is called to cleanup orphan claim on failure
             self.mock_k8s_helper.delete_sandbox_claim.assert_called_once_with("sandbox-claim-1234abcd", "test-namespace")
 
+    @patch('uuid.uuid4')
+    def test_create_sandbox_interrupt_cleanup(self, mock_uuid):
+        mock_uuid.return_value.hex = '1234abcd'
+        self.mock_k8s_helper.wait_for_claim_ready.side_effect = KeyboardInterrupt()
+
+        with patch.object(self.client, '_create_claim'):
+            with self.assertRaises(KeyboardInterrupt):
+                self.client.create_sandbox("test-warmpool", "test-namespace")
+
+        self.mock_k8s_helper.delete_sandbox_claim.assert_called_once_with("sandbox-claim-1234abcd", "test-namespace")
+
     def test_get_sandbox_existing_active(self):
         mock_sandbox = MagicMock()
         mock_sandbox.is_active = True
+        mock_sandbox.sandbox_id = "resolved-id"
         self.client._active_connection_sandboxes[("test-namespace", "test-claim")] = mock_sandbox
         
         self.mock_k8s_helper.resolve_sandbox_name.return_value = "resolved-id"
@@ -131,6 +144,7 @@ class TestSandboxClient(unittest.TestCase):
 
         mock_inactive_sandbox = MagicMock()
         mock_inactive_sandbox.is_active = False
+        mock_inactive_sandbox.sandbox_id = "resolved-id"
         self.client._active_connection_sandboxes[("test-namespace", "test-claim")] = mock_inactive_sandbox
         
         self.mock_k8s_helper.resolve_sandbox_name.return_value = "resolved-id"
@@ -145,6 +159,54 @@ class TestSandboxClient(unittest.TestCase):
         self.assertEqual(self.client._active_connection_sandboxes[("test-namespace", "test-claim")], mock_new_sandbox)
         self.mock_k8s_helper.get_sandbox.assert_called_with("resolved-id", "test-namespace")
         self.mock_sandbox_class.assert_called_once()
+
+    def test_get_sandbox_replaces_handle_when_claim_rebinds(self):
+        """A claim deleted and re-created under the same name binds to a new
+        sandbox, so get_sandbox must not return the old sandbox's handle."""
+        self.mock_k8s_helper.resolve_sandbox_name.return_value = "python-aaaaa"
+        self.mock_k8s_helper.get_sandbox.return_value = {"metadata": {}}
+        old_handle = MagicMock()
+        old_handle.is_active = True
+        old_handle.sandbox_id = "python-aaaaa"
+        new_handle = MagicMock()
+        self.mock_sandbox_class.side_effect = [old_handle, new_handle]
+
+        self.assertIs(self.client.get_sandbox("c1", "ns"), old_handle)
+
+        # The claim is deleted and re-created; the warm pool binds it to a new sandbox.
+        self.mock_k8s_helper.resolve_sandbox_name.return_value = "python-bbbbb"
+
+        sandbox = self.client.get_sandbox("c1", "ns")
+
+        self.assertIs(sandbox, new_handle)
+        self.assertEqual(self.mock_sandbox_class.call_args.kwargs["sandbox_id"], "python-bbbbb")
+        self.assertIs(self.client._active_connection_sandboxes[("ns", "c1")], new_handle)
+        # The stale handle is closed locally; nothing is deleted server-side.
+        old_handle.close_connection.assert_called_once_with()
+        old_handle.terminate.assert_not_called()
+        self.mock_k8s_helper.delete_sandbox_claim.assert_not_called()
+
+    def test_get_sandbox_replaces_stale_handle_when_close_fails(self):
+        """A stale handle that fails to close is still replaced, so the caller
+        gets a handle for the claim's current sandbox."""
+        self.mock_k8s_helper.resolve_sandbox_name.return_value = "python-bbbbb"
+        self.mock_k8s_helper.get_sandbox.return_value = {"metadata": {}}
+        stale_handle = MagicMock()
+        stale_handle.is_active = True
+        stale_handle.sandbox_id = "python-aaaaa"
+        stale_handle.close_connection.side_effect = RuntimeError("socket already gone")
+        self.client._active_connection_sandboxes[("ns", "c1")] = stale_handle
+        new_handle = MagicMock()
+        self.mock_sandbox_class.return_value = new_handle
+
+        with self.assertLogs("k8s_agent_sandbox.sandbox_client", level="ERROR") as logs:
+            sandbox = self.client.get_sandbox("c1", "ns")
+
+        self.assertIs(sandbox, new_handle)
+        self.assertEqual(self.mock_sandbox_class.call_args.kwargs["sandbox_id"], "python-bbbbb")
+        self.assertIs(self.client._active_connection_sandboxes[("ns", "c1")], new_handle)
+        stale_handle.close_connection.assert_called_once_with()
+        self.assertIn("socket already gone", logs.output[0])
 
     def test_get_sandbox_not_found_k8s_error(self):
         self.mock_k8s_helper.resolve_sandbox_name.side_effect = Exception("Not found")
@@ -439,6 +501,16 @@ class TestSandboxClient(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             self.client.create_sandbox("test-warmpool", labels={"a" * 64: "value"})
         self.assertIn("exceeds max length", str(ctx.exception))
+
+    def test_validate_labels_rejects_trailing_newline(self):
+        # A regex "$" also matches before a trailing newline.
+        for labels in (
+            {"agent": "value\n"},
+            {"agent\n": "value"},
+            {"app.kubernetes.io\n/name": "value"},
+        ):
+            with self.subTest(labels=labels), self.assertRaises(ValueError):
+                validate_labels(labels)
 
     def test_validate_labels_accepts_prefixed_key(self):
         validate_labels({"app.kubernetes.io/name": "my-app"})
@@ -953,6 +1025,7 @@ class TestConnectionConfigValidation(unittest.TestCase):
             "ns|sh",           # pipe attempt
             "ns&rm",           # ampersand attempt
             "",                # empty namespace
+            "default\n",       # trailing newline
         ]
         for ns in invalid_namespaces:
             with self.assertRaises(ValidationError):
@@ -1043,6 +1116,41 @@ def test_dropped_client_is_freed_and_its_exit_hook_still_cleans_up(tracked):
         helper.delete_sandbox_claim.assert_not_called()
     assert not generated.is_active
     assert not explicit.is_active
+
+
+def test_enable_auto_cleanup_deletes_tracked_sandboxes_on_sigterm():
+    script = """
+import os, signal, time
+from unittest.mock import patch
+from k8s_agent_sandbox.sandbox_client import SandboxClient
+from k8s_agent_sandbox.models import SandboxDirectConnectionConfig
+
+class Tracked:
+    def terminate(self):
+        print("terminated", flush=True)
+
+with patch("k8s_agent_sandbox.sandbox_client.K8sHelper"):
+    client = SandboxClient(connection_config=SandboxDirectConnectionConfig(api_url="http://unused:8080"))
+client._active_connection_sandboxes[("default", "claim-abc")] = Tracked()
+client.enable_auto_cleanup()
+os.kill(os.getpid(), signal.SIGTERM)
+time.sleep(30)
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=30)
+    assert result.returncode == -signal.SIGTERM, result.stderr
+    assert result.stdout == "terminated\n"
+
+
+def test_cleanup_client_does_not_install_sigterm_handler():
+    # Start from the default action, since the handler is only installed over it.
+    previous = signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    try:
+        with patch("k8s_agent_sandbox.sandbox_client.K8sHelper"), \
+                patch("k8s_agent_sandbox.sandbox_client.atexit"):
+            SandboxClient(connection_config=SandboxDirectConnectionConfig(api_url="http://sandbox.invalid"), cleanup=True)
+        assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 if __name__ == '__main__':

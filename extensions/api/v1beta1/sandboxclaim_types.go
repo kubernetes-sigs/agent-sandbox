@@ -75,9 +75,9 @@ type Lifecycle struct {
 	// +optional
 	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
 
-	// ttlAfterCreatedSeconds is how long after its creation the claim expires if it
-	// has no Sandbox assigned. Once the controller assigns a Sandbox, this field no
-	// longer applies. The shutdownPolicy decides whether expiry deletes the claim.
+	// ttlAfterCreatedSeconds is how long after its creation the claim expires while
+	// it has no Sandbox assigned. The shutdownPolicy decides whether expiry deletes
+	// the claim.
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	TTLAfterCreatedSeconds *int32 `json:"ttlAfterCreatedSeconds,omitempty"`

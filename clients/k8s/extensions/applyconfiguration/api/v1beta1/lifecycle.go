@@ -39,9 +39,9 @@ type LifecycleApplyConfiguration struct {
 	// expires. The shutdownPolicy decides whether expiry deletes the claim.
 	// The timer starts from the mirrored Finished condition's LastTransitionTime.
 	TTLSecondsAfterFinished *int32 `json:"ttlSecondsAfterFinished,omitempty"`
-	// ttlAfterCreatedSeconds is how long after its creation the claim expires if it
-	// has no Sandbox assigned. Once the controller assigns a Sandbox, this field no
-	// longer applies. The shutdownPolicy decides whether expiry deletes the claim.
+	// ttlAfterCreatedSeconds is how long after its creation the claim expires while
+	// it has no Sandbox assigned. The shutdownPolicy decides whether expiry deletes
+	// the claim.
 	TTLAfterCreatedSeconds *int32 `json:"ttlAfterCreatedSeconds,omitempty"`
 	// shutdownPolicy determines what happens to the SandboxClaim object when it
 	// expires, either at shutdownTime, after ttlSecondsAfterFinished or after

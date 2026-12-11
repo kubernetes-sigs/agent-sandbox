@@ -12,6 +12,11 @@ steps:
       - "--image-prefix=${_IMAGE_PREFIX}/"
       - "--extra-image-tag=${_GIT_TAG}-${_CONFIG}"
       - "--extra-image-tag=latest-${_CONFIG}"
+      # Publish only the images that the project releases or that documents
+      # pull from the staging registry. The other example images are not
+      # published. Building them would add about 30 two-architecture builds to
+      # every merge, and one broken example would fail the lane.
+      - "--published-only"
 
 options:
   enableStructuredLogging: true

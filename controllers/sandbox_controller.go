@@ -787,6 +787,14 @@ func (r *SandboxReconciler) computeReadyCondition(sandbox *sandboxv1beta1.Sandbo
 		return readyCondition
 	}
 
+	// A succeeded Pod isn't recreated, so report PodSucceeded. SDKs that treat it
+	// as terminal stop waiting.
+	if pod == nil && finishedSucceeded(sandbox) {
+		readyCondition.Reason = sandboxv1beta1.SandboxReasonPodSucceeded
+		readyCondition.Message = "Pod completed successfully and was deleted"
+		return readyCondition
+	}
+
 	// A terminating Pod stays Running and Ready until its containers exit, and
 	// the kubelet then sets Failed or Succeeded before removing it. Report the
 	// whole window as not ready, including those terminal phases.
@@ -905,6 +913,12 @@ func containerIssue(kind string, statuses []corev1.ContainerStatus) string {
 	return ""
 }
 
+// finishedSucceeded reports whether Finished is True with reason PodSucceeded.
+func finishedSucceeded(sandbox *sandboxv1beta1.Sandbox) bool {
+	finished := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
+	return finished != nil && finished.Status == metav1.ConditionTrue && finished.Reason == sandboxv1beta1.SandboxReasonPodSucceeded
+}
+
 func (r *SandboxReconciler) computeFinishedCondition(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod, podErr error) *metav1.Condition {
 	existing := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
 	suspended := sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended
@@ -912,13 +926,14 @@ func (r *SandboxReconciler) computeFinishedCondition(sandbox *sandboxv1beta1.San
 	lookupFailed := pod == nil && podErr != nil
 	terminating := isOwnedBySandbox(pod, sandbox) && !pod.DeletionTimestamp.IsZero()
 
-	// Keep the recorded value while suspended, while the Pod is terminating, and
-	// when the Pod can't be read. Deleting the Pod doesn't undo a finished run,
-	// the terminal phase the kubelet sets on a deleted Pod isn't a finish, and a
-	// failed read proves nothing. Changing the status would move
-	// lastTransitionTime, which restarts a SandboxClaim's ttlSecondsAfterFinished
-	// and counts the finish again in agent_sandbox_finished_total.
-	if suspended || terminating || lookupFailed {
+	// Keep the recorded value while suspended, while the Pod is terminating, when
+	// the Pod can't be read, and after a succeeded Pod is deleted. Deleting the
+	// Pod doesn't undo a finished run, the terminal phase the kubelet sets on a
+	// deleted Pod isn't a finish, and a failed read proves nothing. Changing the
+	// status would move lastTransitionTime, which restarts a SandboxClaim's
+	// ttlSecondsAfterFinished and counts the finish again in
+	// agent_sandbox_finished_total.
+	if suspended || terminating || lookupFailed || (pod == nil && finishedSucceeded(sandbox)) {
 		if existing == nil {
 			return nil
 		}
@@ -2022,6 +2037,12 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 	// 2. PATH: Existing Pod found (e.g., adopted from WarmPool or already exists)
 	if pod != nil {
 		return reconcileExistingPod(pod)
+	}
+
+	// A new Pod would run the succeeded workload again and reset Finished.
+	if finishedSucceeded(sandbox) {
+		logger.V(4).Info("Not creating Pod because the previous Pod succeeded", "Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name)
+		return nil, 0, nil
 	}
 
 	// Deployment-style recreate backoff: Owns(Pod) watches are not workqueue

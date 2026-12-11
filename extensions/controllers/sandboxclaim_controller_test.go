@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -9884,6 +9885,204 @@ func TestSandboxClaimClearsDeletedAdoptedSandboxWithoutReplacement(t *testing.T)
 	require.Empty(t, updated.Status.SandboxStatus.Name, "stale name must not survive the deleted Sandbox")
 	require.Empty(t, updated.Status.SandboxStatus.ServiceFQDN, "stale serviceFQDN must not survive the deleted Sandbox")
 	require.Empty(t, updated.Status.SandboxStatus.PodIPs, "stale podIPs must not survive the deleted Sandbox")
+}
+
+// TestSandboxClaimSucceededDoesNotReplaceDeletedSandbox: the Sandbox of a
+// finished claim is deleted while a warm member is ready. A succeeded claim
+// must neither adopt nor cold-create a new Sandbox, which would run the
+// workload again and reset Finished. A failed claim still adopts the member.
+func TestSandboxClaimSucceededDoesNotReplaceDeletedSandbox(t *testing.T) {
+	finishedAt := metav1.NewTime(time.Now().Add(-10 * time.Minute).Truncate(time.Second))
+	tests := []struct {
+		name           string
+		finishedReason string
+		replaced       bool
+	}{
+		{name: "succeeded", finishedReason: sandboxv1beta1.SandboxReasonPodSucceeded},
+		{name: "failed", finishedReason: sandboxv1beta1.SandboxReasonPodFailed, replaced: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newScheme(t)
+			_, template, warmPool, _ := newOptimisticLockTestObjects()
+			finished := metav1.Condition{Type: string(sandboxv1beta1.SandboxConditionFinished), Status: metav1.ConditionTrue, Reason: tc.finishedReason, LastTransitionTime: finishedAt}
+			ready := metav1.Condition{Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: tc.finishedReason, LastTransitionTime: finishedAt}
+			claim := &extensionsv1beta1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "claim-uid"},
+				Spec: extensionsv1beta1.SandboxClaimSpec{
+					WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-pool"},
+					Lifecycle: &extensionsv1beta1.Lifecycle{
+						TTLSecondsAfterFinished: ptr.To[int32](3600),
+						ShutdownPolicy:          extensionsv1beta1.ShutdownPolicyRetain,
+					},
+				},
+				Status: extensionsv1beta1.SandboxClaimStatus{
+					SandboxStatus: extensionsv1beta1.SandboxStatus{
+						Name:        "test-claim",
+						PodIPs:      []string{"10.0.0.1"},
+						ServiceFQDN: "test-claim.default.svc.cluster.local",
+					},
+					Conditions: []metav1.Condition{ready, finished},
+				},
+			}
+			// The claim still names its Sandbox, but that Sandbox was deleted, so no object exists.
+			candidate := newPoolCandidateSandbox("pool-sb-1")
+			objects := []client.Object{template, warmPool, claim, candidate}
+			warmSandboxQueue := queue.NewSimpleSandboxQueue()
+			warmSandboxQueue.Add(queue.GetNamespacedWarmPoolName("default", "test-pool"), queue.SandboxKey{Namespace: "default", Name: candidate.Name})
+
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(objects...).
+				WithStatusSubresource(claim).
+				Build()
+			reconciler := &SandboxClaimReconciler{
+				Client:           fakeClient,
+				Scheme:           scheme,
+				WarmSandboxQueue: warmSandboxQueue,
+				Recorder:         events.NewFakeRecorder(10),
+				Tracer:           asmetrics.NewNoOp(),
+			}
+
+			ctx := context.Background()
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: "default"}}
+			result, err := reconciler.Reconcile(ctx, req)
+			require.NoError(t, err)
+
+			var updated extensionsv1beta1.SandboxClaim
+			require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &updated))
+			if tc.replaced {
+				require.Equal(t, "pool-sb-1", updated.Status.SandboxStatus.Name, "a failed claim still adopts a ready warm member")
+				return
+			}
+			var replacement sandboxv1beta1.Sandbox
+			getErr := fakeClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "test-claim"}, &replacement)
+			require.True(t, k8errors.IsNotFound(getErr), "a succeeded claim must not get a new Sandbox")
+			require.Empty(t, updated.Status.SandboxStatus.Name, "the binding to the deleted Sandbox must be cleared")
+			require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "pool-sb-1"}, candidate))
+			require.True(t, metav1.IsControlledBy(candidate, warmPool), "the warm member must stay in the pool")
+
+			gotFinished := meta.FindStatusCondition(updated.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
+			require.NotNil(t, gotFinished)
+			require.Equal(t, metav1.ConditionTrue, gotFinished.Status, "Finished must stay True")
+			require.Equal(t, tc.finishedReason, gotFinished.Reason)
+			require.True(t, gotFinished.LastTransitionTime.Equal(&finishedAt), "the ttlSecondsAfterFinished timer must not restart")
+			require.Positive(t, result.RequeueAfter, "the claim must stay scheduled to expire")
+
+			gotReady := meta.FindStatusCondition(updated.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, gotReady)
+			require.Equal(t, metav1.ConditionFalse, gotReady.Status)
+			require.Equal(t, tc.finishedReason, gotReady.Reason, "Ready must keep the terminal reason SDKs fail fast on")
+		})
+	}
+}
+
+// TestSandboxClaimStaleSucceededClaimDoesNotRerun: the cache still shows a claim
+// unfinished after the API server records its success, and its Sandbox is gone.
+// The stale pass must neither replace the Sandbox nor erase the success, so the
+// next pass doesn't replace it either.
+func TestSandboxClaimStaleSucceededClaimDoesNotRerun(t *testing.T) {
+	tests := []struct {
+		name       string
+		warmReady  bool  // a warm member is ready, so the pass tries to adopt
+		forcedCold bool  // claim env forces a cold start, which skips the fresh read before cold create
+		lookupErr  bool  // the Sandbox lookup fails, so the pass never sees the Sandbox is gone
+		claimRead  error // the fresh claim read before replacing the Sandbox returns this
+	}{
+		{name: "forced cold start", forcedCold: true},
+		{name: "warm adoption", warmReady: true},
+		{name: "sandbox lookup error", lookupErr: true},
+		{name: "fresh claim read fails, forced cold start", forcedCold: true, claimRead: errors.New("transient")},
+		{name: "claim deleted, forced cold start", forcedCold: true, claimRead: k8errors.NewNotFound(schema.GroupResource{Resource: "sandboxclaims"}, "test-claim")},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newScheme(t)
+			_, template, warmPool, _ := newOptimisticLockTestObjects()
+			claim := &extensionsv1beta1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test-claim", Namespace: "default", UID: "claim-uid",
+					// Already observed, so the pass doesn't refresh the claim with an
+					// annotation patch.
+					Annotations: map[string]string{asmetrics.ObservabilityAnnotation: metav1.Now().Format(time.RFC3339Nano)},
+				},
+				Spec: extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-pool"}},
+			}
+			// The claim still names the Sandbox it ran in, which was deleted.
+			claim.Status.SandboxStatus.Name = "test-claim"
+			if tc.forcedCold {
+				template.Spec.EnvVarsInjectionPolicy = extensionsv1beta1.EnvVarsInjectionPolicyAllowed
+				claim.Spec.Env = []extensionsv1beta1.EnvVar{{Name: "A", Value: "b"}}
+			}
+			objects := []client.Object{template, warmPool, claim}
+			warmSandboxQueue := queue.NewSimpleSandboxQueue()
+			if tc.warmReady {
+				candidate := newPoolCandidateSandbox("pool-sb-1")
+				objects = append(objects, candidate)
+				warmSandboxQueue.Add(queue.GetNamespacedWarmPoolName("default", "test-pool"), queue.SandboxKey{Namespace: "default", Name: candidate.Name})
+			}
+			server := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).WithStatusSubresource(claim).Build()
+			ctx := context.Background()
+			key := types.NamespacedName{Name: "test-claim", Namespace: "default"}
+			reconcilerOn := func(c client.WithWatch, reader client.Reader) *SandboxClaimReconciler {
+				return &SandboxClaimReconciler{
+					Client: c, APIReader: reader, Scheme: scheme, WarmSandboxQueue: warmSandboxQueue,
+					Recorder: events.NewFakeRecorder(10), Tracer: asmetrics.NewNoOp(),
+				}
+			}
+
+			// Record the success on the server while the cache keeps the claim from
+			// before it. A rejected update leaves the object as it was, as a real
+			// client does.
+			stale := &extensionsv1beta1.SandboxClaim{}
+			require.NoError(t, server.Get(ctx, key, stale))
+			recorded := stale.DeepCopy()
+			recorded.Status.Conditions = []metav1.Condition{{
+				Type: string(sandboxv1beta1.SandboxConditionFinished), Status: metav1.ConditionTrue,
+				Reason: sandboxv1beta1.SandboxReasonPodSucceeded, LastTransitionTime: metav1.Now(),
+			}}
+			require.NoError(t, server.Status().Update(ctx, recorded))
+			cached := interceptor.NewClient(server, interceptor.Funcs{
+				Get: func(ctx context.Context, inner client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if c, ok := obj.(*extensionsv1beta1.SandboxClaim); ok && k == key {
+						stale.DeepCopyInto(c)
+						return nil
+					}
+					if _, ok := obj.(*sandboxv1beta1.Sandbox); ok && tc.lookupErr {
+						return errors.New("transient")
+					}
+					return inner.Get(ctx, k, obj, opts...)
+				},
+				Update: func(ctx context.Context, inner client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					before := obj.DeepCopyObject()
+					err := inner.Update(ctx, obj, opts...)
+					if err != nil {
+						reflect.ValueOf(obj).Elem().Set(reflect.ValueOf(before).Elem())
+					}
+					return err
+				},
+			})
+
+			reader := interceptor.NewClient(server, interceptor.Funcs{
+				Get: func(ctx context.Context, inner client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*extensionsv1beta1.SandboxClaim); ok && k == key && tc.claimRead != nil {
+						return tc.claimRead
+					}
+					return inner.Get(ctx, k, obj, opts...)
+				},
+			})
+			_, _ = reconcilerOn(cached, reader).Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			var got extensionsv1beta1.SandboxClaim
+			require.NoError(t, server.Get(ctx, key, &got))
+			require.True(t, claimSucceeded(&got), "the stale pass must not erase the recorded success")
+
+			_, _ = reconcilerOn(server, server).Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			var sandboxes sandboxv1beta1.SandboxList
+			require.NoError(t, server.List(ctx, &sandboxes, client.InNamespace("default")))
+			for _, sb := range sandboxes.Items {
+				require.False(t, metav1.IsControlledBy(&sb, &got), "a succeeded claim must not get Sandbox %s", sb.Name)
+			}
+		})
+	}
 }
 
 // TestSandboxClaimStatusBindingCacheLag: cached Get reports NotFound for the

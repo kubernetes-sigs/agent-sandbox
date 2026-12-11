@@ -671,6 +671,14 @@ func (r *SandboxClaimReconciler) reconcileActive(ctx context.Context, claim *ext
 		return sandbox, nil
 	}
 
+	// A succeeded claim gets no new Sandbox. The workload would run again, and
+	// the new Sandbox would reset Finished, so ttlSecondsAfterFinished would start
+	// over.
+	if claimSucceeded(claim) {
+		logger.V(1).Info("Not creating Sandbox because the claim's Pod succeeded", "claim", claim.Name)
+		return nil, nil
+	}
+
 	// Cold path: no existing sandbox or warm pool candidate.
 	// Need template to create from scratch.
 	logger.V(1).Info("Cold path: no sandbox found, creating from template", "claim", claim.Name)
@@ -924,6 +932,10 @@ func (r *SandboxClaimReconciler) retryStatusPatchOnFreshBase(
 	if fresh.UID != claim.UID || fresh.Generation != claim.Generation {
 		return false, nil
 	}
+	// A pass that predates the recorded success must not erase it.
+	if claimSucceeded(fresh) && !claimSucceeded(claim) {
+		return false, nil
+	}
 
 	slices.SortFunc(fresh.Status.Conditions, func(a, b metav1.Condition) int {
 		if a.Type < b.Type {
@@ -1092,6 +1104,16 @@ func (r *SandboxClaimReconciler) computeReadyCondition(claim *extensionsv1beta1.
 	}
 
 	if sandbox == nil {
+		// A succeeded claim gets no new Sandbox, so keep its terminal reason.
+		if claimSucceeded(claim) {
+			return metav1.Condition{
+				Type:               string(v1beta1.SandboxConditionReady),
+				Status:             metav1.ConditionFalse,
+				Reason:             v1beta1.SandboxReasonPodSucceeded,
+				Message:            "Pod succeeded and its Sandbox was deleted. A succeeded claim does not get a new Sandbox.",
+				ObservedGeneration: claim.Generation,
+			}
+		}
 		// Only handle genuine missing sandbox here (expired case is handled above)
 		return metav1.Condition{
 			Type:               string(v1beta1.SandboxConditionReady),
@@ -2289,6 +2311,14 @@ func claimForcesColdStart(claim *extensionsv1beta1.SandboxClaim) bool {
 	return len(claim.Spec.Env) > 0 || len(claim.Spec.VolumeClaimTemplates) > 0
 }
 
+// claimSucceeded reports whether the claim's workload succeeded
+// (Finished=True/PodSucceeded). A failed claim can still be recovered by
+// deleting its Sandbox.
+func claimSucceeded(claim *extensionsv1beta1.SandboxClaim) bool {
+	finished := lifecycle.FinishedCondition(claim.Status.Conditions, string(v1beta1.SandboxConditionFinished))
+	return finished != nil && finished.Reason == v1beta1.SandboxReasonPodSucceeded
+}
+
 func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, _ *extensionsv1beta1.SandboxTemplate) (*v1beta1.Sandbox, error) {
 	logger := log.FromContext(ctx)
 	logger.V(4).Info("Executing getOrCreateSandbox", "claim", claim.Name)
@@ -2304,11 +2334,22 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 			// Confirm with the API server. A cached 404 can lag a just-created Sandbox.
 			err = r.authoritativeReader().Get(ctx, key, sandbox)
 			if k8errors.IsNotFound(err) {
+				// The cached claim can predate the success the API server records,
+				// so read it fresh before replacing the Sandbox. A failed read,
+				// including a deleted claim, ends the pass instead of trusting the cache.
+				fresh := &extensionsv1beta1.SandboxClaim{}
+				if getErr := r.authoritativeReader().Get(ctx, client.ObjectKeyFromObject(claim), fresh); getErr != nil {
+					return nil, fmt.Errorf("failed to read claim %q before replacing sandbox %q: %w", claim.Name, statusName, getErr)
+				}
 				// Drop the dead binding in memory (name and serviceFQDN) so the
 				// end-of-pass status write persists the clear and cold create can run.
 				logger.Info("Sandbox recorded in claim status not found, clearing stale binding", "claim", claim.Name, "sandbox", statusName)
 				claim.Status.SandboxStatus = extensionsv1beta1.SandboxStatus{}
 				clearedStaleName = statusName
+				if fresh.UID == claim.UID && claimSucceeded(fresh) {
+					finished := meta.FindStatusCondition(fresh.Status.Conditions, string(v1beta1.SandboxConditionFinished))
+					meta.SetStatusCondition(&claim.Status.Conditions, *finished)
+				}
 			}
 		}
 		if err == nil {
@@ -2470,6 +2511,11 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 			return nil, fmt.Errorf("failed to initialize launch type label on sandbox %q: %w", sandbox.Name, err)
 		}
 		return sandbox, nil
+	}
+
+	// A succeeded claim never adopts a warm Sandbox.
+	if claimSucceeded(claim) {
+		return nil, nil
 	}
 
 	// Implicit Cold Start Detection (Bypassing the Queue):

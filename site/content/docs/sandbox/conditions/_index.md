@@ -46,9 +46,9 @@ Summarizes whether the Sandbox can take new work. It is `True` only when the bac
 
 Reports whether the backing Pod can serve the work it already holds. It mirrors the Pod's readiness and ignores termination, like the `serving` condition of an EndpointSlice endpoint. `Ready` turns `False` with reason `PodTerminating` as soon as the Pod has a deletion timestamp. A Pod with a graceful shutdown (a `preStop` hook and a long `terminationGracePeriodSeconds`) can stay Ready for much longer, and during that window `Serving` stays `True`. The Sandbox creates its replacement Pod only after the old one is gone, so the terminating Pod is the only one that can serve during the window. A `Ready` Sandbox is always `Serving`.
 
-`Serving` describes the Pod, not the reconcile. If the controller read the Pod but failed to update the Pod's metadata, `Ready` reports `ReconcilerError` and `Serving` keeps following the Pod.
+`Serving` describes the Pod, not the reconcile. If the controller read the one Pod the Sandbox owns but failed to update the Pod's metadata or the Sandbox's pod-name annotation, `Ready` reports `ReconcilerError` and `Serving` keeps following the Pod.
 
-When `Serving` is `True`, `status.podIPs` holds the Pod's address. After expiry with `shutdownPolicy: Retain`, the controller deletes the Pod and the Service and clears the other live status fields, but keeps `status.podIPs` while the deleted Pod drains and still serves. It clears `status.podIPs` when `Serving` turns `False` with reason `SandboxExpired`.
+When `Serving` is `True`, `status.podIPs` holds the Pod's address. After expiry with `shutdownPolicy: Retain`, the controller deletes the Pod and the Service and clears the other live status fields, but keeps `status.podIPs` while the deleted Pod drains and still serves. After expiry, while `Serving` is `Unknown`, for example because the Pod could not be read, it leaves `status.podIPs` unchanged. It clears `status.podIPs` when `Serving` turns `False` with reason `SandboxExpired`.
 
 | Status | Reason | Meaning |
 | --- | --- | --- |

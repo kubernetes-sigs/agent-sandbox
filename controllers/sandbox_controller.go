@@ -461,7 +461,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			setSandboxExpiredCondition(sandbox)
 			// The Pod is not deleted yet. Read it so that a Sandbox expiring
 			// before its first reconcile also reports Serving in this write.
-			pod, podErr := r.getExpiringPod(ctx, sandbox)
+			_, pod, podErr := r.getExpiringPods(ctx, sandbox)
 			r.setExpiredServingStatus(sandbox, pod, podErr)
 			if statusUpdateErr := r.updateStatus(ctx, oldStatus, oldResourceVersion, sandbox); statusUpdateErr != nil {
 				return ctrl.Result{}, statusUpdateErr
@@ -1821,6 +1821,11 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 		if podNameAnnotationExists {
 			logger.Info("Pod referenced by annotation not found, clearing annotation to recover state", "podName", podName)
 			if err := r.clearPodNameAnnotation(ctx, sandbox); err != nil {
+				if len(ownedPods) == 1 {
+					// Only the Sandbox write failed. Return the owned Pod
+					// with the error so status keeps describing it.
+					return ownedPods[0].DeepCopy(), 0, err
+				}
 				return nil, 0, err
 			}
 		}
@@ -1845,7 +1850,10 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 			logger.Info("Tracked Pod differs from the owned Pod, repairing mapping",
 				"trackedPodName", podName, "ownedPodName", ownedPods[0].Name)
 			if err := r.clearPodNameAnnotation(ctx, sandbox); err != nil {
-				return nil, 0, err
+				// Only the Sandbox write failed. Return the owned Pod with
+				// the error so status keeps describing it (Serving, podIPs)
+				// while Ready reports the error.
+				return ownedPods[0].DeepCopy(), 0, err
 			}
 		}
 		pod = ownedPods[0].DeepCopy()
@@ -2425,17 +2433,21 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 	logger := log.FromContext(ctx)
 	var allErrors error
 
-	// Delete pod only if owned by this sandbox
-	pod, podErr := r.getExpiringPod(ctx, sandbox)
+	// Delete pods only if owned by this sandbox
+	ownedPods, pod, podErr := r.getExpiringPods(ctx, sandbox)
 	if podErr != nil {
 		allErrors = errors.Join(allErrors, podErr)
-	} else if pod != nil {
+	}
+	for _, ownedPod := range ownedPods {
+		if err := r.Delete(ctx, ownedPod); err != nil && !k8serrors.IsNotFound(err) {
+			allErrors = errors.Join(allErrors, fmt.Errorf("failed to delete pod: %w", err))
+		}
+	}
+	if pod != nil {
 		ownership, controllerRef := checkOwnership(pod, sandbox)
 		switch ownership {
 		case resourceOwnedBySandbox:
-			if err := r.Delete(ctx, pod); err != nil && !k8serrors.IsNotFound(err) {
-				allErrors = errors.Join(allErrors, fmt.Errorf("failed to delete pod: %w", err))
-			}
+			// Deleted above.
 		case resourceUnowned:
 			logger.Info("Skipping pod deletion during expiry: pod has no controllerRef pointing to this sandbox",
 				"Pod.Name", pod.Name, "Sandbox.Name", sandbox.Name)
@@ -2494,16 +2506,44 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 	return false, allErrors
 }
 
-// getExpiringPod returns the expired Sandbox's Pod, or nil if it does not exist.
-func (r *SandboxReconciler) getExpiringPod(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) (*corev1.Pod, error) {
-	pod := &corev1.Pod{}
-	if err := r.Get(ctx, types.NamespacedName{Name: resolvePodName(sandbox), Namespace: sandbox.Namespace}, pod); err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("failed to get pod: %w", err)
+// getExpiringPods returns the Pods an expired Sandbox owns, which expiry
+// deletes, and the Pod that Serving describes. Like reconcilePod, it selects
+// Pods by controller owner, so an owned Pod whose name differs from a missing
+// or stale pod-name annotation is still found. With no owned Pod, the Pod
+// named by resolvePodName (nil if it does not exist) is returned for Serving
+// only. With more than one owned Pod, which one backs the Sandbox cannot be
+// determined: all of them are returned for deletion, with no Pod for Serving
+// and a multipleSandboxPodsError.
+func (r *SandboxReconciler) getExpiringPods(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) ([]*corev1.Pod, *corev1.Pod, error) {
+	podList := &corev1.PodList{}
+	if err := r.List(ctx, podList,
+		client.InNamespace(sandbox.Namespace),
+		client.MatchingFields{podSandboxNameHashIndex: NameHash(sandbox.Name)},
+	); err != nil {
+		return nil, nil, fmt.Errorf("pod list failed: %w", err)
 	}
-	return pod, nil
+	ownedPods := sandboxOwnedPods(podList.Items, sandbox)
+
+	namedPod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Name: resolvePodName(sandbox), Namespace: sandbox.Namespace}, namedPod); err != nil {
+		if !k8serrors.IsNotFound(err) {
+			return nil, nil, fmt.Errorf("failed to get pod: %w", err)
+		}
+		namedPod = nil
+	}
+	// A tracked Pod may be absent from the label index, as in reconcilePod.
+	if namedPod != nil && isOwnedBySandbox(namedPod, sandbox) && !containsPod(ownedPods, namedPod) {
+		ownedPods = append(ownedPods, namedPod)
+	}
+
+	switch len(ownedPods) {
+	case 0:
+		return nil, namedPod, nil
+	case 1:
+		return ownedPods, ownedPods[0], nil
+	default:
+		return ownedPods, nil, &multipleSandboxPodsError{count: len(ownedPods)}
+	}
 }
 
 // setExpiredServingStatus sets Serving for an expired Sandbox together with the

@@ -48,7 +48,10 @@ type Client struct {
 	// kept here rather than on the handle because GetSandbox re-attaches
 	// with a fresh handle.
 	namedClaims map[Key]struct{}
-	stopSignal  context.CancelFunc // non-nil when signal handler is active
+	// cleanups counts registry clears, so GetSandbox can detect a cleanup
+	// that overlapped its re-attach.
+	cleanups   uint64
+	stopSignal context.CancelFunc // non-nil when signal handler is active
 }
 
 // NewClient creates a Client with shared configuration.
@@ -124,7 +127,7 @@ func (c *Client) CreateSandbox(ctx context.Context, warmPoolName, namespace stri
 	// Key may already be in the registry from a concurrent attach to this
 	// claim, adopting an already-tracked claim, or a stale handle from a
 	// deleted claim of the same name.
-	return c.trackOrAdoptRace(key, sb), nil
+	return c.trackOrAdoptRace(key, sb, nil)
 }
 
 // GetSandbox retrieves an existing sandbox by claim name. Returns the
@@ -143,16 +146,32 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 		c.mu.Unlock()
 		return existing, nil
 	}
-	// Evict stale handle atomically: we already know existing is nil or
-	// neither ready nor suspended, and no concurrent caller can have
-	// changed it since we still hold the lock. A suspended handle is not
-	// stale: re-attaching through Open would fail because the sandbox has
-	// no pod, and the caller can Resume the returned handle instead.
-	if existing != nil {
-		delete(c.registry, key)
-	}
+	cleanups := c.cleanups
 	c.mu.Unlock()
 
+	sb, err := c.reattach(ctx, claimName, namespace)
+	if err != nil {
+		// Keep a stale handle tracked: its claim may still exist, and
+		// DeleteAll must be able to delete it. Drop it only when the claim
+		// is gone.
+		if existing != nil && errors.Is(err, ErrSandboxDeleted) {
+			c.mu.Lock()
+			if c.registry[key] == existing {
+				delete(c.registry, key)
+			}
+			c.mu.Unlock()
+		}
+		return nil, err
+	}
+
+	// A concurrent GetSandbox/CreateSandbox for the same key may have installed
+	// a handle while we were attaching; adopt it if so.
+	return c.trackOrAdoptRace(key, sb, &cleanups)
+}
+
+// reattach builds a handle for an existing claim and opens it. A suspended
+// sandbox returns a handle that is not ready.
+func (c *Client) reattach(ctx context.Context, claimName, namespace string) (*Sandbox, error) {
 	sandboxOpts := c.opts
 	sandboxOpts.Namespace = namespace
 	sandboxOpts.K8sHelper = c.k8s
@@ -181,10 +200,7 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 	if err := sb.Open(ctx); err != nil && !sb.suspendedLocally() {
 		return nil, fmt.Errorf("sandbox: failed to re-attach to claim %q in %q: %w", claimName, namespace, err)
 	}
-
-	// A concurrent GetSandbox/CreateSandbox for the same key may have installed
-	// a handle while we were attaching; adopt it if so.
-	return c.trackOrAdoptRace(key, sb), nil
+	return sb, nil
 }
 
 // trackOrAdoptRace resolves the registry race that both CreateSandbox and
@@ -193,7 +209,9 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 // handle that is ready, or suspended while sb is not ready; if one exists it
 // adopts that handle and tears down only
 // sb's redundant transport (Disconnect), returning the tracked handle.
-// Otherwise it registers sb and returns it.
+// Otherwise it registers sb and returns it. A non-nil cleanups is the cleanup
+// count seen before attaching; if a cleanup ran since, the claim may be
+// deleted, so sb is disconnected and ErrSandboxDeleted is returned.
 //
 // Disconnect (not Close) is deliberate: sb and the tracked handle reference the
 // SAME shared claim, so Close would deleteClaim and destroy the sandbox out from
@@ -201,18 +219,24 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 // caller's ctx may already be cancelled/near-deadline, which would make
 // Disconnect bail before tearing down the transport — leaking the very handle we
 // discard.
-func (c *Client) trackOrAdoptRace(key Key, sb *Sandbox) *Sandbox {
+func (c *Client) trackOrAdoptRace(key Key, sb *Sandbox, cleanups *uint64) (*Sandbox, error) {
 	c.mu.Lock()
-	if tracked := c.registry[key]; tracked != nil && (tracked.IsReady() || (tracked.suspendedLocally() && !sb.IsReady())) {
+	tracked := c.registry[key]
+	cleaned := cleanups != nil && c.cleanups != *cleanups
+	adopt := !cleaned && tracked != nil && (tracked.IsReady() || (tracked.suspendedLocally() && !sb.IsReady()))
+	if !cleaned && !adopt {
+		c.registry[key] = sb
 		c.mu.Unlock()
-		if derr := sb.Disconnect(context.Background()); derr != nil {
-			c.log.Error(derr, "disconnecting redundant handle after registry race", "claim", key.ClaimName, "namespace", key.Namespace)
-		}
-		return tracked
+		return sb, nil
 	}
-	c.registry[key] = sb
 	c.mu.Unlock()
-	return sb
+	if derr := sb.Disconnect(context.Background()); derr != nil {
+		c.log.Error(derr, "disconnecting redundant handle", "claim", key.ClaimName, "namespace", key.Namespace)
+	}
+	if cleaned {
+		return nil, fmt.Errorf("sandbox: claim %q in %q was cleaned up during attach: %w", key.ClaimName, key.Namespace, ErrSandboxDeleted)
+	}
+	return tracked, nil
 }
 
 // ListActiveSandboxes returns the connected and suspended handles, and stops
@@ -273,10 +297,12 @@ func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string)
 	delete(c.namedClaims, key)
 	c.mu.Unlock()
 
-	if sb != nil {
+	// A handle that lost its original claim and opened another must not
+	// close that one on behalf of claimName.
+	if sb != nil && (sb.ClaimName() == "" || sb.ClaimName() == claimName) {
 		return sb.Close(ctx)
 	}
-	return c.k8s.deleteClaim(ctx, claimName, namespace)
+	return c.k8s.deleteClaim(ctx, claimName, namespace, "")
 }
 
 // DeleteAll closes and deletes all tracked sandboxes. Best-effort.
@@ -302,6 +328,7 @@ func (c *Client) closeTracked(ctx context.Context, keepNamed bool) {
 		}
 	}
 	c.registry = make(map[Key]*Sandbox)
+	c.cleanups++
 	c.mu.Unlock()
 
 	// Close concurrently so a slow WaitForTermination wait on one claim cannot

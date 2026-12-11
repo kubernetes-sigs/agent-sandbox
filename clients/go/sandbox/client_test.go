@@ -229,6 +229,107 @@ func TestClient_DeleteAllAfterPortForwardDied(t *testing.T) {
 	}
 }
 
+func TestClient_GetSandboxFailedReattachKeepsHandleTracked(t *testing.T) {
+	unavailable := k8serrors.NewServiceUnavailable("apiserver down")
+	for _, tc := range []struct {
+		name       string
+		getErr     error
+		wantDelete int
+	}{
+		{"TransientError", unavailable, 1},
+		{"ClaimGone", k8serrors.NewNotFound(schema.GroupResource{Resource: "sandboxclaims"}, "dead-claim"), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, extensionsCS := newTestClient(t)
+			deletes := recordClaimDeletes(extensionsCS)
+			extensionsCS.PrependReactor("get", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+				return true, nil, tc.getErr
+			})
+			trackConnectedHandle(c, "dead-claim").connector.SetLastError(ErrPortForwardDied)
+
+			if _, err := c.GetSandbox(context.Background(), "dead-claim", "default"); err == nil {
+				t.Fatal("GetSandbox succeeded, want an error")
+			}
+			c.DeleteAll(context.Background())
+
+			if got := len(deletes()); got != tc.wantDelete {
+				t.Fatalf("DeleteAll sent %d claim deletes, want %d", got, tc.wantDelete)
+			}
+		})
+	}
+}
+
+func TestClient_GetSandboxRejectsAttachOverlappingCleanup(t *testing.T) {
+	c, extensionsCS := newTestClient(t)
+	agentsCS := fakeagents.NewClientset()
+	c.k8s.AgentsClient = agentsCS.AgentsV1beta1()
+	agentsCS.PrependReactor("get", "sandboxes", func(action ktesting.Action) (bool, runtime.Object, error) {
+		return true, readySandbox(action.(ktesting.GetAction).GetName()), nil
+	})
+	stale := trackConnectedHandle(c, "shared")
+	stale.connector.SetLastError(ErrPortForwardDied)
+	deletes := recordClaimDeletes(extensionsCS)
+
+	// DeleteAll starts on the second claim get, while GetSandbox is attaching.
+	// It runs in a goroutine because the fake holds its lock inside reactors,
+	// so its claim delete finishes once this reactor returns.
+	cleanupDone := make(chan struct{})
+	var gets int
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+		gets++
+		if gets == 2 {
+			go func() {
+				defer close(cleanupDone)
+				c.DeleteAll(context.Background())
+			}()
+			for {
+				c.mu.Lock()
+				cleaned := c.cleanups > 0
+				c.mu.Unlock()
+				if cleaned {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+		name := action.(ktesting.GetAction).GetName()
+		return true, &extv1beta1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Status:     extv1beta1.SandboxClaimStatus{SandboxStatus: extv1beta1.SandboxStatus{Name: name}},
+		}, nil
+	})
+
+	_, err := c.GetSandbox(context.Background(), "shared", "default")
+	<-cleanupDone
+	if !errors.Is(err, ErrSandboxDeleted) {
+		t.Fatalf("GetSandbox error = %v, want ErrSandboxDeleted", err)
+	}
+	if got := len(deletes()); got != 1 {
+		t.Errorf("claim deletes = %d, want 1", got)
+	}
+	if got := c.ListActiveSandboxes(); len(got) != 0 {
+		t.Errorf("registry holds %v, want none", got)
+	}
+}
+
+func TestClient_DeleteSandboxIgnoresHandleThatOpenedAnotherClaim(t *testing.T) {
+	c, extensionsCS := newTestClient(t)
+	var deleted []string
+	extensionsCS.PrependReactor("delete", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+		deleted = append(deleted, action.(ktesting.DeleteAction).GetName())
+		return true, nil, nil
+	})
+	// The handle for "claim-a" lost it and later opened "claim-b".
+	trackConnectedHandle(c, "claim-a").claimName = "claim-b"
+
+	if err := c.DeleteSandbox(context.Background(), "claim-a", "default"); err != nil {
+		t.Fatal(err)
+	}
+	if len(deleted) != 1 || deleted[0] != "claim-a" {
+		t.Errorf("deleted claims = %v, want only claim-a", deleted)
+	}
+}
+
 func TestClient_DisconnectedHandleStaysPrunedAfterLateTunnelDeath(t *testing.T) {
 	// The port-forward monitor can report a dead tunnel after the caller's
 	// Disconnect has already closed the connector. The late report must not

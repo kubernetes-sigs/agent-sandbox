@@ -41,7 +41,7 @@ from .async_sandbox import AsyncSandbox
 from .exceptions import SandboxNotFoundError
 from .k8s_helper import K8sHelper
 from .pod_metadata import build_pod_metadata, validate_labels
-from .utils import construct_sandbox_claim_lifecycle_spec, run_cleanup_on_sigterm
+from .utils import construct_sandbox_claim_lifecycle_spec, run_cleanup_on_sigterm, sandbox_handle_options
 from .models import AdditionalPodMetadata, SandboxConnectionConfig, SandboxFileConfig, SandboxTracerConfig
 from .trace_manager import async_trace_span, create_tracer_manager, initialize_tracer, trace
 
@@ -150,6 +150,8 @@ class AsyncSandboxClient(Generic[T]):
         api_client: async_client.ApiClient | None = None,
         *,
         file_config: SandboxFileConfig | None = None,
+        wait_for_termination: bool = False,
+        termination_timeout: float = 180,
     ) -> None:
         """
         Args:
@@ -174,6 +176,16 @@ class AsyncSandboxClient(Generic[T]):
                 cluster/context.
             file_config: File download limits for created and attached sandboxes.
                 Defaults to unlimited downloads.
+            wait_for_termination: If True, deleting a sandbox waits until its claim
+                is gone: delete_sandbox(), delete_all(), async context-manager exit
+                and every handle's terminate() use a foreground delete and wait.
+                atexit cleanup does not wait. Claims named through
+                create_sandbox() are closed locally on exit, not deleted. If a
+                claim outlasts the timeout, these calls log the ``TimeoutError``
+                and return, and the claim stays tracked for a retry, except that
+                ``async with`` exit then closes the client and drops it.
+                Needs ``get`` on SandboxClaims.
+            termination_timeout: Seconds to wait for each claim.
         """
         if connection_config is None:
             raise ValueError(
@@ -186,6 +198,8 @@ class AsyncSandboxClient(Generic[T]):
 
         self.connection_config = connection_config
         self.file_config = file_config
+        self._wait_for_termination = wait_for_termination
+        self._termination_timeout = termination_timeout
 
         self.tracer_config = tracer_config or SandboxTracerConfig()
         if self.tracer_config.enable_tracing:
@@ -403,7 +417,7 @@ class AsyncSandboxClient(Generic[T]):
                 connection_config=self.connection_config,
                 tracer_config=self.tracer_config,
                 k8s_helper=self.k8s_helper,
-                **({"file_config": self.file_config} if self.file_config is not None else {}),
+                **self._handle_options(),
             )
             self._attach_handle(sandbox)
         except (Exception, asyncio.CancelledError):
@@ -518,7 +532,7 @@ class AsyncSandboxClient(Generic[T]):
             connection_config=self.connection_config,
             tracer_config=self.tracer_config,
             k8s_helper=self.k8s_helper,
-            **({"file_config": self.file_config} if self.file_config is not None else {}),
+            **self._handle_options(),
         )
         self._attach_handle(new_handle)
 
@@ -567,6 +581,9 @@ class AsyncSandboxClient(Generic[T]):
         if registry.get(key) is sandbox:
             del registry[key]
 
+    def _handle_options(self) -> dict[str, Any]:
+        return sandbox_handle_options(self.file_config, self._wait_for_termination, self._termination_timeout)
+
     async def list_all_sandboxes(self, namespace: str = "default", label_selector: str | None = None) -> list[str]:
         """Lists all SandboxClaim names in the Kubernetes cluster for a namespace.
 
@@ -587,7 +604,8 @@ class AsyncSandboxClient(Generic[T]):
             if sandbox:
                 await sandbox.terminate()
                 async with self._lock:
-                    self._active_connection_sandboxes.pop(key, None)
+                    if self._active_connection_sandboxes.get(key) is sandbox:
+                        del self._active_connection_sandboxes[key]
             else:
                 await self._delete_claim(claim_name, namespace)
         except Exception as e:
@@ -666,7 +684,7 @@ class AsyncSandboxClient(Generic[T]):
             )
             with kube_config_dir_cm as kube_config_dir:
                 helper = K8sHelper(api_client=atexit_api_client, kube_config_temp_dir=kube_config_dir)
-                for ns, claim_name in (key for key, _ in tracked):
+                for (ns, claim_name), sandbox in tracked:
                     if (ns, claim_name) in explicit_claims:
                         continue
                     try:
@@ -674,6 +692,7 @@ class AsyncSandboxClient(Generic[T]):
                             claim_name,
                             ns,
                             _request_timeout=_ATEXIT_DELETE_REQUEST_TIMEOUT_SECONDS,
+                            expected_uid=sandbox._claim_uid_to_delete,
                         )
                     except Exception as e:
                         if sys.stderr is not None:

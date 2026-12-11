@@ -43,7 +43,7 @@ from .models import (
 )
 from .k8s_helper import K8sHelper
 from .pod_metadata import build_pod_metadata, validate_labels
-from .utils import construct_sandbox_claim_lifecycle_spec, run_cleanup_on_sigterm
+from .utils import construct_sandbox_claim_lifecycle_spec, run_cleanup_on_sigterm, sandbox_handle_options
 from .exceptions import SandboxMetadataError, SandboxNotFoundError
 
 logger = logging.getLogger(__name__)
@@ -66,6 +66,8 @@ class SandboxClient(Generic[T]):
         api_client: client.ApiClient | None = None,
         *,
         file_config: SandboxFileConfig | None = None,
+        wait_for_termination: bool = False,
+        termination_timeout: float = 180,
     ) -> None:
         """
         Initializes the SandboxClient.
@@ -84,10 +86,21 @@ class SandboxClient(Generic[T]):
                 to the underlying ``K8sHelper`` to target a specific cluster/context.
             file_config: File download limits for created and attached sandboxes.
                 Defaults to unlimited downloads.
+            wait_for_termination: If True, deleting a sandbox waits until its claim
+                is gone: delete_sandbox(), delete_all(), context-manager exit,
+                atexit or SIGTERM cleanup and every handle's terminate() use a
+                foreground delete and wait. Claims named through
+                create_sandbox() are closed locally on exit, not deleted. If a
+                claim outlasts the timeout, these calls log the ``TimeoutError``
+                and return, and the claim stays tracked for a retry.
+                Needs ``get`` on SandboxClaims.
+            termination_timeout: Seconds to wait for each claim.
         """
         # Sandbox related configuration
         self.connection_config = connection_config or SandboxLocalTunnelConnectionConfig()
         self.file_config = file_config
+        self._wait_for_termination = wait_for_termination
+        self._termination_timeout = termination_timeout
         
         # Tracer configuration
         self.tracer_config = tracer_config or SandboxTracerConfig()
@@ -281,7 +294,7 @@ class SandboxClient(Generic[T]):
                 connection_config=self.connection_config,
                 tracer_config=self.tracer_config,
                 k8s_helper=self.k8s_helper,
-                **({"file_config": self.file_config} if self.file_config is not None else {}),
+                **self._handle_options(),
             )
         except BaseException:
             if cleanup_generated:
@@ -362,7 +375,7 @@ class SandboxClient(Generic[T]):
             connection_config=self.connection_config,
             tracer_config=self.tracer_config,
             k8s_helper=self.k8s_helper,
-            **({"file_config": self.file_config} if self.file_config is not None else {}),
+            **self._handle_options(),
         )
 
         new_handle._on_terminated = functools.partial(self._untrack, self._active_connection_sandboxes)
@@ -407,6 +420,9 @@ class SandboxClient(Generic[T]):
         key = (sandbox.namespace, sandbox.claim_name)
         if registry.get(key) is sandbox:
             del registry[key]
+
+    def _handle_options(self) -> dict[str, Any]:
+        return sandbox_handle_options(self.file_config, self._wait_for_termination, self._termination_timeout)
 
     def list_all_sandboxes(self, namespace: str = "default", label_selector: str | None = None) -> List[str]:
         """
@@ -471,7 +487,8 @@ class SandboxClient(Generic[T]):
         namespace, claim_name = key
         try:
             sandbox.terminate()
-            registry.pop(key, None)
+            if registry.get(key) is sandbox:
+                del registry[key]
         except Exception as e:
             logger.error(f"Failed to delete sandbox '{claim_name}' in namespace '{namespace}': {e}")
 

@@ -308,7 +308,32 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         self.client._active_connection_sandboxes[("test-ns", "test-claim")] = mock_sandbox
 
         await self.client.delete_sandbox("test-claim", "test-ns")
-        mock_sandbox.terminate.assert_called_once()
+        mock_sandbox.terminate.assert_called_once_with()
+
+    async def test_delete_sandbox_keeps_replacement_handle(self):
+        key = ("test-ns", "test-claim")
+        replacement = MagicMock()
+
+        async def terminate():
+            self.client._active_connection_sandboxes[key] = replacement
+
+        mock_sandbox = MagicMock()
+        mock_sandbox.terminate = terminate
+        self.client._active_connection_sandboxes[key] = mock_sandbox
+
+        await self.client.delete_sandbox("test-claim", "test-ns")
+
+        self.assertIs(self.client._active_connection_sandboxes[key], replacement)
+
+    async def test_wait_for_termination_is_passed_to_new_handles(self):
+        self.client._wait_for_termination = True
+        self.client._termination_timeout = 30
+
+        self.assertEqual(
+            self.client._handle_options(), {"wait_for_termination": True, "termination_timeout": 30})
+
+    async def test_handle_options_leave_out_defaults(self):
+        self.assertEqual(self.client._handle_options(), {})
 
     async def test_delete_all(self):
         mock1 = MagicMock()
@@ -410,10 +435,10 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
             mock_atexit.register.assert_not_called()
 
     def test_atexit_cleanup_deletes_tracked_claims(self):
-        first_sandbox = MagicMock()
+        first_sandbox = MagicMock(_claim_uid_to_delete=None)
         first_sandbox.close_connection = AsyncMock()
         first_sandbox._close_for_atexit = MagicMock()
-        second_sandbox = MagicMock()
+        second_sandbox = MagicMock(_claim_uid_to_delete=None)
         second_sandbox.close_connection = AsyncMock()
         second_sandbox._close_for_atexit = MagicMock()
         registry = {
@@ -427,15 +452,27 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
             AsyncSandboxClient._atexit_cleanup(registry, set(), None)
 
         mock_helper_instance.delete_sandbox_claim.assert_any_call(
-            "claim-abc", "default", _request_timeout=_ATEXIT_DELETE_REQUEST_TIMEOUT_SECONDS
+            "claim-abc", "default", _request_timeout=_ATEXIT_DELETE_REQUEST_TIMEOUT_SECONDS, expected_uid=None
         )
         mock_helper_instance.delete_sandbox_claim.assert_any_call(
-            "claim-xyz", "other-ns", _request_timeout=_ATEXIT_DELETE_REQUEST_TIMEOUT_SECONDS
+            "claim-xyz", "other-ns", _request_timeout=_ATEXIT_DELETE_REQUEST_TIMEOUT_SECONDS, expected_uid=None
         )
         first_sandbox._close_for_atexit.assert_called_once_with()
         second_sandbox._close_for_atexit.assert_called_once_with()
         first_sandbox.close_connection.assert_not_awaited()
         second_sandbox.close_connection.assert_not_awaited()
+
+    def test_atexit_cleanup_pins_claim_to_retained_uid(self):
+        sandbox = MagicMock(_claim_uid_to_delete="u1")
+        registry = {("default", "claim-abc"): sandbox}
+        mock_helper_instance = MagicMock()
+
+        with patch("k8s_agent_sandbox.async_sandbox_client.K8sHelper", return_value=mock_helper_instance):
+            AsyncSandboxClient._atexit_cleanup(registry, set(), None)
+
+        mock_helper_instance.delete_sandbox_claim.assert_called_once_with(
+            "claim-abc", "default", _request_timeout=_ATEXIT_DELETE_REQUEST_TIMEOUT_SECONDS, expected_uid="u1"
+        )
 
     def test_atexit_cleanup_uses_loop_independent_handle_cleanup(self):
         """atexit must not await handles created by an earlier event loop."""
@@ -491,7 +528,7 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         injected_api_client.default_headers = {}
         injected_api_client.cookie = None
         client, exit_hook = self._exit_hook_for(injected_api_client)
-        client._active_connection_sandboxes[("tenant-ns", "claim-abc")] = MagicMock()
+        client._active_connection_sandboxes[("tenant-ns", "claim-abc")] = MagicMock(_claim_uid_to_delete=None)
         mock_helper_instance = MagicMock()
 
         with patch(
@@ -506,7 +543,7 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         mock_tmpdir.assert_not_called()
         self.assertIsNone(MockHelper.call_args.kwargs["kube_config_temp_dir"])
         mock_helper_instance.delete_sandbox_claim.assert_called_once_with(
-            "claim-abc", "tenant-ns", _request_timeout=_ATEXIT_DELETE_REQUEST_TIMEOUT_SECONDS
+            "claim-abc", "tenant-ns", _request_timeout=_ATEXIT_DELETE_REQUEST_TIMEOUT_SECONDS, expected_uid=None
         )
 
     def test_atexit_cleanup_reflects_injected_client_state_at_cleanup_time_not_construction_time(self):
@@ -2483,6 +2520,7 @@ import asyncio
 import os
 import signal
 import threading
+from types import SimpleNamespace
 from k8s_agent_sandbox.async_sandbox_client import AsyncSandboxClient
 from k8s_agent_sandbox.models import SandboxDirectConnectionConfig
 
@@ -2491,7 +2529,7 @@ async def main():
         connection_config=SandboxDirectConnectionConfig(api_url="http://unused:8080"),
         cleanup=True,
     )
-    client._active_connection_sandboxes[("default", "claim-abc")] = object()
+    client._active_connection_sandboxes[("default", "claim-abc")] = SimpleNamespace(_claim_uid_to_delete=None)
 {send_sigterm}
 asyncio.run(main())
 # No explicit close()/delete_all() — relying entirely on the atexit hook.

@@ -887,6 +887,23 @@ seconds, 180 by default. `AsyncSandbox` provides the same methods with `await`.
 For snapshot-backed suspension on GKE, use the
 [GKE snapshot extension](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/k8s_agent_sandbox/gke_extensions/snapshots/README.md).
 
+## Waiting for deletion
+
+By default `terminate()` returns once the API server accepts the delete. To
+wait until the SandboxClaim is gone, create the client with
+`wait_for_termination=True` and optionally `termination_timeout` (180 seconds
+by default).
+
+```python
+client = SandboxClient(wait_for_termination=True, termination_timeout=60)
+```
+
+Every `terminate()` then deletes the claim in the foreground and waits, as do
+`delete_sandbox()`, `delete_all()` and context-manager exit. This needs `get`
+on SandboxClaims. On timeout `terminate()` raises `TimeoutError` and keeps the
+handle, so you can call it again. `AsyncSandbox` works the same with `await`.
+Async atexit cleanup does not wait.
+
 ## Testing
 
 A test script is included to verify the full lifecycle (Creation -> Execution -> File I/O -> Cleanup).

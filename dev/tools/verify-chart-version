@@ -40,8 +40,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CHARTS = {
     "helm/Chart.yaml": [
         "helm/crds/",
-        "helm/templates/rbac.generated.yaml",
-        "helm/templates/extensions-rbac.generated.yaml",
+        "helm/files/rbac.generated.yaml",
+        "helm/files/extensions-rbac.generated.yaml",
     ],
     "sandbox-router/helm/Chart.yaml": [
         "sandbox-router/helm/",

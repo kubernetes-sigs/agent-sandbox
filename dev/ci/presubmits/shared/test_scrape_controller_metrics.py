@@ -22,9 +22,16 @@ import xml.etree.ElementTree as ET
 # Make the test importable regardless of how it is invoked (pytest, unittest, etc.)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from scrape_controller_metrics import main, parse_histogram, write_junit
+from scrape_controller_metrics import (
+    main,
+    parse_histogram,
+    summarize_histogram,
+    write_json,
+    write_junit,
+)
 
 import http.server
+import json
 import threading
 from unittest import mock
 
@@ -72,6 +79,77 @@ agent_sandbox_claim_controller_startup_latency_ms_bucket{le="+Inf"} 0
 """
         self.assertIsNone(parse_histogram("agent_sandbox_claim_controller_startup_latency_ms", mock_data))
         self.assertIsNone(parse_histogram("agent_sandbox_claim_controller_startup_latency_ms", ""))
+
+
+METRIC = "agent_sandbox_claim_controller_startup_latency_ms"
+
+
+def histogram(counts):
+    """Builds Prometheus histogram text from [(le, cumulative_count), ...]."""
+    return "".join(f'{METRIC}_bucket{{le="{le}"}} {count}\n' for le, count in counts)
+
+
+class TestSummarizeHistogram(unittest.TestCase):
+    """Unit tests for the per-run summary written to the JSON artifact."""
+
+    def test_all_samples_in_first_bucket_are_flagged(self):
+        data = histogram([(10, 64), (25, 64), (50, 64), ("+Inf", 64)])
+        summary = summarize_histogram(METRIC, data)
+        p50, p90, p99, count = parse_histogram(METRIC, data)
+        self.assertEqual(summary["metric"], METRIC)
+        self.assertEqual(summary["count"], count)
+        self.assertEqual(summary["bucket_bounds"], [10.0, 25.0, 50.0])
+        self.assertEqual(
+            (summary["p50"], summary["p90"], summary["p99"]), (p50, p90, p99))
+        self.assertEqual(
+            summary["first_bucket"], {"p50": True, "p90": True, "p99": True})
+        self.assertEqual(
+            summary["above_last_bucket"], {"p50": False, "p90": False, "p99": False})
+
+    def test_spread_samples_are_not_flagged(self):
+        data = histogram([(10, 0), (100, 50), (250, 90), (500, 100), ("+Inf", 100)])
+        summary = summarize_histogram(METRIC, data)
+        p50, p90, p99, _ = parse_histogram(METRIC, data)
+        self.assertEqual(
+            (summary["p50"], summary["p90"], summary["p99"]), (p50, p90, p99))
+        self.assertEqual(
+            summary["first_bucket"], {"p50": False, "p90": False, "p99": False})
+        self.assertEqual(
+            summary["above_last_bucket"], {"p50": False, "p90": False, "p99": False})
+
+    def test_percentile_past_last_bucket_is_null_not_infinity(self):
+        # Half the samples are slower than the largest finite bucket, so
+        # parse_histogram returns inf for p90 and p99.
+        data = histogram([(100, 5), (240000, 5), ("+Inf", 10)])
+        summary = summarize_histogram(METRIC, data)
+        self.assertEqual(summary["p50"], 100.0)
+        self.assertIsNone(summary["p90"])
+        self.assertIsNone(summary["p99"])
+        self.assertEqual(
+            summary["above_last_bucket"], {"p50": False, "p90": True, "p99": True})
+        # Must serialize as strict JSON: no Infinity or NaN tokens.
+        json.dumps(summary, allow_nan=False)
+
+    def test_empty_histogram_returns_none(self):
+        self.assertIsNone(summarize_histogram(METRIC, ""))
+        self.assertIsNone(summarize_histogram(METRIC, histogram([(100, 0), ("+Inf", 0)])))
+
+
+class TestWriteJson(unittest.TestCase):
+    """Unit tests for the JSON artifact writer."""
+
+    def test_creates_missing_parent_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "artifacts", "controller-metrics.json")
+            write_json(path, {"status": "passed"})
+            with open(path) as f:
+                self.assertEqual(json.load(f), {"status": "passed"})
+
+    def test_rejects_non_finite_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "controller-metrics.json")
+            with self.assertRaises(ValueError):
+                write_json(path, {"p99": float("inf")})
 
 
 class TestWriteJunit(unittest.TestCase):
@@ -147,10 +225,10 @@ class TestMainCLI(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_address[1]}/metrics"
 
-    def run_main(self, url, junit_path):
+    def run_main(self, url, junit_path, extra_args=()):
         argv = ["scrape_controller_metrics.py", "--metrics-url", url,
                 "--threshold-50", "300", "--threshold-90", "300",
-                "--threshold-99", "500", "--junit-out", junit_path]
+                "--threshold-99", "500", "--junit-out", junit_path, *extra_args]
         with mock.patch.object(sys, "argv", argv):
             try:
                 main()
@@ -190,6 +268,42 @@ class TestMainCLI(unittest.TestCase):
             suite = ET.parse(junit_path).getroot()
             self.assertEqual(suite.get("failures"), "0")
             self.assertEqual(suite.get("tests"), "3")
+
+    def test_json_out_records_passing_run_and_job_identity(self):
+        env = {"JOB_NAME": "presubmit-kwok", "BUILD_ID": "42", "PULL_PULL_SHA": "abc123"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env):
+            json_path = os.path.join(d, "out", "controller-metrics.json")
+            code = self.run_main(self.serve(self.PASSING), os.path.join(d, "junit.xml"),
+                                 ["--json-out", json_path])
+            self.assertEqual(code, 0)
+            with open(json_path) as f:
+                result = json.load(f)
+            self.assertEqual(result["status"], "passed")
+            self.assertIsNone(result["error"])
+            self.assertEqual(result["claim_adoption_latency"]["count"], 100)
+            self.assertEqual(result["job"],
+                             {"job_name": "presubmit-kwok", "build_id": "42", "commit": "abc123"})
+
+    def test_json_out_falls_back_to_base_sha(self):
+        env = {"PULL_BASE_SHA": "def456"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env, clear=True):
+            json_path = os.path.join(d, "controller-metrics.json")
+            self.run_main(self.serve(self.PASSING), os.path.join(d, "junit.xml"),
+                          ["--json-out", json_path])
+            with open(json_path) as f:
+                self.assertEqual(json.load(f)["job"]["commit"], "def456")
+
+    def test_json_out_written_when_metrics_unavailable(self):
+        with tempfile.TemporaryDirectory() as d:
+            json_path = os.path.join(d, "controller-metrics.json")
+            code = self.run_main("http://127.0.0.1:1/metrics", os.path.join(d, "junit.xml"),
+                                 ["--json-out", json_path])
+            self.assertEqual(code, 1)
+            with open(json_path) as f:
+                result = json.load(f)
+            self.assertEqual(result["status"], "failed")
+            self.assertIsNone(result["claim_adoption_latency"])
+            self.assertIn("Could not fetch metrics", result["error"])
 
 
 if __name__ == "__main__":

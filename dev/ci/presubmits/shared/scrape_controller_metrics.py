@@ -14,6 +14,8 @@
 # limitations under the License.
 
 import argparse
+import json
+import math
 import os
 import re
 import sys
@@ -21,8 +23,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 
-def parse_histogram(metric_name, data):
-    """Parses Prometheus histogram buckets and computes interpolated percentiles.
+def parse_buckets(metric_name, data):
+    """Returns the finite (le, cumulative_count) buckets sorted by le, and the total count.
 
     The controller histograms are labeled (e.g. launch_type, sandbox_template). This parser
     aggregates bucket counts across all label sets (equivalent to PromQL `sum(...) by (le)`).
@@ -46,6 +48,16 @@ def parse_histogram(metric_name, data):
     buckets = sorted(bucket_counts.items())
     if total == 0.0 and buckets:
         total = buckets[-1][1]
+    return buckets, total
+
+
+def parse_histogram(metric_name, data):
+    """Computes interpolated p50, p90 and p99 from a Prometheus histogram.
+
+    Returns (p50, p90, p99, count), or None when the histogram has no samples.
+    A percentile that falls past the last finite bucket is float("inf").
+    """
+    buckets, total = parse_buckets(metric_name, data)
     if total == 0.0:
         return None
 
@@ -63,6 +75,45 @@ def parse_histogram(metric_name, data):
         return float("inf")
 
     return get_percentile(0.50), get_percentile(0.90), get_percentile(0.99), int(total)
+
+
+def summarize_histogram(metric_name, data):
+    """Returns the percentiles of one histogram as a JSON-safe dict, or None if it is empty.
+
+    Linear interpolation cannot resolve values inside the first bucket, so a
+    percentile there is an estimate rather than a measurement. The first_bucket
+    flags let a reader comparing runs discount those values. A percentile past
+    the last finite bucket has no upper bound, so it is recorded as None, because
+    strict JSON has no Infinity.
+    """
+    result = parse_histogram(metric_name, data)
+    if result is None:
+        return None
+    p50, p90, p99, count = result
+    bounds = [le for le, _ in parse_buckets(metric_name, data)[0]]
+    percentiles = {"p50": p50, "p90": p90, "p99": p99}
+
+    summary = {"metric": metric_name, "count": count, "bucket_bounds": bounds}
+    for name, value in percentiles.items():
+        summary[name] = value if math.isfinite(value) else None
+    summary["first_bucket"] = {
+        name: math.isfinite(value) and bool(bounds) and value <= bounds[0]
+        for name, value in percentiles.items()
+    }
+    summary["above_last_bucket"] = {
+        name: not math.isfinite(value) for name, value in percentiles.items()
+    }
+    return summary
+
+
+def write_json(path, payload):
+    """Writes payload as strict JSON, so an Infinity or NaN fails here instead of in a consumer."""
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, allow_nan=False)
+        f.write("\n")
 
 
 def write_junit(path, testcases):
@@ -121,16 +172,24 @@ def main():
         default=None,
         help="Optional path for a JUnit XML report of the validated metrics",
     )
+    parser.add_argument(
+        "--json-out",
+        default=None,
+        help="Optional path for a JSON record of this run's percentiles, for comparing runs",
+    )
     args = parser.parse_args()
 
     all_passed = True
     testcases = []
+    claim_summary = None
+    error = None
 
     try:
         raw = urllib.request.urlopen(args.metrics_url, timeout=5).read().decode("utf-8")
 
         # 1. Controller Claim Adoption Latency (Gated SLO)
         res = parse_histogram("agent_sandbox_claim_controller_startup_latency_ms", raw)
+        claim_summary = summarize_histogram("agent_sandbox_claim_controller_startup_latency_ms", raw)
         print("  • Controller Claim Adoption Latency (ms):")
         if res:
             p50, p90, p99, count = res
@@ -176,13 +235,26 @@ def main():
 
     except Exception as e:
         print(f"  Warning: Could not fetch metrics from controller: {e}")
-        testcases.append(
-            ("claim-adoption-latency", f"Could not fetch metrics from controller: {e}")
-        )
+        error = f"Could not fetch metrics from controller: {e}"
+        testcases.append(("claim-adoption-latency", error))
         all_passed = False
 
     if args.junit_out:
         write_junit(args.junit_out, testcases)
+
+    if args.json_out:
+        # Prow sets these on every job. PULL_PULL_SHA exists only on presubmits,
+        # so periodic runs fall back to the base commit.
+        write_json(args.json_out, {
+            "status": "passed" if all_passed else "failed",
+            "error": error,
+            "claim_adoption_latency": claim_summary,
+            "job": {
+                "job_name": os.environ.get("JOB_NAME"),
+                "build_id": os.environ.get("BUILD_ID"),
+                "commit": os.environ.get("PULL_PULL_SHA") or os.environ.get("PULL_BASE_SHA"),
+            },
+        })
 
     if not all_passed:
         sys.exit(1)

@@ -257,7 +257,8 @@ python3 "${repo_root}/dev/ci/presubmits/shared/scrape_controller_metrics.py" \
   --threshold-50="${THRESHOLD_50_MS}" \
   --threshold-90="${THRESHOLD_90_MS}" \
   --threshold-99="${THRESHOLD_99_MS}" \
-  --junit-out="${ARTIFACTS:-.}/junit_controller-metrics.xml" || SCRAPE_RC=$?
+  --junit-out="${ARTIFACTS:-.}/junit_controller-metrics.xml" \
+  --json-out="${ARTIFACTS:-.}/controller-metrics.json" || SCRAPE_RC=$?
 echo "======================================================="
 
 if [[ ${CL2_RC} -ne 0 ]]; then

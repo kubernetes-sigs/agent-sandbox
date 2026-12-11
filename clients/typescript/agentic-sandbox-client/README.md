@@ -53,6 +53,37 @@ This method requires sandboxd support for `GET /v1/files/{path}?stat=true`.
 Older servers that return file contents or directory listings fail response
 validation.
 
+### Waiting for SandboxClaim deletion
+
+`sandbox.close()` closes the local handle and returns when the API server
+accepts deletion of the SandboxClaim. To request foreground deletion and wait
+for the original SandboxClaim to disappear, set `waitForTermination` on the
+client. It applies to every close of a handle the client creates or attaches,
+including the closes done by `deleteSandbox()`, `deleteAll()`,
+`enableAutoCleanup()` and `await using`. This mirrors the Go client's
+`Options.WaitForTermination`.
+
+```typescript
+const client = new SandboxClient({
+  waitForTermination: true,
+  terminationTimeoutMs: 60_000,
+});
+```
+
+The SDK checks the SandboxClaim's UID so it leaves a replacement with the
+same name alone. Foreground deletion only waits for dependents that block
+deletion and that the garbage collector has seen. The SDK confirms deletion
+of the SandboxClaim, which does not guarantee the Pod has stopped. The wait
+requires permission to get the SandboxClaim.
+
+`terminationTimeoutMs` defaults to 180,000 ms and covers the Kubernetes
+deletion and wait after local cleanup, so raise it above the Pod's termination
+grace period. A timeout rejects with `SandboxTimeoutError`. If Kubernetes
+already accepted deletion, it can continue after the timeout. Call `close()`
+again to resume waiting without deleting again. `deleteSandbox()` on a claim
+the client does not track deletes it without waiting, and handles opened
+directly with `getSandboxByName()` release local resources only.
+
 ### Automatic expiration
 
 Set `shutdownAfterSeconds` when creating a sandbox to have the controller delete

@@ -1168,3 +1168,24 @@ class TestAsyncK8sHelperWatchTimeout(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAsyncK8sHelperGetSandboxTimeout(unittest.IsolatedAsyncioTestCase):
+
+    async def asyncSetUp(self):
+        self.helper = AsyncK8sHelper()
+        self.helper._initialized = True
+        self.helper.custom_objects_api = MagicMock()
+        self.helper.custom_objects_api.get_namespaced_custom_object = AsyncMock(
+            return_value={"metadata": {"name": "sb"}}
+        )
+
+    async def test_request_timeout_passed_through(self):
+        await self.helper.get_sandbox("sb", "ns", _request_timeout=7)
+        kwargs = self.helper.custom_objects_api.get_namespaced_custom_object.call_args.kwargs
+        self.assertEqual(kwargs["_request_timeout"], 7)
+
+    async def test_request_timeout_defaults_to_none(self):
+        await self.helper.get_sandbox("sb", "ns")
+        kwargs = self.helper.custom_objects_api.get_namespaced_custom_object.call_args.kwargs
+        self.assertIsNone(kwargs["_request_timeout"])

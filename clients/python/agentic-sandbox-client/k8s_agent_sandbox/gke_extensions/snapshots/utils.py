@@ -18,6 +18,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
+import urllib3.exceptions
 from kubernetes import watch
 from kubernetes.client import ApiException
 from pydantic import BaseModel
@@ -154,10 +155,13 @@ def check_pod_restored_from_snapshot(
     namespace: str,
     pod_name: str,
     snapshot_uid: str,
+    request_timeout: float | None = None,
 ) -> RestoreCheckResult:
     """Checks if a pod was restored from the provided snapshot."""
     try:
-        pod = k8s_helper.core_v1_api.read_namespaced_pod(pod_name, namespace)
+        pod = k8s_helper.core_v1_api.read_namespaced_pod(
+            pod_name, namespace, _request_timeout=request_timeout
+        )
 
         if not pod.status or not pod.status.conditions:
             return RestoreCheckResult(
@@ -290,7 +294,10 @@ def wait_for_pod_termination(
     start_time = time.time()
     while time.time() - start_time < timeout:
         try:
-            pod = k8s_helper.core_v1_api.read_namespaced_pod(pod_name, namespace)
+            pod = k8s_helper.core_v1_api.read_namespaced_pod(
+                pod_name, namespace,
+                _request_timeout=max(1, int(timeout - (time.time() - start_time))),
+            )
             if pod.metadata.uid != pod_uid:
                 # A new pod has taken this name; the old one has terminated.
                 return True
@@ -299,6 +306,9 @@ def wait_for_pod_termination(
                 return True
             else:
                 logger.error(f"Error checking pod status: {e}")
+        except urllib3.exceptions.HTTPError as e:
+            # Transport timeouts are retried while the budget remains.
+            logger.error(f"Transport error checking pod status: {e}")
         time.sleep(2)
     return False
 
@@ -306,17 +316,33 @@ def wait_for_pod_termination(
 def wait_for_pod_ready(
     k8s_helper: Any,
     namespace: str,
-    get_pod_name_func: Callable[[], str | None],
+    get_pod_name_func: Callable[[int], str | None],
     timeout: int = 180,
 ) -> bool:
-    """Waits until a newly created pod is ready."""
+    """Waits until a newly created pod is ready.
+
+    The lookup callback receives the remaining budget in seconds so a stalled
+    pod-name read cannot outlive the wait.
+    """
     logger.info(f"Waiting up to {timeout}s for pod to become ready...")
     start_time = time.time()
     while time.time() - start_time < timeout:
-        pod_name = get_pod_name_func()
+        remaining = max(1, int(timeout - (time.time() - start_time)))
+        try:
+            pod_name = get_pod_name_func(remaining)
+        except Exception as e:
+            # A failed lookup is retried within the budget, not raised past
+            # the lifecycle response handlers.
+            logger.error(f"Error resolving pod name: {e}")
+            pod_name = None
+        if time.time() - start_time >= timeout:
+            return False
         if pod_name:
             try:
-                pod = k8s_helper.core_v1_api.read_namespaced_pod(pod_name, namespace)
+                pod = k8s_helper.core_v1_api.read_namespaced_pod(
+                    pod_name, namespace,
+                    _request_timeout=max(1, int(timeout - (time.time() - start_time))),
+                )
                 if pod.metadata and not pod.metadata.deletion_timestamp:
                     if pod.status and pod.status.conditions:
                         for condition in pod.status.conditions:
@@ -325,6 +351,9 @@ def wait_for_pod_ready(
             except ApiException as e:
                 if e.status != 404:
                     logger.error(f"Error checking pod status: {e}")
+            except urllib3.exceptions.HTTPError as e:
+                # Transport timeouts are retried while the budget remains.
+                logger.error(f"Transport error checking pod status: {e}")
         time.sleep(2)
     return False
 
@@ -348,7 +377,10 @@ def wait_for_sandbox_propagation(
     start_time = time.time()
     while time.time() - start_time < timeout:
         try:
-            sandbox_obj = k8s_helper.get_sandbox(sandbox_id, namespace)
+            sandbox_obj = k8s_helper.get_sandbox(
+                sandbox_id, namespace,
+                _request_timeout=max(1, int(timeout - (time.time() - start_time))),
+            )
             if sandbox_obj:
                 spec = sandbox_obj.get("spec", {}) or {}
                 pod_template = spec.get("podTemplate", {}) or {}

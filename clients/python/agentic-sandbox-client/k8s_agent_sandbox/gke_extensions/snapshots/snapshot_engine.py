@@ -145,6 +145,7 @@ class SnapshotEngine:
                     namespace=self.namespace,
                     plural=PODSNAPSHOTMANUALTRIGGER_PLURAL,
                     body=manifest,
+                    _request_timeout=podsnapshot_timeout,
                 )
             )
             self.created_manual_triggers.append(trigger_name)
@@ -163,6 +164,20 @@ class SnapshotEngine:
                 snapshot_uid=None,
                 snapshot_timestamp=None,
                 error_reason=error_message,
+                error_code=SNAPSHOT_ERROR_CODE,
+            )
+        except Exception as e:
+            # Transport timeouts and other unexpected errors must surface as
+            # a failure response, not raise past the lifecycle handlers.
+            logger.exception(
+                f"Failed to create PodSnapshotManualTrigger '{trigger_name}': {e}"
+            )
+            return SnapshotResponse(
+                success=False,
+                trigger_name=trigger_name,
+                snapshot_uid=None,
+                snapshot_timestamp=None,
+                error_reason=f"Failed to create PodSnapshotManualTrigger: {e}",
                 error_code=SNAPSHOT_ERROR_CODE,
             )
 
@@ -272,7 +287,8 @@ class SnapshotEngine:
             )
 
     def list(
-        self, filter_by: SnapshotFilter | dict[str, Any] | None = None
+        self, filter_by: SnapshotFilter | dict[str, Any] | None = None,
+        request_timeout: float | None = None,
     ) -> ListSnapshotResult:
         """
         Checks for existing snapshots associated with the sandbox.
@@ -330,6 +346,7 @@ class SnapshotEngine:
                 namespace=self.namespace,
                 plural=PODSNAPSHOT_PLURAL,
                 label_selector=label_selector,
+                _request_timeout=request_timeout,
             )
 
             for snapshot in response.get("items") or []:

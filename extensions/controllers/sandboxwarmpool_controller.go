@@ -113,6 +113,11 @@ const (
 // SandboxWarmPoolReconciler reconciles a SandboxWarmPool object.
 type SandboxWarmPoolReconciler struct {
 	client.Client
+	// APIReader reads directly from the API server, bypassing the informer
+	// cache. Used only to confirm that a WarmPool still exists and is not
+	// being deleted before it adopts or deletes an unowned Sandbox. When
+	// unset, the in-memory WarmPool is used.
+	APIReader              client.Reader
 	Scheme                 *runtime.Scheme
 	MaxBatchSize           int
 	EnableWarmPoolEviction bool
@@ -1003,6 +1008,26 @@ func (r *SandboxWarmPoolReconciler) adoptSandbox(ctx context.Context, warmPool *
 	return r.Update(ctx, sb)
 }
 
+// poolCanAdopt reports whether the WarmPool may take ownership of an
+// unowned Sandbox. It reads the WarmPool from the API server because the
+// informer cache can show a Sandbox released by an orphan delete before it
+// shows the WarmPool's deletionTimestamp. The garbage collector orphans
+// dependents only after the deletion is recorded, so a read made after the
+// child was seen unowned observes it.
+func (r *SandboxWarmPoolReconciler) poolCanAdopt(ctx context.Context, warmPool *extensionsv1beta1.SandboxWarmPool) (bool, error) {
+	if r.APIReader == nil {
+		return warmPool.DeletionTimestamp.IsZero(), nil
+	}
+	live := &extensionsv1beta1.SandboxWarmPool{}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(warmPool), live); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to read WarmPool before adopting a Sandbox: %w", err)
+	}
+	return live.UID == warmPool.UID && live.DeletionTimestamp.IsZero(), nil
+}
+
 func setWarmLaunchTypeLabelIfNeeded(sb *sandboxv1beta1.Sandbox) bool {
 	if sb.Labels == nil {
 		sb.Labels = make(map[string]string)
@@ -1030,6 +1055,12 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 	var allErrors error
 
 	vettedHashes := make(map[string]bool)
+
+	var (
+		adoptChecked bool
+		canAdopt     bool
+		adoptErr     error
+	)
 
 	// Determine the update strategy, defaulting to OnReplenish if not specified or unknown.
 	updateStrategy := resolveUpdateStrategy(warmPool)
@@ -1073,6 +1104,26 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 		if !isOrphan && !isControlledByPool {
 			logger.Info("Ignoring sandbox with different controller", "sandbox", sb.Name, "controller", controllerRef.Name)
 			continue
+		}
+
+		if isOrphan {
+			if !adoptChecked {
+				canAdopt, adoptErr = r.poolCanAdopt(ctx, warmPool)
+				adoptChecked = true
+				if adoptErr != nil {
+					allErrors = errors.Join(allErrors, adoptErr)
+				}
+			}
+			if adoptErr != nil {
+				inactiveReplicas++
+				continue
+			}
+			if !canAdopt {
+				logger.V(4).Info("Refusing to adopt unowned sandbox: WarmPool is gone or being deleted",
+					"sandbox", sb.Name)
+				inactiveReplicas++
+				continue
+			}
 		}
 
 		if tmplErr == nil && (updateStrategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType || isOrphan) {

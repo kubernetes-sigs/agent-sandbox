@@ -218,10 +218,15 @@ during iteration (TypeScript).
 All `{path}` values are resolved against the sandbox root (`/workspace` by
 default) via symlink-aware sanitization; traversal attempts return
 `403 {"code":"PERMISSION_DENIED"}`.
-A write that finds the sandbox filesystem full (or its quota exhausted)
-returns `507 {"code":"RESOURCE_EXHAUSTED"}`, and a path or path component
-longer than the filesystem allows returns `400 {"code":"INVALID_ARGUMENT"}`; other
-unexpected filesystem errors return `500 {"code":"INTERNAL"}`.
+A write that finds the sandbox filesystem full, its quota exhausted, or a file
+size limit reached returns `507 {"code":"RESOURCE_EXHAUSTED"}`.
+A path that contains a NUL byte, is longer than the filesystem allows, or loops
+through symbolic links returns `400 {"code":"INVALID_ARGUMENT"}`.
+A write or delete on a read-only filesystem, such as a read-only volume mounted
+under the root, returns `403 {"code":"PERMISSION_DENIED"}`.
+A path that is in use returns `409 {"code":"CONFLICT"}`, for example when a
+request moves a mount point or appends to a running executable.
+Other filesystem errors return `500 {"code":"INTERNAL"}`.
 
 For example, `GET /v1/files/notes.txt?stat=true` returns:
 

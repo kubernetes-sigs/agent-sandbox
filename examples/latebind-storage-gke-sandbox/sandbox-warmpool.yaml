@@ -28,7 +28,7 @@ spec:
         fsGroup: 1000
       containers:
       - name: agent
-        image: registry.k8s.io/agent-sandbox/python-runtime-sandbox:v0.1.0
+        image: registry.k8s.io/agent-sandbox/python-runtime-sandbox:v1.0.14
         resources: {limits: {cpu: "500m", memory: "1Gi"}, requests: {cpu: "250m", memory: "512Mi"}}
         securityContext:
           capabilities:

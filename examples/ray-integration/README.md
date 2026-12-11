@@ -20,91 +20,62 @@ To mitigate this, we use a Proxy Execution Model:
 
 GKE cluster requires images to be hosted in a reachable container registry. We use Google Artifact Registry (GAR) as an example.
 
-1. Navigate to the Python runtime example directory:
-
-```bash
-cd examples/python-runtime-sandbox
-```
-
-2. Replace your-project-id with your actual GCP project ID.
+Run the commands in this guide from the repository root. Replace
+`your-project-id` with your GCP project ID.
 
 ```bash
 export IMAGE_URL="us-central1-docker.pkg.dev/your-project-id/agent-sandbox-repo/python-runtime-sandbox:latest"
-docker build -t $IMAGE_URL .
-docker push $IMAGE_URL
+docker build -t "${IMAGE_URL}" examples/python-runtime-sandbox
+docker push "${IMAGE_URL}"
 ```
 
 ### 2: Deploy Infrastructure and Router
 
-1. Install CRDs and Controller (you need the extensions for the Python SDK to work):
-
-Releases can be found here: https://github.com/kubernetes-sigs/agent-sandbox/releases
-
-```bash
-export VERSION="vX.Y.Z"
-
-kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${VERSION}/sandbox.yaml
-
-kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${VERSION}/extensions.yaml
-```
-
-2. Deploy the Sandbox Router:
-
-The router securely funnels traffic from your local Ray script to the GKE sandboxes.
-(Note: Ensure you have built and replaced the `${ROUTER_IMAGE}` placeholder in sandbox_router.yaml as per the [router documentation](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/python/agentic-sandbox-client/sandbox-router)).
+Install the controller and extensions from an
+[Agent Sandbox release](https://github.com/kubernetes-sigs/agent-sandbox/releases).
+Run this example in a dedicated cluster and use the Go router image from the
+same release.
 
 ```bash
-kubectl apply -f clients/python/agentic-sandbox-client/sandbox-router/sandbox_router.yaml
+export VERSION=v1.0.13
+kubectl apply -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${VERSION}/sandbox-with-extensions.yaml"
+
+export ROUTER_IMAGE="registry.k8s.io/agent-sandbox/sandbox-router-go:${VERSION}"
+kubectl kustomize examples/ray-integration/router/ \
+    | sed "s|registry.k8s.io/agent-sandbox/sandbox-router-go:latest|${ROUTER_IMAGE}|" \
+    | kubectl apply -f -
+kubectl rollout status deployment/sandbox-router -n agent-sandbox-system --timeout=120s
 ```
+
+The Python SDK opens a local tunnel to `sandbox-router-svc` in the
+`agent-sandbox-system` namespace. The Ray overlay replaces the base NetworkPolicy
+rule for the router's proxy port with one that allows the Ray Gateway's Envoy
+Pods. The router uses `--authz-mode=allow-all`. Callers with router port-forward
+access and callers with a JWT accepted by the Gateway can reach sandboxes in any
+namespace that the router serves. Grant those permissions only to trusted
+callers. Use a cluster that enforces NetworkPolicy, restrict who can create
+workloads in the Gateway namespace, and keep other policies from granting
+unrelated workloads access to the router's proxy port.
 
 ### 3: Configure the Sandbox Template and Warm Pool
 
-Create a file named `ray-autopilot-setup.yaml` to define the execution environment and the warm pool. You can also find an example of a python runtime image here: https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/python-runtime-sandbox
-```yaml
----
-apiVersion: extensions.agents.x-k8s.io/v1beta1
-kind: SandboxTemplate
-metadata:
-  name: ray-python-template
-spec:
-  podTemplate:
-    spec:
-      runtimeClassName: gvisor
-      containers:
-      - name: runtime
-        # UPDATE THIS TO YOUR ACTUAL PYTHON RUNTIME IMAGE URL
-        image: us-central1-docker.pkg.dev/your-project-id/agent-sandbox-repo/python-runtime-sandbox:latest
-        imagePullPolicy: Always
-        ports:
-        - containerPort: 8888
-        resources:
-          requests:
-            cpu: "250m"
-            memory: "512Mi"
----
-apiVersion: extensions.agents.x-k8s.io/v1beta1
-kind: SandboxWarmPool
-metadata:
-  name: ray-pool
-spec:
-  replicas: 5 # Maintains 5 secure gVisor pods hot and ready
-  sandboxTemplateRef:
-    name: ray-python-template
-```
-
-Apply the configuration and wait for the pods to spin up. 
+The [manifest](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/ray-integration/ray-autopilot-setup.yaml) defines the gVisor sandbox and a pool
+of five ready Pods. Set its image to the one you pushed.
 
 ```bash
-kubectl apply -f ray-autopilot-setup.yaml
+sed "s|REPLACE_WITH_YOUR_IMAGE|${IMAGE_URL}|" examples/ray-integration/ray-autopilot-setup.yaml \
+    | kubectl apply -n default -f -
+kubectl wait -n default --for=jsonpath='{.status.readyReplicas}'=5 sandboxwarmpool/ray-pool --timeout=300s
 ```
 
 ### 4: The Ray Actor Script
 
-Install python dependencies:
+Install Ray and the Python SDK in a virtual environment.
 
-Install ray + latest official version of k8s-agent-sandbox sdk. 
 ```bash
-pip install ray k8s-agent-sandbox
+python -m venv .venv
+source .venv/bin/activate
+pip install ray "k8s-agent-sandbox==${VERSION#v}"
 ```
 
 The script `rl_poc_local.py` (provided in this directory) transforms a Ray Rollout Worker into a formal RL Environment.
@@ -123,10 +94,9 @@ self.sandbox = self.client.create_sandbox(
 ```
 
 ## Execution
-Ensure your Python virtual environment points to your local SDK checkout (pip install -e . from the agentic-sandbox-client directory).
 
 ```bash
-python rl_poc_local.py
+python examples/ray-integration/rl_poc_local.py
 ```
 
 You should see something like the following: 
@@ -151,97 +121,114 @@ Result: Agent successfully solved the task securely.
 ```
 
 
-## Using Gateway
+## Using an authenticated Gateway
 
-To make the "Remote Ray -> Sandboxes" architecture more stable, we can drop the local tunnel and use Gateway Mode.
+To connect through a Gateway, install
+[Envoy Gateway v1.9](https://gateway.envoyproxy.io/v1.9/install/install-helm/)
+in the `envoy-gateway-system` namespace. The Ray Gateway uses a private
+ClusterIP Service, terminates TLS, and validates JWTs before forwarding to
+the router.
 
-This provisions a load balancer via the Kubernetes Gateway API that routes external internet (or VPC) traffic directly into your sandbox-router.
+Provide `tls.crt` and `tls.key` for the hostname the workers will use. Save
+your JWT issuer's public key set as `jwks.json`, and replace
+`https://issuer.example.com` in `examples/ray-integration/gateway.yaml` with
+the issuer URL. The issuer must mint tokens with the `ray-router` audience.
 
-Here is the exact playbook to upgrade your PoC to the Gateway architecture.
-
-### Step 1: Deploy the Gateway
-
-The repository includes Gateway and HTTPRoute manifests that work with any Gateway API controller. The default `gatewayClassName` is `istio` — change it to match your environment (e.g. `gke-l7-global-external-managed` on GKE). See the comments in `gateway.yaml` for a full list of alternatives.
-
-> **Prerequisites:** your cluster needs the Gateway API CRDs and a Gateway API
-> controller. Istio works on any cluster (`istioctl install`); GKE has one
-> built-in (requires [enablement](https://cloud.google.com/kubernetes-engine/docs/how-to/deploying-gateways#enable-gateway));
-> see the [sandbox-router README](../../clients/python/agentic-sandbox-client/sandbox-router/README.md) for other options and CRD installation.
-
-Apply the Gateway manifest to your cluster:
-
-```bash
-kubectl apply -f clients/python/agentic-sandbox-client/sandbox-router/gateway.yaml
-
-# GKE only: apply the HealthCheckPolicy
-kubectl apply -f clients/python/agentic-sandbox-client/sandbox-router/gateway-gke-healthcheck.yaml
-```
-
-
-### Step 2: Wait for the Public IP
-
-The Gateway API controller will provision a load balancer. This can take a few minutes. You need to wait until an external IP address is assigned.
-
-Check the status with:
+Install `jq` before running these commands. The setup names the immutable
+JWKS ConfigMap by its contents so a key-set change also updates the JWT policy.
+You can rerun the block after a timeout. The HTTPRoute applies once Envoy
+reports `Accepted=True` for the current policy generation.
 
 ```bash
-kubectl get gateway external-http-gateway -w
-```
+(
+    set -o pipefail
 
-Wait until you see an IP address under the `ADDRESS` column.
-
-
-### Step 3: Upgrade the Python Code
-
-Now that your router is exposed behind a robust Load Balancer, we use `rl_poc_prod.py`.
-
-This script strips out the local tunneling logic and replaces it with SandboxGatewayConnectionConfig. It automatically queries the K8s API for your Load Balancer IP and routes traffic natively.
-
-```python
-# From rl_poc_prod.py
-from k8s_agent_sandbox.models import SandboxGatewayConnectionConfig
-        
-config = SandboxGatewayConnectionConfig(
-    gateway_name="external-http-gateway",
-    gateway_namespace="default",
-    server_port=8888
+    kubectl -n agent-sandbox-system create secret tls ray-router-tls \
+        --cert=tls.crt --key=tls.key --dry-run=client -o yaml \
+        | kubectl apply --server-side -f - &&
+    jwks_name="$(
+        kubectl -n agent-sandbox-system create configmap ray-router-jwks \
+            --from-file=jwks=jwks.json --append-hash --dry-run=client -o json \
+            | jq '.immutable = true | .metadata.labels["app.kubernetes.io/instance"] = "ray-router-jwks"' \
+            | kubectl apply --server-side -f - -o jsonpath='{.metadata.name}'
+    )" &&
+    sed "s|name: ray-router-jwks$|name: ${jwks_name}|" examples/ray-integration/gateway.yaml \
+        | kubectl apply -f - &&
+    bash examples/ray-integration/wait-for-jwt-policy.sh &&
+    kubectl apply -f examples/ray-integration/httproute.yaml
 )
-self.client = SandboxClient(connection_config=config, cleanup=True)
 ```
 
-Run the script:
+Find the Service that Envoy created for the Ray Gateway.
 
 ```bash
-python rl_poc_prod.py
+kubectl -n agent-sandbox-system wait --for=condition=Programmed gateway/ray-router --timeout=180s
+envoy_service="$(kubectl -n envoy-gateway-system get services \
+    -l 'gateway.envoyproxy.io/owning-gateway-namespace=agent-sandbox-system,gateway.envoyproxy.io/owning-gateway-name=ray-router' \
+    -o jsonpath='{.items[0].metadata.name}')"
+kubectl -n envoy-gateway-system get "service/${envoy_service}" -o wide
 ```
 
-## 5: Clean Up
-To avoid unnecessary compute charges in your GKE Autopilot cluster and remove the PoC infrastructure, run the following commands:
+Run Ray workers inside the cluster or on a network that can reach the
+Service's ClusterIP. Point a private DNS record for the certificate hostname,
+such as `ray-router.example.internal`, to that IP. Workers also need access to
+the Kubernetes API for SandboxClaims.
 
-1. Delete the Warm Pool and Template:
-This will instantly spin down the 5 gVisor sandbox pods.
+For local testing, run the following port-forward on the same machine as the Ray
+workers. Use local DNS or a hosts entry to resolve the certificate hostname to
+`127.0.0.1`, and use port `18443` in the router URL.
 
 ```bash
-kubectl delete -f ray-autopilot-setup.yaml
+kubectl -n envoy-gateway-system port-forward --address 127.0.0.1 "service/${envoy_service}" 18443:443
 ```
 
-2. Delete the Sandbox Router:
-Removes the routing deployment and internal service.
+For a multi-node KubeRay cluster, set the router URL and a Secret reference
+in the Ray container's `env` list in each worker group Pod template. Include
+the head Pod template if it can also schedule actors. Provision the
+`ray-router-client` Secret in the Ray Pods' namespace through your secret
+manager.
 
-```bash
-kubectl delete -f clients/python/agentic-sandbox-client/sandbox-router/sandbox_router.yaml
-
-# Delete the Gateway and its load balancer
-kubectl delete -f clients/python/agentic-sandbox-client/sandbox-router/gateway.yaml
-# GKE only:
-kubectl delete -f clients/python/agentic-sandbox-client/sandbox-router/gateway-gke-healthcheck.yaml
+```yaml
+env:
+- name: RAY_SANDBOX_ROUTER_URL
+  value: https://ray-router.example.internal
+- name: RAY_SANDBOX_ROUTER_TOKEN
+  valueFrom:
+    secretKeyRef:
+      name: ray-router-client
+      key: token
 ```
 
-3. Delete Agent Sandbox controller: 
+If you use a private CA, mount its PEM bundle in each Ray Pod and set
+`REQUESTS_CA_BUNDLE` in the same container environment to the mounted path.
+Run the driver with `RAY_ADDRESS=auto` from the Ray head Pod to attach to the
+existing cluster.
+
+For a local run, set `RAY_SANDBOX_ROUTER_TOKEN` through your secret manager in
+the shell that starts Ray. Set `REQUESTS_CA_BUNDLE` there too if you use a
+private CA.
 
 ```bash
-# Delete Agent Sandbox controller and extensions
-export VERSION="vX.Y.Z"
-kubectl delete -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${VERSION}/sandbox.yaml
-kubectl delete -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${VERSION}/extensions.yaml
+export RAY_SANDBOX_ROUTER_URL="https://ray-router.example.internal:18443"
+python examples/ray-integration/rl_poc_prod.py
+```
+
+## Clean up
+
+If you deployed the optional Gateway, delete its route, Gateway resources,
+and credentials first.
+
+```bash
+kubectl delete -f examples/ray-integration/httproute.yaml
+kubectl delete -f examples/ray-integration/gateway.yaml
+kubectl -n agent-sandbox-system delete secret ray-router-tls
+kubectl -n agent-sandbox-system delete configmap -l app.kubernetes.io/instance=ray-router-jwks
+```
+
+If you created the remaining resources for this example, delete them as follows.
+
+```bash
+kubectl delete -n default -f examples/ray-integration/ray-autopilot-setup.yaml
+kubectl delete -k examples/ray-integration/router/
+kubectl delete -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${VERSION}/sandbox-with-extensions.yaml"
 ```

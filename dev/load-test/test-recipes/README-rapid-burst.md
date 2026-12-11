@@ -111,7 +111,7 @@ The total number of claims created by the test will be `BURST_SIZE * TOTAL_BURST
 
 ### Autoscaling & Capacity Buffer Parameters
 
-For more details on HPA configuration and scaling behavior, refer to the [HPA SandboxWarmPool Scaling Example](../../../examples/hpa-swp-scaling/README.md).
+For more details on HPA configuration and scaling behavior, refer to the [HPA SandboxWarmPool Scaling Example](../../../examples/keda-scale-to-zero/README.md#using-hpa-without-keda).
 
 - **`ENABLE_HPA`**: Set to `true` to deploy a HorizontalPodAutoscaler targeting the SandboxWarmPool (default: `false`). Note: The SandboxWarmPool is automatically provisioned under the name `warmpool-0` by this recipe, and both HPA and CapacityBuffer target this resource.
 - **`HPA_MIN_REPLICAS`**: The minimum number of pre-warmed sandboxes for the HPA (default: `1000`).

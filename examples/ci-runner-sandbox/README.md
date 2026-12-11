@@ -67,7 +67,29 @@ workflow is included.
      sandboxwarmpool/ci-runner-pool --timeout=120s
    ```
 
-3. Run a job. Commands after `--` execute in order inside the sandbox's
+3. Deploy the sandbox-router. The driver uses the Python SDK's default
+   connection mode, which opens a `kubectl port-forward` to the
+   `sandbox-router-svc` Service in the `agent-sandbox-system` namespace and
+   sends every command through the router. The manifests in
+   [`sandbox-router/deploy/`](../../sandbox-router/deploy/) reference a
+   `latest` image tag, and `registry.k8s.io` publishes the router image under
+   release tags only, so replace that tag with a release when you apply them:
+
+   ```bash
+   export ROUTER_IMAGE=registry.k8s.io/agent-sandbox/sandbox-router-go:v1.0.12
+   kubectl kustomize sandbox-router/deploy/ \
+       | sed "s|registry.k8s.io/agent-sandbox/sandbox-router-go:latest|${ROUTER_IMAGE}|" \
+       | kubectl --kubeconfig bin/KUBECONFIG apply -f -
+
+   kubectl --kubeconfig bin/KUBECONFIG rollout status deployment/sandbox-router \
+     -n agent-sandbox-system --timeout=120s
+   ```
+
+   The manifests leave the router at its default `--authz-mode=allow-all`,
+   which accepts requests without credentials. Use this mode only for local
+   testing.
+
+4. Run a job. Commands after `--` execute in order inside the sandbox's
    `/workspace`:
 
    ```bash
@@ -143,8 +165,7 @@ Three layers make sure no sandbox outlives its job:
   environment variable.
 * **Sizing the pool:** set warm pool `replicas` to your peak number of
   concurrent jobs; claims beyond the pool wait for a cold start. Autoscale
-  with [hpa-swp-scaling](../hpa-swp-scaling) or
-  [keda-scale-to-zero](../keda-scale-to-zero).
+  with [keda-scale-to-zero](../keda-scale-to-zero).
 * **Egress control:** CI jobs often only need your git host, package
   registries, and artifact storage. Restrict egress with a NetworkPolicy —
   see [composing-sandbox-nw-policies](../composing-sandbox-nw-policies) and

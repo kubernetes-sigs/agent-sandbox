@@ -787,6 +787,29 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
             label_selector=f"{SANDBOX_NAME_HASH_LABEL}=test-hash",
         )
 
+    def test_snapshots_list_with_combined_selector_while_suspended(self):
+        self.mock_k8s_helper.get_sandbox.return_value = {
+            "metadata": {"name": "test-id"},
+            "spec": {"operatingMode": "Suspended"},
+            "status": {"selector": "agents.x-k8s.io/sandbox-name-hash=44efc045,agents.x-k8s.io/sandbox-uid=sandbox-uid"},
+        }
+        self.engine.get_sandbox_name_hash_func = self.sandbox.get_sandbox_name_hash
+        self.mock_k8s_helper.custom_objects_api.list_namespaced_custom_object.return_value = {
+            "items": []
+        }
+
+        result = self.engine.list()
+
+        self.assertTrue(result.success)
+        self.mock_k8s_helper.custom_objects_api.list_namespaced_custom_object.assert_called_once_with(
+            group=PODSNAPSHOT_API_GROUP,
+            version=PODSNAPSHOT_API_VERSION,
+            namespace="test-ns",
+            plural=PODSNAPSHOT_PLURAL,
+            label_selector=f"{SANDBOX_NAME_HASH_LABEL}=44efc045",
+        )
+        self.mock_k8s_helper.core_v1_api.read_namespaced_pod.assert_not_called()
+
     def test_snapshots_list_no_pod_name(self):
         """Test list snapshots fails when pod name is missing."""
         self.sandbox.get_pod_name.return_value = None
@@ -1483,6 +1506,37 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
             self.assertIn("Timed out", result.error_reason)
             self.sandbox.connector.close.assert_called_once()
             self.assertIsNone(self.sandbox._pod_name)
+
+    @patch(
+        "k8s_agent_sandbox.gke_extensions.snapshots.sandbox_with_snapshot_support.wait_for_pod_termination",
+        return_value=True,
+    )
+    @patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=False)
+    def test_suspend_with_combined_selector(self, mock_is_suspended, mock_wait):
+        self.mock_k8s_helper.get_sandbox.return_value = {
+            "metadata": {"name": "test-id"},
+            "status": {"selector": "agents.x-k8s.io/sandbox-name-hash=44efc045,agents.x-k8s.io/sandbox-uid=sandbox-uid"},
+        }
+        with patch.object(self.engine, "create") as mock_create:
+            mock_create.return_value = SnapshotResponse(
+                success=True, trigger_name="suspend-test-id", snapshot_uid="snapshot-uid",
+                snapshot_timestamp="2023-01-01T00:00:00Z", error_reason="", error_code=0,
+            )
+            for snapshot_before_suspend in (False, True):
+                with self.subTest(snapshot_before_suspend=snapshot_before_suspend):
+                    self.sandbox._sandbox_name_hash = None
+                    result = self.sandbox.suspend(snapshot_before_suspend=snapshot_before_suspend)
+                    self.assertTrue(result.success, result.error_reason)
+                    self.assertEqual(self.sandbox._sandbox_name_hash, "44efc045")
+                    self.mock_k8s_helper.custom_objects_api.patch_namespaced_custom_object.assert_called_with(
+                        group=SANDBOX_API_GROUP,
+                        version=SANDBOX_API_VERSION,
+                        namespace="test-ns",
+                        plural=SANDBOX_PLURAL_NAME,
+                        name="test-id",
+                        body={"spec": {"operatingMode": "Suspended"}},
+                    )
+            mock_create.assert_called_once_with("suspend-test-id")
 
     @patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=False)
     def test_suspend_missing_name_hash(self, mock_is_suspended):

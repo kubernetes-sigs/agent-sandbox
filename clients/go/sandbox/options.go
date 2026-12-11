@@ -189,6 +189,18 @@ type Options struct {
 	// wire. Default: none.
 	SandboxdAuthToken string
 
+	// RouterAuthToken is the token for a sandbox-router started with
+	// --authz-mode=tokenreview, or scoped-token with a v1 or sandbox-scoped v2
+	// token. The SDK sends it as "Authorization: Bearer <token>" on every REST
+	// request and gRPC call. A scoped token binds one Sandbox, so mint it after
+	// the SandboxClaim binds, attach with GetSandbox on a Client of its own,
+	// and set DisablePodIPRouting because the router rejects X-Sandbox-Pod-IP.
+	// The token can't change after New or NewClient, so calls fail as
+	// unauthenticated once it expires. Requires ConnectivityRouterPortForward.
+	// Must be printable ASCII with no spaces. The SDK never logs it.
+	// Default: none.
+	RouterAuthToken string
+
 	// Namespace where the SandboxClaim will be created. Default: "default".
 	// Must be a valid Kubernetes DNS label (lowercase, [a-z0-9-]).
 	Namespace string
@@ -272,6 +284,14 @@ type Options struct {
 	// the caller's context is already cancelled. Default: 30s.
 	CleanupTimeout time.Duration
 
+	// WaitForTermination makes Close delete the claim with foreground
+	// propagation and wait until the claim is gone. The wait shares
+	// CleanupTimeout, so raise it above the Pod's termination grace period.
+	// Cancelling the context passed to Close stops the wait. The caller needs
+	// "get" on SandboxClaims. Client.DeleteSandbox on a claim this client does
+	// not track deletes it without waiting. Default: false.
+	WaitForTermination bool
+
 	// RequestTimeout is the total timeout for a single SDK method call
 	// (e.g., Run, Read, Write), encompassing all retry attempts and backoff
 	// sleeps. Applied only when the caller's context has no deadline.
@@ -331,13 +351,15 @@ type Options struct {
 	// service meshes, or secure overlays where direct pod-to-pod IP routing is
 	// restricted but service-based DNS routing works correctly.
 	//
-	// ConnectivityRouterPortForward sends X-Sandbox-Pod-IP by default, which
-	// makes the router dial the stored pod IP directly and skip its cache and
-	// DNS lookup. If the sandbox pod was rescheduled, that stale IP may now
-	// belong to another pod. Set DisablePodIPRouting: true when the router runs
-	// with --cache-enabled or the Sandbox has a headless Service
-	// (spec.service: true), so the router resolves the live pod by cache or
-	// DNS instead.
+	// ConnectivityRouterPortForward sends X-Sandbox-Pod-IP by default. Current
+	// routers dial it only when it is a loopback address and otherwise route
+	// by the Sandbox name. Older routers dial the stored pod IP directly and
+	// skip their cache and DNS lookup. If the sandbox pod was rescheduled,
+	// that stale IP may now belong to another pod. Set DisablePodIPRouting:
+	// true when an older router runs with --cache-enabled or the Sandbox has a
+	// headless Service (spec.service: true), so the router resolves the live
+	// pod by cache or DNS instead. Also set it with --authz-mode=scoped-token,
+	// which rejects requests that carry the header.
 	// Note: this only affects router-based transports that send X-Sandbox-* headers.
 	// Default: false (header is sent when router headers are enabled and a pod IP is present).
 	DisablePodIPRouting bool
@@ -593,10 +615,16 @@ func (o *Options) validateCommon() error {
 			return fmt.Errorf("sandbox: SandboxdAuthToken requires %s", RuntimeSandboxd)
 		}
 		// The error omits the token so a mistyped secret never reaches a log.
-		for i := range len(o.SandboxdAuthToken) {
-			if c := o.SandboxdAuthToken[i]; c <= ' ' || c > '~' {
-				return fmt.Errorf("sandbox: SandboxdAuthToken must be printable ASCII with no spaces")
-			}
+		if !validToken(o.SandboxdAuthToken) {
+			return fmt.Errorf("sandbox: SandboxdAuthToken must be printable ASCII with no spaces")
+		}
+	}
+	if o.RouterAuthToken != "" {
+		if o.Connectivity != ConnectivityRouterPortForward {
+			return fmt.Errorf("sandbox: RouterAuthToken requires %s", ConnectivityRouterPortForward)
+		}
+		if !validToken(o.RouterAuthToken) {
+			return fmt.Errorf("sandbox: RouterAuthToken must be printable ASCII with no spaces")
 		}
 	}
 	if o.SandboxReadyTimeout <= 0 {
@@ -624,4 +652,14 @@ func (o *Options) validateCommon() error {
 		return fmt.Errorf("sandbox: MaxUploadSize must be positive")
 	}
 	return nil
+}
+
+// validToken reports whether token is printable ASCII with no spaces.
+func validToken(token string) bool {
+	for i := range len(token) {
+		if c := token[i]; c <= ' ' || c > '~' {
+			return false
+		}
+	}
+	return true
 }

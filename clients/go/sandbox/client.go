@@ -89,7 +89,7 @@ func NewClient(_ context.Context, opts Options) (*Client, error) {
 // cleaned up; a claim named with WithClaimName is left in place.
 func (c *Client) CreateSandbox(ctx context.Context, warmPoolName, namespace string, opts ...CreateOption) (*Sandbox, error) {
 	if namespace == "" {
-		namespace = defaultNamespace
+		namespace = c.opts.Namespace
 	}
 
 	var co createOptions
@@ -128,10 +128,12 @@ func (c *Client) CreateSandbox(ctx context.Context, warmPoolName, namespace stri
 }
 
 // GetSandbox retrieves an existing sandbox by claim name. Returns the
-// cached handle if connected, otherwise re-attaches.
+// cached handle if connected, otherwise re-attaches. Re-attaching returns
+// ErrSandboxDeleted if the claim is being deleted or was replaced. A suspended
+// sandbox returns a handle that is not ready; call Resume on it.
 func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*Sandbox, error) {
 	if namespace == "" {
-		namespace = defaultNamespace
+		namespace = c.opts.Namespace
 	}
 	key := Key{Namespace: namespace, ClaimName: claimName}
 
@@ -156,10 +158,11 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 	sandboxOpts.K8sHelper = c.k8s
 
 	// Verify claim exists and resolve sandbox name before constructing handle.
-	if err := c.k8s.verifyClaimExists(ctx, claimName, namespace, c.tracer, c.svcName); err != nil {
-		return nil, fmt.Errorf("sandbox: claim %q not found in %q: %w", claimName, namespace, err)
+	claim, err := c.k8s.verifyClaimExists(ctx, claimName, namespace, c.tracer, c.svcName)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox: failed to verify claim %q in %q: %w", claimName, namespace, err)
 	}
-	sandboxName, err := c.k8s.resolveSandboxName(ctx, claimName, namespace, "", sandboxOpts.SandboxReadyTimeout, c.tracer, c.svcName)
+	sandboxName, err := c.k8s.resolveSandboxName(ctx, claimName, namespace, claim.UID, sandboxOpts.SandboxReadyTimeout, c.tracer, c.svcName)
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: failed to resolve sandbox for claim %q: %w", claimName, err)
 	}
@@ -170,24 +173,25 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 	}
 
 	// Inject identity so Open() takes the reconnect path.
+	sb.setClaim(claim)
 	sb.mu.Lock()
-	sb.claimName = claimName
 	sb.sandboxName = sandboxName
 	sb.mu.Unlock()
 
-	if err := sb.Open(ctx); err != nil {
+	if err := sb.Open(ctx); err != nil && !sb.suspendedLocally() {
 		return nil, fmt.Errorf("sandbox: failed to re-attach to claim %q in %q: %w", claimName, namespace, err)
 	}
 
 	// A concurrent GetSandbox/CreateSandbox for the same key may have installed
-	// a ready handle while we were attaching; adopt it if so.
+	// a handle while we were attaching; adopt it if so.
 	return c.trackOrAdoptRace(key, sb), nil
 }
 
 // trackOrAdoptRace resolves the registry race that both CreateSandbox and
-// GetSandbox can hit: another goroutine may have installed a ready handle for
-// key while sb was being opened/attached. Under the lock it re-checks for a
-// tracked ready handle; if one exists it adopts that handle and tears down only
+// GetSandbox can hit: another goroutine may have installed a handle for key
+// while sb was being opened/attached. Under the lock it re-checks for a tracked
+// handle that is ready, or suspended while sb is not ready; if one exists it
+// adopts that handle and tears down only
 // sb's redundant transport (Disconnect), returning the tracked handle.
 // Otherwise it registers sb and returns it.
 //
@@ -199,7 +203,7 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 // discard.
 func (c *Client) trackOrAdoptRace(key Key, sb *Sandbox) *Sandbox {
 	c.mu.Lock()
-	if tracked := c.registry[key]; tracked != nil && tracked.IsReady() {
+	if tracked := c.registry[key]; tracked != nil && (tracked.IsReady() || (tracked.suspendedLocally() && !sb.IsReady())) {
 		c.mu.Unlock()
 		if derr := sb.Disconnect(context.Background()); derr != nil {
 			c.log.Error(derr, "disconnecting redundant handle after registry race", "claim", key.ClaimName, "namespace", key.Namespace)
@@ -211,7 +215,8 @@ func (c *Client) trackOrAdoptRace(key Key, sb *Sandbox) *Sandbox {
 	return sb
 }
 
-// ListActiveSandboxes returns tracked sandboxes, pruning inactive handles.
+// ListActiveSandboxes returns the connected and suspended handles, and stops
+// tracking the other handles the caller disconnected or closed.
 func (c *Client) ListActiveSandboxes() []Key {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -221,7 +226,12 @@ func (c *Client) ListActiveSandboxes() []Key {
 		// Keep suspended handles: pruning them would make DeleteAll miss
 		// their claims.
 		if !sb.IsReady() && !sb.suspendedLocally() {
-			delete(c.registry, key)
+			// A handle that lost its transport without the caller letting
+			// go, such as one whose port-forward died, also still owns its
+			// claim.
+			if sb.releasedByCaller() {
+				delete(c.registry, key)
+			}
 			continue
 		}
 		active = append(active, key)
@@ -233,7 +243,7 @@ func (c *Client) ListActiveSandboxes() []Key {
 // narrowed with WithLabelSelector.
 func (c *Client) ListAllSandboxes(ctx context.Context, namespace string, opts ...ListOption) ([]string, error) {
 	if namespace == "" {
-		namespace = defaultNamespace
+		namespace = c.opts.Namespace
 	}
 	var lo listOptions
 	for _, opt := range opts {
@@ -253,7 +263,7 @@ func (c *Client) ListAllSandboxes(ctx context.Context, namespace string, opts ..
 // DeleteSandbox closes the handle (if tracked) and deletes the claim.
 func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string) error {
 	if namespace == "" {
-		namespace = defaultNamespace
+		namespace = c.opts.Namespace
 	}
 	key := Key{Namespace: namespace, ClaimName: claimName}
 
@@ -294,17 +304,23 @@ func (c *Client) closeTracked(ctx context.Context, keepNamed bool) {
 	c.registry = make(map[Key]*Sandbox)
 	c.mu.Unlock()
 
+	// Close concurrently so a slow WaitForTermination wait on one claim cannot
+	// delay the deletes of the rest.
+	var wg sync.WaitGroup
 	for _, t := range snapshot {
-		var err error
-		if t.keep {
-			err = t.sb.Disconnect(ctx)
-		} else {
-			err = t.sb.Close(ctx)
-		}
-		if err != nil {
-			c.log.Error(err, "cleanup failed", "claim", t.key.ClaimName, "namespace", t.key.Namespace)
-		}
+		wg.Go(func() {
+			var err error
+			if t.keep {
+				err = t.sb.Disconnect(ctx)
+			} else {
+				err = t.sb.Close(ctx)
+			}
+			if err != nil {
+				c.log.Error(err, "cleanup failed", "claim", t.key.ClaimName, "namespace", t.key.Namespace)
+			}
+		})
 	}
+	wg.Wait()
 }
 
 // EnableAutoCleanup deletes tracked sandboxes on SIGINT/SIGTERM. Claims

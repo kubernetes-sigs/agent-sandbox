@@ -25,7 +25,7 @@ DEFAULT_PLATFORMS = "linux/amd64,linux/arm64"
 
 # Example images whose arm64 pip install under QEMU takes up to 25 minutes.
 # They are not promoted, so they default to amd64 only.
-AMD64_ONLY_IMAGES = {"aider-sandbox", "analytics-tool", "langchain"}
+AMD64_ONLY_IMAGES = {"aider-sandbox", "analytics-tool"}
 
 
 def _platforms_for(args, service_name):
@@ -302,8 +302,7 @@ def discover_images(args, excluded_dirs):
                 context_dir = "."
 
             # The sandboxed-tools ACP server builds from the repo root (its
-            # module replaces the root module and the agentclientprotocol
-            # example), and takes a qualified name: "acp-server" alone says
+            # module replaces the root module), and takes a qualified name: "acp-server" alone says
             # nothing about which example it belongs to, and the manifest
             # and README refer to it as sandboxed-tools-acp-server.
             acp_server_dir = os.path.join(".", "examples", "sandboxed-tools", "cmd", "acp-server")

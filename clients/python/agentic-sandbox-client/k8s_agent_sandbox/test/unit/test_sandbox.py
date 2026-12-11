@@ -347,6 +347,15 @@ class TestSandbox(unittest.TestCase):
         self.assertIsNone(self.sandbox.get_sandbox_name_hash())
         self.mock_k8s_helper.get_sandbox.assert_called_once_with(self.sandbox_id, self.namespace)
 
+    def test_get_sandbox_name_hash_with_combined_selector(self):
+        self.mock_k8s_helper.get_sandbox.return_value = {
+            "metadata": {"name": "sandbox-633"},
+            "status": {"selector": "agents.x-k8s.io/sandbox-name-hash=004575dd,agents.x-k8s.io/sandbox-uid=sandbox-uid"},
+        }
+        self.assertEqual(self.sandbox.get_sandbox_name_hash(), "004575dd")
+        self.assertEqual(self.sandbox.get_sandbox_name_hash(), "004575dd")
+        self.mock_k8s_helper.get_sandbox.assert_called_once_with(self.sandbox_id, self.namespace)
+
 
     def test_get_sandbox_name_hash_caching(self):
         """Tests that sandbox name hash is cached and does not query Kubernetes repeatedly."""

@@ -41,8 +41,9 @@ func main() {
 
 	// Connect to your cluster and ensure sandboxes are cleaned up.
 	client, err := sandbox.NewClient(ctx, sandbox.Options{
-		WarmPoolName: "example-sandbox-pool",
-		Namespace:    "default",
+		WarmPoolName:    "example-sandbox-pool",
+		Namespace:       "default",
+		RouterNamespace: "agent-sandbox-system",
 	})
 	if err != nil {
 		log.Fatal(err)

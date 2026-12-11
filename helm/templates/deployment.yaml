@@ -4,7 +4,8 @@ metadata:
   name: agent-sandbox-controller
   namespace: {{ include "agent-sandbox.namespace" . }}
   labels:
-    {{- include "agent-sandbox.labels" . | nindent 4 }}
+    {{- $labels := include "agent-sandbox.labels" . | fromYaml }}
+    {{- toYaml (merge (dict) $labels .Values.deploymentLabels) | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:
@@ -77,6 +78,13 @@ spec:
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       volumes:

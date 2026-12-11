@@ -425,7 +425,7 @@ func (r *SandboxClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	r.computeAndSetStatus(claim, sandbox, reconcileErr, claimExpired)
 	postExpiration, postTimeLeft := r.checkExpiration(claim)
 	if postExpiration && !hasClaimExpiredCondition(claim.Status.Conditions) {
-		meta.SetStatusCondition(&claim.Status.Conditions, r.computeReadyCondition(claim, sandbox, reconcileErr, true))
+		meta.SetStatusCondition(&claim.Status.Conditions, r.computeReadyCondition(claim, sandbox, nil, true))
 		if _, updateErr := r.updateStatus(ctx, originalClaimStatus, claim); updateErr != nil {
 			errs := errors.Join(reconcileErr, updateErr)
 			logger.V(1).Info("Sandboxclaim UpdateStatus error encountered", "errors", errs, "request", req.NamespacedName)
@@ -936,7 +936,7 @@ func (r *SandboxClaimReconciler) retryStatusPatchOnFreshBase(
 	// already Ready=True committed by an earlier pass), adopt the fresh object
 	// and return false so callers do not re-record transition metrics.
 	if isClaimStatusSatisfied(oldStatus, &fresh.Status, desiredStatus) {
-		adoptFreshClaim(claim, fresh)
+		fresh.DeepCopyInto(claim)
 		return false, nil
 	}
 
@@ -968,28 +968,8 @@ func (r *SandboxClaimReconciler) retryStatusPatchOnFreshBase(
 		return false, err
 	}
 	oldFresh.Status.DeepCopyInto(oldStatus)
-	adoptFreshClaim(claim, fresh)
-	return true, nil
-}
-
-// adoptFreshClaim copies fresh into claim while preserving any in-memory-only
-// observability annotations stamped when DisableObservabilityAnnotations is enabled.
-func adoptFreshClaim(claim, fresh *extensionsv1beta1.SandboxClaim) {
-	obsTime := claim.Annotations[asmetrics.ObservabilityAnnotation]
-	traceCtx := claim.Annotations[asmetrics.TraceContextAnnotation]
 	fresh.DeepCopyInto(claim)
-	if obsTime != "" && claim.Annotations[asmetrics.ObservabilityAnnotation] == "" {
-		if claim.Annotations == nil {
-			claim.Annotations = make(map[string]string)
-		}
-		claim.Annotations[asmetrics.ObservabilityAnnotation] = obsTime
-	}
-	if traceCtx != "" && claim.Annotations[asmetrics.TraceContextAnnotation] == "" {
-		if claim.Annotations == nil {
-			claim.Annotations = make(map[string]string)
-		}
-		claim.Annotations[asmetrics.TraceContextAnnotation] = traceCtx
-	}
+	return true, nil
 }
 
 func (r *SandboxClaimReconciler) computeReadyCondition(claim *extensionsv1beta1.SandboxClaim, sandbox *v1beta1.Sandbox, err error, isClaimExpired bool) metav1.Condition {
@@ -1079,6 +1059,16 @@ func (r *SandboxClaimReconciler) computeReadyCondition(claim *extensionsv1beta1.
 				Status:             metav1.ConditionFalse,
 				Reason:             "VolumeClaimTemplatesError",
 				Message:            err.Error(),
+				ObservedGeneration: claim.Generation,
+			}
+		}
+		if isClaimExpired {
+			// Fixed text: the error text can change per attempt, and each status write wakes the claim.
+			return metav1.Condition{
+				Type:               string(v1beta1.SandboxConditionReady),
+				Status:             metav1.ConditionFalse,
+				Reason:             extensionsv1beta1.ClaimExpiredReason,
+				Message:            "Claim expired. Sandbox cleanup failed; retrying.",
 				ObservedGeneration: claim.Generation,
 			}
 		}
@@ -1562,7 +1552,7 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 	if adopted.Annotations == nil {
 		adopted.Annotations = make(map[string]string)
 	}
-	if traceContext, ok := claim.Annotations[asmetrics.TraceContextAnnotation]; ok {
+	if traceContext, ok := r.claimTraceContext(ctx, claim); ok {
 		adopted.Annotations[asmetrics.TraceContextAnnotation] = traceContext
 	}
 
@@ -2025,7 +2015,7 @@ func (r *SandboxClaimReconciler) createSandbox(ctx context.Context, claim *exten
 	if sandbox.Annotations == nil {
 		sandbox.Annotations = make(map[string]string)
 	}
-	if traceContext, ok := claim.Annotations[asmetrics.TraceContextAnnotation]; ok {
+	if traceContext, ok := r.claimTraceContext(ctx, claim); ok {
 		sandbox.Annotations[asmetrics.TraceContextAnnotation] = traceContext
 	}
 
@@ -2920,7 +2910,7 @@ func (r *SandboxClaimReconciler) recordClaimStartupLatency(ctx context.Context, 
 // recordControllerStartupLatency records the controller startup latency based on observed time.
 func (r *SandboxClaimReconciler) recordControllerStartupLatency(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, launchType string, templateName string) {
 	logger := log.FromContext(ctx)
-	if observedTimeString := claim.Annotations[asmetrics.ObservabilityAnnotation]; observedTimeString != "" {
+	if observedTimeString := r.claimObservedTime(claim); observedTimeString != "" {
 		defer r.drainObservedTime(claim)
 
 		observedTime, err := time.Parse(time.RFC3339Nano, observedTimeString)
@@ -2930,6 +2920,33 @@ func (r *SandboxClaimReconciler) recordControllerStartupLatency(ctx context.Cont
 		}
 		asmetrics.RecordClaimControllerStartupLatency(observedTime, launchType, templateName)
 	}
+}
+
+// claimTraceContext returns the trace context to propagate to the claim's
+// Sandbox. With DisableObservabilityAnnotations, the controller does not
+// persist the annotation and any claim write drops it from the in-memory
+// claim, so it falls back to the reconcile's trace context.
+func (r *SandboxClaimReconciler) claimTraceContext(ctx context.Context, claim *extensionsv1beta1.SandboxClaim) (string, bool) {
+	if traceContext, ok := claim.Annotations[asmetrics.TraceContextAnnotation]; ok || !r.DisableObservabilityAnnotations {
+		return traceContext, ok
+	}
+	traceContext := r.Tracer.GetTraceContext(ctx)
+	return traceContext, traceContext != ""
+}
+
+// claimObservedTime returns the claim's first-observed timestamp. With
+// DisableObservabilityAnnotations, the controller does not persist the
+// annotation and any claim write drops it from the in-memory claim, so it
+// falls back to observedTimes without recording a new entry.
+func (r *SandboxClaimReconciler) claimObservedTime(claim *extensionsv1beta1.SandboxClaim) string {
+	if observedTime := claim.Annotations[asmetrics.ObservabilityAnnotation]; observedTime != "" || !r.DisableObservabilityAnnotations {
+		return observedTime
+	}
+	key := types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}
+	if entry, ok := r.observedTimes.Load(key); ok && entry.uid == claim.UID {
+		return entry.timestamp.Format(time.RFC3339Nano)
+	}
+	return ""
 }
 
 // drainObservedTime removes the observedTimes entry for a claim if the UID

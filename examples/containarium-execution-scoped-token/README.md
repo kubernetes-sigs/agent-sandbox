@@ -63,9 +63,8 @@ dimensions are [what it does not do](#what-this-example-does-not-do).
 
 ## Prerequisites
 
-- [kind](https://kind.sigs.k8s.io/), `kubectl`, `helm`, `go`, `getent`,
-  `timeout` (coreutils), and `docker` (used to build `sandboxd` locally —
-  see [Why `sandboxd` is built locally, not pulled](#why-sandboxd-is-built-locally-not-pulled)).
+- [kind](https://kind.sigs.k8s.io/), `kubectl`, `helm`, `go`, `getent`, and
+  `timeout` (coreutils).
 - Outbound network access from the cluster: the gateway proxies to the real
   provider, and the host resolves the provider's address for check 2.
 - **No provider API key is required.** See
@@ -164,40 +163,22 @@ This follow-up has landed. The high-level client now has a
 option applies to one call and sets `ProcessConfig.env_vars`, not the claim.
 The runner predates the option and still uses the generated stubs.
 
-## Why `sandboxd` is built locally, not pulled
+## Image pins
 
-`sandboxd` had no released image when this example was written. The latest
-release at the time (`v1.0.2`) shipped manifests only, and
-`registry.k8s.io/agent-sandbox/sandboxd` had no `v1.0.2` tag. The only
-published builds were on the k8s staging registry
-(`us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/sandboxd`),
-where the moving `latest-main` tag sits alongside per-commit tags. Release
-images now exist at `registry.k8s.io/agent-sandbox/sandboxd`, starting with
-`v1.0.10`. This example still builds `sandboxd` locally.
+`sandbox.yaml` runs the `sandboxd` release image
+`registry.k8s.io/agent-sandbox/sandboxd:v1.0.14`. On a new cluster,
+`run-test-kind.sh` installs the agent-sandbox controller from the same
+release. The two pins are separate: `AGENT_SANDBOX_VERSION` changes only the
+controller, and a reused cluster keeps the controller it already has.
 
-An earlier version of this example pinned a per-commit staging tag by digest.
-That is not good enough: the staging registry is periodically
-garbage-collected, so even a digest-pinned reference there eventually 404s —
-a reader who runs this next month gets a pull failure, not a reproducible
-example. A digest only guarantees the bytes can't change under you; it does
-not guarantee the bytes stay published.
+The runner compiles against the `ProcessService` stubs in this checkout. Bump
+the `sandboxd` tag when a change to that API reaches the runner.
 
-`run-test-kind.sh` instead builds `sandboxd` from
-`packages/sandboxd/Dockerfile` at the checked-out commit and `kind load`s it
-under the tag `sandboxd:execution-scoped-token-local`; `sandbox.yaml`
-references that exact tag with `imagePullPolicy: Never`, so it is never
-pulled from any registry. This costs one Docker build in the happy path, in
-exchange for the example still working years from now regardless of what the
-staging registry has garbage-collected. **Now that a release image exists,
-this should switch to that release tag** — it is the one piece of this example
-that is expected to change.
-
-The gateway image is a normal published release tag, pinned by digest —
-`ghcr.io/footprintai/containarium-model-gateway:v0.78.1@sha256:f0ab45df…` —
-since, unlike the staging registry, `ghcr.io` release tags are not garbage
-collected out from under a pinned digest. `Dockerfile` builds the identical
-binary from source at that same tag if you would rather not run a prebuilt
-image, or if your cluster cannot reach that registry.
+The gateway image is a published release tag, pinned by digest:
+`ghcr.io/footprintai/containarium-model-gateway:v0.78.1@sha256:f0ab45df…`.
+`Dockerfile` builds the identical binary from source at that same tag if you
+would rather not run a prebuilt image, or if your cluster cannot reach that
+registry.
 
 ## Reading check 1 without a provider key
 
@@ -274,8 +255,7 @@ holds them is not this one.
   token, which this example does not implement (see "The token travels in
   cleartext for this demo," below).
 - **Pin images by digest in production** (the gateway image already is;
-  for `sandboxd`, digest-pin a release image instead of the locally built tag
-  this example uses — see "Why `sandboxd` is built locally", above).
+  for `sandboxd`, add the digest to the release tag this example uses).
 - **Pair this with a `default-deny` egress policy** for the namespace, so a pod
   that is missing the label fails closed rather than open. See
   [composing-sandbox-nw-policies](../composing-sandbox-nw-policies).

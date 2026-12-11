@@ -51,7 +51,7 @@ SANDBOX_NAME="execution-scoped-token-sandbox"
 RUN_ID="run-$(date +%s)-$$"
 RUN_LABEL="execution-scoped-token/run-id=${RUN_ID}"
 
-AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v1.0.2}"
+AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v1.0.14}"
 CILIUM_VERSION="${CILIUM_VERSION:-1.20.1}"
 # Extra `helm install cilium` arguments. Needed on hosts whose capability
 # bounding set is reduced (nested containers, some CI runners): Cilium's
@@ -166,14 +166,9 @@ cleanup() {
   exit "${rc}"
 }
 
-# The tag sandbox.yaml's sandboxd container references. Never pulled from a
-# registry (imagePullPolicy: Never in sandbox.yaml) — built and `kind load`ed
-# below, every run, so the image can't drift from the source tree under test.
-SANDBOXD_LOCAL_IMAGE="sandboxd:execution-scoped-token-local"
-
 # --- preflight --------------------------------------------------------------
 
-require kind kubectl helm go getent docker timeout
+require kind kubectl helm go getent timeout
 require_port PROVIDER_PORT "${PROVIDER_PORT}"
 require_port GATEWAY_LOCAL_PORT "${GATEWAY_LOCAL_PORT}"
 require_port SANDBOXD_LOCAL_PORT "${SANDBOXD_LOCAL_PORT}"
@@ -353,19 +348,6 @@ if ! kubectl -n "${NAMESPACE}" run execution-scoped-token-egress-control \
   exit 1
 fi
 echo "OK: an unselected in-cluster pod also reached ${PROVIDER_IP}:${PROVIDER_PORT} — check 2's block will be meaningful at the pod-network level, not just from this host."
-
-# --- sandboxd image ----------------------------------------------------------
-
-# sandboxd has no released image yet (README: "Why sandboxd is built
-# locally"). The only published builds sit on the k8s staging registry, which
-# is periodically garbage-collected — a digest pin there still eventually
-# 404s, so this test does not depend on it. Build the daemon from
-# packages/sandboxd/Dockerfile instead and load it straight into kind;
-# sandbox.yaml references this exact tag with imagePullPolicy: Never.
-log "Building ${SANDBOXD_LOCAL_IMAGE} from packages/sandboxd/Dockerfile"
-docker build -f "${REPO_ROOT}/packages/sandboxd/Dockerfile" -t "${SANDBOXD_LOCAL_IMAGE}" "${REPO_ROOT}"
-log "Loading ${SANDBOXD_LOCAL_IMAGE} into kind cluster '${KIND_CLUSTER_NAME}'"
-kind load docker-image "${SANDBOXD_LOCAL_IMAGE}" --name "${KIND_CLUSTER_NAME}"
 
 # --- credentials ------------------------------------------------------------
 

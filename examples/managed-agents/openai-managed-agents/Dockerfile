@@ -23,6 +23,7 @@ ARG TARGETARCH
 WORKDIR /src
 # The replaced root module's go.mod must exist for the example module to load.
 COPY go.mod go.sum ./
+COPY examples/managed-agents/common/ ./examples/managed-agents/common/
 COPY examples/managed-agents/openai-managed-agents/ ./examples/managed-agents/openai-managed-agents/
 WORKDIR /src/examples/managed-agents/openai-managed-agents
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -o /runner ./cmd/runner

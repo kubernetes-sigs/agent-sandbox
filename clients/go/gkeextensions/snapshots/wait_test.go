@@ -36,14 +36,14 @@ func TestPatchRestoreAnnotation(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: "default"},
 	})
 	ctx := context.Background()
-	if err := patchRestoreAnnotation(ctx, ext.ExtensionsV1beta1(), "default", "claim-1", "snap-a"); err != nil {
+	if _, err := patchRestoreAnnotation(ctx, ext.ExtensionsV1beta1(), "default", "claim-1", "snap-a"); err != nil {
 		t.Fatalf("set: %v", err)
 	}
 	claim, _ := ext.ExtensionsV1beta1().SandboxClaims("default").Get(ctx, "claim-1", metav1.GetOptions{})
 	if claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation] != "snap-a" {
 		t.Fatalf("annotation not set: %v", claim.Spec.AdditionalPodMetadata.Annotations)
 	}
-	if err := patchRestoreAnnotation(ctx, ext.ExtensionsV1beta1(), "default", "claim-1", ""); err != nil {
+	if _, err := patchRestoreAnnotation(ctx, ext.ExtensionsV1beta1(), "default", "claim-1", ""); err != nil {
 		t.Fatalf("clear: %v", err)
 	}
 	claim, _ = ext.ExtensionsV1beta1().SandboxClaims("default").Get(ctx, "claim-1", metav1.GetOptions{})

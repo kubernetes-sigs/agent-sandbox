@@ -16,14 +16,18 @@ package snapshots
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	sandbox "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
+	"sigs.k8s.io/agent-sandbox/internal/lifecycle"
 )
 
 // Sandbox adds GKE snapshot semantics to a core SDK sandbox handle. The
@@ -220,17 +224,31 @@ func (s *Sandbox) Resume(ctx context.Context, opts ...CallOption) (*RestoreResul
 	if err != nil {
 		return nil, err
 	}
+	e := s.Snapshots()
 	if !suspended {
 		if err := s.core().Resume(ctx, baseCallOpts(opts)...); err != nil {
 			return nil, err
 		}
-		return &RestoreResult{}, nil
+		pin := e.pendingRestore
+		if pin.snapshotUID == "" || pin.claimName != s.ClaimName() {
+			return &RestoreResult{}, nil
+		}
+		claim, err := e.k8s.ExtensionsClient.SandboxClaims(e.namespace).Get(ctx, pin.claimName, metav1.GetOptions{})
+		if err != nil && !k8serrors.IsNotFound(err) {
+			return nil, fmt.Errorf("snapshots: read claim %s to verify restore target: %w", pin.claimName, err)
+		}
+		e.pendingRestore = restorePin{}
+		if k8serrors.IsNotFound(err) || claim.UID != pin.claimUID ||
+			claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation] != pin.snapshotUID {
+			return &RestoreResult{}, nil
+		}
+		defer s.clearPin(e, pin)
+		return e.verifyRestore(ctx, pin.snapshotUID)
 	}
 
 	// Pin the restore target to the captured latest snapshot: leaving the
 	// choice to the controller lets a snapshot created mid-resume win, and
 	// verification would then fail against a different snapshot.
-	e := s.Snapshots()
 	var latest string
 	snaps, err := e.List(ctx, nil)
 	if err != nil {
@@ -244,28 +262,20 @@ func (s *Sandbox) Resume(ctx context.Context, opts ...CallOption) (*RestoreResul
 	if claimName == "" {
 		return nil, fmt.Errorf("snapshots: cannot resume: claim name is not set")
 	}
-	if err := patchRestoreAnnotation(ctx, e.k8s.ExtensionsClient, e.namespace, claimName, latest); err != nil {
+	claimUID, err := patchRestoreAnnotation(ctx, e.k8s.ExtensionsClient, e.namespace, claimName, latest)
+	if err != nil {
 		return nil, err
 	}
-	if latest != "" {
-		// Drop the pin on every exit after pinning — success, propagation,
-		// resume, or verification failure — so a later external resume cannot
-		// restore from it. Detached budget: the operation deadline may be gone.
-		defer s.clearPin(e, claimName, latest)
-	}
-	if err := waitForRestoreAnnotation(ctx, e.k8s.AgentsClient, e.namespace, s.SandboxName(), latest); err != nil {
-		return nil, err
-	}
-	return s.resumeAndVerify(ctx, latest, opts)
+	return s.resumeWithTarget(ctx, e, restorePin{claimName: claimName, claimUID: claimUID, snapshotUID: latest}, opts)
 }
 
 // clearPin removes this request's restore target unless a newer request
 // replaced it. The cleanup is best-effort: the operation's outcome stands.
-func (s *Sandbox) clearPin(e *Engine, claimName, uid string) {
+func (s *Sandbox) clearPin(e *Engine, pin restorePin) {
 	ctx, cancel := context.WithTimeout(context.Background(), closeCleanupBudget)
 	defer cancel()
-	if err := clearRestoreAnnotationIf(ctx, e.k8s.ExtensionsClient, e.namespace, claimName, uid); err != nil {
-		s.log.Error(err, "restore annotation cleanup failed", "claim", claimName)
+	if err := clearRestoreAnnotationIf(ctx, e.k8s.ExtensionsClient, e.namespace, pin); err != nil {
+		s.log.Error(err, "restore annotation cleanup failed", "claim", pin.claimName)
 	}
 }
 
@@ -322,27 +332,44 @@ func (s *Sandbox) Restore(ctx context.Context, snapshotUID string, opts ...CallO
 	if claimName == "" {
 		return nil, fmt.Errorf("snapshots: cannot restore: claim name is not set")
 	}
-	if err := patchRestoreAnnotation(ctx, e.k8s.ExtensionsClient, e.namespace, claimName, snapshotUID); err != nil {
+	claimUID, err := patchRestoreAnnotation(ctx, e.k8s.ExtensionsClient, e.namespace, claimName, snapshotUID)
+	if err != nil {
 		return nil, err
 	}
-	// Same pin lifecycle as Resume: clear on every exit after pinning.
-	defer s.clearPin(e, claimName, snapshotUID)
-	if err := waitForRestoreAnnotation(ctx, e.k8s.AgentsClient, e.namespace, s.SandboxName(), snapshotUID); err != nil {
-		return nil, err
-	}
-	return s.resumeAndVerify(ctx, snapshotUID, opts)
+	return s.resumeWithTarget(ctx, e, restorePin{claimName: claimName, claimUID: claimUID, snapshotUID: snapshotUID}, opts)
 }
 
-// resumeAndVerify resumes through the core SDK and checks the PodRestored
-// condition when a target snapshot is expected.
-func (s *Sandbox) resumeAndVerify(ctx context.Context, targetUID string, opts []CallOption) (*RestoreResult, error) {
+type restorePin struct {
+	claimName   string
+	claimUID    types.UID
+	snapshotUID string
+}
+
+func (s *Sandbox) resumeWithTarget(ctx context.Context, e *Engine, pin restorePin, opts []CallOption) (_ *RestoreResult, err error) {
+	e.pendingRestore = restorePin{}
+	if pin.snapshotUID != "" {
+		defer func() {
+			if _, forbidden := errors.AsType[*lifecycle.SandboxWatchForbiddenError](err); forbidden {
+				// The controller may still need the pin to create the pod.
+				e.pendingRestore = pin
+				return
+			}
+			s.clearPin(e, pin)
+		}()
+	}
+	if err := waitForRestoreAnnotation(ctx, e.k8s.AgentsClient, e.namespace, e.sandboxName, pin.snapshotUID); err != nil {
+		return nil, err
+	}
 	if err := s.core().Resume(ctx, baseCallOpts(opts)...); err != nil {
 		return nil, err
 	}
+	return e.verifyRestore(ctx, pin.snapshotUID)
+}
+
+func (e *Engine) verifyRestore(ctx context.Context, targetUID string) (*RestoreResult, error) {
 	if targetUID == "" {
 		return &RestoreResult{}, nil
 	}
-	e := s.Snapshots()
 	podName, err := e.podName(ctx)
 	if err != nil {
 		return nil, err

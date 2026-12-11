@@ -284,7 +284,7 @@ const propagationPollInterval = 500 * time.Millisecond
 // patchRestoreAnnotation sets (or, with uid "", removes) the restore-target
 // annotation on the claim. The claim controller merges additional pod
 // metadata into the Sandbox podTemplate and removes keys the claim dropped.
-func patchRestoreAnnotation(ctx context.Context, ext extensionsv1beta1.ExtensionsV1beta1Interface, namespace, claimName, uid string) error {
+func patchRestoreAnnotation(ctx context.Context, ext extensionsv1beta1.ExtensionsV1beta1Interface, namespace, claimName, uid string) (types.UID, error) {
 	var value any
 	if uid != "" {
 		value = uid
@@ -295,32 +295,34 @@ func patchRestoreAnnotation(ctx context.Context, ext extensionsv1beta1.Extension
 		}},
 	})
 	if err != nil {
-		return fmt.Errorf("snapshots: build restore annotation patch: %w", err)
+		return "", fmt.Errorf("snapshots: build restore annotation patch: %w", err)
 	}
-	if _, err := ext.SandboxClaims(namespace).Patch(ctx, claimName, types.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-		return fmt.Errorf("snapshots: patch claim %s restore annotation: %w", claimName, err)
+	claim, err := ext.SandboxClaims(namespace).Patch(ctx, claimName, types.MergePatchType, patch, metav1.PatchOptions{})
+	if err != nil {
+		return "", fmt.Errorf("snapshots: patch claim %s restore annotation: %w", claimName, err)
 	}
-	return nil
+	return claim.UID, nil
 }
 
-// clearRestoreAnnotationIf removes the restore annotation only when it still
-// equals uid. A JSON Patch test op makes the check atomic on the API server,
-// so a target written by another client between read and write survives.
-func clearRestoreAnnotationIf(ctx context.Context, ext extensionsv1beta1.ExtensionsV1beta1Interface, namespace, claimName, uid string) error {
+// clearRestoreAnnotationIf checks the Claim identity and target in the same
+// request that removes the annotation, so a replacement Claim or target survives.
+func clearRestoreAnnotationIf(ctx context.Context, ext extensionsv1beta1.ExtensionsV1beta1Interface, namespace string, pin restorePin) error {
 	path := "/spec/additionalPodMetadata/annotations/" + strings.ReplaceAll(restoreAnnotation, "/", "~1")
-	patch, err := json.Marshal([]map[string]any{
-		{"op": "test", "path": path, "value": uid},
+	ops := []map[string]any{
+		{"op": "test", "path": "/metadata/uid", "value": pin.claimUID},
+		{"op": "test", "path": path, "value": pin.snapshotUID},
 		{"op": "remove", "path": path},
-	})
+	}
+	patch, err := json.Marshal(ops)
 	if err != nil {
 		return fmt.Errorf("snapshots: build restore annotation cleanup patch: %w", err)
 	}
-	_, err = ext.SandboxClaims(namespace).Patch(ctx, claimName, types.JSONPatchType, patch, metav1.PatchOptions{})
+	_, err = ext.SandboxClaims(namespace).Patch(ctx, pin.claimName, types.JSONPatchType, patch, metav1.PatchOptions{})
 	if k8serrors.IsConflict(err) || k8serrors.IsInvalid(err) || k8serrors.IsNotFound(err) {
 		return nil // test failed or claim gone: a newer target (or none) stands
 	}
 	if err != nil {
-		return fmt.Errorf("snapshots: clear claim %s restore annotation: %w", claimName, err)
+		return fmt.Errorf("snapshots: clear claim %s restore annotation: %w", pin.claimName, err)
 	}
 	return nil
 }

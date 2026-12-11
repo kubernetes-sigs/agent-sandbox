@@ -1420,6 +1420,66 @@ func TestWaitForSandboxReady_FailsFastOnTerminalSandbox(t *testing.T) {
 	}
 }
 
+func TestWaitForSandboxReady_WatchForbidden(t *testing.T) {
+	const name, namespace = "target", "default"
+	pending := sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
+		Status: sandboxv1beta1.SandboxStatus{Conditions: []metav1.Condition{{
+			Type:   string(sandboxv1beta1.SandboxConditionReady),
+			Status: metav1.ConditionFalse,
+		}}},
+	}
+	agentsCS := fakeagents.NewClientset()
+	k8s := &K8sHelper{AgentsClient: agentsCS.AgentsV1beta1(), Log: logr.Discard()}
+	agentsCS.PrependReactor("list", "sandboxes", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, &sandboxv1beta1.SandboxList{Items: []sandboxv1beta1.Sandbox{pending}}, nil
+	})
+	forbidden := k8serrors.NewForbidden(sandboxv1beta1.Resource("sandboxes"), "", errors.New("watch permission denied"))
+	agentsCS.PrependWatchReactor("sandboxes", ktesting.DefaultWatchReactor(nil, forbidden))
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := k8s.WaitForSandboxReady(ctx, name, namespace)
+	if !k8serrors.IsForbidden(err) {
+		t.Fatalf("WaitForSandboxReady() error = %v, want Forbidden", err)
+	}
+	if !strings.Contains(err.Error(), "watch sandbox "+namespace+"/"+name) {
+		t.Errorf("WaitForSandboxReady() error = %v, want watch operation and sandbox identity", err)
+	}
+}
+
+func TestWaitForSandboxReady_RetriesWatchOnServiceUnavailable(t *testing.T) {
+	const name, namespace = "target", "default"
+	pending := sandboxv1beta1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}}
+	ready := pending.DeepCopy()
+	ready.Status.Conditions = []metav1.Condition{{
+		Type:   string(sandboxv1beta1.SandboxConditionReady),
+		Status: metav1.ConditionTrue,
+	}}
+	agentsCS := fakeagents.NewClientset()
+	k8s := &K8sHelper{AgentsClient: agentsCS.AgentsV1beta1(), Log: logr.Discard()}
+	agentsCS.PrependReactor("list", "sandboxes", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, &sandboxv1beta1.SandboxList{Items: []sandboxv1beta1.Sandbox{pending}}, nil
+	})
+	fw := watch.NewRaceFreeFake()
+	defer fw.Stop()
+	firstWatch := true
+	agentsCS.PrependWatchReactor("sandboxes", func(ktesting.Action) (bool, watch.Interface, error) {
+		if firstWatch {
+			firstWatch = false
+			return true, nil, k8serrors.NewServiceUnavailable("API temporarily unavailable")
+		}
+		fw.Modify(ready)
+		return true, fw, nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := k8s.WaitForSandboxReady(ctx, name, namespace); err != nil {
+		t.Fatalf("WaitForSandboxReady() after ServiceUnavailable: %v", err)
+	}
+}
+
 // TestWaitForSandboxReady_UsesSandboxName verifies the ready check uses the
 // resolved sandbox name, not the claim name.
 func TestWaitForSandboxReady_UsesSandboxName(t *testing.T) {

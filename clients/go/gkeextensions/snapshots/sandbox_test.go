@@ -23,6 +23,7 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -335,6 +336,113 @@ func TestRestore_SpecificSnapshot(t *testing.T) {
 	}
 	if !res.RestoredFromSnapshot || res.SnapshotUID != "snap-a" {
 		t.Fatalf("result = %+v, want restored from snap-a", res)
+	}
+}
+
+func TestSnapshotResumeAndRestore_KeepTargetWhenWatchIsForbidden(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		restore      bool
+		newerTarget  string
+		replaceClaim bool
+	}{
+		{name: "Resume"},
+		{name: "Restore", restore: true},
+		{name: "SupersededRestore", restore: true, newerTarget: "snap-b"},
+		{name: "ReplacedClaim", restore: true, replaceClaim: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const target = "snap-a"
+			cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+			cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+			cr.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{restoreAnnotation: target}
+			sb, agentsCS, extCS, dyn, coreCS, h := newOpenedSandboxExt(t, cr)
+			w := newSandbox(sb, h, cr.Namespace, logr.Discard())
+			ctx := context.Background()
+
+			cr.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+			cr.Status.Conditions = []metav1.Condition{suspendedCond()}
+			sandboxes := h.AgentsClient.Sandboxes(cr.Namespace)
+			if _, err := sandboxes.Update(ctx, cr, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := dyn.Tracker().Add(newPodSnapshot(target, "hash-1", true, time.Now())); err != nil {
+				t.Fatal(err)
+			}
+			forbidden := k8serrors.NewForbidden(sandboxGVR.GroupResource(), "", errors.New("watch permission denied"))
+			agentsCS.PrependWatchReactor("sandboxes", ktesting.DefaultWatchReactor(nil, forbidden))
+
+			var err error
+			if tc.restore {
+				_, err = w.Restore(ctx, target, WithTimeout(time.Second))
+			} else {
+				_, err = w.Resume(ctx, WithTimeout(time.Second))
+			}
+			if !k8serrors.IsForbidden(err) {
+				t.Fatalf("%s error = %v, want Forbidden", tc.name, err)
+			}
+			current, err := sandboxes.Get(ctx, cr.Name, metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current.Spec.OperatingMode != sandboxv1beta1.SandboxOperatingModeRunning {
+				t.Fatalf("operatingMode = %q, want Running", current.Spec.OperatingMode)
+			}
+			claims := h.ExtensionsClient.SandboxClaims(cr.Namespace)
+			claim, err := claims.Get(ctx, w.ClaimName(), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation]; got != target {
+				t.Fatalf("restore annotation = %q, want %q while the Pod starts", got, target)
+			}
+
+			current.Status.Conditions = []metav1.Condition{readyCond()}
+			if _, err := sandboxes.UpdateStatus(ctx, current, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			restoredFrom := target
+			if tc.newerTarget != "" {
+				restoredFrom = tc.newerTarget
+				claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation] = restoredFrom
+				if _, err := claims.Update(ctx, claim, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.replaceClaim {
+				if err := claims.Delete(ctx, claim.Name, metav1.DeleteOptions{}); err != nil {
+					t.Fatal(err)
+				}
+				claim.UID = "replacement-claim"
+				claim.ResourceVersion = ""
+				if err := extCS.Tracker().Add(claim); err != nil {
+					t.Fatal(err)
+				}
+			}
+			seedRestoredPod(t, coreCS, cr.Name, restoredFrom)
+			result, err := w.Resume(ctx, WithTimeout(time.Second))
+			if err != nil {
+				t.Fatalf("retry Resume: %v", err)
+			}
+			want := RestoreResult{}
+			if tc.newerTarget == "" && !tc.replaceClaim {
+				want = RestoreResult{RestoredFromSnapshot: true, SnapshotUID: target}
+			}
+			if *result != want {
+				t.Errorf("retry Resume result = %+v, want %+v", result, want)
+			}
+			claim, err = claims.Get(ctx, w.ClaimName(), metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantTarget := tc.newerTarget
+			if tc.replaceClaim {
+				wantTarget = target
+			}
+			if got := claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation]; got != wantTarget {
+				t.Errorf("restore annotation after retry = %q, want %q", got, wantTarget)
+			}
+		})
 	}
 }
 

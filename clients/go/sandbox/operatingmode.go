@@ -236,6 +236,7 @@ func (s *Sandbox) resume(ctx context.Context, opts ...CallOption) error {
 		return retErr
 	}
 	s.setSuspendedLocally(false)
+	s.setReleased(false)
 	s.log.Info("sandbox resumed", "sandbox", name)
 	return nil
 }
@@ -284,6 +285,17 @@ func (s *Sandbox) readSandboxCR(ctx context.Context, name string) (*sandboxv1bet
 		return nil, fmt.Errorf("%s: failed to read sandbox %s: %w", s.errPrefix(), name, err)
 	}
 	return sb, nil
+}
+
+// suspendedSandboxCR returns the Sandbox CR if it is suspended, not
+// terminating, and still the sandbox this handle opened, and nil otherwise.
+func (s *Sandbox) suspendedSandboxCR(ctx context.Context, name string) *sandboxv1beta1.Sandbox {
+	cr, err := s.readSandboxCR(ctx, name)
+	if err != nil || cr.Spec.OperatingMode != sandboxv1beta1.SandboxOperatingModeSuspended ||
+		cr.DeletionTimestamp != nil || s.verifySandboxIdentity(cr) != nil {
+		return nil
+	}
+	return cr
 }
 
 // verifySandboxIdentity fails when the CR read back is not the sandbox this
@@ -372,8 +384,9 @@ func (s *Sandbox) interruptLifecycle() {
 	}
 }
 
-// setSuspendedLocally records whether this handle has suspended the sandbox
-// and not resumed it since. The managed Client uses it to tell a suspended
+// setSuspendedLocally records whether this handle has seen the sandbox
+// suspended, through its own Suspend or on Open, and not resumed it since.
+// The managed Client uses it to tell a suspended
 // handle from a stale one: both report IsReady() false, but only the stale
 // one should be evicted and re-attached.
 func (s *Sandbox) setSuspendedLocally(v bool) {
@@ -382,8 +395,8 @@ func (s *Sandbox) setSuspendedLocally(v bool) {
 	s.mu.Unlock()
 }
 
-// suspendedLocally reports the flag set by Suspend and cleared by Resume
-// and Open.
+// suspendedLocally reports the flag set by Suspend or by Open on a suspended
+// sandbox, and cleared by Resume, a successful Open, and Close.
 func (s *Sandbox) suspendedLocally() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

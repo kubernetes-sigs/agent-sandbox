@@ -18,7 +18,7 @@ spec:
   # --sandbox-warm-pool-concurrent-workers >= pool count, and
   # MaxRefillRate/ReplenishDelay shape the refill burst. The pool also
   # exposes /scale, so an HPA or KEDA scaler can follow the daily curve
-  # (see ../hpa-swp-scaling and ../keda-scale-to-zero).
+  # (see ../keda-scale-to-zero).
   replicas: 5
   sandboxTemplateRef:
     name: openclaw-fleet-template

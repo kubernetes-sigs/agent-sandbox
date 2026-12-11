@@ -2057,6 +2057,16 @@ describe("SandboxClient (registry)", () => {
       expect(args.name).toBe("untracked-claim");
     });
 
+    it.each([
+      "",
+      ".",
+      "..",
+    ])("never sends a DELETE for claim name %j", async (name) => {
+      const client = new SandboxClient();
+      await client.deleteSandbox(name, "default");
+      expect(mockDeleteNamespacedCustomObject).not.toHaveBeenCalled();
+    });
+
     it("does not throw when claim is already 404", async () => {
       mockDeleteNamespacedCustomObject.mockRejectedValueOnce(
         Object.assign(new Error("Not Found"), { code: 404 }),

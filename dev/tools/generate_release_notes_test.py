@@ -14,8 +14,12 @@
 
 """Unit tests for dev/tools/generate-release-notes."""
 
+import contextlib
 import importlib.util
+import io
 import os
+import sys
+import tempfile
 import unittest
 from importlib.machinery import SourceFileLoader
 from unittest import mock
@@ -419,6 +423,106 @@ class FooterAndAssemblyTest(unittest.TestCase):
         mock_diff.assert_called_once_with(
             "ccc33333", max_chars=generate_release_notes.MAX_DIFF_CHARS_PER_COMMIT
         )
+
+
+class GeminiPrerequisitesTest(unittest.TestCase):
+    """Tests the checks that generate_release_notes makes before it calls Gemini."""
+
+    def setUp(self):
+        patches = contextlib.ExitStack()
+        self.addCleanup(patches.close)
+        # Restores the environment after each test.
+        patches.enter_context(mock.patch.dict(os.environ))
+        # A None entry makes the import fail, also where google-genai is installed.
+        patches.enter_context(
+            mock.patch.dict(sys.modules, {"google": None, "google.genai": None})
+        )
+        self.stdout = patches.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def _generate(self):
+        return generate_release_notes.generate_release_notes(
+            commits=[],
+            breaking_changes="",
+            contributors=[],
+            tag="v0.1.0",
+            installation_notes="",
+        )
+
+    def test_skips_gemini_without_gcp_project_even_if_genai_is_not_installed(self):
+        os.environ.pop("GCP_PROJECT", None)
+
+        notes = self._generate()
+
+        self.assertIsNone(notes)
+        self.assertIn("GCP_PROJECT environment variable not set", self.stdout.getvalue())
+        self.assertNotIn("google-genai", self.stdout.getvalue())
+
+    def test_reports_missing_genai_when_gcp_project_is_set(self):
+        os.environ["GCP_PROJECT"] = "example-project"
+
+        notes = self._generate()
+
+        self.assertIsNone(notes)
+        self.assertIn("'google-genai' library not installed", self.stdout.getvalue())
+
+
+class MainSkipVsFailureTest(unittest.TestCase):
+    """Tests that main() separates an intentional skip from a Gemini failure."""
+
+    def _run_main(self, env):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_path = os.path.join(tmpdir, "notes.md")
+            commits = [{"sha": "aaa11111", "title": "feat: one (#1)", "body": "", "pr_number": 1}]
+            prs_data = {1: {"author": {"is_bot": False, "login": "alice"}, "labels": [], "body": ""}}
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                sys, "argv", ["generate-release-notes", "--tag", "v1.0.12", "--prev-tag", "v1.0.11", "--output", output_path]
+            ), mock.patch.object(
+                generate_release_notes, "get_commits", return_value=commits
+            ), mock.patch.object(
+                generate_release_notes, "fetch_prs_data", return_value=prs_data
+            ), mock.patch.object(
+                generate_release_notes, "fetch_github_generated_notes", return_value="## What's Changed\n* feat: one (#1)\n"
+            ), mock.patch.object(
+                generate_release_notes, "get_breaking_changes", return_value=[]
+            ) as mock_breaking, mock.patch.object(
+                generate_release_notes, "enrich_commits", return_value=commits
+            ) as mock_enrich, mock.patch.object(
+                generate_release_notes, "collect_release_signals", return_value={}
+            ) as mock_signals, mock.patch.object(
+                generate_release_notes, "generate_release_notes", return_value=None
+            ) as mock_generate, contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                generate_release_notes.main()
+            with open(output_path, "r") as f:
+                content = f.read()
+        return content, stdout.getvalue(), stderr.getvalue(), mock_breaking, mock_enrich, mock_signals, mock_generate
+
+    def test_skips_enrichment_and_failure_warning_when_gcp_project_is_unset(self):
+        content, stdout, stderr, mock_breaking, mock_enrich, mock_signals, mock_generate = self._run_main({})
+
+        mock_breaking.assert_not_called()
+        mock_enrich.assert_not_called()
+        mock_signals.assert_not_called()
+        mock_generate.assert_not_called()
+        self.assertIn(
+            "INFO: GCP_PROJECT environment variable not set. Skipping Gemini release notes.",
+            stdout,
+        )
+        self.assertNotIn("Failed to generate release notes using Gemini", stderr)
+        self.assertIn("## What's Changed\n* feat: one (#1)", content)
+        self.assertIn("@alice", content)
+
+    def test_warns_when_gcp_project_is_set_and_gemini_returns_none(self):
+        _, _, stderr, mock_breaking, mock_enrich, mock_signals, mock_generate = self._run_main(
+            {"GCP_PROJECT": "example-project"}
+        )
+
+        mock_breaking.assert_called_once()
+        mock_enrich.assert_called_once()
+        mock_signals.assert_called_once()
+        mock_generate.assert_called_once()
+        self.assertIn("Failed to generate release notes using Gemini", stderr)
 
 
 if __name__ == "__main__":

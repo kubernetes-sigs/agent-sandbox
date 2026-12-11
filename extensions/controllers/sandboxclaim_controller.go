@@ -414,10 +414,18 @@ func (r *SandboxClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	// Update Status & Events
+	// If this pass cleared the in-memory binding and then hit
+	// errSandboxAlreadyExists (Create race or fresh-claim already assigned),
+	// restore the pass-start binding so the status write does not drop a name
+	// that may still be live on the API.
+	if sandbox == nil && errors.Is(reconcileErr, errSandboxAlreadyExists) &&
+		claim.Status.SandboxStatus.Name == "" && originalClaimStatus.SandboxStatus.Name != "" {
+		claim.Status.SandboxStatus = originalClaimStatus.SandboxStatus
+	}
 	r.computeAndSetStatus(claim, sandbox, reconcileErr, claimExpired)
 	postExpiration, postTimeLeft := r.checkExpiration(claim)
 	if postExpiration && !hasClaimExpiredCondition(claim.Status.Conditions) {
-		meta.SetStatusCondition(&claim.Status.Conditions, r.computeReadyCondition(claim, sandbox, reconcileErr, true))
+		meta.SetStatusCondition(&claim.Status.Conditions, r.computeReadyCondition(claim, sandbox, nil, true))
 		if _, updateErr := r.updateStatus(ctx, originalClaimStatus, claim); updateErr != nil {
 			errs := errors.Join(reconcileErr, updateErr)
 			logger.V(1).Info("Sandboxclaim UpdateStatus error encountered", "errors", errs, "request", req.NamespacedName)
@@ -681,10 +689,39 @@ func (r *SandboxClaimReconciler) reconcileActive(ctx context.Context, claim *ext
 			return nil, nil
 		case err != nil:
 			logger.V(1).Info("Fresh claim read before cold create failed; creating anyway", "claim", claim.Name, "error", err)
-		case fresh.UID != claim.UID || fresh.Status.SandboxStatus.Name != "" ||
+		case fresh.UID != claim.UID ||
 			fresh.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation] != "":
 			logger.V(1).Info("Cached claim is behind the API server; skipping cold create", "claim", claim.Name)
 			return nil, fmt.Errorf("%w: claim %s is already assigned", errSandboxAlreadyExists, claim.Name)
+		case fresh.Status.SandboxStatus.Name != "":
+			// API claim still names a Sandbox. Confirm on the API server so a
+			// cached 404 cannot orphan a live Sandbox under a different name.
+			named := &v1beta1.Sandbox{}
+			getErr := r.authoritativeReader().Get(ctx, client.ObjectKey{Namespace: fresh.Namespace, Name: fresh.Status.SandboxStatus.Name}, named)
+			switch {
+			case getErr == nil:
+				if !metav1.IsControlledBy(named, claim) {
+					return nil, fmt.Errorf("sandbox %q is not controlled by claim %q. Please use a different claim name or delete the sandbox manually", named.Name, claim.Name)
+				}
+				logger.V(1).Info("Fresh claim already bound, skipping cold create", "claim", claim.Name, "sandbox", named.Name)
+				launchType := v1beta1.SandboxLaunchTypeCold
+				if claim.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation] == named.Name ||
+					claim.Labels[extensionsv1beta1.DeprecatedAssignedSandboxNameLabel] == named.Name ||
+					named.Name != claim.Name {
+					launchType = v1beta1.SandboxLaunchTypeWarm
+				}
+				if err := r.initializeSandboxLaunchTypeLabel(ctx, named, launchType); err != nil {
+					return nil, fmt.Errorf("failed to initialize launch type label on sandbox %q: %w", named.Name, err)
+				}
+				return named, nil
+			case k8errors.IsNotFound(getErr):
+				logger.V(1).Info("Sandbox named by claim status is gone, proceeding with replacement create", "claim", claim.Name, "sandbox", fresh.Status.SandboxStatus.Name)
+			default:
+				// Existence unknown. Do not create. Restore the binding if this
+				// pass already cleared it in memory.
+				claim.Status.SandboxStatus = fresh.Status.SandboxStatus
+				return nil, fmt.Errorf("failed to get sandbox %q named by claim status: %w", fresh.Status.SandboxStatus.Name, getErr)
+			}
 		}
 	}
 
@@ -899,7 +936,7 @@ func (r *SandboxClaimReconciler) retryStatusPatchOnFreshBase(
 	// already Ready=True committed by an earlier pass), adopt the fresh object
 	// and return false so callers do not re-record transition metrics.
 	if isClaimStatusSatisfied(oldStatus, &fresh.Status, desiredStatus) {
-		adoptFreshClaim(claim, fresh)
+		fresh.DeepCopyInto(claim)
 		return false, nil
 	}
 
@@ -931,28 +968,8 @@ func (r *SandboxClaimReconciler) retryStatusPatchOnFreshBase(
 		return false, err
 	}
 	oldFresh.Status.DeepCopyInto(oldStatus)
-	adoptFreshClaim(claim, fresh)
-	return true, nil
-}
-
-// adoptFreshClaim copies fresh into claim while preserving any in-memory-only
-// observability annotations stamped when DisableObservabilityAnnotations is enabled.
-func adoptFreshClaim(claim, fresh *extensionsv1beta1.SandboxClaim) {
-	obsTime := claim.Annotations[asmetrics.ObservabilityAnnotation]
-	traceCtx := claim.Annotations[asmetrics.TraceContextAnnotation]
 	fresh.DeepCopyInto(claim)
-	if obsTime != "" && claim.Annotations[asmetrics.ObservabilityAnnotation] == "" {
-		if claim.Annotations == nil {
-			claim.Annotations = make(map[string]string)
-		}
-		claim.Annotations[asmetrics.ObservabilityAnnotation] = obsTime
-	}
-	if traceCtx != "" && claim.Annotations[asmetrics.TraceContextAnnotation] == "" {
-		if claim.Annotations == nil {
-			claim.Annotations = make(map[string]string)
-		}
-		claim.Annotations[asmetrics.TraceContextAnnotation] = traceCtx
-	}
+	return true, nil
 }
 
 func (r *SandboxClaimReconciler) computeReadyCondition(claim *extensionsv1beta1.SandboxClaim, sandbox *v1beta1.Sandbox, err error, isClaimExpired bool) metav1.Condition {
@@ -1042,6 +1059,16 @@ func (r *SandboxClaimReconciler) computeReadyCondition(claim *extensionsv1beta1.
 				Status:             metav1.ConditionFalse,
 				Reason:             "VolumeClaimTemplatesError",
 				Message:            err.Error(),
+				ObservedGeneration: claim.Generation,
+			}
+		}
+		if isClaimExpired {
+			// Fixed text: the error text can change per attempt, and each status write wakes the claim.
+			return metav1.Condition{
+				Type:               string(v1beta1.SandboxConditionReady),
+				Status:             metav1.ConditionFalse,
+				Reason:             extensionsv1beta1.ClaimExpiredReason,
+				Message:            "Claim expired. Sandbox cleanup failed; retrying.",
 				ObservedGeneration: claim.Generation,
 			}
 		}
@@ -1525,7 +1552,7 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 	if adopted.Annotations == nil {
 		adopted.Annotations = make(map[string]string)
 	}
-	if traceContext, ok := claim.Annotations[asmetrics.TraceContextAnnotation]; ok {
+	if traceContext, ok := r.claimTraceContext(ctx, claim); ok {
 		adopted.Annotations[asmetrics.TraceContextAnnotation] = traceContext
 	}
 
@@ -1954,7 +1981,7 @@ func (r *SandboxClaimReconciler) injectEnvs(logger logr.Logger, container *corev
 
 		if existingIdx >= 0 {
 			if policy != extensionsv1beta1.EnvVarsInjectionPolicyOverrides {
-				err := fmt.Errorf("environment variable override is not allowed by the template policy for variable %q", claimEnv.Name)
+				err := fmt.Errorf("%w: environment variable override is not allowed by the template policy for variable %q", ErrEnvVarsInjectionRejected, claimEnv.Name)
 				logger.Error(err, "Environment variable override rejected", "claimName", claimName, "envName", claimEnv.Name)
 				return err
 			}
@@ -1988,7 +2015,7 @@ func (r *SandboxClaimReconciler) createSandbox(ctx context.Context, claim *exten
 	if sandbox.Annotations == nil {
 		sandbox.Annotations = make(map[string]string)
 	}
-	if traceContext, ok := claim.Annotations[asmetrics.TraceContextAnnotation]; ok {
+	if traceContext, ok := r.claimTraceContext(ctx, claim); ok {
 		sandbox.Annotations[asmetrics.TraceContextAnnotation] = traceContext
 	}
 
@@ -2063,10 +2090,10 @@ func (r *SandboxClaimReconciler) createSandbox(ctx context.Context, claim *exten
 		}
 		for containerName := range envsByContainer {
 			if _, ok := allContainerNames[containerName]; !ok {
-				err := fmt.Errorf("target container %q not found in template", containerName)
+				err := fmt.Errorf("%w: target container %q not found in template", ErrEnvVarsInjectionRejected, containerName)
 				// To provide a more helpful error, we find which env var caused it.
 				for _, e := range envsByContainer[containerName] {
-					err = fmt.Errorf("target container %q not found in template for environment variable %q", containerName, e.Name)
+					err = fmt.Errorf("%w: target container %q not found in template for environment variable %q", ErrEnvVarsInjectionRejected, containerName, e.Name)
 					break
 				}
 				logger.Error(err, "Environment variable injection rejected: container not found", "claimName", claim.Name)
@@ -2267,10 +2294,24 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 	logger.V(4).Info("Executing getOrCreateSandbox", "claim", claim.Name)
 
 	// Check if a previously adopted sandbox is recorded in claim status
+	clearedStaleName := ""
 	if statusName := claim.Status.SandboxStatus.Name; statusName != "" {
 		logger.V(4).Info("Checking status for sandbox name", "claim.Status.SandboxStatus.Name", statusName, "claim", claim.Name)
 		sandbox := &v1beta1.Sandbox{}
-		if err := r.Get(ctx, client.ObjectKey{Namespace: claim.Namespace, Name: statusName}, sandbox); err == nil {
+		key := client.ObjectKey{Namespace: claim.Namespace, Name: statusName}
+		err := r.Get(ctx, key, sandbox)
+		if k8errors.IsNotFound(err) {
+			// Confirm with the API server. A cached 404 can lag a just-created Sandbox.
+			err = r.authoritativeReader().Get(ctx, key, sandbox)
+			if k8errors.IsNotFound(err) {
+				// Drop the dead binding in memory (name and serviceFQDN) so the
+				// end-of-pass status write persists the clear and cold create can run.
+				logger.Info("Sandbox recorded in claim status not found, clearing stale binding", "claim", claim.Name, "sandbox", statusName)
+				claim.Status.SandboxStatus = extensionsv1beta1.SandboxStatus{}
+				clearedStaleName = statusName
+			}
+		}
+		if err == nil {
 			if metav1.IsControlledBy(sandbox, claim) {
 				logger.V(4).Info("Found existing adopted sandbox from status", "claim.Status.SandboxStatus.Name", statusName, "claim", claim.Name)
 				launchType := v1beta1.SandboxLaunchTypeCold
@@ -2396,6 +2437,11 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 		} else {
 			return nil, fmt.Errorf("failed to get sandbox %q for sandbox name lookup: %w", sbName, err)
 		}
+	}
+
+	// A claim Patch above reloads the stale status from the server.
+	if clearedStaleName != "" && claim.Status.SandboxStatus.Name == clearedStaleName {
+		claim.Status.SandboxStatus = extensionsv1beta1.SandboxStatus{}
 	}
 
 	// Try name-based lookup (sandbox created by createSandbox uses claim.Name)
@@ -2864,7 +2910,7 @@ func (r *SandboxClaimReconciler) recordClaimStartupLatency(ctx context.Context, 
 // recordControllerStartupLatency records the controller startup latency based on observed time.
 func (r *SandboxClaimReconciler) recordControllerStartupLatency(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, launchType string, templateName string) {
 	logger := log.FromContext(ctx)
-	if observedTimeString := claim.Annotations[asmetrics.ObservabilityAnnotation]; observedTimeString != "" {
+	if observedTimeString := r.claimObservedTime(claim); observedTimeString != "" {
 		defer r.drainObservedTime(claim)
 
 		observedTime, err := time.Parse(time.RFC3339Nano, observedTimeString)
@@ -2874,6 +2920,33 @@ func (r *SandboxClaimReconciler) recordControllerStartupLatency(ctx context.Cont
 		}
 		asmetrics.RecordClaimControllerStartupLatency(observedTime, launchType, templateName)
 	}
+}
+
+// claimTraceContext returns the trace context to propagate to the claim's
+// Sandbox. With DisableObservabilityAnnotations, the controller does not
+// persist the annotation and any claim write drops it from the in-memory
+// claim, so it falls back to the reconcile's trace context.
+func (r *SandboxClaimReconciler) claimTraceContext(ctx context.Context, claim *extensionsv1beta1.SandboxClaim) (string, bool) {
+	if traceContext, ok := claim.Annotations[asmetrics.TraceContextAnnotation]; ok || !r.DisableObservabilityAnnotations {
+		return traceContext, ok
+	}
+	traceContext := r.Tracer.GetTraceContext(ctx)
+	return traceContext, traceContext != ""
+}
+
+// claimObservedTime returns the claim's first-observed timestamp. With
+// DisableObservabilityAnnotations, the controller does not persist the
+// annotation and any claim write drops it from the in-memory claim, so it
+// falls back to observedTimes without recording a new entry.
+func (r *SandboxClaimReconciler) claimObservedTime(claim *extensionsv1beta1.SandboxClaim) string {
+	if observedTime := claim.Annotations[asmetrics.ObservabilityAnnotation]; observedTime != "" || !r.DisableObservabilityAnnotations {
+		return observedTime
+	}
+	key := types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}
+	if entry, ok := r.observedTimes.Load(key); ok && entry.uid == claim.UID {
+		return entry.timestamp.Format(time.RFC3339Nano)
+	}
+	return ""
 }
 
 // drainObservedTime removes the observedTimes entry for a claim if the UID

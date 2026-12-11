@@ -20,7 +20,6 @@ on:
 permissions:
   contents: write # Allows creating and pushing tags
   pull-requests: write
-  id-token: write # Required for Google Auth
 
 jobs:
   tag-release:
@@ -96,6 +95,14 @@ jobs:
         with:
           go-version-file: "go.mod"
 
+      - name: Install crane
+        run: |
+          # crane reads image tags and digests from the public staging registry.
+          # This needs no cloud credentials. The version is pinned so that a
+          # release run does not pick up a new crane without a change here.
+          go install github.com/google/go-containerregistry/cmd/crane@v0.22.1
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
       - name: Clone k8s.io
         env:
           # Use a Fine-Grained PAT scoped to kubernetes/k8s.io with contents:write and pull_requests:write
@@ -109,17 +116,6 @@ jobs:
           # Ensure origin remote points to the fork
           GH_USER=$(gh api user --jq .login)
           git remote add origin "https://x-access-token:${{ secrets.K8S_IO_PAT }}@github.com/$GH_USER/k8s.io.git" || git remote set-url origin "https://x-access-token:${{ secrets.K8S_IO_PAT }}@github.com/$GH_USER/k8s.io.git"
-
-      - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
-        with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
-          # TODO: Use workload identity instead
-          # workload_identity_provider: '${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}'
-          # service_account: '${{ secrets.GCP_SERVICE_ACCOUNT }}'
-
-      - name: Set up Cloud SDK
-        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db #v3.0.1
 
       - name: Setup Git Identity
         run: |
@@ -224,22 +220,13 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Authenticate to Google Cloud
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
-        with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
-          # TODO: Use workload identity instead
-          # workload_identity_provider: '${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}'
-          # service_account: '${{ secrets.GCP_SERVICE_ACCOUNT }}'
-
       - name: Generate Draft Release and Manifests
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GCP_PROJECT: ${{ secrets.GCP_PROJECT_ID }}
-          GCP_LOCATION: "global"
-          GEMINI_MODEL: gemini-4-neon
         run: |
-          pip install google-genai==1.51.0 pyopenssl==25.1.0 pyyaml==6.0.2
+          # This workflow has no cloud credentials, so GCP_PROJECT is not set and
+          # dev/tools/generate-release-notes skips Gemini. The draft release gets
+          # the GitHub-generated change list instead. See docs/release.md.
 
           # This finally publishes the draft for your review
           make release-publish TAG="${{ needs.promote-images.outputs.new_tag }}"

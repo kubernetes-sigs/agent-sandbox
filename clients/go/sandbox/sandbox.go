@@ -46,13 +46,19 @@ type Sandbox struct {
 	log       logr.Logger
 
 	claimName   string
+	claimUID    k8stypes.UID
 	sandboxName string
 	sandboxUID  k8stypes.UID
-	suspended   bool // set by Suspend, cleared by Resume, Open, and Close
+	suspended   bool // set by Suspend or by Open on a suspended sandbox, cleared by Resume, a successful Open, and Close
+	released    bool // set by Disconnect and Close, cleared by a successful Open or Resume
 	podName     string
 	podIP       string
 	serviceFQDN string
 	annotations map[string]string
+
+	// terminatingClaim is a claim that rollbackOpen deleted in the foreground
+	// and that Close still waits for.
+	terminatingClaim claimRef
 
 	lifecycleSem chan struct{}
 	mu           sync.Mutex
@@ -173,6 +179,7 @@ func New(_ context.Context, opts Options) (*Sandbox, error) {
 		SandboxdGRPCPort:    opts.SandboxdGRPCPort,
 		RouterHeaders:       routerHeaders,
 		SandboxdAuthToken:   opts.SandboxdAuthToken,
+		RouterAuthToken:     opts.RouterAuthToken,
 		RequestTimeout:      opts.RequestTimeout,
 		PerAttemptTimeout:   opts.PerAttemptTimeout,
 		HTTPTransport:       opts.HTTPTransport,
@@ -264,6 +271,8 @@ func New(_ context.Context, opts Options) (*Sandbox, error) {
 // On failure after claim creation, a claim with a generated name is
 // automatically deleted; if deletion also fails, call Close() to retry.
 // A claim named by ClaimName is caller-owned and is left in place.
+// Re-opening a handle whose sandbox is suspended returns ErrNotReady and
+// keeps the handle, so Resume can bring the sandbox back.
 func (s *Sandbox) Open(ctx context.Context) (retErr error) {
 	select {
 	case s.lifecycleSem <- struct{}{}:
@@ -339,9 +348,7 @@ func (s *Sandbox) Open(ctx context.Context) (retErr error) {
 		}
 	}
 	claimName := claim.Name
-	s.mu.Lock()
-	s.claimName = claimName
-	s.mu.Unlock()
+	s.setClaim(claim)
 
 	// Resolve sandbox name (may differ from claim name with warm pool).
 	resolveStart := time.Now()
@@ -370,6 +377,7 @@ func (s *Sandbox) Open(ctx context.Context) (retErr error) {
 		return s.rollbackOpen(err)
 	}
 	s.setSuspendedLocally(false)
+	s.setReleased(false)
 
 	return nil
 }
@@ -408,10 +416,12 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 	sandboxName := s.SandboxName()
 	s.log.Info("reconnecting transport", "claim", claimName, "sandbox", sandboxName)
 
-	if err := s.k8s.verifyClaimExists(reconnCtx, claimName, s.opts.Namespace, s.tracer, s.traceServiceName); err != nil {
+	claim, err := s.k8s.verifyClaimExists(reconnCtx, claimName, s.opts.Namespace, s.tracer, s.traceServiceName)
+	if err != nil {
 		s.mu.Lock()
 		if k8serrors.IsNotFound(err) {
 			s.claimName = ""
+			s.claimUID = ""
 			s.sandboxName = ""
 			s.podName = ""
 			s.podIP = ""
@@ -431,9 +441,44 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 		recordError(span, err)
 		return fmt.Errorf("%w: %w", ErrOrphanedClaim, err)
 	}
+	s.mu.Lock()
+	wantClaimUID := s.claimUID
+	s.mu.Unlock()
+	if failure := claimIdentityFailure(claim, wantClaimUID); failure != nil {
+		if claim.UID != wantClaimUID {
+			// The name now belongs to another claim. Forget it so a later
+			// Close does not delete the replacement and GetSandbox does not
+			// return this handle as suspended.
+			s.mu.Lock()
+			s.claimName = ""
+			s.claimUID = ""
+			s.sandboxName = ""
+			s.podName = ""
+			s.podIP = ""
+			s.serviceFQDN = ""
+			s.annotations = nil
+			s.suspended = false
+			s.mu.Unlock()
+		}
+		recordError(span, failure)
+		return failure
+	}
 
 	state, err := s.k8s.verifySandboxAlive(reconnCtx, sandboxName, s.opts.Namespace, s.tracer, s.traceServiceName)
 	if err != nil {
+		if !k8serrors.IsNotFound(err) {
+			if cr := s.suspendedSandboxCR(reconnCtx, sandboxName); cr != nil {
+				// Suspended, not orphaned: there is no pod to connect to. Keep
+				// the identity so Resume can bring the sandbox back, as after
+				// this handle's own Suspend.
+				s.setState(extractState(cr))
+				s.setSuspendedLocally(true)
+				s.teardownAfterSuspend()
+				retErr := fmt.Errorf("%s: %w: sandbox %s is suspended; call Resume", s.errPrefix(), ErrNotReady, sandboxName)
+				recordError(span, retErr)
+				return retErr
+			}
+		}
 		s.mu.Lock()
 		if k8serrors.IsNotFound(err) {
 			s.sandboxName = ""
@@ -474,6 +519,7 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 	// Client.GetSandbox hand out this handle after a later Disconnect
 	// instead of re-attaching it.
 	s.setSuspendedLocally(false)
+	s.setReleased(false)
 	return nil
 }
 
@@ -483,7 +529,7 @@ func (s *Sandbox) rollbackOpen(originalErr error) error {
 	_ = s.connector.Close()
 
 	s.mu.Lock()
-	name := s.claimName
+	name, uid := s.claimName, s.claimUID
 	s.mu.Unlock()
 
 	var cleanupErr error
@@ -491,7 +537,7 @@ func (s *Sandbox) rollbackOpen(originalErr error) error {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), s.opts.CleanupTimeout)
 		defer cancel()
 
-		cleanupErr = s.k8s.deleteClaim(cleanupCtx, name, s.opts.Namespace)
+		cleanupErr = s.deleteClaim(cleanupCtx, name, uid)
 	}
 
 	s.mu.Lock()
@@ -502,6 +548,11 @@ func (s *Sandbox) rollbackOpen(originalErr error) error {
 	s.annotations = nil
 	if cleanupErr == nil {
 		s.claimName = ""
+		s.claimUID = ""
+		// A Close that interrupted this Open waits for the deletion started here.
+		if s.opts.ClaimName == "" && s.opts.WaitForTermination {
+			s.terminatingClaim = claimRef{name, uid}
+		}
 	}
 	s.mu.Unlock()
 
@@ -510,6 +561,21 @@ func (s *Sandbox) rollbackOpen(originalErr error) error {
 		return errors.Join(originalErr, fmt.Errorf("sandbox[%s/%s]: open rollback: %w", s.opts.Namespace, name, cleanupErr))
 	}
 	return originalErr
+}
+
+// claimRef identifies one SandboxClaim. The UID tells it apart from a
+// same-name replacement.
+type claimRef struct {
+	name string
+	uid  k8stypes.UID
+}
+
+// deleteClaim deletes the claim, in the foreground when WaitForTermination is set.
+func (s *Sandbox) deleteClaim(ctx context.Context, name string, uid k8stypes.UID) error {
+	if s.opts.WaitForTermination {
+		return s.k8s.deleteClaimForeground(ctx, name, s.opts.Namespace, uid)
+	}
+	return s.k8s.deleteClaim(ctx, name, s.opts.Namespace)
 }
 
 // Close deletes the SandboxClaim and cleans up resources.
@@ -534,6 +600,8 @@ func (s *Sandbox) Close(ctx context.Context) error {
 			return fmt.Errorf("sandbox[%s/%s]: close timed out waiting for lifecycle lock", s.opts.Namespace, s.ClaimName())
 		}
 	}
+
+	s.setReleased(true)
 
 	// Single deadline for all remaining cleanup (drain + delete).
 	closeDeadline := time.Now().Add(s.opts.CleanupTimeout)
@@ -570,12 +638,33 @@ func (s *Sandbox) Close(ctx context.Context) error {
 
 	// Delete claim using the remaining time budget.
 	s.mu.Lock()
-	name := s.claimName
+	name, uid := s.claimName, s.claimUID
+	terminating := s.terminatingClaim
 	s.mu.Unlock()
 
 	cleanupCtx, cancel := context.WithDeadline(context.Background(), closeDeadline)
 	defer cancel()
-	err := s.k8s.deleteClaim(cleanupCtx, name, s.opts.Namespace)
+	err := s.deleteClaim(cleanupCtx, name, uid)
+	deleteSent := err == nil
+	if err == nil && s.opts.WaitForTermination {
+		// The delete above ignores ctx so a cancelled caller still cleans
+		// up. Only the wait stops when ctx is done.
+		waitCtx, cancelWait := context.WithCancel(cleanupCtx)
+		if d, ok := ctx.Deadline(); ok {
+			waitCtx, cancelWait = context.WithDeadline(cleanupCtx, d)
+		}
+		defer cancelWait()
+		defer context.AfterFunc(ctx, func() {
+			if errors.Is(ctx.Err(), context.Canceled) {
+				cancelWait()
+			}
+		})()
+		for _, c := range []claimRef{{name, uid}, terminating} {
+			if err = s.k8s.waitForClaimDeleted(waitCtx, c.name, s.opts.Namespace, c.uid); err != nil {
+				break
+			}
+		}
+	}
 
 	s.mu.Lock()
 	s.draining = false
@@ -589,9 +678,17 @@ func (s *Sandbox) Close(ctx context.Context) error {
 	// would hand out this closed one from GetSandbox.
 	s.suspended = false
 	if err != nil && s.claimName != "" {
-		s.log.Error(err, "orphaned claim during Close, could not delete; retry Close() to clean up", "claim", s.claimName)
+		if deleteSent {
+			s.log.Error(err, "claim is still terminating after Close; retry Close() to wait again", "claim", s.claimName)
+		} else {
+			s.log.Error(err, "orphaned claim during Close, could not delete; retry Close() to clean up", "claim", s.claimName)
+		}
 	} else {
 		s.claimName = ""
+		s.claimUID = ""
+	}
+	if err == nil {
+		s.terminatingClaim = claimRef{}
 	}
 	s.mu.Unlock()
 
@@ -637,6 +734,8 @@ func (s *Sandbox) Disconnect(ctx context.Context) error {
 		return fmt.Errorf("sandbox[%s/%s]: disconnect timed out waiting for lifecycle lock", s.opts.Namespace, s.ClaimName())
 	}
 
+	s.setReleased(true)
+
 	// End lifecycle span since the session is being suspended.
 	// A subsequent Open() (reconnect) will start a new span.
 	s.mu.Lock()
@@ -653,6 +752,24 @@ func (s *Sandbox) Disconnect(ctx context.Context) error {
 // IsReady returns true if the sandbox is ready for communication.
 func (s *Sandbox) IsReady() bool {
 	return s.connector.IsConnected()
+}
+
+// setReleased records whether the caller let go of this handle with
+// Disconnect or Close and no Open or Resume has succeeded since. The managed
+// Client stops tracking only such a handle. A handle that lost its transport
+// any other way still owns its claim.
+func (s *Sandbox) setReleased(v bool) {
+	s.mu.Lock()
+	s.released = v
+	s.mu.Unlock()
+}
+
+// releasedByCaller reports the flag set by Disconnect and Close and cleared
+// by a successful Open or Resume.
+func (s *Sandbox) releasedByCaller() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.released
 }
 
 // Commands returns the command execution sub-object.
@@ -876,6 +993,13 @@ func (s *Sandbox) trackOp() func() {
 	wg.Add(1)
 	s.mu.Unlock()
 	return wg.Done
+}
+
+func (s *Sandbox) setClaim(claim *extv1beta1.SandboxClaim) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.claimName = claim.Name
+	s.claimUID = claim.UID
 }
 
 func (s *Sandbox) setState(state *sandboxState) {

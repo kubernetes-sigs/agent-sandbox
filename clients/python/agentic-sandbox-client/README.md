@@ -174,6 +174,13 @@ with SandboxClient(connection_config=SandboxLocalTunnelConnectionConfig()) as cl
     print(sandbox.commands.run("echo 'Hello from Local!'").stdout)
 ```
 
+Neither the `with` block nor the `cleanup=True` atexit hook runs when the
+process receives SIGTERM (`kill`, `docker stop`, Pod shutdown). To also delete
+tracked sandboxes on SIGTERM, call `stop = client.enable_auto_cleanup()` from
+the main thread. Cleanup is cut off after 10 seconds. An application's own
+SIGTERM handler, or an ignored SIGTERM, is left alone. `AsyncSandboxClient` has
+the same method.
+
 You can pass per-claim environment variables when creating a sandbox:
 
 ```python
@@ -349,7 +356,7 @@ For async applications (FastAPI, aiohttp, async agent orchestrators), use the `A
 Install the async extras first:
 
 ```bash
-pip install k8s-agent-sandbox[async]
+pip install "k8s-agent-sandbox[async]"
 ```
 
 The async client requires an explicit connection config — `SandboxLocalTunnelConnectionConfig`
@@ -569,8 +576,8 @@ metadata. `rest_port` and `grpc_port` select the sandboxd listeners, which defau
 to 8080 and 9090. gRPC requires sandbox-router v1.0.9 or later. The client omits
 `X-Sandbox-Pod-IP` unless `pod_ip_routing` is true, so the router selects the
 current Pod from its cache or DNS. Leave the default for `scoped-token`, which
-rejects that header. Set `pod_ip_routing=True` only when the router cache is
-disabled and the Sandbox has no Service.
+rejects that header. Current routers ignore the header. Set `pod_ip_routing=True` only
+for an older router with the cache disabled and a Sandbox without a Service.
 
 ```python
 from k8s_agent_sandbox import SandboxClient, SandboxdRouterTunnelConnectionConfig

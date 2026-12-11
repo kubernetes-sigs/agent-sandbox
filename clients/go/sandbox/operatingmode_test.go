@@ -31,6 +31,8 @@ import (
 
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	fakeagents "sigs.k8s.io/agent-sandbox/clients/k8s/clientset/versioned/fake"
+	fakeextensions "sigs.k8s.io/agent-sandbox/clients/k8s/extensions/clientset/versioned/fake"
+	extv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 )
 
 // seedGeneration is the metadata.generation the test CRs are seeded with.
@@ -360,6 +362,133 @@ func TestSandbox_Suspend_CanceledContextIsNotErrTimeout(t *testing.T) {
 	}
 }
 
+func TestSandbox_Open_SuspendedSandbox(t *testing.T) {
+	cr := newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeSuspended, suspendedCond(seedGeneration))
+	sb, _ := newSuspendTestSandbox(t, cr, false)
+	sb.k8s.ExtensionsClient = fakeextensions.NewClientset(&extv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: "default"},
+	}).ExtensionsV1beta1()
+	sb.claimName = "claim-1"
+
+	err := sb.Open(context.Background())
+	if !errors.Is(err, ErrNotReady) || errors.Is(err, ErrOrphanedClaim) {
+		t.Fatalf("Open on a suspended sandbox = %v, want ErrNotReady and not ErrOrphanedClaim", err)
+	}
+	if !sb.suspendedLocally() {
+		t.Error("handle not marked suspended")
+	}
+	if sb.SandboxName() != "sbx-1" || sb.sandboxUID != cr.UID {
+		t.Errorf("identity = %q/%q, want sbx-1/%q", sb.SandboxName(), sb.sandboxUID, cr.UID)
+	}
+	if sb.PodName() != "" {
+		t.Errorf("PodName = %q, want empty while suspended", sb.PodName())
+	}
+}
+
+// newGetSandboxTestClient returns a Client whose fakes hold claim-1 bound to
+// cr, so GetSandbox takes the re-attach path.
+func newGetSandboxTestClient(t *testing.T, cr *sandboxv1beta1.Sandbox) (*Client, *fakeextensions.Clientset) {
+	t.Helper()
+	agentsCS := fakeagents.NewSimpleClientset()
+	if err := agentsCS.Tracker().Create(sandboxGVR, cr, cr.Namespace); err != nil {
+		t.Fatalf("seed sandbox CR: %v", err)
+	}
+	extCS := fakeextensions.NewClientset(&extv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: "default", UID: testClaimUID("claim-1")},
+		Status:     extv1beta1.SandboxClaimStatus{SandboxStatus: extv1beta1.SandboxStatus{Name: cr.Name}},
+	})
+	opts := Options{
+		Namespace:           "default",
+		APIURL:              "http://localhost:9999",
+		SandboxReadyTimeout: 3 * time.Second,
+		Quiet:               true,
+	}
+	opts.setDefaults()
+	opts.K8sHelper = &K8sHelper{
+		AgentsClient:     agentsCS.AgentsV1beta1(),
+		ExtensionsClient: extCS.ExtensionsV1beta1(),
+		Log:              logr.Discard(),
+	}
+	c, err := NewClient(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	return c, extCS
+}
+
+func TestClient_GetSandbox_Suspended(t *testing.T) {
+	terminating := newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeSuspended, suspendedCond(seedGeneration))
+	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	terminating.Finalizers = []string{"test"}
+
+	tests := []struct {
+		name          string
+		cr            *sandboxv1beta1.Sandbox
+		wantSuspended bool
+	}{
+		{"suspended", newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeSuspended, suspendedCond(seedGeneration)), true},
+		{"suspended and terminating", terminating, false},
+		{"running but not ready", newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeRunning), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, _ := newGetSandboxTestClient(t, tt.cr)
+			sb, err := c.GetSandbox(context.Background(), "claim-1", "default")
+			if !tt.wantSuspended {
+				if !errors.Is(err, ErrOrphanedClaim) {
+					t.Fatalf("GetSandbox = %v, want ErrOrphanedClaim", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GetSandbox: %v", err)
+			}
+			if !sb.suspendedLocally() || sb.IsReady() {
+				t.Errorf("suspended=%v IsReady=%v, want true/false", sb.suspendedLocally(), sb.IsReady())
+			}
+			if keys := c.ListActiveSandboxes(); len(keys) != 1 {
+				t.Errorf("ListActiveSandboxes = %v, want the suspended claim tracked", keys)
+			}
+		})
+	}
+}
+
+// A suspended handle that a concurrent caller registers while this
+// GetSandbox is attaching must be adopted, not replaced.
+func TestClient_GetSandbox_Suspended_AdoptsRacingSuspendedHandle(t *testing.T) {
+	cr := newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeSuspended, suspendedCond(seedGeneration))
+	c, extCS := newGetSandboxTestClient(t, cr)
+	key := Key{Namespace: "default", ClaimName: "claim-1"}
+	tracked := &Sandbox{log: logr.Discard(), connector: &connector{}, suspended: true}
+
+	// The second claim get comes from resolveSandboxName, after GetSandbox
+	// checked the registry and before it registers its own handle.
+	var getCalls int
+	extCS.PrependReactor("get", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		getCalls++
+		if getCalls == 2 {
+			c.mu.Lock()
+			c.registry[key] = tracked
+			c.mu.Unlock()
+		}
+		return false, nil, nil
+	})
+
+	got, err := c.GetSandbox(context.Background(), "claim-1", "default")
+	if err != nil {
+		t.Fatalf("GetSandbox: %v", err)
+	}
+	if got != tracked {
+		t.Error("GetSandbox replaced the racing suspended handle instead of adopting it")
+	}
+	c.mu.Lock()
+	registered := c.registry[key]
+	c.mu.Unlock()
+	if registered != tracked {
+		t.Error("registry no longer holds the racing suspended handle")
+	}
+}
+
 func TestSandbox_Resume_WaitsForControllerObservation(t *testing.T) {
 	// A Ready=True left over from before the suspension (older observed
 	// generation, e.g. an interrupted Suspend that never killed the pod
@@ -425,9 +554,13 @@ func TestSandbox_Resume_Running_Disconnected_Reconnects(t *testing.T) {
 	cr := newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeRunning, readyCond(seedGeneration))
 	cr.Status.PodIPs = []string{"10.0.0.5"}
 	sb, cs := newSuspendTestSandbox(t, cr, false)
+	sb.setReleased(true)
 
 	if err := sb.Resume(context.Background()); err != nil {
 		t.Fatalf("Resume on disconnected running sandbox: %v", err)
+	}
+	if sb.releasedByCaller() {
+		t.Error("handle is still marked released after Resume")
 	}
 	if hasPatchAction(cs) {
 		t.Error("Resume patched an already running sandbox; want no patch")
@@ -437,6 +570,25 @@ func TestSandbox_Resume_Running_Disconnected_Reconnects(t *testing.T) {
 	}
 	if sb.PodIP() != "10.0.0.5" {
 		t.Errorf("PodIP = %q, want 10.0.0.5", sb.PodIP())
+	}
+}
+
+func TestSandbox_Resume_Failed_KeepsReleasedFlag(t *testing.T) {
+	// A Resume that fails before reaching the sandbox must leave a
+	// disconnected handle released, so Client.DeleteAll leaves its claim
+	// alone.
+	cr := newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeRunning, readyCond(seedGeneration))
+	sb, cs := newSuspendTestSandbox(t, cr, false)
+	sb.setReleased(true)
+	cs.PrependReactor("get", "sandboxes", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver unavailable")
+	})
+
+	if err := sb.Resume(context.Background()); err == nil {
+		t.Fatal("Resume succeeded, want an error")
+	}
+	if !sb.releasedByCaller() {
+		t.Error("handle is no longer marked released after a failed Resume")
 	}
 }
 
@@ -628,6 +780,21 @@ func TestSandbox_Close_ClearsSuspendedFlag(t *testing.T) {
 	if c.suspendedLocally() {
 		t.Error("handle is still tracked as suspended after Close")
 	}
+	if !c.releasedByCaller() {
+		t.Error("handle is not marked released after Close")
+	}
+
+	// Opening the closed handle again creates a new claim that the handle
+	// owns.
+	if err := c.Open(ctx); err != nil {
+		t.Fatalf("Open after Close: %v", err)
+	}
+	if c.releasedByCaller() {
+		t.Error("handle is still marked released after Open on a closed handle")
+	}
+	if err := c.Close(ctx); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
 }
 
 func TestOpen_Reconnect_ClearsSuspendedFlag(t *testing.T) {
@@ -658,8 +825,42 @@ func TestOpen_Reconnect_ClearsSuspendedFlag(t *testing.T) {
 	if c.suspendedLocally() {
 		t.Error("handle is still tracked as suspended after a successful reconnect")
 	}
+	if c.releasedByCaller() {
+		t.Error("handle is still marked released after a successful reconnect")
+	}
 	if err := c.Close(ctx); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestOpen_FailedReconnect_KeepsReleasedFlag(t *testing.T) {
+	// The caller disconnected, then a reconnect failed before reaching the
+	// sandbox. The handle must stay released so Client.DeleteAll leaves the
+	// claim alone, as it did before the reconnect attempt.
+	opts := defaultTestOpts()
+	c, agentsCS, extensionsCS := newTestSandbox(opts)
+	sb := readySandbox("sb")
+	setupWatchWithReactor(agentsCS, extensionsCS, sb)
+	agentsCS.PrependReactor("get", "sandboxes", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, sb, nil
+	})
+
+	ctx := context.Background()
+	if err := c.Open(ctx); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := c.Disconnect(ctx); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("apiserver unavailable")
+	})
+
+	if err := c.Open(ctx); err == nil {
+		t.Fatal("reconnect Open succeeded, want an error")
+	}
+	if !c.releasedByCaller() {
+		t.Error("handle is no longer marked released after a failed reconnect")
 	}
 }
 

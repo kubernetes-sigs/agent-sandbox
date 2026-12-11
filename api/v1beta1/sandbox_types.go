@@ -187,6 +187,9 @@ const (
 	// Pod, Service and PVC it creates or adopts for a Sandbox. Its value is the
 	// hash of the Sandbox name.
 	SandboxNameHashLabel = "agents.x-k8s.io/sandbox-name-hash"
+	// SandboxUIDLabel identifies the Sandbox incarnation backing a Pod.
+	// Controller-managed Services select Pods using this label.
+	SandboxUIDLabel = "agents.x-k8s.io/sandbox-uid"
 )
 
 type PodMetadata struct {

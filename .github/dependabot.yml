@@ -124,18 +124,6 @@ updates:
       - "*"
 
 - package-ecosystem: "docker"
-  directory: "/examples/hello-world-sandbox"
-  schedule:
-    interval: "weekly"
-  labels:
-  - "dependencies"
-  - "ok-to-test"
-  groups:
-    docker-dependencies:
-      patterns:
-      - "*"
-
-- package-ecosystem: "docker"
   directory: "/examples/python-runtime-sandbox"
   schedule:
     interval: "weekly"

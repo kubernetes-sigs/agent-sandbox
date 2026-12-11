@@ -3,7 +3,7 @@
 # runs continuously and is reached over the network via sandbox-router.
 FROM python:3.11-slim
 
-RUN pip install --no-cache-dir "mcp==1.27.2"
+RUN pip install --no-cache-dir "mcp==1.30.0"
 
 RUN install -d -m 0755 -o 1000 -g 1000 /app
 COPY --chown=1000:1000 --chmod=644 mcp_server.py /app/mcp_server.py

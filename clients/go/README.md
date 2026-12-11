@@ -82,7 +82,9 @@ Use this for local development or CI. If you omit `GatewayName` and `APIURL`, th
 automatically establishes an SPDY port-forward tunnel to the Router Service.
 
 ```go
-client, err := sandbox.NewClient(ctx, sandbox.Options{})
+client, err := sandbox.NewClient(ctx, sandbox.Options{
+    RouterNamespace: "agent-sandbox-system",
+})
 if err != nil { log.Fatal(err) }
 defer client.DeleteAll(ctx)
 
@@ -124,7 +126,8 @@ If your sandbox runtime listens on a port other than 8888, specify `ServerPort`.
 
 ```go
 client, err := sandbox.NewClient(ctx, sandbox.Options{
-    ServerPort: 3000,
+    ServerPort:      3000,
+    RouterNamespace: "agent-sandbox-system",
 })
 ```
 
@@ -324,7 +327,9 @@ client, err := sandbox.NewClient(ctx, sandbox.Options{
 ### Multi-Sandbox Management
 
 ```go
-client, err := sandbox.NewClient(ctx, sandbox.Options{})
+client, err := sandbox.NewClient(ctx, sandbox.Options{
+    RouterNamespace: "agent-sandbox-system",
+})
 stop := client.EnableAutoCleanup() // cleanup on SIGINT/SIGTERM
 defer stop()
 defer client.DeleteAll(ctx)
@@ -341,7 +346,7 @@ for _, key := range client.ListActiveSandboxes() {
 sb, _ := client.GetSandbox(ctx, sb1.ClaimName(), "default")
 
 // Label the claims a client creates (Options.Labels), then list by label
-labeled, err := sandbox.NewClient(ctx, sandbox.Options{Labels: map[string]string{"app": "agent"}})
+labeled, err := sandbox.NewClient(ctx, sandbox.Options{Labels: map[string]string{"app": "agent"}, RouterNamespace: "agent-sandbox-system"})
 if err != nil { log.Fatal(err) }
 defer labeled.DeleteAll(ctx)
 
@@ -353,7 +358,7 @@ if err != nil { log.Fatal(err) }
 fmt.Println(names) // includes sb3.ClaimName()
 
 // Expire claims on their own (Options.ShutdownAfter)
-ttl, err := sandbox.NewClient(ctx, sandbox.Options{ShutdownAfter: time.Hour})
+ttl, err := sandbox.NewClient(ctx, sandbox.Options{ShutdownAfter: time.Hour, RouterNamespace: "agent-sandbox-system"})
 if err != nil { log.Fatal(err) }
 defer ttl.DeleteAll(ctx)
 
@@ -362,12 +367,15 @@ defer ttl.DeleteAll(ctx)
 // extv1beta1 is imported as:
 //   extv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 keep, err := sandbox.NewClient(ctx, sandbox.Options{
-    ShutdownAfter:  time.Hour,
-    ShutdownPolicy: extv1beta1.ShutdownPolicyRetain,
+    ShutdownAfter:   time.Hour,
+    ShutdownPolicy:  extv1beta1.ShutdownPolicyRetain,
+    RouterNamespace: "agent-sandbox-system",
 })
 if err != nil { log.Fatal(err) }
 defer keep.DeleteAll(ctx)
 ```
+
+Passing an empty namespace uses the client's `Options.Namespace`.
 
 ## Configuration
 
@@ -390,13 +398,22 @@ All options are documented on the `Options` struct in
   `in-cluster-service`, or `in-cluster-pod-ip`. `router-port-forward`
   port-forwards the sandbox-router, which proxies sandboxd's REST and gRPC
   APIs. gRPC (`Run`, `Start`, and watchers) needs sandbox-router v1.0.9 or
-  later. The router's `ProxyTimeout` caps each REST request. Set `DisablePodIPRouting: true` to route by cache or
-  DNS instead of a stored pod IP when the router has `--cache-enabled` or the
-  Sandbox has a headless Service.
+  later. The router's `ProxyTimeout` caps each REST request. Current routers dial the stored pod IP only
+  when it is a loopback address. With an older router, set
+  `DisablePodIPRouting: true` to route by cache or DNS instead of a stored pod
+  IP when the router has `--cache-enabled` or the Sandbox has a headless
+  Service. Also set it with `--authz-mode=scoped-token`, which rejects requests
+  that carry the header.
 - `SandboxdAuthToken`: token for a sandboxd started with `--auth-token-sha256`
   or `--auth-token-file` (`RuntimeSandboxd` only). The SDK sends it as
   `Authorization: Bearer`, or as `X-Sandboxd-Token` with `router-port-forward`
   because the router strips `Authorization`. It is not encrypted on the wire.
+- `RouterAuthToken`: the sandbox-router's own token, for a router started with
+  `--authz-mode=tokenreview` or `scoped-token`. Requires `router-port-forward`.
+  The SDK sends it as `Authorization: Bearer`, and the router strips it before
+  forwarding. A [scoped token](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/README.md#scoped-token-authorizer)
+  binds one Sandbox, so use one `Client` per Sandbox and set
+  `DisablePodIPRouting: true`.
 - `RouterNamespace`: namespace of `sandbox-router-svc` for the port-forward
   modes that go through the router. Defaults to the claim namespace. Set it to
   `agent-sandbox-system` when using the shipped router manifests, which deploy
@@ -515,6 +532,10 @@ This is useful for suspending a session (e.g., between user requests in a
 web service) while keeping the sandbox warm. `Close()` deletes the claim;
 `Disconnect(ctx)` preserves it.
 
+Set `Options.WaitForTermination` to make `Close()` return only after the claim
+is gone. Foreground deletion holds the claim only for dependents the garbage
+collector has already seen, so this does not promise the Pod has stopped.
+
 ## Suspend and Resume
 
 `Suspend()` asks the controller to stop the sandbox: it sets the Sandbox's
@@ -544,6 +565,15 @@ if err := sb.Resume(ctx); err != nil { log.Fatal(err) }
 result, err := sb.Run(ctx, "echo back online")
 if err != nil { log.Fatal(err) }
 fmt.Println(result.Stdout)
+```
+
+Another `Client` can re-attach to a suspended sandbox with `GetSandbox`. The
+returned handle is not ready until `Resume` brings the sandbox back:
+
+```go
+sb, err := client.GetSandbox(ctx, claimName, namespace)
+if err != nil { log.Fatal(err) }
+if err := sb.Resume(ctx); err != nil { log.Fatal(err) }
 ```
 
 Each wait defaults to `SandboxReadyTimeout` (180s); pass `WithTimeout` to
@@ -649,7 +679,7 @@ returns `ErrOrphanedClaim`; retry `sb.Close()` first if cleanup previously faile
 
 | Error | Meaning |
 |-------|---------|
-| `ErrNotReady` | Sandbox handle is not open or transport died. Call `Open()`. |
+| `ErrNotReady` | Sandbox handle is not open or transport died. Call `Open()`, or `Resume()` if the sandbox is suspended. |
 | `ErrAlreadyOpen` | `Open()` called on an already-open Sandbox handle. Reuse the handle, or call `Disconnect()` before reconnecting if a new transport is needed. |
 | `ErrOrphanedClaim` | A claim could not be cleaned up, or claim/sandbox verification failed during reconnect. Inspect the cause before deciding to delete the claim; see Port-Forward Recovery. |
 | `ErrTimeout` | Sandbox or Gateway did not become ready within the configured timeout. |
@@ -730,3 +760,10 @@ go test ./clients/go/sandbox/ -tags=integration -v -timeout=300s \
 go test ./clients/go/sandbox/ -tags=integration -v -timeout=300s \
     -args --api-url=http://sandbox-router-svc.agent-sandbox-system.svc.cluster.local:8080
 ```
+
+## GKE Pod Snapshots
+
+The opt-in [`gkeextensions/snapshots`](gkeextensions/snapshots/) package adds
+GKE Pod Snapshot support: snapshot a running sandbox, suspend with a
+snapshot, resume from the latest snapshot, or restore a specific one. It
+requires the GKE Pod Snapshot Controller; see the package README for setup.

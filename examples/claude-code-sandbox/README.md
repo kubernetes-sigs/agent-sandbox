@@ -2,6 +2,8 @@
 
 Run [Claude Code](https://docs.anthropic.com/en/docs/claude-code) headlessly inside an Agent Sandbox and drive it entirely from the Python SDK: one-shot `-p` runs, JSON output parsing for `session_id`, and `--resume` for multi-turn conversations. A PVC-backed `~/.claude` keeps session state for the lifetime of the sandbox.
 
+This directory also contains examples for two other coding-agent CLIs, each in its own subdirectory with its own image and manifests. See [Variant: OpenCode](#variant-opencode) and [Variant: Pi](#variant-pi). The sections before them describe the Claude Code example.
+
 ## What this demonstrates
 
 - The **headless coding-agent pattern**: `claude -p "<prompt>" --output-format json` returns `result`, `session_id`, and usage in one JSON object; `claude -p ... --resume <session_id>` continues the same conversation. This is the building block for agents-orchestrating-agents.
@@ -181,6 +183,214 @@ a template with active workloads that still need DNS access.
 | `claude command timed out` | Raise `COMMAND_TIMEOUT` in `run_claude.py` (keep < router proxy timeout) or use a faster model via `ANTHROPIC_MODEL` |
 | 502/504 from the router | Turn exceeded `--proxy-timeout`; see above |
 
+## Variant: OpenCode
+
+The `opencode-sandbox/` directory runs [OpenCode](https://opencode.ai/), an open-source AI coding agent. Its image installs the official `opencode-ai` CLI on the same base image as the Claude Code image, and it runs prompts non-interactively with `opencode run`. The variant differs from the Claude Code example in three ways:
+
+- It needs no API key. By default OpenCode uses its free [OpenCode Zen](https://opencode.ai/docs/zen/) model, and every key in the `opencode-api-keys` Secret is optional.
+- It includes a plain `Sandbox` that you drive with `kubectl exec`, either with a one-shot `opencode run` or with the interactive TUI. This kubectl path needs only the core controller.
+- Its SDK driver claims a warm sandbox and runs one `opencode run` turn. It does not suspend the sandbox or resume a session, so the PyPI release of the SDK is enough. Install it with `pip install k8s-agent-sandbox` on Python ≥ 3.11. The SDK path still needs the extension CRDs and the Sandbox Router from [Prerequisites](#prerequisites).
+
+> **Warning:** The free model is offered for a limited time. Do not send private code, credentials, or other confidential data to it; review the provider's data-use terms first. To use a different model, pass `--model <provider/model>` to `opencode run` (kubectl path) or export `OPENCODE_MODEL` on your machine before running `run_opencode.py` (SDK path).
+
+Run the commands in this section from `examples/claude-code-sandbox/opencode-sandbox`.
+
+| File | Purpose |
+| --- | --- |
+| `Dockerfile` | `opencode-sandbox:v1` — python-runtime-sandbox base (SDK data plane on :8888) + Node 24 + `opencode-ai@1.19.5` |
+| `sandbox.yaml` | kubectl path: plain `Sandbox` with `stdin`/`tty`, workspace and state PVCs, optional Secret env |
+| `template.yaml` | SDK path: `SandboxTemplate` with `:8888` probes and optional Secret env |
+| `warmpool.yaml` | SDK path: `SandboxWarmPool` `opencode-pool` with 1 warm replica |
+| `run_opencode.py` | SDK path: claims a warm sandbox and runs one `opencode run` turn via the SDK |
+| `run-test-kind.sh` | SDK path: build + kind load + apply + wait, one command |
+
+### Optional: create the OpenCode API key Secret
+
+Skip this to use the free default model. Otherwise create the Secret once, in the same namespace where you deploy the resources (`SANDBOX_NAMESPACE` for `run-test-kind.sh`; `default` here). Use `--from-file` so keys stay out of shell history, and include only the keys you need:
+
+```bash
+kubectl -n "${SANDBOX_NAMESPACE:-default}" create secret generic opencode-api-keys \
+  --from-file=ANTHROPIC_API_KEY=/path/to/anthropic-api-key
+# Optional OpenCode Zen key:
+#   --from-literal=OPENCODE_API_KEY=...
+```
+
+### OpenCode kubectl path
+
+Build and load the image, then apply the Sandbox:
+
+```bash
+docker build -t opencode-sandbox:v1 .
+kind load docker-image opencode-sandbox:v1 --name "${KIND_CLUSTER_NAME:-agent-sandbox}"  # kind only
+kubectl -n "${SANDBOX_NAMESPACE:-default}" apply -f sandbox.yaml
+kubectl -n "${SANDBOX_NAMESPACE:-default}" wait --for=condition=Ready pod/opencode-sandbox --timeout=300s
+```
+
+The commands assume the current kubectl context points at the cluster you loaded the image into. On kind with a custom cluster name, add `--context "kind-${KIND_CLUSTER_NAME:-agent-sandbox}"` to every `kubectl` command below.
+
+Run a prompt non-interactively (the `Sandbox` CR creates a pod with the same name):
+
+```bash
+kubectl -n "${SANDBOX_NAMESPACE:-default}" exec pod/opencode-sandbox -- \
+  opencode run "Compute 1+1 and reply with only the final number."
+```
+
+Or start the interactive OpenCode TUI:
+
+```bash
+kubectl -n "${SANDBOX_NAMESPACE:-default}" exec -it pod/opencode-sandbox -- opencode
+```
+
+**Non-kind clusters:** push `opencode-sandbox:v1` to a registry you control, then edit `image:` in `sandbox.yaml` (and `template.yaml` for the SDK path) before applying.
+
+### OpenCode Python SDK path (warm pool)
+
+```bash
+# Build, load into kind, apply template + warmpool, wait for the warm pod
+./run-test-kind.sh
+
+# Claim a warm sandbox and run one opencode turn
+SANDBOX_KUBE_CONTEXT="kind-${KIND_CLUSTER_NAME:-agent-sandbox}" \
+SANDBOX_NAMESPACE="${SANDBOX_NAMESPACE:-default}" \
+python3 run_opencode.py
+```
+
+Expected tail of the output:
+
+```text
+[stdout] ... 2 ...
+SUCCESS: opencode run completed inside the sandbox.
+```
+
+`run_opencode.py` honors `SANDBOX_NAMESPACE` (default `default`), `SANDBOX_WARMPOOL_NAME` (default `opencode-pool`), `SANDBOX_KUBE_CONTEXT` (unset uses the current context), and `OPENCODE_MODEL` (default `opencode/deepseek-v4.1-flash-free`). All four are read from the client host environment; `OPENCODE_MODEL` is passed as `opencode run --model`.
+
+### Clean up the OpenCode resources
+
+Use the same namespace the resources were deployed to, and add the `--context` flag on kind as noted above:
+
+```bash
+# kubectl path
+kubectl -n "${SANDBOX_NAMESPACE:-default}" delete -f sandbox.yaml
+kubectl -n "${SANDBOX_NAMESPACE:-default}" delete pvc -l sandbox=opencode-sandbox --ignore-not-found
+
+# SDK path (run_opencode.py terminates its own claim; clean up stragglers by name)
+kubectl -n "${SANDBOX_NAMESPACE:-default}" delete -f warmpool.yaml -f template.yaml
+kubectl -n "${SANDBOX_NAMESPACE:-default}" get sandboxclaim                 # list any remaining claims
+# kubectl -n "${SANDBOX_NAMESPACE:-default}" delete sandboxclaim <name>     # delete stragglers individually
+
+# Optional Secret
+kubectl -n "${SANDBOX_NAMESPACE:-default}" delete secret opencode-api-keys --ignore-not-found
+```
+
+### OpenCode configuration
+
+- **Different provider/model:** the OpenCode CLI selects models via its `--model` flag or config file, not via a pod environment variable. Pass `--model <provider/model>` to `opencode run` (kubectl path), or export `OPENCODE_MODEL` on the client host for `run_opencode.py`. Put the matching API key into the `opencode-api-keys` Secret. See [OpenCode Providers](https://opencode.ai/docs/providers) for per-provider environment variables and [OpenCode Models](https://opencode.ai/docs/models/) for model selection.
+- **PVC sizes:** edit `volumeClaimTemplates` in `sandbox.yaml` / `template.yaml`.
+- **Newer OpenCode:** bump the version in `Dockerfile` (`opencode-ai@<new-version>`) and rebuild.
+- **CLI reference:** [OpenCode CLI](https://opencode.ai/docs/cli/) documents installation and the non-interactive `run` command.
+
+## Variant: Pi
+
+The `pi-code-agent/` directory runs [Pi](https://github.com/earendil-works/pi), a terminal-based coding agent from Earendil Works. It mirrors Pi's [Plain Docker](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/containerization.md#plain-docker) containerization pattern, adapted to the `Sandbox` CRD. The variant differs from the Claude Code example in three ways:
+
+- Its image starts from `node:24-bookworm-slim` and runs `pi` as the entrypoint. It does not include the Python runtime that the SDK drives, so you attach to the Pi TUI with `kubectl attach`.
+- It uses one plain `Sandbox`, so it needs only the core controller.
+- Its second PVC backs `/root/.pi/agent`, where Pi keeps its settings and sessions.
+
+You need Docker, an Anthropic API key, and [kind](https://kind.sigs.k8s.io/) if you use the quick path. Run the commands in this section from `examples/claude-code-sandbox/pi-code-agent`.
+
+- `Dockerfile`: Builds `pi-sandbox:local` from `node:24-bookworm-slim`, installing `@earendil-works/pi-coding-agent@0.84.1`.
+- `sandbox.yaml`: The `Sandbox` manifest. Two PVCs (`/workspace` for code, `/root/.pi/agent` for Pi's own settings/sessions), `ANTHROPIC_API_KEY` injected from a Secret, `stdin`/`tty` enabled so you can attach to the Pi TUI.
+- `run-test-kind.sh`: Build, load into kind, apply, and wait — one command end-to-end.
+
+### Create the Pi API key Secret
+
+`sandbox.yaml` requires the `ANTHROPIC_API_KEY` key of this Secret before the Pod can start:
+
+```bash
+kubectl create secret generic pi-code-agent-api-keys \
+  --from-file=ANTHROPIC_API_KEY=/path/to/anthropic-api-key
+```
+
+### Deploy the Pi Sandbox
+
+On kind, run the script:
+
+```bash
+./run-test-kind.sh
+```
+
+This builds the image, loads it into the kind cluster (default name `agent-sandbox`, override with `KIND_CLUSTER_NAME=...`), applies `sandbox.yaml`, and waits for the pod to become Ready. The script uses the current kubectl context and namespace.
+
+To deploy by hand, build the image and apply the manifest:
+
+```bash
+# Build the image
+docker build -t pi-sandbox:local .
+
+# Apply the Sandbox manifest
+kubectl apply -f sandbox.yaml
+```
+
+**kind users** — load the image into the cluster before applying the manifest (or use `./run-test-kind.sh`, which does this for you):
+
+```bash
+kind load docker-image pi-sandbox:local --name "${KIND_CLUSTER_NAME:-agent-sandbox}"
+```
+
+**Non-kind clusters (Minikube, GKE, EKS, ...)** — `sandbox.yaml` references `pi-sandbox:local`, which is a node-local image. For clusters that cannot see your local Docker daemon, push the image to a registry and update the `image:` field in `sandbox.yaml` before applying:
+
+```bash
+# Example: push to a registry you control
+docker tag pi-sandbox:local REGISTRY/pi-sandbox:0.84.1
+docker push REGISTRY/pi-sandbox:0.84.1
+
+# Edit sandbox.yaml: replace `image: pi-sandbox:local` with `image: REGISTRY/pi-sandbox:0.84.1`
+kubectl apply -f sandbox.yaml
+```
+
+Verify the deployment:
+
+```bash
+kubectl get sandboxes
+kubectl get pods -l sandbox=pi-code-agent
+```
+
+You should see a pod named `pi-code-agent` (matching `Sandbox.metadata.name`).
+
+### Interact with Pi
+
+Pi is a terminal TUI; attach to the running container:
+
+```bash
+POD_NAME="$(kubectl get pods -l sandbox=pi-code-agent -o jsonpath='{.items[0].metadata.name}')"
+kubectl attach -it "${POD_NAME}"
+```
+
+Detach without killing Pi: press `Ctrl+P`, then `Ctrl+Q`.
+
+### Clean up the Pi resources
+
+```bash
+kubectl delete -f sandbox.yaml
+kubectl delete secret pi-code-agent-api-keys
+```
+
+The PVCs are retained by default. To delete them as well:
+
+```bash
+kubectl delete pvc -l sandbox=pi-code-agent
+```
+
+### Pi configuration
+
+- **Different API provider:** Pi supports multiple providers. Add additional env vars (e.g., `OPENAI_API_KEY`) to `sandbox.yaml` and create corresponding entries in the Secret.
+- **Different PVC sizes:** edit `volumeClaimTemplates` in `sandbox.yaml`.
+- **Tighter security:** add a `securityContext` to the container spec (see `examples/openclaw-gvisor-sandbox/openclaw-template.yaml` for an example).
+- **Newer Pi version:** bump the version in `Dockerfile` (`@earendil-works/pi-coding-agent@<new-version>`) and rebuild.
+
 ## Acknowledgements
 
 The headless JSON + session-resume flow is adapted from the [OpenSandbox `claude-code` example](https://github.com/opensandbox-group/OpenSandbox/tree/main/examples/claude-code) (Apache-2.0), rewritten against the Agent Sandbox CRDs and Python SDK.
+
+The OpenCode variant is adapted from the [OpenSandbox `opencode` example](https://github.com/opensandbox-group/OpenSandbox/tree/main/examples/opencode) (Apache-2.0), rewritten against the Agent Sandbox CRDs and Python SDK.

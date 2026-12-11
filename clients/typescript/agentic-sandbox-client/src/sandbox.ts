@@ -13,6 +13,7 @@
 // limitations under the License.
 
 import type * as k8s from "@kubernetes/client-node";
+import { Watch } from "@kubernetes/client-node";
 import {
   ProcessHandle,
   type ProcessSession,
@@ -57,6 +58,7 @@ import {
 } from "./exceptions.js";
 import { SandboxFiles } from "./files.js";
 import { noopLogger } from "./logger.js";
+import { MetricsManager, recordLatency } from "./metrics.js";
 import {
   ProcessClient,
   type ProcessSpec,
@@ -107,6 +109,101 @@ export function readConditions(
 ): Array<Record<string, string>> {
   const status = (obj?.status as Record<string, unknown>) ?? {};
   return (status.conditions as Array<Record<string, string>>) ?? [];
+}
+
+/**
+ * True when a Watch `done(err)` signals the stream ended without a real
+ * failure, so the caller should re-GET and restart the watch from a fresh
+ * resourceVersion rather than surface the error:
+ *  - `done(null)`: the server closed the long-poll connection normally;
+ *  - AbortError: our own AbortController firing (deadline or success);
+ *  - TimeoutError: @kubernetes/client-node 2.x aborts every watch after its
+ *    30s request timeout — far shorter than the public ready-wait budget;
+ *  - 410 Gone: the supplied resourceVersion has been compacted away.
+ * @internal Not part of the public API.
+ */
+export function isWatchCleanClose(err: unknown): boolean {
+  if (!err) return true;
+  if (
+    err instanceof Error &&
+    (err.name === "AbortError" || err.name === "TimeoutError")
+  ) {
+    return true;
+  }
+  const code =
+    (err as { statusCode?: number; code?: number }).statusCode ??
+    (err as { statusCode?: number; code?: number }).code;
+  return code === 410;
+}
+
+/**
+ * Runs one watch on the Sandbox named `sandboxName` and resolves with the
+ * first result `onEvent` returns. Never rejects.
+ * @internal Not part of the public API.
+ */
+export function watchSandboxOnce<R>(args: {
+  kubeConfig: k8s.KubeConfig;
+  namespace: string;
+  sandboxName: string;
+  /** The watch reports changes made after this version. */
+  resourceVersion: string | undefined;
+  remainingMs: number;
+  /** Ends the watch with `closed` when it aborts. */
+  signal?: AbortSignal;
+  /** Returns the result that ends the watch, or undefined to keep watching. */
+  onEvent: (type: string, obj: Record<string, unknown>) => R | undefined;
+  /**
+   * The result when the watch ends without a failure (see
+   * {@link isWatchCleanClose}), or when `remainingMs` or `signal` ends it.
+   */
+  closed: R;
+  /** The result when the watch fails. */
+  failed: (err: Error) => R;
+}): Promise<R> {
+  const { signal } = args;
+  return new Promise((resolve) => {
+    let abortController: AbortController | undefined;
+    let settled = false;
+    const settle = (result: R) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      abortController?.abort();
+      resolve(result);
+    };
+    const onAbort = () => settle(args.closed);
+    const timer = setTimeout(onAbort, args.remainingMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const fail = (err: unknown) =>
+      settle(args.failed(err instanceof Error ? err : new Error(String(err))));
+
+    new Watch(args.kubeConfig)
+      .watch(
+        `/apis/${SANDBOX_API_GROUP}/${SANDBOX_API_VERSION}/namespaces/${args.namespace}/${SANDBOX_PLURAL_NAME}`,
+        {
+          fieldSelector: `metadata.name=${args.sandboxName}`,
+          resourceVersion: args.resourceVersion,
+        },
+        (type: string, obj: Record<string, unknown>) => {
+          if (type === "ERROR") {
+            // Usually 410 Gone: the resourceVersion was compacted away.
+            settle(args.closed);
+            return;
+          }
+          const result = args.onEvent(type, obj);
+          if (result !== undefined) settle(result);
+        },
+        (err: unknown) => {
+          if (isWatchCleanClose(err)) settle(args.closed);
+          else fail(err);
+        },
+      )
+      .then((ac) => {
+        if (settled) ac.abort();
+        else abortController = ac;
+      }, fail);
+  });
 }
 
 /**
@@ -347,6 +444,24 @@ function validateConnectivity(
   return value;
 }
 
+/**
+ * The discovery metric's mode label. The tunnel modes use the Go and Python
+ * SDKs' labels: the apiserver tunnel to sandboxd on the pod is
+ * `sandboxd_pod_tunnel`, and the tunnel through the sandbox-router is
+ * `port_forward`. The in-cluster values are the underscore form of the
+ * connectivity names, as in the Go SDK.
+ */
+function discoveryMode(connectivity: SandboxdConnectivity): string {
+  switch (connectivity) {
+    case "port-forward":
+      return "sandboxd_pod_tunnel";
+    case "router-port-forward":
+      return "port_forward";
+    default:
+      return connectivity.replace(/-/g, "_");
+  }
+}
+
 function validateRouterNamespace(
   value: string | undefined,
 ): string | undefined {
@@ -431,6 +546,25 @@ function executableName(command: string): string {
   return command.slice(command.lastIndexOf("/") + 1);
 }
 
+/**
+ * Whether err cancels a measured call rather than failing it: the handle
+ * closed, or an abort signal fired for a reason other than a deadline
+ * expiring. A cancelled call stops at an arbitrary point, so its duration
+ * says nothing about sandbox latency; the Go SDK skips context.Canceled
+ * samples the same way. Timeouts stay recorded as failures, including a
+ * caller deadline passed as AbortSignal.timeout(), whose TimeoutError
+ * reason is the JS equivalent of context.DeadlineExceeded.
+ */
+function isCancellation(err: unknown, userSignal?: AbortSignal): boolean {
+  if (err instanceof SandboxTimeoutError) return false;
+  if (err instanceof SandboxClosedError) return true;
+  // AbortSignal.timeout() expires with a DOMException named TimeoutError.
+  if (err instanceof Error && err.name === "TimeoutError") return false;
+  if (userSignal?.aborted && err === userSignal.reason) return true;
+  // The default reason of a bare AbortController.abort().
+  return err instanceof Error && err.name === "AbortError";
+}
+
 function classifyForTelemetry(
   err: unknown,
   userSignal: AbortSignal | undefined,
@@ -484,6 +618,8 @@ export interface SandboxInit {
   sandboxdOptions: ResolvedSandboxdOptions;
   tracingManager: TracerManager | null;
   traceServiceName: string;
+  /** Latency histograms; defaults to a no-op manager when omitted. */
+  metricsManager?: MetricsManager | null;
   logger?: Logger;
 }
 
@@ -519,6 +655,7 @@ export class Sandbox {
   private readonly kubeConfig: k8s.KubeConfig;
   private readonly sandboxdOptions: ResolvedSandboxdOptions;
   private readonly traceServiceName: string;
+  private readonly metrics: MetricsManager;
 
   private _isClosed = false;
   private _inflightCount = 0;
@@ -553,6 +690,7 @@ export class Sandbox {
     this.sandboxdOptions = init.sandboxdOptions;
     this.tracingManager = init.tracingManager;
     this.traceServiceName = init.traceServiceName;
+    this.metrics = init.metricsManager ?? MetricsManager.noop();
     this.logger = init.logger ?? noopLogger;
     this.connectionStrategy = this.createStrategy();
   }
@@ -723,9 +861,16 @@ export class Sandbox {
    * survive; processes, memory and `emptyDir` data do not.
    */
   async suspend(opts?: SuspendResumeOptions): Promise<void> {
-    const budget = lifecycleBudget(opts);
-    const { signal, dispose } = this.lifecycleSignal(opts, budget, "suspend");
+    const start = performance.now();
+    // null means the call was cancelled and records no sample at all.
+    let status: "success" | "failure" | null = "success";
+    // Setup stays inside the measured boundary so a validation failure also
+    // records a sample; disposeSignal is set only after lifecycleSignal.
+    let disposeSignal: (() => void) | undefined;
     try {
+      const budget = lifecycleBudget(opts);
+      const { signal, dispose } = this.lifecycleSignal(opts, budget, "suspend");
+      disposeSignal = dispose;
       await this.serializeLifecycle(signal, async () => {
         const { uid, generation } = await this.setOperatingMode(
           "Suspended",
@@ -747,8 +892,14 @@ export class Sandbox {
         );
         this.logger.info(`Sandbox '${this.sandboxName}' suspended`);
       });
+    } catch (err) {
+      status = isCancellation(err, opts?.signal) ? null : "failure";
+      throw err;
     } finally {
-      dispose();
+      disposeSignal?.();
+      if (status !== null) {
+        recordLatency(this.metrics.suspendLatency, start, status);
+      }
     }
   }
 
@@ -758,13 +909,20 @@ export class Sandbox {
    * the new pod.
    */
   async resume(opts?: SuspendResumeOptions): Promise<void> {
-    const budget = lifecycleBudget(opts);
-    const { signal, dispose } = this.lifecycleSignal(
-      opts,
-      budget,
-      "become ready",
-    );
+    const start = performance.now();
+    // null means the call was cancelled and records no sample at all.
+    let status: "success" | "failure" | null = "success";
+    // Setup stays inside the measured boundary so a validation failure also
+    // records a sample; disposeSignal is set only after lifecycleSignal.
+    let disposeSignal: (() => void) | undefined;
     try {
+      const budget = lifecycleBudget(opts);
+      const { signal, dispose } = this.lifecycleSignal(
+        opts,
+        budget,
+        "become ready",
+      );
+      disposeSignal = dispose;
       await this.serializeLifecycle(signal, async () => {
         const { uid, generation, changed } = await this.setOperatingMode(
           "Running",
@@ -802,8 +960,14 @@ export class Sandbox {
         }
         this.logger.info(`Sandbox '${this.sandboxName}' resumed`);
       });
+    } catch (err) {
+      status = isCancellation(err, opts?.signal) ? null : "failure";
+      throw err;
     } finally {
-      dispose();
+      disposeSignal?.();
+      if (status !== null) {
+        recordLatency(this.metrics.resumeLatency, start, status);
+      }
     }
   }
 
@@ -930,8 +1094,13 @@ export class Sandbox {
   }
 
   /**
-   * Polls the Sandbox until `done` accepts it. Rejects with a
+   * Waits until `done` accepts the Sandbox. Rejects with a
    * SandboxTimeoutError once the budget runs out.
+   *
+   * A GET reports a deleted, terminating, or replaced Sandbox. Between GETs
+   * a watch reports changes as they happen, as in the Go and Python clients.
+   * Rejects with a SandboxError when the watch fails, for example because
+   * the credentials lack the `watch` verb.
    */
   private async waitForSandbox(
     description: string,
@@ -951,7 +1120,51 @@ export class Sandbox {
           `Sandbox '${this.sandboxName}' did not ${description} within ${budget.timeoutMs}ms.`,
         );
       }
-      await this.sleep(Math.min(LIFECYCLE_POLL_INTERVAL_MS, remaining), signal);
+      const metadata = obj.metadata as Record<string, unknown>;
+      const result = await watchSandboxOnce<
+        | { obj: Record<string, unknown> }
+        | { error: Error }
+        | "recheck"
+        | "closed"
+      >({
+        kubeConfig: this.kubeConfig,
+        namespace: this.namespace,
+        sandboxName: this.sandboxName,
+        resourceVersion: metadata.resourceVersion as string | undefined,
+        remainingMs: remaining,
+        signal,
+        closed: "closed",
+        failed: (error) => ({ error }),
+        onEvent: (type, event) => {
+          if (type !== "ADDED" && type !== "MODIFIED" && type !== "DELETED") {
+            return undefined;
+          }
+          const eventMetadata =
+            (event.metadata as Record<string, unknown>) ?? {};
+          // The next GET reports a deleted, replaced, or terminating Sandbox.
+          if (
+            type === "DELETED" ||
+            eventMetadata.uid !== uid ||
+            eventMetadata.deletionTimestamp
+          ) {
+            return "recheck";
+          }
+          return done(event) ? { obj: event } : undefined;
+        },
+      });
+      if (result === "recheck") continue;
+      if (result !== "closed") {
+        if ("obj" in result) return result.obj;
+        throw new SandboxError(
+          `Failed to watch Sandbox '${this.sandboxName}' in namespace '${this.namespace}'.`,
+          { cause: result.error },
+        );
+      }
+      // Spaces out the GETs when the API server keeps closing the watch.
+      await this.sleep(
+        Math.min(LIFECYCLE_POLL_INTERVAL_MS, budget.deadline - Date.now()),
+        signal,
+      );
     }
   }
 
@@ -1277,6 +1490,13 @@ export class Sandbox {
 
   private async doConnect(): Promise<ConnectionGeneration> {
     const id = ++this.generationCounter;
+    // Mirrors the Go/Python SDKs' discovery latency metric: one sample per
+    // connect attempt, covering the transport open and the health wait. An
+    // attempt cancelled by close() stops at an arbitrary point and records
+    // no sample, matching the Go SDK.
+    const start = performance.now();
+    // null means the attempt was cancelled and records no sample at all.
+    let status: "success" | "failure" | null = "success";
     const deadlineMs = this.sandboxdOptions.portForwardReadyTimeoutMs;
     const deadlineController = new AbortController();
     const timer = setTimeout(() => {
@@ -1333,10 +1553,21 @@ export class Sandbox {
         abortController: new AbortController(),
       };
     } catch (err) {
+      // A close() during the attempt cancels it; whatever error the aborted
+      // transport surfaces, the attempt records no sample.
+      status =
+        isCancellation(err) || this.connectAbortController.signal.aborted
+          ? null
+          : "failure";
       await transport?.close().catch(() => {});
       throw err;
     } finally {
       clearTimeout(timer);
+      if (status !== null) {
+        recordLatency(this.metrics.discoveryLatency, start, status, {
+          mode: discoveryMode(this.connectionStrategy.connectivity),
+        });
+      }
     }
   }
 
@@ -1357,7 +1588,7 @@ export class Sandbox {
       "x-sandbox-id": this.sandboxName,
       "x-sandbox-namespace": this.namespace,
     };
-    // A captured pod IP overrides the router's cache and DNS.
+    // Older routers dial a captured pod IP ahead of their cache and DNS.
     if (
       this.podIP !== "" &&
       this.serviceFQDN === "" &&

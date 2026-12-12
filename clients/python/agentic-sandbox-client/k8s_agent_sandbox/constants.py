@@ -47,7 +47,9 @@ PODSNAPSHOT_API_KIND = "PodSnapshot"
 # (AdoptionPending, SandboxMissing, SandboxNotReady, ReconcilerError) are
 # intentionally absent: the controller retries those. PodTerminating is also
 # absent: it is transient while the Pod is being deleted, and the outcome is
-# on the Finished condition.
+# on the Finished condition. PVCTerminating is absent as well: the Pod keeps
+# running, and once it ends the controller creates a new PVC and the Sandbox
+# becomes Ready again.
 TERMINAL_CLAIM_READY_REASONS = frozenset({
     "InvalidMetadata",
     "EnvVarsInjectionRejected",

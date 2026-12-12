@@ -318,7 +318,9 @@ func (h *K8sHelper) waitForClaimDeleted(ctx context.Context, name, namespace str
 // AdoptionPending, SandboxMissing, SandboxNotReady and ReconcilerError are
 // left out because the controller recovers from them. PodTerminating is also
 // left out: it is transient while the Pod is being deleted, and the terminal
-// phase is reported on the Finished condition. Kept in sync with
+// phase is reported on the Finished condition. PVCTerminating is left out as
+// well: the Pod keeps running, and once it ends the controller creates a new
+// PVC and the Sandbox becomes Ready again. Kept in sync with
 // TERMINAL_CLAIM_READY_REASONS in the Python and TypeScript SDKs.
 var terminalReadyReasons = map[string]bool{
 	"InvalidMetadata":                                true,

@@ -1,0 +1,22 @@
+title: Cross-SDK Client Contract
+kep-number: 1785
+authors:
+  - "@Sean-790761"
+status: provisional
+creation-date: "2026-12-07"
+last-updated: "2026-12-11"
+reviewers:
+  - "@aditya-shantanu"
+  - "@janetkuo"
+  - "@justinsb"
+  - "@barney-s"
+  - "@lunarwhite"
+approvers:
+  - "@aditya-shantanu"
+  - "@janetkuo"
+  - "@justinsb"
+  - "@barney-s"
+see-also:
+  - "https://github.com/kubernetes-sigs/agent-sandbox/issues/1785"
+  - "https://github.com/kubernetes-sigs/agent-sandbox/issues/2457"
+  - "/keps/539.2-runtime-standardization"

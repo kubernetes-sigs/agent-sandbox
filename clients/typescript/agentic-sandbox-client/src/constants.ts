@@ -22,6 +22,9 @@ export const SANDBOX_PLURAL_NAME = "sandboxes";
 
 export const POD_NAME_ANNOTATION = "agents.x-k8s.io/pod-name";
 
+// Groups a sandbox's snapshots across pod recreations; written to status.selector.
+export const SANDBOX_NAME_HASH_LABEL = "agents.x-k8s.io/sandbox-name-hash";
+
 // Maximum time (ms) allowed for cleanup operations (claim deletion, in-flight drain)
 export const CLEANUP_TIMEOUT_MS = 5_000;
 

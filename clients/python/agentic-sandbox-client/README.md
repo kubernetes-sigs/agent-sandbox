@@ -36,11 +36,13 @@ Before using the client in Gateway Mode or Tunnel Mode, deploy the `sandbox-rout
 
 2.  **Create a Sandbox Warmpool:**
 
-    Ensure a `SandboxWarmPool` exists in your target namespace. The test_client.py
+    Create a `SandboxTemplate` and `SandboxWarmPool` in your target namespace. The test_client.py
     uses the [python-runtime-sandbox](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/python-runtime-sandbox) image.
 
     ```bash
-    kubectl apply -f python-sandbox-warmpool.yaml
+    export SANDBOX_NAMESPACE=default SANDBOX_TEMPLATE_NAME=python-sandbox-template SANDBOX_WARMPOOL_NAME=python-sandbox-warmpool
+    envsubst < python-sandbox-template.yaml | kubectl apply -f -
+    envsubst < python-sandbox-warmpool.yaml | kubectl apply -f -
     ```
 
 ## Installation
@@ -174,6 +176,13 @@ with SandboxClient(connection_config=SandboxLocalTunnelConnectionConfig()) as cl
     print(sandbox.commands.run("echo 'Hello from Local!'").stdout)
 ```
 
+Neither the `with` block nor the `cleanup=True` atexit hook runs when the
+process receives SIGTERM (`kill`, `docker stop`, Pod shutdown). To also delete
+tracked sandboxes on SIGTERM, call `stop = client.enable_auto_cleanup()` from
+the main thread. Cleanup is cut off after 10 seconds. An application's own
+SIGTERM handler, or an ignored SIGTERM, is left alone. `AsyncSandboxClient` has
+the same method.
+
 You can pass per-claim environment variables when creating a sandbox:
 
 ```python
@@ -186,7 +195,9 @@ sandbox = client.create_sandbox(
 
 Setting `env` populates `SandboxClaim.spec.env`, which forces a cold start
 from the warm pool template instead of adopting a pre-warmed pod. This may
-increase startup latency.
+increase startup latency. SandboxTemplate must set
+`envVarsInjectionPolicy: Allowed`, or `Overrides` to also replace variables the
+template sets.
 
 ### 3. Legacy Runtime In-Cluster Mode (Direct Pod Connection)
 
@@ -349,7 +360,7 @@ For async applications (FastAPI, aiohttp, async agent orchestrators), use the `A
 Install the async extras first:
 
 ```bash
-pip install k8s-agent-sandbox[async]
+pip install "k8s-agent-sandbox[async]"
 ```
 
 The async client requires an explicit connection config — `SandboxLocalTunnelConnectionConfig`
@@ -569,8 +580,8 @@ metadata. `rest_port` and `grpc_port` select the sandboxd listeners, which defau
 to 8080 and 9090. gRPC requires sandbox-router v1.0.9 or later. The client omits
 `X-Sandbox-Pod-IP` unless `pod_ip_routing` is true, so the router selects the
 current Pod from its cache or DNS. Leave the default for `scoped-token`, which
-rejects that header. Set `pod_ip_routing=True` only when the router cache is
-disabled and the Sandbox has no Service.
+rejects that header. Current routers ignore the header. Set `pod_ip_routing=True` only
+for an older router with the cache disabled and a Sandbox without a Service.
 
 ```python
 from k8s_agent_sandbox import SandboxClient, SandboxdRouterTunnelConnectionConfig
@@ -618,8 +629,8 @@ since [#2164](https://github.com/kubernetes-sigs/agent-sandbox/pull/2164).
 sandbox = client.create_sandbox(
     warmpool="python-sandbox-warmpool",
     namespace="default",
-    labels={"team": "platform"},            # on the SandboxClaim object
-    pod_labels={"client-id": "tenant-a"},   # on the running Pod
+    labels={"team": "platform"},  # on the SandboxClaim object
+    pod_labels={"sandbox.users.io/client-id": "tenant-a"},  # on the running Pod
     pod_annotations={"owner": "tenant-a"},  # on the running Pod
 )
 ```
@@ -634,7 +645,8 @@ Behavioral notes:
   Overrides" rule, and the reconcile errors.
 - Client-side validation only checks RFC-1123 label syntax. The controller's
   domain allow-list and system-label restrictions are enforced server-side and
-  are not replicated client-side.
+  are not replicated client-side. `pod_labels` keys need a domain prefix from
+  that allow-list, which defaults to `sandbox.users.io`.
 
 ### 11. Deterministic, Retry-Safe Claim Creation
 

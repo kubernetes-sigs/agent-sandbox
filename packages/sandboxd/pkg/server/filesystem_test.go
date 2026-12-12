@@ -187,6 +187,36 @@ func TestPutAppliesMode(t *testing.T) {
 	require.Equal(t, os.FileMode(0o755), info.Mode().Perm())
 }
 
+func TestPutOverwriteKeepsExistingMode(t *testing.T) {
+	_, handler, root := newRESTFixture(t)
+
+	require.Equal(t, http.StatusNoContent,
+		doRequest(handler, http.MethodPut, "/v1/files/run.sh?mode=0755", []byte("#!/bin/sh"), nil).Code)
+	require.Equal(t, http.StatusNoContent,
+		doRequest(handler, http.MethodPut, "/v1/files/run.sh", []byte("#!/bin/sh\necho hi"), nil).Code)
+
+	info, err := os.Stat(filepath.Join(root, "run.sh"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o755), info.Mode().Perm())
+
+	require.Equal(t, http.StatusNoContent,
+		doRequest(handler, http.MethodPut, "/v1/files/run.sh?mode=0600", []byte("x"), nil).Code)
+	info, err = os.Stat(filepath.Join(root, "run.sh"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+}
+
+func TestPutNewFileDefaultsTo0644(t *testing.T) {
+	_, handler, root := newRESTFixture(t)
+
+	require.Equal(t, http.StatusNoContent,
+		doRequest(handler, http.MethodPut, "/v1/files/f.txt", []byte("x"), nil).Code)
+
+	info, err := os.Stat(filepath.Join(root, "f.txt"))
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+}
+
 func TestPutInvalidModeRejected(t *testing.T) {
 	_, handler, _ := newRESTFixture(t)
 
@@ -1035,6 +1065,28 @@ func TestPathUnderRegularFileNotFound(t *testing.T) {
 		if tc.method != http.MethodHead {
 			require.Equal(t, "NOT_FOUND", decodeError(t, rec).Code)
 		}
+	}
+}
+
+func TestFilePathPermissionDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	_, handler, root := newRESTFixture(t)
+	locked := filepath.Join(root, "locked")
+	require.NoError(t, os.Mkdir(locked, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	require.NoError(t, os.WriteFile(filepath.Join(root, "source.txt"), []byte("source"), 0o644))
+
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/files/locked/sub/f.txt"},
+		{http.MethodDelete, "/v1/files/locked/sub/f.txt"},
+		{http.MethodPost, "/v1/files/locked/sub/f.txt:move?destination=moved.txt"},
+		{http.MethodPost, "/v1/files/source.txt:copy?destination=locked/sub/copy.txt"},
+	} {
+		rec := doRequest(handler, tc.method, tc.path, nil, nil)
+		require.Equal(t, http.StatusForbidden, rec.Code, "%s %s: %s", tc.method, tc.path, rec.Body.String())
+		require.Equal(t, "PERMISSION_DENIED", decodeError(t, rec).Code)
 	}
 }
 

@@ -148,7 +148,8 @@ paths:
             pattern: "^0[0-7]{3}$"
           description: >
             Octal permission bits applied to the written file (e.g. "0755" or "0644").
-            Defaults to "0644" for files and "0755" for directories.
+            Defaults to "0644" for new files and "0755" for directories. Replacing an
+            existing file keeps its permission bits.
             With append=true, applied only when the request creates the file.
             With type=directory or extract=tar, the bits apply only to a directory the request creates.
         - name: extract

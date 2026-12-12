@@ -305,7 +305,7 @@ Recipes differ in which measurements they run and how they collect them. Some qu
 
 Only `rapid-burst-test.yaml` collects this metric. It measures the end-to-end time from when the kube-apiserver receives the SandboxClaim create request to when the claim is marked as Ready (implying the claim, sandbox, and pod are all ready).
 
-> **Note:** This metric requires a mutating admission webhook to record the start timestamp. See the [timestamp-injection webhook example](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/webhook-inject-timestamp/testing_webhook_guide.md) for setup instructions. Because the kube-apiserver and controller may run on different nodes, this metric may include clock skew.
+> **Note:** This metric requires a mutating admission webhook to record the start timestamp. See the [timestamp-injection webhook example](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/dev/load-test/webhook-inject-timestamp/testing_webhook_guide.md) for setup instructions. Because the kube-apiserver and controller may run on different nodes, this metric may include clock skew.
 
 | Metric | Prometheus query | Default threshold |
 |--------|-----------------|-------------------|

@@ -94,7 +94,7 @@ The included `files/experiment.ipynb` shows a typical workflow:
 kubectl port-forward pod/jupyterlab-sandbox 8888:8888
 
 # Open in browser
-# http://localhost:8888/lab/tree/work/experiment.ipynb
+# http://localhost:8888/lab/tree/experiment.ipynb
 ```
 
 Run all cells to see the complete ML workflow in action.

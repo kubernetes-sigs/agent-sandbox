@@ -16,8 +16,10 @@ package authz
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -26,7 +28,9 @@ import (
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/rest"
 	clienttesting "k8s.io/client-go/testing"
 )
 
@@ -167,6 +171,81 @@ func TestTokenReview_APIFailureSurfaces(t *testing.T) {
 	_ = auth.Authorize(context.Background(), reqWithBearer("x"), testAuthorizationTarget("ns", "s"))
 	if calls.Load() != 1 {
 		t.Fatalf("expected error cached; got %d API calls", calls.Load())
+	}
+}
+
+// A caller that gives up must not cache its context error for every
+// later request with the same token, but the authorizer's own
+// RequestTimeout still means a slow apiserver and stays cached. The
+// test talks HTTP to a real clientset so that both contexts actually
+// end the call. fake.Clientset reactors never see the context.
+func TestTokenReview_CallerContextErrorNotCached(t *testing.T) {
+	cases := []struct {
+		name           string
+		cancelOnArrive bool
+		callerTimeout  time.Duration
+		requestTimeout time.Duration
+		wantCached     bool
+	}{
+		{name: "caller canceled", cancelOnArrive: true},
+		{name: "caller deadline", callerTimeout: 50 * time.Millisecond},
+		{name: "request timeout", requestTimeout: 50 * time.Millisecond, wantCached: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int64
+			var released atomic.Bool
+			arrived := make(chan struct{}, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				var tr authenticationv1.TokenReview
+				if err := json.NewDecoder(r.Body).Decode(&tr); err != nil {
+					t.Errorf("decode TokenReview: %v", err)
+					return
+				}
+				if !released.Load() {
+					arrived <- struct{}{}
+					<-r.Context().Done()
+					return
+				}
+				tr.Status.Authenticated = true
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(&tr)
+			}))
+			t.Cleanup(srv.Close)
+			cs, err := kubernetes.NewForConfig(&rest.Config{
+				Host:          srv.URL,
+				ContentConfig: rest.ContentConfig{ContentType: "application/json"},
+			})
+			if err != nil {
+				t.Fatalf("clientset: %v", err)
+			}
+			auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{Client: cs, Log: logr.Discard(), RequestTimeout: tc.requestTimeout})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if tc.callerTimeout > 0 {
+				ctx, cancel = context.WithTimeout(ctx, tc.callerTimeout)
+				defer cancel()
+			}
+			if tc.cancelOnArrive {
+				go func() { <-arrived; cancel() }()
+			}
+			err = auth.Authorize(ctx, reqWithBearer("t1"), testAuthorizationTarget("ns", "s"))
+			if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("expected a context error, got %v", err)
+			}
+
+			released.Store(true)
+			err = auth.Authorize(context.Background(), reqWithBearer("t1"), testAuthorizationTarget("ns", "s"))
+			if tc.wantCached {
+				if err == nil || calls.Load() != 1 {
+					t.Fatalf("expected cached error and 1 API call, got err=%v calls=%d", err, calls.Load())
+				}
+			} else if err != nil {
+				t.Fatalf("expected allow after caller gave up, got %v", err)
+			}
+		})
 	}
 }
 

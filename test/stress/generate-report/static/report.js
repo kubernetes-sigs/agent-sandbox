@@ -86,6 +86,29 @@ function renderTable(selector, columns, rows) {
     table.replaceChildren(thead, tbody);
 }
 
+// paginate renders items a chunk at a time, so a long list does not block the page. moreButton
+// appends the next chunk and hides once every item is shown. rowHtml(item, index) returns trusted
+// HTML.
+function paginate(container, items, moreButton, chunk, rowHtml) {
+    let rendered = 0;
+    const renderMore = () => {
+        const next = items.slice(rendered, rendered + chunk);
+        container.insertAdjacentHTML('beforeend', next.map((item, i) => rowHtml(item, rendered + i)).join(''));
+        rendered += next.length;
+        moreButton.hidden = rendered >= items.length;
+        moreButton.textContent = `Show more (${(items.length - rendered).toLocaleString()} remaining)`;
+    };
+    moreButton.onclick = renderMore;
+    renderMore();
+}
+
+// hashQuery returns the search query carried in a #q= hash, or null. A hand-edited hash may hold a
+// bare "%" or an escape that is not UTF-8. decodeURIComponent throws on either, and URLSearchParams
+// decodes around them. Form decoding ends a value at "&" and reads "+" as a space, so escape both.
+function hashQuery() {
+    return new URLSearchParams(location.hash.slice(1).replace(/[+&]/g, encodeURIComponent)).get('q');
+}
+
 // ---- Section navigation ----
 //
 // Pages are a stack of cards, and anything below the first screenful is

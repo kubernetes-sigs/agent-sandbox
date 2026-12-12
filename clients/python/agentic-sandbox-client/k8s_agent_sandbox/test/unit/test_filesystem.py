@@ -241,7 +241,9 @@ class TestFilesystemSafeUploadPath(unittest.TestCase):
             "dir//script.py": "/v1/files/dir/script.py",
             "dir/": "/v1/files/dir",
             "/": "/v1/files/",
+            "//": "/v1/files/",
             "/dir": "/v1/files/%2Fdir",
+            "//dir": "/v1/files/%2Fdir",
             "a b/c.txt": "/v1/files/a%20b/c.txt",
             "/workspace/a b.txt": "/v1/files/%2Fworkspace/a%20b.txt",
             "./a.txt": "/v1/files/a.txt",
@@ -367,6 +369,7 @@ class TestSandboxdAbsolutePath(unittest.TestCase):
             ("", {"allow_unsafe_paths": True}),
             ("/", {"allow_unsafe_paths": True}),
             ("./", {"allow_unsafe_paths": True}),
+            ("//", {"allow_unsafe_paths": True}),
         ):
             with self.subTest(path=path, **kwargs):
                 with self.assertRaisesRegex(ValueError, "sandbox root|does not name a file|empty"):
@@ -489,8 +492,26 @@ class TestAsyncSandboxdFilesystem(unittest.IsolatedAsyncioTestCase):
 
         args, _ = self.connector.send_request.call_args
         self.assertEqual(
-            args[:2], ("GET", "v1/files/notes?recursive=true&max_depth=2")
+            args[:2],
+            ("GET", "v1/files/notes?type=directory&recursive=true&max_depth=2"),
         )
+
+    async def test_list_on_a_file_raises_409_without_its_contents(self):
+        # Like sandboxd, return the file for a plain GET and 409 for
+        # type=directory.
+        async def send_request(method, endpoint, **kwargs):
+            if "type=directory" in endpoint:
+                raise SandboxRequestError("path is a file", status_code=409)
+            response = MagicMock()
+            response.text = "API_KEY=secret"
+            response.json.side_effect = ValueError
+            return response
+        self.connector.send_request.side_effect = send_request
+
+        with self.assertRaises(SandboxRequestError) as ctx:
+            await self.fs.list("notes.txt")
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertNotIn("API_KEY", str(ctx.exception))
 
     async def test_list_rejects_invalid_max_depth(self):
         with self.assertRaisesRegex(ValueError, "max_depth"):
@@ -554,9 +575,9 @@ class TestAsyncSandboxdFilesystem(unittest.IsolatedAsyncioTestCase):
         self.connector.send_request.assert_not_awaited()
 
     async def test_delete_rejects_sandbox_root(self):
-        for path in (".", "foo/.."):
+        for path in (".", "foo/..", "//"):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "sandbox root"):
-                await self.fs.delete(path)
+                await self.fs.delete(path, recursive=True)
 
         self.connector.send_request.assert_not_awaited()
 

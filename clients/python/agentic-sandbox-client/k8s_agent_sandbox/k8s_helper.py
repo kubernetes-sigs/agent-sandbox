@@ -22,6 +22,7 @@ from kubernetes import client, config, watch
 import urllib3.exceptions
 from .exceptions import SandboxClaimFailedError, SandboxMetadataError, SandboxNotFoundError, SandboxTemplateNotFoundError, SandboxWarmPoolNotFoundError
 from .models import AdditionalPodMetadata
+from .claim_adoption import is_valid_dns_subdomain
 from .utils import (
     construct_sandbox_claim_env_spec,
     current_not_ready,
@@ -386,6 +387,10 @@ class K8sHelper:
                 pair) forwarded to the underlying urllib3-based request.
             expected_uid: If provided, delete only the Claim with this UID.
         """
+        # An empty or "." name would DELETE the collection URL and remove every
+        # claim in the namespace.
+        if not is_valid_dns_subdomain(name):
+            return
         delete_kwargs: dict[str, Any] = {}
         if expected_uid is not None:
             delete_kwargs["body"] = client.V1DeleteOptions(

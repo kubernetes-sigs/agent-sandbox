@@ -26,7 +26,7 @@
 # Keep N below the warm pool's replicas or the tail falls back to cold
 # starts — which is itself worth measuring once, for the comparison row.
 # For controller-side ground truth (creationTimestamp is second-truncated),
-# deploy ../../webhook-inject-timestamp and compare against these numbers.
+# deploy ../../../dev/load-test/webhook-inject-timestamp and compare against these numbers.
 #
 # Usage: PORTAL_URL=http://<gateway-ip> ./measure-claim-latency.sh 5
 set -euo pipefail

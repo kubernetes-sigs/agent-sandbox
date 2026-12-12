@@ -473,3 +473,126 @@ func TestDisableFlagsWarmAdoptionClaimWrites(t *testing.T) {
 		}
 	})
 }
+
+// TestWarmAdoptionConflictKeepsObservability verifies that with
+// --disable-claim-observability-annotations, a 409 on the adoption write,
+// whose retry replaces the in-memory claim with the server's copy, still
+// leaves the trace context on the adopted Sandbox and records the controller
+// startup latency when the claim turns Ready in the same pass.
+func TestWarmAdoptionConflictKeepsObservability(t *testing.T) {
+	const traceContext = "00-abc-def-01"
+	scheme := newScheme(t)
+	claim, template, warmPool, warmSandbox := warmAdoptionFixtures()
+
+	// After the reconcile's first claim read, change the stored claim so the
+	// in-memory copy carries a stale resourceVersion and the adoption write
+	// gets a real 409.
+	bumped := false
+	claimUpdates := 0
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(template, warmPool, claim, warmSandbox).
+		WithStatusSubresource(&extensionsv1beta1.SandboxClaim{}).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := c.Get(ctx, key, obj, opts...); err != nil {
+					return err
+				}
+				if _, ok := obj.(*extensionsv1beta1.SandboxClaim); ok && !bumped {
+					bumped = true
+					bump := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"bump":"1"}}}`))
+					return c.Patch(ctx, obj.DeepCopyObject().(client.Object), bump)
+				}
+				return nil
+			},
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if _, ok := obj.(*extensionsv1beta1.SandboxClaim); ok {
+					claimUpdates++
+				}
+				return c.Update(ctx, obj, opts...)
+			},
+		}).
+		Build()
+
+	warmSandboxQueue := queue.NewSimpleSandboxQueue()
+	warmSandboxQueue.Add(
+		queue.GetNamespacedWarmPoolName("default", "test-pool"),
+		queue.SandboxKey{Namespace: "default", Name: "warm-sb"},
+	)
+	reconciler := &SandboxClaimReconciler{
+		Client:                          fakeClient,
+		Scheme:                          scheme,
+		Recorder:                        events.NewFakeRecorder(10),
+		Tracer:                          staticTraceTracer{Instrumenter: asmetrics.NewNoOp(), traceContext: traceContext},
+		WarmSandboxQueue:                warmSandboxQueue,
+		DisableObservabilityAnnotations: true,
+	}
+
+	asmetrics.ClaimControllerStartupLatency.Reset()
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-claim", Namespace: "default"}}
+	if _, err := reconciler.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	adopted := &sandboxv1beta1.Sandbox{}
+	if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: "warm-sb", Namespace: "default"}, adopted); err != nil {
+		t.Fatalf("get adopted sandbox: %v", err)
+	}
+	if got := adopted.Annotations[asmetrics.TraceContextAnnotation]; got != traceContext {
+		t.Errorf("adopted sandbox trace context = %q, want %q", got, traceContext)
+	}
+	if got := histogramSampleCount(t, asmetrics.ClaimControllerStartupLatency); got != 1 {
+		t.Errorf("expected 1 controller startup latency sample, got %d", got)
+	}
+	if claimUpdates != 2 {
+		t.Errorf("expected the stale adoption write to conflict and be retried (2 claim updates), got %d", claimUpdates)
+	}
+}
+
+// TestStaleSandboxReferenceCleanupKeepsTraceContext verifies that with
+// --disable-claim-observability-annotations, the Sandbox cold-started after
+// the patch that removes a claim's reference to a missing Sandbox still
+// receives the trace context, although the patch dropped it from the
+// in-memory claim.
+func TestStaleSandboxReferenceCleanupKeepsTraceContext(t *testing.T) {
+	const traceContext = "00-abc-def-01"
+	scheme := newScheme(t)
+	claim, template, warmPool, _ := warmAdoptionFixtures()
+	claim.Annotations = map[string]string{extensionsv1beta1.AssignedSandboxNameAnnotation: "missing-sb"}
+
+	fakeClient := fake.NewClientBuilder().
+		WithScheme(scheme).
+		WithObjects(template, warmPool, claim).
+		WithStatusSubresource(&extensionsv1beta1.SandboxClaim{}).
+		Build()
+	reconciler := &SandboxClaimReconciler{
+		Client:                          fakeClient,
+		Scheme:                          scheme,
+		Recorder:                        events.NewFakeRecorder(10),
+		Tracer:                          staticTraceTracer{Instrumenter: asmetrics.NewNoOp(), traceContext: traceContext},
+		WarmSandboxQueue:                queue.NewSimpleSandboxQueue(),
+		DisableObservabilityAnnotations: true,
+	}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "test-claim", Namespace: "default"}}
+	if _, err := reconciler.Reconcile(context.Background(), req); err != nil {
+		t.Fatalf("reconcile failed: %v", err)
+	}
+
+	stored := getTestClaim(t, fakeClient)
+	if v, ok := stored.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation]; ok {
+		t.Errorf("stale sandbox reference must be removed, got %q", v)
+	}
+	cold := &sandboxv1beta1.Sandbox{}
+	if err := fakeClient.Get(context.Background(), req.NamespacedName, cold); err != nil {
+		t.Fatalf("get cold-started sandbox: %v", err)
+	}
+	if got := cold.Annotations[asmetrics.TraceContextAnnotation]; got != traceContext {
+		t.Errorf("cold-started sandbox trace context = %q, want %q", got, traceContext)
+	}
+	for _, key := range []string{asmetrics.ObservabilityAnnotation, asmetrics.TraceContextAnnotation} {
+		if v := stored.Annotations[key]; v != "" {
+			t.Errorf("annotation %s must not be persisted with the flag enabled, got %q", key, v)
+		}
+	}
+}

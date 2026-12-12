@@ -19,6 +19,7 @@ try {
   console.log(result.stdout, result.exitCode);
 
   // No shell is involved; invoke one explicitly for pipes, redirects, etc.
+  await sandbox.files.mkdir("work", { parents: true });
   await sandbox.commands.run("sh", ["-c", "ls | wc -l"], {
     env: { LC_ALL: "C" },
     cwd: "work",
@@ -278,13 +279,14 @@ and `X-Sandbox-Pod-IP` when the Sandbox has no headless Service and
 - `sandboxd.routerNamespace` names the namespace where the router runs (shipped
   manifests use `"agent-sandbox-system"`). It defaults to the claim's namespace.
 - When the Sandbox has a headless Service (`status.serviceFQDN`), the SDK omits
-  `X-Sandbox-Pod-IP`. The router then resolves the live pod by DNS. The IP
-  captured when the handle was created would override that lookup, and after a
-  reschedule it can belong to a different pod.
-- When the Sandbox has no Service, the SDK sends that captured IP so a router
-  without a cache can still reach the sandbox. `sandboxd.disablePodIPRouting: true`
-  omits the header in that case too, and the router resolves the live pod from
-  its cache or DNS. Set it when the router runs with `--cache-enabled`.
+  `X-Sandbox-Pod-IP`. The router then resolves the live pod from its cache or
+  DNS. With an older router, the IP captured when the handle was created would
+  override that lookup, and after a reschedule it can belong to a different pod.
+- When the Sandbox has no Service, the SDK sends that captured IP so an older
+  router without a cache can still reach the sandbox. Current routers ignore it.
+  `sandboxd.disablePodIPRouting: true` omits the header in that case too, and
+  the router resolves the live pod from its cache or DNS. Set it when an older
+  router runs with `--cache-enabled`.
   Scoped-token authorization rejects `X-Sandbox-Pod-IP` (v2 rejects a raw pod
   IP as well, and resolves through the cache), so set
   `disablePodIPRouting: true` when the router uses `--authz-mode=scoped-token`.
@@ -395,7 +397,18 @@ await sandbox.resume({ timeoutMs: 60_000 });
 console.log((await sandbox.commands.run("cat", ["/workspace/note.txt"])).stdout);
 ```
 
-Data on a persistent volume survives. Processes, memory, and `emptyDir` volumes do not. Both methods reject on failure and take `timeoutMs` (180000 by default) and `signal`. A call that times out or is aborted stops waiting at once, but a Kubernetes request already sent is not cancelled, so a late `patch` can still take effect. The next call waits for that `patch` to settle before it reads the Sandbox. They poll the Sandbox, so the credentials need `get` and `patch` on `sandboxes`. They match the Go and Python clients.
+Data on a persistent volume survives. Processes, memory, and `emptyDir` volumes do not. Both methods reject on failure and take `timeoutMs` (180000 by default) and `signal`. A call that times out or is aborted stops waiting at once, but a Kubernetes request already sent is not cancelled, so a late `patch` can still take effect. The next call waits for that `patch` to settle before it reads the Sandbox. `suspend()` and `resume()` watch the Sandbox and need `get`, `patch`, and `watch` on `sandboxes`.
+
+### Metrics
+
+The client records three OpenTelemetry histograms, in seconds:
+
+- `sandbox.client.discovery.latency` — one sample per connect attempt, with `mode` (`sandboxd_pod_tunnel`, `port_forward`, `in_cluster_service`, or `in_cluster_pod_ip`) and `status` (`success` or `failure`). The tunnel connectivities record the Go and Python clients' labels: `port-forward` records `sandboxd_pod_tunnel`, and `router-port-forward` records `port_forward`. The in-cluster values are the underscore form of the `sandboxd.connectivity` values, as in the Go client.
+- `sandbox.client.suspend.latency` and `sandbox.client.resume.latency` — one sample per call, covering the wait for the Sandbox to reach its target state, with a `status` attribute.
+
+A cancelled call records no sample: an aborted `signal` or a `close()` during the wait stops the call at an arbitrary point, so its duration says nothing about sandbox latency. Timeouts still record `status="failure"`, including a caller deadline passed as `AbortSignal.timeout()`. This matches the Go client, which skips `context.Canceled` the same way and records `context.DeadlineExceeded` as a failure.
+
+Recording goes through the global meter provider of the optional `@opentelemetry/api` peer dependency; without the package or a registered provider the histograms are no-ops. The Prometheus exporter renders them as `sandbox_client_discovery_latency_seconds`, `sandbox_client_suspend_latency_seconds`, and `sandbox_client_resume_latency_seconds`, with the same names and bucket boundaries as the Go client. The Python client still exports millisecond histograms named `sandbox_client_*_latency_ms`; the rename is tracked in [#2340](https://github.com/kubernetes-sigs/agent-sandbox/issues/2340), so one dashboard query does not cover every SDK yet.
 
 ### Interactive processes
 

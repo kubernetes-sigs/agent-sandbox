@@ -370,7 +370,7 @@ func main() {
 	namespace := "default"
 
 	// 1. Initialize the client.
-	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: namespace})
+	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: namespace, RouterNamespace: "agent-sandbox-system"})
 	if err != nil {
 		log.Fatal(err)
 	}

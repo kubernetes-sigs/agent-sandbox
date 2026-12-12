@@ -64,6 +64,11 @@ replacements:
     replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/deer-flow-sandbox/$1)'
     description: "DeerFlow example file links to GitHub"
 
+  # agents-net-dra README - in-directory file links to GitHub
+  - pattern: '\]\((demo\.sh|manifests/0[0-4]-[a-z-]+\.yaml)\)'
+    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agents-net-dra/$1)'
+    description: "agents-net-dra example file links to GitHub"
+
   # deepagents README - integration package to GitHub
   - pattern: '\]\(\.\./\.\./clients/integrations/deepagents\)'
     replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/integrations/deepagents/)'

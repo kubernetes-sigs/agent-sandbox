@@ -13,15 +13,25 @@
 // limitations under the License.
 
 import * as http from "node:http";
+import type { Mock } from "vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockGet, mockPatch, mockCreateStrategy } = vi.hoisted(() => ({
-  mockGet: vi.fn(),
-  mockPatch: vi.fn(),
-  mockCreateStrategy: vi.fn(),
-}));
+const { mockGet, mockPatch, mockWatch, mockCreateStrategy } = vi.hoisted(
+  () => ({
+    mockGet: vi.fn(),
+    mockPatch: vi.fn(),
+    mockWatch: vi.fn(),
+    mockCreateStrategy: vi.fn(),
+  }),
+);
 
-vi.mock("@kubernetes/client-node", () => ({ CustomObjectsApi: vi.fn() }));
+vi.mock("@kubernetes/client-node", () => ({
+  CustomObjectsApi: vi.fn(),
+  // biome-ignore lint/complexity/useArrowFunction: constructor mock requires function keyword
+  Watch: vi.fn().mockImplementation(function () {
+    return { watch: mockWatch };
+  }),
+}));
 vi.mock("../connection.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../connection.js")>()),
   createConnectionStrategy: mockCreateStrategy,
@@ -33,6 +43,7 @@ import {
   SandboxNotFoundError,
   SandboxTimeoutError,
 } from "../exceptions.js";
+import type { MetricsManager } from "../metrics.js";
 import type { SandboxInit } from "../sandbox.js";
 import { normalizeSandboxdOptions, Sandbox } from "../sandbox.js";
 
@@ -94,9 +105,40 @@ const patchBody = (mode: string) => [
   { op: "add", path: "/spec/operatingMode", value: mode },
 ];
 
+type WatchEvent = (type: string, obj: unknown) => void;
+type WatchDone = (err: unknown) => void;
+
+/**
+ * Makes the next watch stay open, and returns its event and done callbacks
+ * once the Sandbox has started it.
+ */
+function openWatch() {
+  const abort = new AbortController();
+  const started = new Promise<{ event: WatchEvent; done: WatchDone }>(
+    (resolve) => {
+      mockWatch.mockImplementationOnce(
+        async (_path, _params, event: WatchEvent, done: WatchDone) => {
+          resolve({ event, done });
+          return abort;
+        },
+      );
+    },
+  );
+  return { started, abort };
+}
+
 describe("Sandbox suspend/resume", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // A watch that closes at once makes the wait read the Sandbox again
+    // every 500ms, which most cases here exercise.
+    mockWatch.mockReset();
+    mockWatch.mockImplementation(
+      async (_path, _params, _event, done: WatchDone) => {
+        done(null);
+        return new AbortController();
+      },
+    );
     mockCreateStrategy.mockImplementation((connectivity: string) => ({
       connectivity,
       open: vi.fn(),
@@ -402,6 +444,145 @@ describe("Sandbox suspend/resume", () => {
         "Suspended",
         "Running",
       ]);
+    });
+  });
+
+  describe("watching the Sandbox", () => {
+    const suspending = sandboxObj({ mode: "Suspended", generation: 2 });
+    const suspended = sandboxObj({
+      mode: "Suspended",
+      generation: 2,
+      conditions: [cond("Suspended", 2)],
+    });
+
+    beforeEach(() => {
+      mockPatch.mockResolvedValue(suspending);
+    });
+
+    it("returns on the watch event that reports Suspended, without another GET", async () => {
+      mockGet.mockResolvedValueOnce(sandboxObj({ mode: "Running" }));
+      mockGet.mockResolvedValueOnce({
+        ...suspending,
+        metadata: { ...suspending.metadata, resourceVersion: "42" },
+      });
+      const watch = openWatch();
+
+      const done = new Sandbox(createInit()).suspend();
+      const { event } = await watch.started;
+      // An event that is not there yet keeps the watch open.
+      event("MODIFIED", suspending);
+      event("MODIFIED", suspended);
+      await done;
+
+      expect(mockGet).toHaveBeenCalledTimes(2);
+      expect(mockWatch).toHaveBeenCalledExactlyOnceWith(
+        "/apis/agents.x-k8s.io/v1beta1/namespaces/default/sandboxes",
+        { fieldSelector: "metadata.name=test-sandbox", resourceVersion: "42" },
+        expect.any(Function),
+        expect.any(Function),
+      );
+      expect(watch.abort.signal.aborted).toBe(true);
+    });
+
+    it.each([
+      ["a DELETED event", "DELETED", suspending],
+      ["an event for another UID", "MODIFIED", sandboxObj({ uid: "other" })],
+      ["a terminating event", "MODIFIED", sandboxObj({ deleting: true })],
+    ])("reads the Sandbox again after %s and reports what the GET finds", async (_name, type, obj) => {
+      mockGet
+        .mockResolvedValueOnce(sandboxObj({ mode: "Running" }))
+        .mockResolvedValueOnce(suspending)
+        .mockRejectedValueOnce({ code: 404 });
+      const watch = openWatch();
+
+      const done = expect(new Sandbox(createInit()).suspend()).rejects.toThrow(
+        SandboxNotFoundError,
+      );
+      (await watch.started).event(type, obj);
+      await done;
+
+      expect(mockGet).toHaveBeenCalledTimes(3);
+    });
+
+    it("watches again after the API server closes the watch", async () => {
+      vi.useFakeTimers();
+      mockGet
+        .mockResolvedValueOnce(sandboxObj({ mode: "Running" }))
+        .mockResolvedValue(suspending);
+      const first = openWatch();
+      const second = openWatch();
+
+      const done = new Sandbox(createInit()).suspend();
+      (await first.started).done(null);
+      await vi.advanceTimersByTimeAsync(500);
+      (await second.started).event("MODIFIED", suspended);
+      await done;
+
+      expect(mockWatch).toHaveBeenCalledTimes(2);
+    });
+
+    it("rejects with a SandboxError that keeps the cause when the watch fails", async () => {
+      mockGet.mockResolvedValue(sandboxObj({ mode: "Running" }));
+      const watch = openWatch();
+      const forbidden = Object.assign(new Error("forbidden"), {
+        statusCode: 403,
+      });
+
+      const done = new Sandbox(createInit()).suspend();
+      (await watch.started).done(forbidden);
+
+      const err = await done.catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(SandboxError);
+      expect((err as Error).message).toBe(
+        "Failed to watch Sandbox 'test-sandbox' in namespace 'default'.",
+      );
+      expect((err as Error).cause).toBe(forbidden);
+      expect(mockWatch).toHaveBeenCalledTimes(1);
+      expect(watch.abort.signal.aborted).toBe(true);
+    });
+
+    it("ends the watch when the caller aborts", async () => {
+      mockGet
+        .mockResolvedValueOnce(sandboxObj({ mode: "Running" }))
+        .mockResolvedValue(suspending);
+      const watch = openWatch();
+      const controller = new AbortController();
+      const reason = new Error("caller gave up");
+
+      const done = expect(
+        new Sandbox(createInit()).suspend({ signal: controller.signal }),
+      ).rejects.toBe(reason);
+      await watch.started;
+      controller.abort(reason);
+      await done;
+
+      expect(watch.abort.signal.aborted).toBe(true);
+    });
+
+    it("resume() adopts the pod IP from the watch event that reports Ready", async () => {
+      mockGet
+        .mockResolvedValueOnce(sandboxObj({ mode: "Suspended" }))
+        .mockResolvedValueOnce(sandboxObj({ mode: "Running", generation: 2 }));
+      mockPatch.mockResolvedValue(
+        sandboxObj({ mode: "Running", generation: 2 }),
+      );
+      const watch = openWatch();
+      const sandbox = new Sandbox(createInit());
+
+      const done = sandbox.resume();
+      (await watch.started).event(
+        "MODIFIED",
+        sandboxObj({
+          mode: "Running",
+          generation: 2,
+          podIPs: ["10.0.0.9"],
+          conditions: [cond("Ready", 2)],
+        }),
+      );
+      await done;
+
+      expect(sandbox.podIP).toBe("10.0.0.9");
+      expect(mockGet).toHaveBeenCalledTimes(2);
     });
   });
 
@@ -741,6 +922,279 @@ describe("Sandbox suspend/resume", () => {
       // The stale connect is torn down and its waiter fails instead of reusing it.
       expect(await pending).toBeInstanceOf(Error);
       expect(transports[0].close).toHaveBeenCalled();
+    });
+  });
+
+  describe("latency metrics", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    function fakeMetrics() {
+      return {
+        discoveryLatency: { record: vi.fn() },
+        suspendLatency: { record: vi.fn() },
+        resumeLatency: { record: vi.fn() },
+      } as unknown as MetricsManager;
+    }
+
+    function recordedCalls(histogram: { record: unknown }) {
+      return (histogram.record as Mock).mock.calls as Array<
+        [number, Record<string, string>]
+      >;
+    }
+
+    it("records suspend latency with status=success", async () => {
+      mockGet
+        .mockResolvedValueOnce(sandboxObj({ mode: "Running" }))
+        .mockResolvedValueOnce(
+          sandboxObj({
+            mode: "Suspended",
+            generation: 2,
+            conditions: [cond("Suspended", 2)],
+          }),
+        );
+      mockPatch.mockResolvedValueOnce(
+        sandboxObj({ mode: "Suspended", generation: 2 }),
+      );
+      const metricsManager = fakeMetrics();
+
+      const done = new Sandbox(createInit({ metricsManager })).suspend();
+      await vi.advanceTimersByTimeAsync(500);
+      await done;
+
+      expect(recordedCalls(metricsManager.suspendLatency)).toHaveLength(1);
+      const [value, attrs] = recordedCalls(metricsManager.suspendLatency)[0];
+      expect(typeof value).toBe("number");
+      expect(attrs).toEqual({ status: "success" });
+    });
+
+    it("records suspend latency with status=failure on timeout", async () => {
+      mockGet.mockResolvedValue(sandboxObj({ mode: "Suspended" }));
+      const metricsManager = fakeMetrics();
+
+      const done = expect(
+        new Sandbox(createInit({ metricsManager })).suspend({
+          timeoutMs: 1000,
+        }),
+      ).rejects.toThrow(SandboxTimeoutError);
+      await vi.advanceTimersByTimeAsync(1500);
+      await done;
+
+      expect(recordedCalls(metricsManager.suspendLatency)).toHaveLength(1);
+      expect(recordedCalls(metricsManager.suspendLatency)[0][1]).toEqual({
+        status: "failure",
+      });
+    });
+
+    it("records suspend latency with status=failure when argument validation rejects", async () => {
+      const metricsManager = fakeMetrics();
+
+      await expect(
+        new Sandbox(createInit({ metricsManager })).suspend({ timeoutMs: 0 }),
+      ).rejects.toThrow(SandboxError);
+
+      expect(mockGet).not.toHaveBeenCalled();
+      const calls = recordedCalls(metricsManager.suspendLatency);
+      expect(calls).toHaveLength(1);
+      expect(calls[0][1]).toEqual({ status: "failure" });
+    });
+
+    it("records resume latency with status=failure when argument validation rejects", async () => {
+      const metricsManager = fakeMetrics();
+
+      await expect(
+        new Sandbox(createInit({ metricsManager })).resume({ timeoutMs: 0 }),
+      ).rejects.toThrow(SandboxError);
+
+      const calls = recordedCalls(metricsManager.resumeLatency);
+      expect(calls).toHaveLength(1);
+      expect(calls[0][1]).toEqual({ status: "failure" });
+    });
+
+    it("records resume latency with status=success", async () => {
+      mockGet.mockResolvedValue(
+        sandboxObj({
+          mode: "Running",
+          conditions: [cond("Ready", 1)],
+          podIPs: ["10.0.0.1"],
+        }),
+      );
+      const metricsManager = fakeMetrics();
+
+      const done = new Sandbox(createInit({ metricsManager })).resume();
+      await vi.advanceTimersByTimeAsync(500);
+      await done;
+
+      expect(recordedCalls(metricsManager.resumeLatency)).toHaveLength(1);
+      expect(recordedCalls(metricsManager.resumeLatency)[0][1]).toEqual({
+        status: "success",
+      });
+    });
+
+    // A cancelled call stops at an arbitrary point, so its duration is not a
+    // meaningful latency sample; the Go SDK skips context.Canceled the same
+    // way. Timeouts stay recorded as failures (covered above).
+    it("records no suspend sample when the caller's signal aborts", async () => {
+      mockGet.mockResolvedValue(sandboxObj({ mode: "Suspended" }));
+      const metricsManager = fakeMetrics();
+      const controller = new AbortController();
+      const sandbox = new Sandbox(createInit({ metricsManager }));
+
+      const done = expect(
+        sandbox.suspend({ timeoutMs: 60_000, signal: controller.signal }),
+      ).rejects.toBeDefined();
+      await vi.advanceTimersByTimeAsync(500);
+      controller.abort();
+      await done;
+
+      expect(recordedCalls(metricsManager.suspendLatency)).toHaveLength(0);
+    });
+
+    it("records no suspend sample when the handle closes during the wait", async () => {
+      mockGet.mockResolvedValue(sandboxObj({ mode: "Suspended" }));
+      const metricsManager = fakeMetrics();
+      const sandbox = new Sandbox(createInit({ metricsManager }));
+
+      const done = expect(
+        sandbox.suspend({ timeoutMs: 60_000 }),
+      ).rejects.toThrow(SandboxClosedError);
+      await vi.advanceTimersByTimeAsync(500);
+      await sandbox.closeLocal();
+      await done;
+
+      expect(recordedCalls(metricsManager.suspendLatency)).toHaveLength(0);
+    });
+
+    it("records no resume sample when the caller's signal aborts", async () => {
+      mockGet.mockResolvedValue(sandboxObj({ mode: "Running" }));
+      const metricsManager = fakeMetrics();
+      const controller = new AbortController();
+      const sandbox = new Sandbox(createInit({ metricsManager }));
+
+      const done = expect(
+        sandbox.resume({ timeoutMs: 60_000, signal: controller.signal }),
+      ).rejects.toBeDefined();
+      await vi.advanceTimersByTimeAsync(500);
+      controller.abort();
+      await done;
+
+      expect(recordedCalls(metricsManager.resumeLatency)).toHaveLength(0);
+    });
+
+    // A caller deadline passed as AbortSignal.timeout() expires with a
+    // TimeoutError reason. That is a deadline, not a cancellation, so the
+    // sample stays recorded as a failure, matching the Go SDK's handling of
+    // context.DeadlineExceeded.
+    it("records suspend failure when the caller's signal expires with a TimeoutError", async () => {
+      mockGet.mockResolvedValue(sandboxObj({ mode: "Suspended" }));
+      const metricsManager = fakeMetrics();
+      const controller = new AbortController();
+      const sandbox = new Sandbox(createInit({ metricsManager }));
+
+      const done = expect(
+        sandbox.suspend({ timeoutMs: 60_000, signal: controller.signal }),
+      ).rejects.toBeDefined();
+      await vi.advanceTimersByTimeAsync(500);
+      controller.abort(new DOMException("deadline exceeded", "TimeoutError"));
+      await done;
+
+      const calls = recordedCalls(metricsManager.suspendLatency);
+      expect(calls).toHaveLength(1);
+      expect(calls[0][1]).toEqual({ status: "failure" });
+    });
+
+    it("records resume failure when the caller's signal expires with a TimeoutError", async () => {
+      mockGet.mockResolvedValue(sandboxObj({ mode: "Running" }));
+      const metricsManager = fakeMetrics();
+      const controller = new AbortController();
+      const sandbox = new Sandbox(createInit({ metricsManager }));
+
+      const done = expect(
+        sandbox.resume({ timeoutMs: 60_000, signal: controller.signal }),
+      ).rejects.toBeDefined();
+      await vi.advanceTimersByTimeAsync(500);
+      controller.abort(new DOMException("deadline exceeded", "TimeoutError"));
+      await done;
+
+      const calls = recordedCalls(metricsManager.resumeLatency);
+      expect(calls).toHaveLength(1);
+      expect(calls[0][1]).toEqual({ status: "failure" });
+    });
+
+    // A throwing MeterProvider must not change what callers see: recording
+    // happens in finally blocks, where an exception would replace the
+    // operation's own result or error.
+    function throwingMetrics() {
+      const record = () => {
+        throw new Error("provider exploded");
+      };
+      return {
+        discoveryLatency: { record },
+        suspendLatency: { record },
+        resumeLatency: { record },
+      } as unknown as MetricsManager;
+    }
+
+    it("suspend still resolves when recording throws", async () => {
+      mockGet
+        .mockResolvedValueOnce(sandboxObj({ mode: "Running" }))
+        .mockResolvedValueOnce(
+          sandboxObj({
+            mode: "Suspended",
+            generation: 2,
+            conditions: [cond("Suspended", 2)],
+          }),
+        );
+      mockPatch.mockResolvedValueOnce(
+        sandboxObj({ mode: "Suspended", generation: 2 }),
+      );
+
+      const done = new Sandbox(
+        createInit({ metricsManager: throwingMetrics() }),
+      ).suspend();
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(done).resolves.toBeUndefined();
+    });
+
+    it("suspend failure preserves the original error when recording throws", async () => {
+      mockGet.mockResolvedValue(sandboxObj({ mode: "Suspended" }));
+
+      const done = expect(
+        new Sandbox(createInit({ metricsManager: throwingMetrics() })).suspend({
+          timeoutMs: 1000,
+        }),
+      ).rejects.toThrow(SandboxTimeoutError);
+      await vi.advanceTimersByTimeAsync(1500);
+      await done;
+    });
+
+    it("resume still resolves when recording throws", async () => {
+      mockGet.mockResolvedValue(
+        sandboxObj({
+          mode: "Running",
+          conditions: [cond("Ready", 1)],
+          podIPs: ["10.0.0.1"],
+        }),
+      );
+
+      const done = new Sandbox(
+        createInit({ metricsManager: throwingMetrics() }),
+      ).resume();
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(done).resolves.toBeUndefined();
+    });
+
+    it("resume failure preserves the original error when recording throws", async () => {
+      mockGet.mockResolvedValue(sandboxObj({ mode: "Running" }));
+
+      const done = expect(
+        new Sandbox(createInit({ metricsManager: throwingMetrics() })).resume({
+          timeoutMs: 1000,
+        }),
+      ).rejects.toThrow(SandboxTimeoutError);
+      await vi.advanceTimersByTimeAsync(1500);
+      await done;
     });
   });
 });

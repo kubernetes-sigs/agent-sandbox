@@ -1,0 +1,57 @@
+# Go sandbox-router and GKE Gateway for the optional ingress add-on. The base
+# manifests deploy the router in the agent-sandbox-system namespace.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../../../sandbox-router/deploy
+- tokenreview-rbac.yaml
+- router-client.yaml
+- gateway.yaml
+# The label marks what this demo installs. The scripts refuse to replace a
+# router that lacks it, and teardown deletes only objects that carry it. The
+# label does not change selectors or Pod templates.
+labels:
+- pairs:
+    app.kubernetes.io/part-of: demo-cilium-egress
+patches:
+- target:
+    group: apps
+    version: v1
+    kind: Deployment
+    name: sandbox-router
+    namespace: agent-sandbox-system
+  # The Gateway is public, so the router rejects every request that lacks a
+  # ServiceAccount token minted for the sandbox-router audience.
+  patch: |-
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --authz-mode=tokenreview
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --authz-tokenreview-require-token=true
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
+      value: --authz-tokenreview-audiences=sandbox-router
+- target:
+    group: networking.k8s.io
+    version: v1
+    kind: NetworkPolicy
+    name: sandbox-router
+    namespace: agent-sandbox-system
+  # Replace the base proxy rule because NetworkPolicy grants are additive. The
+  # GKE Gateway sends proxied requests and health checks to the router Pods
+  # from these Google front end ranges, which no namespaceSelector matches.
+  # Another gateway class needs its own Pods or proxy subnet here.
+  patch: |-
+    - op: test
+      path: /spec/ingress/0/ports
+      value:
+      - port: 8080
+        protocol: TCP
+    - op: replace
+      path: /spec/ingress/0/from
+      value:
+      - ipBlock:
+          cidr: 35.191.0.0/16
+      - ipBlock:
+          cidr: 130.211.0.0/22

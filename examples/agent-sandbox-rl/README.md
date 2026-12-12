@@ -394,7 +394,7 @@ Two things make this scale (both on by default):
   git-restored, so those images transparently fall back to a fresh claim per task; an
   `exec` failure mid-reset quarantines rather than aborting the batch.
 
-Measured (barkland-brust, no-op, mc=100): at the RL shape (50 problems × 40 rollouts)
+Measured (no-op, mc=100): at the RL shape (50 problems × 40 rollouts)
 reuse **beat** fresh-claim on wall (416s vs 944s), claims (81 vs 1,987, 24.5×), and
 success (100% vs 99.35%) — regular's shallow per-image warm pool saturates under
 same-image contention. At eval shape (many distinct images, 1:1) keep fresh-claim +
@@ -586,7 +586,7 @@ When several people share a cluster, give each a namespace of their own and keep
 the task images shared. The image layers live in the node's image cache, below
 the namespace, so the second user on a node starts without a pull; the running
 pods live in the namespace, so the quota, the RBAC and the network policy are
-per user. [`examples/multi_tenant`](examples/multi_tenant/README.md) is the
+per user. [`examples/multi_tenant`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/examples/multi_tenant/README.md) is the
 worked example: an admin provisions `rl-<user>` (Role, ResourceQuota,
 LimitRange, one NetworkPolicy) and pre-pulls the image list once; each user
 runs experiments in their namespace with `run_isolation="names"`, and the
@@ -676,7 +676,7 @@ way to declare a fresh grading sidecar next to the runtime container),
 NetworkPolicy per template; `"Unmanaged"` to run one namespace-wide policy on the
 shared `app=agent-sandbox-rl` pod label instead, and `preflight()` warns if no policy
 selects the fleet's pods; see
-[examples/agent-sandbox-rl-network-policy](../agent-sandbox-rl-network-policy)).
+[`examples/network_policy`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/examples/network_policy/README.md)).
 
 **Dataset rows and image manifests:** `load_tasks` takes a `TaskSource`, a list of
 images, `Task`s, or dataset rows (dicts). A row's image is found under the SDK's

@@ -45,7 +45,7 @@ import (
 func main() {
 	ctx := context.Background()
 
-	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default"})
+	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default", RouterNamespace: "agent-sandbox-system"})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -120,7 +120,7 @@ import (
 func main() {
 	ctx := context.Background()
 
-	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default"})
+	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default", RouterNamespace: "agent-sandbox-system"})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -216,7 +216,7 @@ func printTree(ctx context.Context, sb *sandbox.Sandbox, path string, indent int
 func main() {
 	ctx := context.Background()
 
-	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default"})
+	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default", RouterNamespace: "agent-sandbox-system"})
 	if err != nil {
 		log.Fatal(err)
 	}

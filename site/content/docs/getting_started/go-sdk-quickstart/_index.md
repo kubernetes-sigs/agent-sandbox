@@ -41,8 +41,9 @@ func main() {
 
 	// Create client with shared configuration (Port-Forward mode by default).
 	client, err := sandbox.NewClient(ctx, sandbox.Options{
-		WarmPoolName: warmPoolName,
-		Namespace:    namespace,
+		WarmPoolName:    warmPoolName,
+		Namespace:       namespace,
+		RouterNamespace: "agent-sandbox-system",
 	})
 	if err != nil {
 		log.Fatal(err)

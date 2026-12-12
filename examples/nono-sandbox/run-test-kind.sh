@@ -159,7 +159,26 @@ kubectl wait --for=condition=Ready sandbox/nono-agent --timeout=120s
 
 echo "Reading workload output..."
 POD="$(kubectl get pod -l sandbox=nono-agent -o jsonpath='{.items[0].metadata.name}')"
-LOGS="$(kubectl logs "${POD}")"
+# The Sandbox reports Ready when the container starts, before the workload
+# finishes its checks. Wait for the workload's last line. Stop early if the
+# container exits, which is what happens when nono fails closed.
+LOGS=""
+POD_PHASE=""
+WORKLOAD_DONE=false
+for _ in $(seq 1 60); do
+  # Keep kubectl's error text, so a failing log read shows up in the output.
+  LOGS="$(kubectl logs "${POD}" 2>&1 || true)"
+  if echo "${LOGS}" | grep -qF "demo complete"; then
+    WORKLOAD_DONE=true
+    break
+  fi
+  POD_PHASE="$(kubectl get pod "${POD}" -o jsonpath='{.status.phase}' 2>/dev/null || true)"
+  if [ "${POD_PHASE}" = "Succeeded" ] || [ "${POD_PHASE}" = "Failed" ]; then
+    LOGS="$(kubectl logs "${POD}" 2>&1 || true)"
+    break
+  fi
+  sleep 2
+done
 echo "----------------------------------------"
 echo "${LOGS}"
 echo "----------------------------------------"
@@ -185,6 +204,10 @@ list; check with: cat /sys/kernel/security/lsm) to see filesystem enforcement.
 The network/credential controls do not depend on Landlock.
 EOF
   exit 1
+fi
+
+if [ "${WORKLOAD_DONE}" != true ]; then
+  echo "ERROR: the workload did not finish its checks (Pod phase: ${POD_PHASE:-unknown})." >&2
 fi
 
 assert "[ok]    wrote /workspace/hello.txt"

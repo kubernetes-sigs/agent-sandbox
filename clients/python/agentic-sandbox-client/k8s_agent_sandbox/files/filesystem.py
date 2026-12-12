@@ -131,6 +131,20 @@ def _iter_multipart_body(
     yield suffix
 
 
+def _normpath(path: str) -> str:
+    """Return ``posixpath.normpath(path)`` with a leading "//" folded to "/".
+
+    POSIX lets "//" mean something other than "/", so ``normpath`` keeps
+    exactly two leading slashes. sandboxd cleans them to one. Without the
+    fold, "//" would not match the sandbox-root checks and
+    ``delete("//", recursive=True)`` would clear the sandbox root.
+    """
+    normalized = posixpath.normpath(path)
+    if normalized.startswith("//"):
+        return normalized[1:]
+    return normalized
+
+
 def _sandboxd_files_endpoint(path: str) -> str:
     """Return the sandboxd REST path for a sandbox file path.
 
@@ -143,7 +157,7 @@ def _sandboxd_files_endpoint(path: str) -> str:
     """
     if any(part == ".." for part in path.split("/")):
         raise ValueError(f"path {path!r} escapes the sandbox root")
-    normalized = posixpath.normpath(path)
+    normalized = _normpath(path)
     if normalized in ("", ".", "/"):
         return "v1/files/"
     absolute = normalized.startswith("/")
@@ -251,15 +265,14 @@ def _list_endpoint(
             "recursive listing is only supported by the sandboxd runtime; the "
             "legacy python-runtime lists a single directory level"
         )
-    endpoint = _sandboxd_files_endpoint(path)
-    query = {}
+    # type=directory makes sandboxd answer 409 for a file instead of
+    # returning its contents.
+    query = {"type": "directory"}
     if recursive:
         query["recursive"] = "true"
         if max_depth is not None:
             query["max_depth"] = str(max_depth)
-    if query:
-        endpoint += "?" + urllib.parse.urlencode(query)
-    return endpoint
+    return _sandboxd_files_endpoint(path) + "?" + urllib.parse.urlencode(query)
 
 
 def _mkdir_endpoint(connector: _RuntimeProbe, path: str, parents: bool) -> str:
@@ -486,7 +499,7 @@ class Filesystem:
                 f"Upload path '{path}' escapes the sandbox root."
             )
 
-        normalized = posixpath.normpath(path)
+        normalized = _normpath(path)
         if not preserve_absolute:
             normalized = normalized.lstrip("/")
         if normalized in ("", ".", "/"):

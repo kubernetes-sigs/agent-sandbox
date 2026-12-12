@@ -94,7 +94,7 @@ spec:
           # No resources block here to keep the example minimal, but a
           # real deployment should set one — headless Chromium's own
           # footprint alone is comfortably in the hundreds-of-MB range
-          # (examples/gke-swap sizes Chrome pods around 2Gi as a working
+          # (test/benchmarks/gke-swap sizes Chrome pods around 2Gi as a working
           # limit), before counting the target page's own memory use.
       restartPolicy: Never
 ```

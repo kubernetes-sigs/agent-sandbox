@@ -211,7 +211,10 @@ func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.Proc
 		}
 		if cmd.SysProcAttr.Credential != nil {
 			ptyFile, err = s.startPTYAsUser(stream.Context(), cmd, size)
-		} else if ptyFile, err = pty.StartWithSize(cmd, size); err != nil {
+		} else if err = s.registry.StartChild(cmd, func() (startErr error) {
+			ptyFile, startErr = pty.StartWithSize(cmd, size)
+			return startErr
+		}); err != nil {
 			err = mapCommandError(err, "failed to start command with PTY")
 		}
 		if err != nil {

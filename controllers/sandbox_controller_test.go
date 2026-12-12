@@ -1449,12 +1449,12 @@ func TestReconcileServingFollowsOwnedPodWhenAnnotationRepairFails(t *testing.T) 
 	}
 }
 
-// TestReconcileExpirySelectsOwnedPod checks that expiry finds the Pod it
-// expires by owner, as normal reconciliation does, not only by the name the
-// pod-name annotation or the Sandbox name gives. A Ready owned Pod under
-// another name must keep Serving True with its address while it drains, and
-// expiry must delete it.
-func TestReconcileExpirySelectsOwnedPod(t *testing.T) {
+// TestReconcileExpiryServingFollowsOwnedPod checks that Serving at expiry
+// describes the Pod the Sandbox owns, as normal reconciliation does, and not
+// only the Pod that the pod-name annotation or the Sandbox name gives. A Ready
+// owned Pod under another name must keep Serving True with its address.
+// Which Pods expiry deletes is not changed by Serving.
+func TestReconcileExpiryServingFollowsOwnedPod(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		annotation string
@@ -1484,47 +1484,166 @@ func TestReconcileExpirySelectsOwnedPod(t *testing.T) {
 			require.Equal(t, metav1.ConditionTrue, serving.Status, "the owned Pod is Ready")
 			require.Equal(t, wantIPs, podIPs)
 
-			// The second pass deletes the owned Pod, which still drains.
+			// The second pass runs cleanup. The owned Pod still serves.
 			_, serving, podIPs = reconcileAndGetServingStatus(t, r, key)
 			require.Equal(t, metav1.ConditionTrue, serving.Status)
 			require.Equal(t, wantIPs, podIPs)
-			var pod corev1.Pod
-			require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Name: tc.podName, Namespace: "default"}, &pod))
-			require.False(t, pod.DeletionTimestamp.IsZero(), "expiry should have deleted the owned Pod")
 		})
 	}
 }
 
-// TestReconcileExpiryWithMultipleOwnedPods checks that expiry deletes every
-// Pod the Sandbox owns. Which one backs the Sandbox cannot be determined, so
-// Serving is Unknown, podIPs is left unchanged and the error is returned.
+// TestReconcileExpiryWithMultipleOwnedPods checks Serving at expiry when the
+// Sandbox owns more than one Pod. Which one backs the Sandbox cannot be
+// determined, so Serving is Unknown and podIPs is left unchanged. As in
+// normal reconciliation, the ambiguity is not returned as an error, so the
+// expiry itself completes. Expiry still deletes only the Pod it finds by name.
 func TestReconcileExpiryWithMultipleOwnedPods(t *testing.T) {
-	name := "expiry-multiple"
-	key := types.NamespacedName{Name: name, Namespace: "default"}
-	past := metav1.NewTime(time.Now().Add(-time.Minute))
-	sandbox := servingTestSandbox(name, &past)
-	sandbox.Status.PodIPs = []string{"10.0.0.1"}
-	fc := newFakeClient(sandbox, servingTestOwnedPodNamed(name, name), servingTestOwnedPodNamed(name, "owned-pod-b"))
-	r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+	for _, tc := range []struct {
+		name        string
+		podNames    []string
+		wantDeleted string
+	}{
+		{name: "one pod under the sandbox name", podNames: []string{"expiry-multiple", "owned-pod-b"}, wantDeleted: "expiry-multiple"},
+		{name: "no pod under the sandbox name", podNames: []string{"owned-pod-a", "owned-pod-b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "expiry-multiple"
+			key := types.NamespacedName{Name: name, Namespace: "default"}
+			past := metav1.NewTime(time.Now().Add(-time.Minute))
+			sandbox := servingTestSandbox(name, &past)
+			sandbox.Status.PodIPs = []string{"10.0.0.1"}
+			sandbox.Status.Service = name
+			objs := []runtime.Object{sandbox}
+			for _, podName := range tc.podNames {
+				objs = append(objs, servingTestOwnedPodNamed(name, podName))
+			}
+			fc := newFakeClient(objs...)
+			r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
 
-	// The first pass marks the Sandbox expired; the second runs cleanup.
-	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
-	require.NoError(t, err)
-	_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
-	require.True(t, isMultipleSandboxPodsError(err), "expected the multiple-Pods error, got %v", err)
+			// The first pass marks the Sandbox expired; the second runs cleanup.
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
 
-	for _, podName := range []string{name, "owned-pod-b"} {
-		var pod corev1.Pod
-		require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Name: podName, Namespace: "default"}, &pod))
-		require.False(t, pod.DeletionTimestamp.IsZero(), "expiry should have deleted owned Pod %q", podName)
+			for _, podName := range tc.podNames {
+				var pod corev1.Pod
+				require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Name: podName, Namespace: "default"}, &pod))
+				require.Equal(t, podName == tc.wantDeleted, !pod.DeletionTimestamp.IsZero(),
+					"expiry deletes only the Pod named after the Sandbox, here %q", podName)
+			}
+			var got sandboxv1beta1.Sandbox
+			require.NoError(t, fc.Get(t.Context(), key, &got))
+			serving := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing))
+			require.NotNil(t, serving)
+			require.Equal(t, metav1.ConditionUnknown, serving.Status)
+			require.Equal(t, sandboxv1beta1.SandboxReasonServingPodStateUnknown, serving.Reason)
+			require.Equal(t, []string{"10.0.0.1"}, got.Status.PodIPs, "podIPs is left unchanged while Serving is Unknown")
+			require.Empty(t, got.Status.Service, "the expiry completed and cleared the other live fields")
+		})
 	}
-	var got sandboxv1beta1.Sandbox
-	require.NoError(t, fc.Get(t.Context(), key, &got))
-	serving := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing))
-	require.NotNil(t, serving)
-	require.Equal(t, metav1.ConditionUnknown, serving.Status)
-	require.Equal(t, sandboxv1beta1.SandboxReasonServingPodStateUnknown, serving.Reason)
-	require.Equal(t, []string{"10.0.0.1"}, got.Status.PodIPs)
+}
+
+// TestReconcileExpiryRequeuesForUntrackedServingPod checks that an expired
+// Sandbox whose Serving follows a Pod without the tracking label is checked
+// again. The Pod watch only passes labelled Pods, so neither the Pod's
+// readiness change nor its removal would wake the controller to turn Serving
+// False and clear podIPs. A labelled Pod relies on the watch.
+func TestReconcileExpiryRequeuesForUntrackedServingPod(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		labelled    bool
+		wantRequeue bool
+	}{
+		{name: "pod without the tracking label", wantRequeue: true},
+		{name: "pod with the tracking label", labelled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "expiry-untracked"
+			key := types.NamespacedName{Name: name, Namespace: "default"}
+			past := metav1.NewTime(time.Now().Add(-time.Minute))
+			sandbox := servingTestSandbox(name, &past)
+			pod := servingTestPod(name)
+			if !tc.labelled {
+				pod.Labels = nil
+			}
+			fc := newFakeClient(sandbox, pod)
+			r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+			req := ctrl.Request{NamespacedName: key}
+
+			// The first pass marks the Sandbox expired; the second runs cleanup.
+			_, err := r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			result, err := r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+
+			var got sandboxv1beta1.Sandbox
+			require.NoError(t, fc.Get(t.Context(), key, &got))
+			require.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing)),
+				"the deleted Pod still drains")
+			if tc.wantRequeue {
+				require.Greater(t, result.RequeueAfter, time.Duration(0), "nothing else wakes the controller for this Pod")
+			} else {
+				require.Zero(t, result.RequeueAfter)
+			}
+		})
+	}
+}
+
+// TestReconcileSuspendReportsUnknownWhenAnnotationRepairFails checks that a
+// failed repair of the pod-name annotation of a suspended Sandbox does not
+// report the owned Pod as terminating. The repair fails before the Pod is
+// deleted, so the suspension cannot be confirmed. Serving and podIPs keep
+// describing the Pod, which still serves.
+func TestReconcileSuspendReportsUnknownWhenAnnotationRepairFails(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		foreignPod bool
+	}{
+		{name: "annotation names a missing pod"},
+		{name: "annotation names a pod the sandbox does not own", foreignPod: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "suspend-repair-fails"
+			key := types.NamespacedName{Name: name, Namespace: "default"}
+			sandbox := servingTestSandbox(name, nil)
+			sandbox.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+			sandbox.Annotations = map[string]string{sandboxv1beta1.SandboxPodNameAnnotation: "tracked-pod"}
+			objs := []runtime.Object{sandbox, servingTestOwnedPodNamed(name, "owned-pod")}
+			if tc.foreignPod {
+				foreign := servingTestPod("tracked-pod")
+				foreign.Labels = nil
+				foreign.OwnerReferences = nil
+				objs = append(objs, foreign)
+			}
+			patchErr := errors.New("transient sandbox patch failure")
+			fc := newFakeClientWithInterceptor(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*sandboxv1beta1.Sandbox); ok {
+						return patchErr
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}, objs...)
+			r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local"}
+
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.ErrorIs(t, err, patchErr)
+
+			var pod corev1.Pod
+			require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Name: "owned-pod", Namespace: "default"}, &pod))
+			require.True(t, pod.DeletionTimestamp.IsZero(), "the repair failed before the Pod was deleted")
+
+			var got sandboxv1beta1.Sandbox
+			require.NoError(t, fc.Get(t.Context(), key, &got))
+			suspended := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionSuspended))
+			require.NotNil(t, suspended)
+			require.Equal(t, metav1.ConditionUnknown, suspended.Status)
+			require.Equal(t, sandboxv1beta1.SandboxReasonSuspendedPodStateUnknown, suspended.Reason)
+			require.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing)))
+			require.Equal(t, []string{"10.0.0.1"}, got.Status.PodIPs)
+		})
+	}
 }
 
 // TestReconcileInvalidServiceNameSurfacesConditionWithoutRequeue is a regression

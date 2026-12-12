@@ -63,11 +63,11 @@ func TestWaitForRestoreAnnotation(t *testing.T) {
 	ctx := context.Background()
 
 	// Absent already: waiting for absence succeeds immediately.
-	if err := waitForRestoreAnnotation(ctx, cs.AgentsV1beta1(), "default", "sb-1", ""); err != nil {
+	if _, err := waitForRestoreAnnotation(ctx, cs.AgentsV1beta1(), "default", "sb-1", ""); err != nil {
 		t.Fatalf("absence: %v", err)
 	}
 	// Waiting for a value that never lands times out.
-	err := waitForRestoreAnnotation(ctx, cs.AgentsV1beta1(), "default", "sb-1", "snap-a")
+	_, err := waitForRestoreAnnotation(ctx, cs.AgentsV1beta1(), "default", "sb-1", "snap-a")
 	if !errors.Is(err, sandbox.ErrTimeout) {
 		t.Fatalf("err = %v, want sandbox.ErrTimeout", err)
 	}
@@ -76,7 +76,7 @@ func TestWaitForRestoreAnnotation(t *testing.T) {
 	if _, err := cs.AgentsV1beta1().Sandboxes("default").Update(ctx, cr, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update: %v", err)
 	}
-	if err := waitForRestoreAnnotation(ctx, cs.AgentsV1beta1(), "default", "sb-1", "snap-a"); err != nil {
+	if _, err := waitForRestoreAnnotation(ctx, cs.AgentsV1beta1(), "default", "sb-1", "snap-a"); err != nil {
 		t.Fatalf("present: %v", err)
 	}
 }

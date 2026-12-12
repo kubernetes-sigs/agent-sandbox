@@ -24,6 +24,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	corev1client "k8s.io/client-go/kubernetes/typed/core/v1"
 
+	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	sandbox "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
 	agentsv1beta1 "sigs.k8s.io/agent-sandbox/clients/k8s/clientset/versioned/typed/api/v1beta1"
 	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/clients/k8s/extensions/clientset/versioned/typed/api/v1beta1"
@@ -304,25 +306,25 @@ func patchRestoreAnnotation(ctx context.Context, ext extensionsv1beta1.Extension
 	return claim.UID, nil
 }
 
-// clearRestoreAnnotationIf checks the Claim identity and target in the same
-// request that removes the annotation, so a replacement Claim or target survives.
-func clearRestoreAnnotationIf(ctx context.Context, ext extensionsv1beta1.ExtensionsV1beta1Interface, namespace string, pin restorePin) error {
+// clearRestoreAnnotationIf removes the restore annotation only when it still
+// equals uid. A JSON Patch test op makes the check atomic on the API server,
+// so a target written by another client between read and write survives.
+func clearRestoreAnnotationIf(ctx context.Context, ext extensionsv1beta1.ExtensionsV1beta1Interface, namespace, claimName, uid string, claimUID types.UID) error {
 	path := "/spec/additionalPodMetadata/annotations/" + strings.ReplaceAll(restoreAnnotation, "/", "~1")
-	ops := []map[string]any{
-		{"op": "test", "path": "/metadata/uid", "value": pin.claimUID},
-		{"op": "test", "path": path, "value": pin.snapshotUID},
+	patch, err := json.Marshal([]map[string]any{
+		{"op": "test", "path": "/metadata/uid", "value": claimUID},
+		{"op": "test", "path": path, "value": uid},
 		{"op": "remove", "path": path},
-	}
-	patch, err := json.Marshal(ops)
+	})
 	if err != nil {
 		return fmt.Errorf("snapshots: build restore annotation cleanup patch: %w", err)
 	}
-	_, err = ext.SandboxClaims(namespace).Patch(ctx, pin.claimName, types.JSONPatchType, patch, metav1.PatchOptions{})
+	_, err = ext.SandboxClaims(namespace).Patch(ctx, claimName, types.JSONPatchType, patch, metav1.PatchOptions{})
 	if k8serrors.IsConflict(err) || k8serrors.IsInvalid(err) || k8serrors.IsNotFound(err) {
 		return nil // test failed or claim gone: a newer target (or none) stands
 	}
 	if err != nil {
-		return fmt.Errorf("snapshots: clear claim %s restore annotation: %w", pin.claimName, err)
+		return fmt.Errorf("snapshots: clear claim %s restore annotation: %w", claimName, err)
 	}
 	return nil
 }
@@ -330,11 +332,13 @@ func clearRestoreAnnotationIf(ctx context.Context, ext extensionsv1beta1.Extensi
 // waitForRestoreAnnotation waits until the Sandbox podTemplate reflects the
 // claim's restore annotation (or its removal, when want is ""). Resuming
 // earlier lets the controller build the pod from stale metadata.
-func waitForRestoreAnnotation(ctx context.Context, agents agentsv1beta1.AgentsV1beta1Interface, namespace, sandboxName, want string) error {
+func waitForRestoreAnnotation(ctx context.Context, agents agentsv1beta1.AgentsV1beta1Interface, namespace, sandboxName, want string) (*sandboxv1beta1.Sandbox, error) {
 	ctx, cancel := context.WithTimeout(ctx, propagationTimeout)
 	defer cancel()
+	var sb *sandboxv1beta1.Sandbox
 	err := wait.PollUntilContextCancel(ctx, propagationPollInterval, true, func(ctx context.Context) (bool, error) {
-		sb, err := agents.Sandboxes(namespace).Get(ctx, sandboxName, metav1.GetOptions{})
+		var err error
+		sb, err = agents.Sandboxes(namespace).Get(ctx, sandboxName, metav1.GetOptions{})
 		if err != nil {
 			if k8serrors.IsNotFound(err) {
 				return false, fmt.Errorf("%w: %w", sandbox.ErrSandboxDeleted, err)
@@ -347,9 +351,55 @@ func waitForRestoreAnnotation(ctx context.Context, agents agentsv1beta1.AgentsV1
 		return sb.Spec.PodTemplate.ObjectMeta.Annotations[restoreAnnotation] == want, nil
 	})
 	if errors.Is(err, context.DeadlineExceeded) {
-		return fmt.Errorf("%w: restore annotation did not propagate to sandbox %s", sandbox.ErrTimeout, sandboxName)
+		return nil, fmt.Errorf("%w: restore annotation did not propagate to sandbox %s", sandbox.ErrTimeout, sandboxName)
 	}
-	return err
+	return sb, err
+}
+
+// A suspension request can precede Pod deletion. Record the old UID unless
+// the controller has already confirmed termination for this generation.
+func (e *Engine) previousPodUID(ctx context.Context, sb *sandboxv1beta1.Sandbox) (types.UID, bool) {
+	cond := meta.FindStatusCondition(sb.Status.Conditions, string(sandboxv1beta1.SandboxConditionSuspended))
+	if sb.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended &&
+		cond != nil && cond.Status == metav1.ConditionTrue && cond.ObservedGeneration == sb.Generation {
+		return "", true
+	}
+	// This optional read must not consume the full resume budget.
+	ctx, cancel := context.WithTimeout(ctx, propagationPollInterval)
+	defer cancel()
+	pod, err := e.k8s.CoreClient.Pods(e.namespace).Get(ctx, sb.Name, metav1.GetOptions{})
+	if err != nil {
+		return "", k8serrors.IsNotFound(err)
+	}
+	return pod.UID, pod.UID != ""
+}
+
+// The controller creates the replacement Pod under the Sandbox name, even
+// after warm pool adoption. Cleanup need not wait for PodRestored or Ready.
+func (e *Engine) waitForRestorePod(ctx context.Context, sb *sandboxv1beta1.Sandbox, target string, oldUID types.UID, known bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return wait.PollUntilContextCancel(ctx, propagationPollInterval, true, func(ctx context.Context) (bool, error) {
+		pod, err := e.k8s.CoreClient.Pods(e.namespace).Get(ctx, sb.Name, metav1.GetOptions{})
+		if err != nil {
+			if permanentAPIError(err) {
+				return false, fmt.Errorf("snapshots: read pod %s: %w", sb.Name, err)
+			}
+			if k8serrors.IsNotFound(err) {
+				known = true
+			}
+			return false, nil
+		}
+		// The controller can copy annotations to an existing Pod. A later
+		// metadata update cannot make that Pod a new restore.
+		if !known || pod.DeletionTimestamp != nil ||
+			!metav1.IsControlledBy(pod, sb) || pod.Annotations[restoreAnnotation] != target {
+			oldUID, known = pod.UID, true
+			return false, nil
+		}
+		return pod.UID != "" && pod.UID != oldUID, nil
+	})
 }
 
 // checkPodRestored verifies the GKE controller restored the pod from the

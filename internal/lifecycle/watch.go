@@ -15,7 +15,8 @@
 package lifecycle
 
 // SandboxWatchForbiddenError identifies an authorization failure when starting
-// a Sandbox watch. Callers can still inspect the underlying Kubernetes error.
+// a Sandbox watch. It wraps the Kubernetes error unless cancellation or a
+// deadline has already ended the wait.
 type SandboxWatchForbiddenError struct {
 	Err error
 }

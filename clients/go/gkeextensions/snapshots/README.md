@@ -119,18 +119,15 @@ core SDK's `sandbox.ErrTimeout` and `sandbox.ErrSandboxDeleted`.
 ## Differences from the Python SDK
 
 - `Resume` pins the restore annotation to the latest snapshot's UID and
-  `Restore` pins the requested snapshot. Both usually remove the annotation
-  when they return. If Kubernetes denies the Sandbox watch after the SDK
-  requests `Running`, the SDK returns Forbidden and keeps the target for Pod
-  creation. When a retry on the same handle reconnects, `Resume` verifies and
-  clears the pending target if the same claim still has it. If you no longer have
-  the handle or cannot reconnect, verify that the new Pod restored the intended
-  snapshot before removing the SandboxClaim annotation. The SDK logs cleanup
-  failures.
+  `Restore` pins the requested snapshot. Both attempt cleanup before returning.
   Python clears the annotation and lets the controller choose the snapshot.
   Python `Restore` leaves the annotation on the claim.
-- Suspend/Resume wait on Sandbox conditions (generation-gated) instead of
-  polling pods, reusing the core Go SDK lifecycle.
+- `Suspend` and `Resume` wait on Sandbox conditions. If Kubernetes denies the
+  Sandbox watch after a resume or restore, the SDK polls for up to five
+  seconds within the call deadline. It clears the pin only when a new Pod
+  owned by the Sandbox carries the target and the same claim still pins it.
+  The SDK logs cleanup failures and returns Forbidden unless cancellation
+  or a timeout already ended the wait. Check the claim before resuming externally.
 - Operations return `(result, error)` with sentinel errors instead of
   response models with `success`/`error_code` fields.
 - The core SDK lifecycle operations (Suspend/Resume) carry OpenTelemetry

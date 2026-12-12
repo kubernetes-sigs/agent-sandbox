@@ -564,7 +564,11 @@ func (h *K8sHelper) waitForSandboxReady(ctx context.Context, sandboxName, namesp
 		// Close/Disconnect interrupt) must stay discoverable through
 		// errors.Is(err, context.Canceled), as in waitForSandboxSuspended.
 		if errors.Is(err, context.DeadlineExceeded) {
-			err = fmt.Errorf("%w: sandbox %s did not become ready within %s: %v", ErrTimeout, sandboxName, timeout, err)
+			timeoutErr := fmt.Errorf("%w: sandbox %s did not become ready within %s: %v", ErrTimeout, sandboxName, timeout, err)
+			if _, denied := errors.AsType[*lifecycle.SandboxWatchForbiddenError](err); denied {
+				timeoutErr = &lifecycle.SandboxWatchForbiddenError{Err: timeoutErr}
+			}
+			err = timeoutErr
 		}
 		recordError(span, err)
 	}
@@ -680,6 +684,11 @@ func (h *K8sHelper) waitForSandboxState(ctx context.Context, sandboxName, namesp
 		if err != nil {
 			if ctx.Err() != nil {
 				retErr := fmt.Errorf("sandbox %s %s wait ended (last conditions: %s): %w", sandboxName, desc, lastConditions, ctx.Err())
+				// Context errors take precedence. Keep the denial marker so
+				// snapshot cleanup cannot drop a target before Pod creation.
+				if k8serrors.IsForbidden(err) {
+					retErr = &lifecycle.SandboxWatchForbiddenError{Err: retErr}
+				}
 				return nil, retErr
 			}
 			if k8serrors.IsForbidden(err) {

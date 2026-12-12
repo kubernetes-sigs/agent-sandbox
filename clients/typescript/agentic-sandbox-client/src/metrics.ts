@@ -75,17 +75,16 @@ function loadOtelMetrics(): Promise<OtelMetricsApi | null> {
 // histograms export as sandbox_client_discovery_latency_seconds,
 // sandbox_client_suspend_latency_seconds, and
 // sandbox_client_resume_latency_seconds — the same names the Go SDK uses.
-// The Python SDK still exports millisecond histograms named
-// sandbox_client_*_latency_ms; the rename is tracked in #2340. The Python
-// SDK's snapshot restore metric has no counterpart here: this SDK does not
-// support snapshots.
+// The Python SDK exports the same _seconds names, plus deprecated
+// sandbox_client_*_latency_ms histograms (#2340). The Python SDK's snapshot
+// restore metric has no counterpart here: this SDK does not support
+// snapshots.
 const DISCOVERY_LATENCY_INSTRUMENT = "sandbox.client.discovery.latency";
 const SUSPEND_LATENCY_INSTRUMENT = "sandbox.client.suspend.latency";
 const RESUME_LATENCY_INSTRUMENT = "sandbox.client.resume.latency";
 
 // The same bucket boundaries as the Go SDK: the Python SDK's
-// _LATENCY_BUCKETS_MS expressed in seconds. Python still observes
-// milliseconds (#2340), so its samples do not aggregate with these directly.
+// _LATENCY_BUCKETS_MS expressed in seconds.
 const LATENCY_BUCKETS_SECONDS = [
   0.1, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 5, 10, 30, 60, 120, 240,
 ];

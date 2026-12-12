@@ -26,6 +26,7 @@ import (
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/trace"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 )
 
 // Key identifies a tracked sandbox in the registry.
@@ -48,7 +49,12 @@ type Client struct {
 	// kept here rather than on the handle because GetSandbox re-attaches
 	// with a fresh handle.
 	namedClaims map[Key]struct{}
-	stopSignal  context.CancelFunc // non-nil when signal handler is active
+	// failedCloses holds handles whose Close failed in DeleteSandbox, with the
+	// UID of the claim being closed. A retry resumes their Close, which keeps
+	// the UID precondition, instead of deleting by name and possibly removing
+	// a same-name replacement.
+	failedCloses map[Key]failedClose
+	stopSignal   context.CancelFunc // non-nil when signal handler is active
 }
 
 // NewClient creates a Client with shared configuration.
@@ -73,13 +79,14 @@ func NewClient(_ context.Context, opts Options) (*Client, error) {
 	tracer, svcName := newTracer(opts)
 
 	return &Client{
-		opts:        opts,
-		k8s:         k8s,
-		log:         opts.Logger,
-		tracer:      tracer,
-		svcName:     svcName,
-		registry:    make(map[Key]*Sandbox),
-		namedClaims: make(map[Key]struct{}),
+		opts:         opts,
+		k8s:          k8s,
+		log:          opts.Logger,
+		tracer:       tracer,
+		svcName:      svcName,
+		registry:     make(map[Key]*Sandbox),
+		namedClaims:  make(map[Key]struct{}),
+		failedCloses: make(map[Key]failedClose),
 	}, nil
 }
 
@@ -269,14 +276,41 @@ func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string)
 
 	c.mu.Lock()
 	sb := c.registry[key]
+	failed, retry := c.failedCloses[key]
 	delete(c.registry, key)
+	delete(c.failedCloses, key)
 	delete(c.namedClaims, key)
 	c.mu.Unlock()
 
+	if sb == nil && retry {
+		// If the caller closed or reopened the handle after the failed
+		// delete, the claim this call started closing is already gone, and
+		// closing the handle now would delete a later claim.
+		err := failed.sb.closeIfTracking(ctx, claimRef{name: claimName, uid: failed.uid})
+		if err != nil {
+			c.mu.Lock()
+			c.failedCloses[key] = failed
+			c.mu.Unlock()
+		}
+		return err
+	}
 	if sb != nil {
-		return sb.Close(ctx)
+		_, uid := sb.claimRef()
+		err := sb.Close(ctx)
+		if err != nil {
+			c.mu.Lock()
+			c.failedCloses[key] = failedClose{sb: sb, uid: uid}
+			c.mu.Unlock()
+		}
+		return err
 	}
 	return c.k8s.deleteClaim(ctx, claimName, namespace)
+}
+
+// failedClose is a handle whose Close failed in DeleteSandbox.
+type failedClose struct {
+	sb  *Sandbox
+	uid k8stypes.UID
 }
 
 // DeleteAll closes and deletes all tracked sandboxes. Best-effort.

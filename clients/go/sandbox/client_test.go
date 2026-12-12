@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -836,6 +837,201 @@ func TestClient_DeleteSandbox_Tracked(t *testing.T) {
 	c.mu.Unlock()
 	if remaining != 0 {
 		t.Errorf("expected empty registry after DeleteSandbox of tracked sandbox, got %d", remaining)
+	}
+}
+
+// TestClient_DeleteSandbox_RetryResumesFailedClose checks that retrying
+// DeleteSandbox after a WaitForTermination timeout resumes the handle's
+// UID-pinned Close rather than deleting the claim by name, which could remove
+// a same-name replacement.
+func TestClient_DeleteSandbox_RetryResumesFailedClose(t *testing.T) {
+	c, extensionsCS := newTestClient(t)
+	c.opts.WaitForTermination = true
+	c.opts.CleanupTimeout = 5 * time.Second
+	const claimName = "tracked-claim"
+	uid := types.UID("uid-" + claimName)
+
+	var gone atomic.Bool
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		if gone.Load() {
+			return true, nil, k8serrors.NewNotFound(schema.GroupResource{Resource: "sandboxclaims"}, claimName)
+		}
+		return true, &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default", UID: uid}}, nil
+	})
+	// Accept deletes without removing the claim; GETs above decide when it is gone.
+	extensionsCS.PrependReactor("delete", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, nil
+	})
+	deletes := recordClaimDeletes(extensionsCS)
+
+	sb := &Sandbox{
+		k8s:  c.k8s,
+		log:  logr.Discard(),
+		opts: c.opts,
+		connector: &connector{
+			strategy:   &DirectStrategy{URL: "http://fake"},
+			httpClient: &http.Client{},
+		},
+		inflightOps:  &sync.WaitGroup{},
+		lifecycleSem: make(chan struct{}, 1),
+	}
+	sb.mu.Lock()
+	sb.claimName = claimName
+	sb.claimUID = uid
+	sb.mu.Unlock()
+	key := Key{Namespace: "default", ClaimName: claimName}
+	c.mu.Lock()
+	c.registry[key] = sb
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := c.DeleteSandbox(ctx, claimName, "default"); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("first DeleteSandbox: expected ErrTimeout, got %v", err)
+	}
+
+	gone.Store(true)
+	if err := c.DeleteSandbox(context.Background(), claimName, "default"); err != nil {
+		t.Fatalf("retried DeleteSandbox: %v", err)
+	}
+	got := deletes()
+	for _, d := range got {
+		if pre := d.opts.Preconditions; pre == nil || pre.UID == nil || *pre.UID != uid {
+			t.Errorf("delete without the UID precondition: %+v", d.opts)
+		}
+	}
+	if len(got) == 0 {
+		t.Fatal("expected the claim delete to be sent")
+	}
+}
+
+// TestClient_DeleteSandbox_RetrySkipsReopenedHandle checks that a retried
+// DeleteSandbox does not close a handle the caller reopened on a new claim
+// after the first attempt failed.
+func TestClient_DeleteSandbox_RetrySkipsReopenedHandle(t *testing.T) {
+	c, extensionsCS := newTestClient(t)
+	c.opts.WaitForTermination = true
+	c.opts.CleanupTimeout = 5 * time.Second
+	const claimName = "tracked-claim"
+	uid := types.UID("uid-" + claimName)
+
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default", UID: uid}}, nil
+	})
+	extensionsCS.PrependReactor("delete", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, nil
+	})
+	deletes := recordClaimDeletes(extensionsCS)
+
+	sb := &Sandbox{
+		k8s:  c.k8s,
+		log:  logr.Discard(),
+		opts: c.opts,
+		connector: &connector{
+			strategy:   &DirectStrategy{URL: "http://fake"},
+			httpClient: &http.Client{},
+		},
+		inflightOps:  &sync.WaitGroup{},
+		lifecycleSem: make(chan struct{}, 1),
+	}
+	sb.mu.Lock()
+	sb.claimName = claimName
+	sb.claimUID = uid
+	sb.mu.Unlock()
+	c.mu.Lock()
+	c.registry[Key{Namespace: "default", ClaimName: claimName}] = sb
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := c.DeleteSandbox(ctx, claimName, "default"); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("first DeleteSandbox: expected ErrTimeout, got %v", err)
+	}
+	sent := len(deletes())
+
+	// Simulate the caller reopening the handle on a later claim.
+	sb.mu.Lock()
+	sb.claimName = "later-claim"
+	sb.claimUID = "uid-later-claim"
+	sb.mu.Unlock()
+
+	if err := c.DeleteSandbox(context.Background(), claimName, "default"); err != nil {
+		t.Fatalf("retried DeleteSandbox: %v", err)
+	}
+	if got := deletes(); len(got) != sent {
+		t.Fatalf("retry sent %d more deletes, want none: %+v", len(got)-sent, got[sent:])
+	}
+	if name := sb.ClaimName(); name != "later-claim" {
+		t.Fatalf("retry closed the reopened handle; ClaimName = %q", name)
+	}
+}
+
+// TestClient_DeleteSandbox_RetrySkipsHandleReopenedDuringRetry checks that a
+// retried DeleteSandbox checks the handle's claim under the lifecycle lock, so
+// a Close and Open that finish while the retry waits for that lock are seen.
+func TestClient_DeleteSandbox_RetrySkipsHandleReopenedDuringRetry(t *testing.T) {
+	c, extensionsCS := newTestClient(t)
+	c.opts.WaitForTermination = true
+	c.opts.CleanupTimeout = 5 * time.Second
+	const claimName = "tracked-claim"
+	uid := types.UID("uid-" + claimName)
+
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default", UID: uid}}, nil
+	})
+	extensionsCS.PrependReactor("delete", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, nil
+	})
+	deletes := recordClaimDeletes(extensionsCS)
+
+	sb := &Sandbox{
+		k8s:  c.k8s,
+		log:  logr.Discard(),
+		opts: c.opts,
+		connector: &connector{
+			strategy:   &DirectStrategy{URL: "http://fake"},
+			httpClient: &http.Client{},
+		},
+		inflightOps:  &sync.WaitGroup{},
+		lifecycleSem: make(chan struct{}, 1),
+	}
+	sb.mu.Lock()
+	sb.claimName = claimName
+	sb.claimUID = uid
+	sb.mu.Unlock()
+	c.mu.Lock()
+	c.registry[Key{Namespace: "default", ClaimName: claimName}] = sb
+	c.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := c.DeleteSandbox(ctx, claimName, "default"); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("first DeleteSandbox: expected ErrTimeout, got %v", err)
+	}
+	sent := len(deletes())
+
+	// Hold the lifecycle lock as a concurrent Open would, start the retry,
+	// and switch the handle to a later claim once the retry waits for the lock.
+	waiting := make(chan struct{})
+	sb.closeWaitHook = func() { close(waiting) }
+	sb.lifecycleSem <- struct{}{}
+	done := make(chan error, 1)
+	go func() { done <- c.DeleteSandbox(context.Background(), claimName, "default") }()
+	<-waiting
+	sb.mu.Lock()
+	sb.claimName = "later-claim"
+	sb.claimUID = "uid-later-claim"
+	sb.mu.Unlock()
+	<-sb.lifecycleSem
+
+	if err := <-done; err != nil {
+		t.Fatalf("retried DeleteSandbox: %v", err)
+	}
+	if got := deletes(); len(got) != sent {
+		t.Fatalf("retry sent %d more deletes, want none: %+v", len(got)-sent, got[sent:])
+	}
+	if name := sb.ClaimName(); name != "later-claim" {
+		t.Fatalf("retry closed the reopened handle; ClaimName = %q", name)
 	}
 }
 

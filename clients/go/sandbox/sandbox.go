@@ -60,9 +60,12 @@ type Sandbox struct {
 	terminatingClaim claimRef
 
 	lifecycleSem chan struct{}
-	mu           sync.Mutex
-	inflightOps  *sync.WaitGroup
-	draining     bool // set by Close before drain; checked by trackOp
+	// closeWaitHook, if set, runs when Close finds the lifecycle lock held
+	// and starts waiting for it. Tests use it to act during that wait.
+	closeWaitHook func()
+	mu            sync.Mutex
+	inflightOps   *sync.WaitGroup
+	draining      bool // set by Close before drain; checked by trackOp
 	// lifecycleCancels holds the cancel functions of lifecycle operations:
 	// the one holding the semaphore and any parked waiting for it, so
 	// Close and Disconnect can interrupt them all.
@@ -570,7 +573,26 @@ func (s *Sandbox) deleteClaim(ctx context.Context, name string, uid k8stypes.UID
 
 // Close deletes the SandboxClaim and cleans up resources.
 func (s *Sandbox) Close(ctx context.Context) error {
-	s.interruptLifecycle()
+	return s.close(ctx, nil)
+}
+
+// closeIfTracking closes the handle only while it still tracks want. It
+// checks under the lifecycle lock, so a concurrent Close and Open on the
+// handle cannot slip a later claim in between the check and the delete.
+func (s *Sandbox) closeIfTracking(ctx context.Context, want claimRef) error {
+	return s.close(ctx, func() bool {
+		name, uid := s.claimRef()
+		return name == want.name && uid == want.uid
+	})
+}
+
+// close implements Close. When proceed is non-nil, close leaves running
+// lifecycle operations alone, and after it takes the lifecycle lock it
+// returns without doing anything if proceed reports false.
+func (s *Sandbox) close(ctx context.Context, proceed func() bool) error {
+	if proceed == nil {
+		s.interruptLifecycle()
+	}
 
 	// Allow up to 2x CleanupTimeout for semaphore acquisition so Close can
 	// wait for an in-progress Open that is itself running rollbackOpen with
@@ -581,6 +603,9 @@ func (s *Sandbox) Close(ctx context.Context) error {
 	case s.lifecycleSem <- struct{}{}:
 		defer func() { <-s.lifecycleSem }()
 	default:
+		if s.closeWaitHook != nil {
+			s.closeWaitHook()
+		}
 		select {
 		case s.lifecycleSem <- struct{}{}:
 			defer func() { <-s.lifecycleSem }()
@@ -589,6 +614,10 @@ func (s *Sandbox) Close(ctx context.Context) error {
 		case <-semCtx.Done():
 			return fmt.Errorf("sandbox[%s/%s]: close timed out waiting for lifecycle lock", s.opts.Namespace, s.ClaimName())
 		}
+	}
+
+	if proceed != nil && !proceed() {
+		return nil
 	}
 
 	s.setReleased(true)
@@ -913,6 +942,13 @@ func (s *Sandbox) ClaimName() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.claimName
+}
+
+// claimRef returns the name and UID of the claim the handle tracks.
+func (s *Sandbox) claimRef() (string, k8stypes.UID) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.claimName, s.claimUID
 }
 
 func (s *Sandbox) SandboxName() string {

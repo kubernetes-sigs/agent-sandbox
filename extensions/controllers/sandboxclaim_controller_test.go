@@ -9009,6 +9009,115 @@ func TestSandboxClaimMetadataConflict(t *testing.T) {
 	}
 }
 
+func TestSandboxClaimRequeuesWarmSandboxAfterAdoptionMetadataConflict(t *testing.T) {
+	ctx := context.Background()
+	claim, template, pool, _ := newOptimisticLockTestObjects()
+	const key = "sandbox.users.io/profile"
+	const assigned = extensionsv1beta1.AssignedSandboxNameAnnotation
+	claim.Annotations = nil
+	claim.Spec.AdditionalPodMetadata.Annotations = map[string]string{key: "original"}
+	compatibleClaim := claim.DeepCopy()
+	compatibleClaim.Name = "compatible-claim"
+	compatibleClaim.UID = types.UID(compatibleClaim.Name)
+	compatibleClaim.Spec.AdditionalPodMetadata.Annotations[key] = "updated"
+	candidate := newPoolCandidateSandbox("warm-sandbox")
+	scheme := newScheme(t)
+	rawClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(claim, compatibleClaim, template, pool, candidate).
+		WithStatusSubresource(claim).
+		Build()
+	conflictOnce := true
+	cachedClient := interceptor.NewClient(rawClient, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*sandboxv1beta1.Sandbox); ok && conflictOnce {
+				conflictOnce = false
+				var fresh extensionsv1beta1.SandboxTemplate
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(template), &fresh))
+				fresh.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{key: "updated"}
+				require.NoError(t, c.Update(ctx, &fresh))
+				return k8errors.NewConflict(schema.GroupResource{Group: sandboxv1beta1.GroupVersion.Group, Resource: "sandboxes"},
+					candidate.Name, errors.New("sandbox changed before adoption"))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	warmQueue := queue.NewSimpleSandboxQueue()
+	warmQueue.Add(queue.GetNamespacedWarmPoolName(pool.Namespace, pool.Name), queue.SandboxKey{Namespace: candidate.Namespace, Name: candidate.Name})
+	reconciler := &SandboxClaimReconciler{
+		Client: cachedClient, APIReader: rawClient, Scheme: scheme,
+		WarmSandboxQueue: warmQueue, Tracer: asmetrics.NewNoOp(),
+	}
+
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+	result, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.True(t, result.IsZero())
+	var stored extensionsv1beta1.SandboxClaim
+	require.NoError(t, rawClient.Get(ctx, req.NamespacedName, &stored))
+	require.NotContains(t, stored.Annotations, assigned)
+	ready := meta.FindStatusCondition(stored.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, "InvalidMetadata", ready.Reason)
+
+	req = reconcile.Request{NamespacedName: client.ObjectKeyFromObject(compatibleClaim)}
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, rawClient.Get(ctx, req.NamespacedName, &stored))
+	require.Equal(t, candidate.Name, stored.Status.SandboxStatus.Name, "the next claim should use the released warm sandbox")
+}
+
+func TestSandboxClaimRetriesMetadataConflictAfterGenerationChange(t *testing.T) {
+	ctx := context.Background()
+	claim, template, pool, adopted := newOptimisticLockTestObjects()
+	const key = "sandbox.users.io/profile"
+	claim.Generation = 1
+	claim.Spec.AdditionalPodMetadata.Annotations = map[string]string{key: "old"}
+	template.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{key: "corrected"}
+	corrected := claim.DeepCopy()
+	corrected.Generation++
+	corrected.Spec.AdditionalPodMetadata.Annotations[key] = "corrected"
+	candidate := newPoolCandidateSandbox(adopted.Name)
+	scheme := newScheme(t)
+	rawClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(corrected, template, pool, candidate).
+		WithStatusSubresource(claim).
+		Build()
+	cacheStale := true
+	cachedClient := interceptor.NewClient(rawClient, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if cachedClaim, ok := obj.(*extensionsv1beta1.SandboxClaim); ok && cacheStale {
+				claim.DeepCopyInto(cachedClaim)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	reconciler := &SandboxClaimReconciler{
+		Client: cachedClient, APIReader: rawClient, Scheme: scheme,
+		Tracer: asmetrics.NewNoOp(), WarmSandboxQueue: queue.NewSimpleSandboxQueue(),
+		DisableObservabilityAnnotations: true,
+	}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+	readyType := string(sandboxv1beta1.SandboxConditionReady)
+	result, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	var stored extensionsv1beta1.SandboxClaim
+	require.NoError(t, rawClient.Get(ctx, req.NamespacedName, &stored))
+	require.Nil(t, meta.FindStatusCondition(stored.Status.Conditions, readyType), "the conflict belongs to the old generation")
+	require.Positive(t, result.RequeueAfter)
+	require.NotContains(t, stored.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
+
+	cacheStale = false
+	_, err = reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, rawClient.Get(ctx, req.NamespacedName, &stored))
+	require.Equal(t, candidate.Name, stored.Status.SandboxStatus.Name)
+	ready := meta.FindStatusCondition(stored.Status.Conditions, readyType)
+	require.NotNil(t, ready)
+	require.Equal(t, metav1.ConditionTrue, ready.Status)
+	require.Equal(t, corrected.Generation, ready.ObservedGeneration)
+}
+
 func TestSandboxClaimMetadataConflictPreservesCompletedAdoption(t *testing.T) {
 	ctx := context.Background()
 	scheme := newScheme(t)

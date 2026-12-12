@@ -390,6 +390,7 @@ func (r *SandboxClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	// Manage Resources based on State
+	generation := claim.Generation
 	var sandbox *v1beta1.Sandbox
 	var reconcileErr error
 
@@ -400,6 +401,11 @@ func (r *SandboxClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	} else {
 		// Ensure Sandbox exists and is configured.
 		sandbox, reconcileErr = r.reconcileActive(ctx, claim)
+	}
+
+	if claim.Generation != generation && errors.Is(reconcileErr, ErrInvalidMetadata) {
+		// Assignment cleanup can copy in a newer claim than the one we validated.
+		return ctrl.Result{RequeueAfter: immediateRequeueDelay}, nil
 	}
 
 	// Pending warm candidates are expected transient state, not a claim failure.
@@ -1490,8 +1496,8 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 				// another candidate; resolve THIS assignment authoritatively.
 				resolved, resolveErr := r.resolveAdoptionCompletion(ctx, claim, adopted.Name)
 				if resolveErr != nil {
-					// Terminal for this pass; the workqueue rate limiter paces
-					// the retry. The candidate key is deliberately not re-queued.
+					// The resolver handles the recorded assignment and releases
+					// an eligible candidate after metadata conflict cleanup.
 					return false, resolveErr
 				}
 				resolved.DeepCopyInto(adopted)
@@ -1659,6 +1665,11 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 	if cleanupErr := r.removeAssignedSandboxReference(ctx, claim, candidate.Name); cleanupErr != nil {
 		// Retry the cleanup before surfacing the configuration error.
 		return fmt.Errorf("clearing invalid assignment to sandbox %q: %w", candidate.Name, cleanupErr)
+	}
+	// Releasing the assignment does not change the Sandbox, so the watch may not requeue it.
+	if isAdoptable(&fresh) == nil {
+		pool := queue.GetNamespacedWarmPoolName(fresh.Namespace, getWarmPoolName(&fresh))
+		r.WarmSandboxQueue.Add(pool, queue.SandboxKey{Namespace: fresh.Namespace, Name: fresh.Name, NodeName: fresh.Status.NodeName})
 	}
 	return err
 }

@@ -1279,6 +1279,63 @@ func TestComputeConditions(t *testing.T) {
 		return cs
 	}
 
+	// terminatedContainer is a container the kubelet reports as exited, after
+	// earlier restarts.
+	terminatedContainer := func(name, reason string, exitCode, restarts int32) corev1.ContainerStatus {
+		return corev1.ContainerStatus{
+			Name:         name,
+			RestartCount: restarts,
+			State:        corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: reason, ExitCode: exitCode}},
+		}
+	}
+
+	withRestartPolicy := func(policy corev1.RestartPolicy, pod *corev1.Pod) *corev1.Pod {
+		pod.Spec.RestartPolicy = policy
+		return pod
+	}
+
+	// restartOnExitCode42 is a container that overrides the Pod's restart
+	// policy with Never, except for exit code 42, on which it takes action.
+	restartOnExitCode42 := func(name string, action corev1.ContainerRestartRuleAction) corev1.Container {
+		return corev1.Container{
+			Name:          name,
+			Image:         "app",
+			RestartPolicy: new(corev1.ContainerRestartPolicyNever),
+			RestartPolicyRules: []corev1.ContainerRestartRule{{
+				Action:    action,
+				ExitCodes: &corev1.ContainerRestartRuleOnExitCodes{Operator: corev1.ContainerRestartRuleOnExitCodesOpIn, Values: []int32{42}},
+			}},
+		}
+	}
+
+	// throughPodCache returns the Pod as the controller reads it from its
+	// informer cache, after PodCacheTransform.
+	throughPodCache := func(pod *corev1.Pod) *corev1.Pod {
+		cached, err := PodCacheTransform(pod)
+		if err != nil {
+			t.Fatalf("PodCacheTransform: %v", err)
+		}
+		return cached.(*corev1.Pod)
+	}
+
+	// probeKilledContainer is a container running again after restarts whose
+	// previous run lasted ran and ended with lastExit (a startup probe kill reads
+	// Completed/0 when the program exits on SIGTERM, Error/137 when it does not).
+	// started is nil when the kubelet reports no started field.
+	probeKilledContainer := func(restarts int32, lastExit string, exitCode int32, ran time.Duration, started *bool) corev1.ContainerStatus {
+		finished := metav1.NewTime(time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC))
+		return corev1.ContainerStatus{
+			Name:         "app",
+			RestartCount: restarts,
+			Started:      started,
+			State:        corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: finished}},
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+				Reason: lastExit, ExitCode: exitCode, StartedAt: metav1.NewTime(finished.Add(-ran)), FinishedAt: finished,
+			}},
+		}
+	}
+	notStarted, isStarted := new(false), new(true)
+
 	podWithContainerState := func(phase corev1.PodPhase, ready bool, containers ...corev1.ContainerStatus) *corev1.Pod {
 		readyStatus := corev1.ConditionFalse
 		if ready {
@@ -1949,6 +2006,321 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "PodTerminating", Message: "Pod is terminating"},
+			},
+		},
+		{
+			// Between restarts the kubelet reports the container as terminated
+			// for most of the backoff, not as waiting/CrashLoopBackOff.
+			name:    "28. Crash-looping container between restarts is reported as CrashLoopBackOff",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(withRestartPolicy(corev1.RestartPolicyAlways, podWithContainerState(corev1.PodRunning, false, terminatedContainer("app", "Error", 1, 3)))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod is Running but not Ready; container "app" is in CrashLoopBackOff (last exit: Error)`},
+			},
+		},
+		{
+			// The kubelet reports StartedAt as the Unix epoch for a container
+			// that failed to start, so the run length must not reset the backoff.
+			name:    "29. Container that failed to start between restarts is reported as CrashLoopBackOff",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod: ownedPod(withRestartPolicy(corev1.RestartPolicyAlways, func() *corev1.Pod {
+				cs := terminatedContainer("app", "StartError", 128, 3)
+				cs.State.Terminated.StartedAt = metav1.NewTime(time.Unix(0, 0))
+				cs.State.Terminated.FinishedAt = metav1.NewTime(time.Date(2026, 10, 21, 12, 0, 0, 0, time.UTC))
+				return podWithContainerState(corev1.PodRunning, false, cs)
+			}())),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod is Running but not Ready; container "app" is in CrashLoopBackOff (last exit: StartError)`},
+			},
+		},
+		{
+			name:    "30. First exit before any restart adds no detail",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(withRestartPolicy(corev1.RestartPolicyAlways, podWithContainerState(corev1.PodRunning, false, terminatedContainer("app", "Error", 1, 0)))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Running but not Ready"},
+			},
+		},
+		{
+			// The kubelet resets the backoff after a long run, so this exit
+			// is restarted like a first exit despite earlier restarts.
+			name:    "31. Exit after a run that reset the backoff adds no detail",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod: ownedPod(withRestartPolicy(corev1.RestartPolicyAlways, func() *corev1.Pod {
+				cs := terminatedContainer("app", "Error", 1, 3)
+				started := time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)
+				cs.State.Terminated.StartedAt = metav1.NewTime(started)
+				cs.State.Terminated.FinishedAt = metav1.NewTime(started.Add(crashLoopBackOffResetPeriod))
+				return podWithContainerState(corev1.PodRunning, false, cs)
+			}())),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Running but not Ready"},
+			},
+		},
+		{
+			name:    "32. Successful exit under restartPolicy OnFailure is not reported",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(withRestartPolicy(corev1.RestartPolicyOnFailure, podWithContainerState(corev1.PodRunning, false, terminatedContainer("app", "Completed", 0, 2)))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Running but not Ready"},
+			},
+		},
+		{
+			name:    "33. Init container that completed after earlier failures is not reported",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod: ownedPod(withRestartPolicy(corev1.RestartPolicyAlways, func() *corev1.Pod {
+				pod := podWithContainerState(corev1.PodPending, false, waitingContainer("app", "ContainerCreating", 0, ""))
+				pod.Status.InitContainerStatuses = []corev1.ContainerStatus{terminatedContainer("setup", "Completed", 0, 2)}
+				return pod
+			}())),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod exists with phase: Pending"},
+			},
+		},
+		{
+			name:    "34. Init container failing repeatedly is reported as CrashLoopBackOff",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod: ownedPod(withRestartPolicy(corev1.RestartPolicyAlways, func() *corev1.Pod {
+				pod := podWithContainerState(corev1.PodPending, false, waitingContainer("app", "PodInitializing", 0, ""))
+				pod.Status.InitContainerStatuses = []corev1.ContainerStatus{terminatedContainer("setup", "Error", 1, 2)}
+				return pod
+			}())),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod exists with phase: Pending; init container "setup" is in CrashLoopBackOff (last exit: Error)`},
+			},
+		},
+		{
+			// A startup probe that never passes kills the container every run; between
+			// kills it is running with started=false, not waiting/CrashLoopBackOff.
+			name:    "35. Container killed by its startup probe is reported while it runs again",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(podWithContainerState(corev1.PodRunning, false, probeKilledContainer(3, "Completed", 0, 300*time.Second, notStarted))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod is Running but not Ready; container "app" is in CrashLoopBackOff (last exit: Completed)`},
+			},
+		},
+		{
+			name:    "36. Container that ignores the probe's SIGTERM is reported with its kill",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(podWithContainerState(corev1.PodRunning, false, probeKilledContainer(3, "Error", 137, 300*time.Second, notStarted))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod is Running but not Ready; container "app" is in CrashLoopBackOff (last exit: Error)`},
+			},
+		},
+		{
+			name:    "37. Container restarted twice by its startup probe is reported",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(podWithContainerState(corev1.PodRunning, false, probeKilledContainer(2, "Completed", 0, 8*time.Second, notStarted))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod is Running but not Ready; container "app" is in CrashLoopBackOff (last exit: Completed)`},
+			},
+		},
+		{
+			// A slow start is not a failure.
+			name:    "38. First start still inside its startup probe adds no detail",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(podWithContainerState(corev1.PodRunning, false, corev1.ContainerStatus{Name: "app", Started: notStarted, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}})),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Running but not Ready"},
+			},
+		},
+		{
+			name:    "39. Restart after a run long enough to reset the backoff adds no detail",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(podWithContainerState(corev1.PodRunning, false, probeKilledContainer(2, "Error", 1, 2*time.Hour, notStarted))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Running but not Ready"},
+			},
+		},
+		{
+			// Its startup probe passed; readiness is the readiness probe's business.
+			name:    "40. Started container that is not ready adds no detail",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(podWithContainerState(corev1.PodRunning, false, probeKilledContainer(3, "Error", 1, 5*time.Second, isStarted))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Running but not Ready"},
+			},
+		},
+		{
+			name:    "41. Container without a started field adds no detail",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(podWithContainerState(corev1.PodRunning, false, probeKilledContainer(3, "Error", 1, 5*time.Second, nil))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Running but not Ready"},
+			},
+		},
+		{
+			// One exit (a transient error, a node reboot) gets no backoff from the
+			// kubelet, so a container back inside its startup-probe window is not
+			// yet in a loop.
+			name:    "42. Container restarted once and inside its startup probe adds no detail",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(podWithContainerState(corev1.PodRunning, false, probeKilledContainer(1, "Completed", 0, 8*time.Second, notStarted))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Running but not Ready"},
+			},
+		},
+		{
+			name:    "43. Successful exit under restartPolicy Always between restarts is reported as CrashLoopBackOff",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(withRestartPolicy(corev1.RestartPolicyAlways, podWithContainerState(corev1.PodRunning, false, terminatedContainer("app", "Completed", 0, 2)))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod is Running but not Ready; container "app" is in CrashLoopBackOff (last exit: Completed)`},
+			},
+		},
+		{
+			// The controller reads Pods from its cache, so the restart policy
+			// must survive PodCacheTransform.
+			name:    "44. Successful exit under restartPolicy Always is reported for a Pod read from the cache",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(throughPodCache(withRestartPolicy(corev1.RestartPolicyAlways, podWithContainerState(corev1.PodRunning, false, terminatedContainer("app", "Completed", 0, 2))))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod is Running but not Ready; container "app" is in CrashLoopBackOff (last exit: Completed)`},
+			},
+		},
+		{
+			// Pins that the cache keeps the policy rather than the empty
+			// policy falling back to Always.
+			name:    "45. Successful exit under restartPolicy OnFailure is not reported for a Pod read from the cache",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(throughPodCache(withRestartPolicy(corev1.RestartPolicyOnFailure, podWithContainerState(corev1.PodRunning, false, terminatedContainer("app", "Completed", 0, 2))))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Running but not Ready"},
+			},
+		},
+		{
+			// The apiserver defaults an empty restartPolicy to Always.
+			name:    "46. Successful exit without a restartPolicy is treated as Always",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod:     ownedPod(podWithContainerState(corev1.PodRunning, false, terminatedContainer("app", "Completed", 0, 2))),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod is Running but not Ready; container "app" is in CrashLoopBackOff (last exit: Completed)`},
+			},
+		},
+		{
+			// A native sidecar (an init container with restartPolicy Always) is
+			// restarted after a successful exit too.
+			name:    "47. Native sidecar exiting successfully between restarts is reported for a Pod read from the cache",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod: ownedPod(throughPodCache(func() *corev1.Pod {
+				pod := withRestartPolicy(corev1.RestartPolicyAlways, podWithContainerState(corev1.PodRunning, false))
+				pod.Spec.InitContainers = []corev1.Container{{Name: "proxy", Image: "proxy", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)}}
+				pod.Status.InitContainerStatuses = []corev1.ContainerStatus{terminatedContainer("proxy", "Completed", 0, 2)}
+				return pod
+			}())),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod is Running but not Ready; init container "proxy" is in CrashLoopBackOff (last exit: Completed)`},
+			},
+		},
+		{
+			// An ordinary init container runs to completion: a successful exit
+			// after earlier failures is not restarted, beside a native sidecar too.
+			name:    "48. Init container exiting successfully is not reported for a Pod read from the cache",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod: ownedPod(throughPodCache(func() *corev1.Pod {
+				pod := withRestartPolicy(corev1.RestartPolicyAlways, podWithContainerState(corev1.PodRunning, false))
+				pod.Spec.InitContainers = []corev1.Container{
+					{Name: "proxy", Image: "proxy", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)},
+					{Name: "setup", Image: "setup"},
+				}
+				pod.Status.InitContainerStatuses = []corev1.ContainerStatus{
+					{Name: "proxy", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+					terminatedContainer("setup", "Completed", 0, 2),
+				}
+				return pod
+			}())),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Running but not Ready"},
+			},
+		},
+		{
+			// A container's restartPolicy overrides the Pod's; an exit code no
+			// restartPolicyRules entry matches falls back to it (Never here).
+			name:    "49. Exit unmatched by the container's restart rules under its restartPolicy Never is not reported for a Pod read from the cache",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod: ownedPod(throughPodCache(func() *corev1.Pod {
+				pod := withRestartPolicy(corev1.RestartPolicyAlways, podWithContainerState(corev1.PodRunning, false, terminatedContainer("app", "Error", 1, 2)))
+				pod.Spec.Containers = []corev1.Container{restartOnExitCode42("app", corev1.ContainerRestartRuleActionRestart)}
+				return pod
+			}())),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Running but not Ready"},
+			},
+		},
+		{
+			// An exit code a Restart rule matches is restarted whatever the Pod's
+			// and the container's restartPolicy.
+			name:    "50. Exit matched by a container Restart rule is reported under restartPolicy Never for a Pod read from the cache",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod: ownedPod(throughPodCache(func() *corev1.Pod {
+				pod := withRestartPolicy(corev1.RestartPolicyNever, podWithContainerState(corev1.PodRunning, false, terminatedContainer("app", "Error", 42, 2)))
+				pod.Spec.Containers = []corev1.Container{restartOnExitCode42("app", corev1.ContainerRestartRuleActionRestart)}
+				return pod
+			}())),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod is Running but not Ready; container "app" is in CrashLoopBackOff (last exit: Error)`},
+			},
+		},
+		{
+			// A RestartAllContainers rule restarts the container too (its
+			// feature gate is on by default since Kubernetes v1.36).
+			name:    "51. Exit matched by a container RestartAllContainers rule is reported for a Pod read from the cache",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod: ownedPod(throughPodCache(func() *corev1.Pod {
+				pod := withRestartPolicy(corev1.RestartPolicyNever, podWithContainerState(corev1.PodRunning, false, terminatedContainer("app", "Error", 42, 2)))
+				pod.Spec.Containers = []corev1.Container{restartOnExitCode42("app", corev1.ContainerRestartRuleActionRestartAllContainers)}
+				return pod
+			}())),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod is Running but not Ready; container "app" is in CrashLoopBackOff (last exit: Error)`},
 			},
 		},
 	}

@@ -389,6 +389,53 @@ func TestRunAsUserEnvironment(t *testing.T) {
 	}
 }
 
+// TestRunAsRefusesEnvironmentWithNUL verifies that a command that runs as
+// another user does not start when an environment variable of the request
+// contains a NUL byte. The run-as helper gets the environment from
+// cmd.Environ, which drops such a variable, so the command would otherwise run
+// with the daemon's value of that variable instead of the request's.
+func TestRunAsRefusesEnvironmentWithNUL(t *testing.T) {
+	t.Setenv("SANDBOXD_TEST_FROM_DAEMON", "daemon")
+	processServer := NewProcessServer(t.TempDir(), processmanager.NewProcessRegistry(), 0, logr.Discard())
+	processServer.runAs = testRunAsPolicy
+	cmd, err := processServer.buildCommand(testCtx(t), &processv1.ProcessConfig{
+		Command: []string{"true"},
+		EnvVars: map[string]string{"SANDBOXD_TEST_FROM_DAEMON": "request\x00"},
+		User:    testRunAsUser,
+	})
+	require.NoError(t, err)
+
+	helper, err := processServer.startCommand(cmd)
+	require.ErrorIs(t, err, errEnvironmentNUL)
+	require.Nil(t, helper)
+	require.Nil(t, cmd.Process)
+}
+
+// TestRunAsUserEnvironmentWithNUL verifies that a request whose environment
+// has a NUL byte fails as it does for a command of the daemon's own user, and
+// that the command does not run.
+func TestRunAsUserEnvironmentWithNUL(t *testing.T) {
+	requireRunAsPrivileges(t)
+	t.Setenv("SANDBOXD_TEST_FROM_DAEMON", "daemon")
+	root := runAsRootDir(t)
+	for _, path := range runAsPaths {
+		t.Run(path.name, func(t *testing.T) {
+			config := &processv1.ProcessConfig{
+				Command: []string{"touch", "ran"},
+				EnvVars: map[string]string{"SANDBOXD_TEST_FROM_DAEMON": "request\x00"},
+			}
+			_, ownUserErr := path.run(t, newProcessClient(t, root), config)
+			require.Error(t, ownUserErr)
+
+			config.User = testRunAsUser
+			_, err := path.run(t, newRunAsClient(t, root, testRunAsPolicy), config)
+			require.Equal(t, status.Code(ownUserErr), status.Code(err), "%v", err)
+			require.Contains(t, status.Convert(err).Message(), errEnvironmentNUL.Error())
+			require.NoFileExists(t, filepath.Join(root, "ran"))
+		})
+	}
+}
+
 // TestRunAsHelperServesOnlyRoot verifies that the run-as helper changes user
 // only for the daemon, which is root. Anyone can execute the binary with the
 // helper's arguments, and a binary with file capabilities would otherwise let

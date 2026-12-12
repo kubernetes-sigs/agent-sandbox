@@ -250,6 +250,12 @@ func (s *ProcessServer) startCommand(cmd *exec.Cmd) (*helperStart, error) {
 	if credential == nil {
 		return nil, s.registry.StartChild(cmd, cmd.Start)
 	}
+	// cmd.Environ below drops an entry with a NUL byte without an error, which
+	// can leave an inherited value in place of the request's. cmd.Start refuses
+	// such an environment, so refuse it here too.
+	if err := checkEnvironment(cmd.Env); err != nil {
+		return nil, err
+	}
 	statusRead, statusWrite, err := os.Pipe()
 	if err != nil {
 		return nil, err
@@ -302,6 +308,21 @@ func (s *ProcessServer) startCommand(cmd *exec.Cmd) (*helperStart, error) {
 		_ = environmentWrite.Close()
 	}()
 	return &helperStart{status: statusRead, command: command}, nil
+}
+
+// errEnvironmentNUL is the error cmd.Start returns for an environment entry
+// that contains a NUL byte.
+var errEnvironmentNUL = errors.New("exec: environment variable contains NUL")
+
+// checkEnvironment returns errEnvironmentNUL if an entry of env contains a NUL
+// byte, as cmd.Start does.
+func checkEnvironment(env []string) error {
+	for _, entry := range env {
+		if strings.IndexByte(entry, 0) != -1 {
+			return errEnvironmentNUL
+		}
+	}
+	return nil
 }
 
 // result waits until the helper has executed the command or has exited, and

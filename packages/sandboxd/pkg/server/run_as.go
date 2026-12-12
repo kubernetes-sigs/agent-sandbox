@@ -359,8 +359,10 @@ func (s *ProcessServer) startCommandAndWait(ctx context.Context, cmd *exec.Cmd, 
 	}
 	// The helper has the named user's ID before it executes the command, so
 	// that user can stop it there. Do not wait for it longer than the caller
-	// waits for the request.
-	stop := context.AfterFunc(ctx, func() { s.killProcessTree(context.Background(), cmd) })
+	// waits for the request. stop also waits for a termination already in
+	// progress, which must end before WaitChild frees the helper's PID for
+	// reuse.
+	stop := s.killProcessGroupOnContextDone(ctx, cmd)
 	err = helper.result(msg)
 	stop()
 	if err != nil {

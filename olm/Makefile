@@ -172,6 +172,28 @@ test-e2e: setup-test-e2e manifests fmt vet ## Run the e2e tests. Expected an iso
 	$(MAKE) cleanup-test-e2e; \
 	exit $$status
 
+.PHONY: test-e2e-olm
+test-e2e-olm: manifests fmt vet operator-sdk ## Run the OLM bundle E2E tests.
+	@test -n "$(OLM_BUNDLE_IMAGE)" || { \
+		echo "OLM_BUNDLE_IMAGE must name a bundle image reachable by the test cluster."; \
+		exit 1; \
+	}
+	@status=0; \
+	trap '$(MAKE) cleanup-test-e2e || true' EXIT; \
+	$(MAKE) setup-test-e2e || status=$$?; \
+	if [ $$status -eq 0 ]; then \
+		$(OPERATOR_SDK) olm install --timeout=5m || status=$$?; \
+	fi; \
+	if [ $$status -eq 0 ]; then \
+		$(KUBECTL) create namespace agent-sandbox-system --dry-run=client -o yaml | $(KUBECTL) apply -f - || status=$$?; \
+	fi; \
+	if [ $$status -eq 0 ]; then \
+		OLM_BUNDLE_IMAGE="$(OLM_BUNDLE_IMAGE)" \
+		OPERATOR_SDK="$(abspath $(OPERATOR_SDK))" \
+		KIND_CLUSTER=$(KIND_CLUSTER) go test ./test/e2e/ -v -ginkgo.v || status=$$?; \
+	fi; \
+	exit $$status
+
 .PHONY: cleanup-test-e2e
 cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
 	@$(KIND) delete cluster --name $(KIND_CLUSTER)

@@ -19,8 +19,17 @@ import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 
 REPO = "kubernetes-sigs/agent-sandbox"
+PYPI_PACKAGE = "k8s-agent-sandbox"
+EXPECTED_RELEASE_ASSETS = (
+    "sandbox.yaml",
+    "extensions.yaml",
+    "sandbox-with-extensions.yaml",
+)
 
 # Exclude noisy test, generated, and lock files from code diffs sent to Gemini.
 # Every commit still includes its full `git show --stat` file list.
@@ -788,18 +797,20 @@ def generate_release_notes(
     model="gemini-4-neon",
 ):
     """Generates curated release notes using Gemini via the Vertex AI API platform."""
+    project_id = os.getenv("GCP_PROJECT", "").strip()
+    location = os.getenv("GCP_LOCATION", "global").strip()
+
+    # Check this first: without a project, Gemini is skipped on purpose (for
+    # example in the release workflow) and google-genai is not needed.
+    if not project_id:
+        print("⚠️ GCP_PROJECT environment variable not set. Skipping Gemini release notes.")
+        return None
+
     try:
         from google import genai
         from google.genai import errors
     except ImportError:
         print("❌ Error: 'google-genai' library not installed. Run 'pip install google-genai'.")
-        return None
-
-    project_id = os.getenv("GCP_PROJECT", "").strip()
-    location = os.getenv("GCP_LOCATION", "global").strip()
-
-    if not project_id:
-        print("⚠️ GCP_PROJECT environment variable not set. Skipping Gemini release notes.")
         return None
 
     prompt = build_prompt(
@@ -887,6 +898,187 @@ def assemble_release_notes(
     return "\n\n".join(parts) + "\n"
 
 
+def get_release_details(tag):
+    """Fetches GitHub release metadata (isDraft, body, url, assets) via gh."""
+    cmd = [
+        "gh",
+        "release",
+        "view",
+        tag,
+        "--repo",
+        REPO,
+        "--json",
+        "isDraft,body,url,assets",
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=True,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        print("❌ Error: GitHub CLI 'gh' was not found in PATH.", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.CalledProcessError as e:
+        detail = (e.stderr or e.stdout or str(e)).strip()
+        print(f"❌ Error: Failed to view release {tag}: {detail}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError as e:
+        print(
+            f"❌ Error: Failed to parse release metadata JSON for {tag}: {e}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not isinstance(data, dict):
+        print(
+            f"❌ Error: Unexpected release metadata format for {tag}.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    return data
+
+
+def check_pypi_status(tag, timeout=15):
+    """Checks whether the Python SDK version for tag is live on PyPI."""
+    version = tag.lstrip("v")
+    encoded_version = urllib.parse.quote(version, safe="")
+    url = f"https://pypi.org/pypi/{PYPI_PACKAGE}/{encoded_version}/json"
+    req = urllib.request.Request(url, method="HEAD")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, f"live on PyPI (HTTP {resp.status})"
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return 404, "not live yet (HTTP 404)"
+        return e.code, f"HTTP {e.code}"
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return None, f"check failed ({type(e).__name__}: {e})"
+
+
+def has_curated_highlights(body):
+    """Returns True if the release body already contains a Highlights section."""
+    return bool(re.search(r"^###\s+Highlights\b", body or "", re.MULTILINE))
+
+
+def inspect_draft_release(tag):
+    """Returns deterministic draft readiness, asset, and PyPI status for tag."""
+    detail = get_release_details(tag)
+    body = detail.get("body") or ""
+    raw_assets = detail.get("assets") or []
+    present_assets = sorted(
+        a["name"]
+        for a in raw_assets
+        if isinstance(a, dict) and isinstance(a.get("name"), str) and a["name"]
+    )
+    missing_assets = [
+        asset for asset in EXPECTED_RELEASE_ASSETS if asset not in present_assets
+    ]
+    pypi_http_status, pypi_status = check_pypi_status(tag)
+    return {
+        "tag": tag,
+        "url": detail.get("url") or "",
+        "is_draft": detail.get("isDraft") is True,
+        "already_curated": has_curated_highlights(body),
+        "present_assets": present_assets,
+        "missing_assets": missing_assets,
+        "pypi_version": tag.lstrip("v"),
+        "pypi_http_status": pypi_http_status,
+        "pypi_live": pypi_http_status == 200,
+        "pypi_status": pypi_status,
+    }
+
+
+def update_draft_release(tag, notes_file, force=False):
+    """Updates the GitHub Draft Release body after enforcing draft-only guards."""
+    try:
+        with open(notes_file, "r", encoding="utf-8") as f:
+            content = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        print(
+            f"❌ Error: Cannot read release notes file {notes_file}: {e}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if not content.strip():
+        print(
+            f"❌ Error: Release notes file {notes_file} is empty. Refusing to update {tag}.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    detail = get_release_details(tag)
+    if detail.get("isDraft") is not True:
+        print(
+            f"❌ Error: Release {tag} is not a draft. Refusing to edit a published release.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if not force and has_curated_highlights(detail.get("body") or ""):
+        print(
+            f"❌ Error: Draft release {tag} already has curated notes (### Highlights). "
+            "Pass --force to overwrite.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    cmd = [
+        "gh",
+        "release",
+        "edit",
+        tag,
+        "--repo",
+        REPO,
+        "--draft",
+        "--notes-file",
+        "-",
+    ]
+    try:
+        subprocess.run(cmd, input=content, text=True, encoding="utf-8", check=True)
+    except FileNotFoundError:
+        print("❌ Error: GitHub CLI 'gh' was not found in PATH.", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.CalledProcessError as e:
+        print(
+            f"❌ Error: Failed to update draft release {tag}: {e}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    release_url = detail.get("url") or ""
+    if release_url:
+        print(f"✅ Updated draft release {tag}: {release_url}")
+    else:
+        print(f"✅ Updated draft release {tag}")
+
+
+def format_prompt_dump(prompt, tag, footer):
+    """Wraps the release-notes prompt with the deterministic title and footer.
+
+    In Vertex AI mode, assemble_release_notes prepends the top-level heading and
+    appends the GitHub footer automatically. When dumping the prompt for a local
+    coding agent, include both so the agent can write the final draft directly.
+    """
+    sections = [
+        prompt.rstrip(),
+        "---",
+        "Deterministic Release Title (prepend to the final notes):",
+        f"# 🚀 Announcing Agent Sandbox {tag}!",
+    ]
+    if footer and footer.strip():
+        sections.append(
+            "Deterministic Trailing Footer (append to the end of the final notes):\n"
+            + footer.strip()
+        )
+    return "\n\n".join(sections) + "\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description="Generate and preview release notes.")
     parser.add_argument(
@@ -898,16 +1090,66 @@ def main():
         help="Optional previous git tag to compare against (defaults to previous GitHub release).",
     )
     parser.add_argument(
-        "--output", default="release_notes_preview.md", help="File to save notes to."
+        "--output",
+        default=None,
+        help=(
+            "File to save output to (defaults to release_notes_prompt.md with "
+            "--dump-prompt, otherwise release_notes_preview.md)."
+        ),
     )
     parser.add_argument(
         "--model",
         default=os.getenv("GEMINI_MODEL", "gemini-4-neon"),
         help="The Gemini model to use.",
     )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--dump-prompt",
+        action="store_true",
+        help=(
+            "Write the grounded release-notes prompt and deterministic footer "
+            "to --output without calling Vertex AI."
+        ),
+    )
+    mode_group.add_argument(
+        "--check-draft",
+        action="store_true",
+        help=(
+            "Print JSON draft-readiness status (is_draft, already_curated, "
+            "manifest assets, and PyPI availability) for --tag and exit."
+        ),
+    )
+    mode_group.add_argument(
+        "--update-draft",
+        metavar="NOTES_FILE",
+        default=None,
+        help=(
+            "Verify --tag is still a GitHub Draft Release and update its body "
+            "from NOTES_FILE without publishing."
+        ),
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "With --update-draft, overwrite a draft that already contains a "
+            "'### Highlights' section."
+        ),
+    )
     args = parser.parse_args()
 
     tag = args.tag
+    if args.check_draft:
+        print(json.dumps(inspect_draft_release(tag), indent=2))
+        return
+
+    if args.update_draft is not None:
+        update_draft_release(tag, args.update_draft, force=args.force)
+        return
+
+    output_path = args.output or (
+        "release_notes_prompt.md" if args.dump_prompt else "release_notes_preview.md"
+    )
     prev_tag = args.prev_tag or get_previous_release_tag(tag)
     print(f"INFO: Found previous tag: {prev_tag}")
     commits = get_commits(prev_tag, tag)
@@ -916,9 +1158,6 @@ def main():
     pr_numbers = get_pr_numbers(commits)
     prs_data = fetch_prs_data(pr_numbers)
     contributors = get_contributors(prs_data)
-    breaking_changes = get_breaking_changes(prs_data)
-    enriched_commits = enrich_commits(commits, prs_data)
-    release_signals = collect_release_signals(prev_tag, tag, enriched_commits)
     github_generated_notes = fetch_github_generated_notes(prev_tag, tag)
     footer = extract_github_footer(github_generated_notes, prev_tag, tag)
     fallback_changes = extract_github_whats_changed(
@@ -948,10 +1187,42 @@ kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/downl
 pip install k8s-agent-sandbox=={tag.lstrip('v')}
 ```"""
 
+    if args.dump_prompt:
+        if not commits:
+            print("INFO: No commits found between tags. Skipping prompt dump.")
+            return
+        breaking_changes = get_breaking_changes(prs_data)
+        enriched_commits = enrich_commits(commits, prs_data)
+        release_signals = collect_release_signals(prev_tag, tag, enriched_commits)
+        prompt = build_prompt(
+            enriched_commits=enriched_commits,
+            breaking_changes="\n".join(breaking_changes),
+            contributors=contributors,
+            tag=tag,
+            installation_notes=installation_notes,
+            release_signals=release_signals,
+        )
+        dump_content = format_prompt_dump(prompt, tag, footer)
+        print(
+            f"INFO: Saving release notes prompt to {output_path} "
+            f"({len(commits)} commits, {len(dump_content)} chars)..."
+        )
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write(dump_content)
+        return
+
+    gcp_project = os.getenv("GCP_PROJECT", "").strip()
+    gemini_notes = None
     if not commits:
         print("INFO: No commits found between tags. Skipping release notes generation.")
-        gemini_notes = None
+    elif not gcp_project:
+        print(
+            "INFO: GCP_PROJECT environment variable not set. Skipping Gemini release notes."
+        )
     else:
+        breaking_changes = get_breaking_changes(prs_data)
+        enriched_commits = enrich_commits(commits, prs_data)
+        release_signals = collect_release_signals(prev_tag, tag, enriched_commits)
         gemini_notes = generate_release_notes(
             enriched_commits,
             "\n".join(breaking_changes),
@@ -976,8 +1247,8 @@ pip install k8s-agent-sandbox=={tag.lstrip('v')}
         fallback_changes=fallback_changes,
     )
 
-    print(f"INFO: Saving release notes to {args.output}...")
-    with open(args.output, "w") as f:
+    print(f"INFO: Saving release notes to {output_path}...")
+    with open(output_path, "w", encoding="utf-8") as f:
         f.write(combined_content)
     print("\n--- Preview ---\n")
     print(combined_content)

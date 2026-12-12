@@ -56,6 +56,8 @@ var (
 	ErrNotSuspended = errors.New("snapshots: sandbox is not suspended")
 	// ErrRestoreVerification means the pod came up but not from the expected snapshot.
 	ErrRestoreVerification = errors.New("snapshots: pod was not restored from the expected snapshot")
+	// ErrLifecycleBusy means another Suspend/Resume/Restore holds the lifecycle lock; retry after it completes.
+	ErrLifecycleBusy = errors.New("snapshots: another suspend, resume, or restore is in progress")
 )
 
 // Snapshot describes one PodSnapshot belonging to the sandbox.

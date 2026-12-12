@@ -10270,3 +10270,123 @@ func TestSandboxClaimStatusBindingCacheLag(t *testing.T) {
 	require.Equal(t, "warm-sb-1", updated.Status.SandboxStatus.Name)
 	require.Equal(t, "warm-sb-1", updated.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation])
 }
+
+// newPVCTerminatingFixture returns a reconciler whose warm pool queue holds
+// one member per entry in readyReasons, in order. Each member has pod IPs and
+// a Ready=False condition with that reason.
+func newPVCTerminatingFixture(t *testing.T, readyReasons ...string) (client.Client, *SandboxClaimReconciler, *extensionsv1beta1.SandboxClaim, []queue.SandboxKey) {
+	t.Helper()
+	scheme := newScheme(t)
+	poolName := "test-pool"
+	template := &extensionsv1beta1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
+		Spec: extensionsv1beta1.SandboxTemplateSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+			PodTemplate: sandboxv1beta1.PodTemplate{Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "workspace", Image: "workspace:latest"}},
+			}},
+		}},
+	}
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: poolName, Namespace: "default", UID: "pool-uid"},
+		Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: template.Name}},
+	}
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "claim-uid"},
+		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: poolName}},
+	}
+	objects := []client.Object{template, warmPool, claim}
+	warmSandboxQueue := queue.NewSimpleSandboxQueue()
+	var keys []queue.SandboxKey
+	for i, reason := range readyReasons {
+		key := queue.SandboxKey{Namespace: "default", Name: fmt.Sprintf("member-%d", i)}
+		objects = append(objects, &sandboxv1beta1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      key.Name,
+				Namespace: key.Namespace,
+				Labels: map[string]string{
+					warmPoolSandboxLabel:   sandboxcontrollers.NameHash(poolName),
+					sandboxTemplateRefHash: sandboxcontrollers.NameHash(template.Name),
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: extensionsv1beta1.GroupVersion.String(),
+					Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+					Name:       poolName,
+					UID:        warmPool.UID,
+					Controller: ptr.To(true), // nolint:modernize
+				}},
+			},
+			Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: template.Spec.PodTemplate}},
+			Status: sandboxv1beta1.SandboxStatus{
+				PodIPs: []string{fmt.Sprintf("10.0.0.%d", i+1)},
+				Conditions: []metav1.Condition{{
+					Type:   string(sandboxv1beta1.SandboxConditionReady),
+					Status: metav1.ConditionFalse,
+					Reason: reason,
+				}},
+			},
+		})
+		warmSandboxQueue.Add(queue.GetNamespacedWarmPoolName(key.Namespace, poolName), key)
+		keys = append(keys, key)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+	return c, &SandboxClaimReconciler{
+		Client:           c,
+		Scheme:           scheme,
+		WarmSandboxQueue: warmSandboxQueue,
+		Tracer:           asmetrics.NewNoOp(),
+	}, claim, keys
+}
+
+// A warm-pool member whose PVC is terminating still has a running Pod with
+// pod IPs, so getCandidate's not-Ready fallback could hand it to a claim. The
+// claim would then start on a disk that is removed once the Pod ends. The
+// member must be skipped without counting as a pending-network candidate, and
+// it must stay queued, because the pool may still replace its Pod and PVC.
+func TestGetCandidateSkipsMemberWithTerminatingPVC(t *testing.T) {
+	t.Run("only member", func(t *testing.T) {
+		_, reconciler, claim, keys := newPVCTerminatingFixture(t, sandboxv1beta1.SandboxReasonPVCTerminating)
+
+		candidate, _, pending, err := reconciler.getCandidate(context.Background(), claim)
+		require.NoError(t, err)
+		require.Nil(t, candidate, "a member whose PVC is terminating must not be handed to a claim")
+		require.Zero(t, pending, "a member whose PVC is terminating must not hold the claim as a pending-network candidate")
+
+		requeued, ok := reconciler.WarmSandboxQueue.Get(queue.GetNamespacedWarmPoolName(claim.Namespace, claim.Spec.WarmPoolRef.Name))
+		require.True(t, ok, "the member must stay queued")
+		require.Equal(t, keys[0], requeued)
+	})
+
+	t.Run("another not-Ready member is the fallback", func(t *testing.T) {
+		_, reconciler, claim, keys := newPVCTerminatingFixture(t,
+			sandboxv1beta1.SandboxReasonPVCTerminating,
+			sandboxv1beta1.SandboxReasonDependenciesNotReady,
+		)
+
+		candidate, candidateKey, _, err := reconciler.getCandidate(context.Background(), claim)
+		require.NoError(t, err)
+		require.NotNil(t, candidate)
+		require.Equal(t, keys[1].Name, candidate.Name, "the claim must fall back to the member whose PVC is not terminating")
+		require.Equal(t, keys[1], candidateKey)
+
+		requeued, ok := reconciler.WarmSandboxQueue.Get(queue.GetNamespacedWarmPoolName(claim.Namespace, claim.Spec.WarmPoolRef.Name))
+		require.True(t, ok, "the skipped member must stay queued")
+		require.Equal(t, keys[0], requeued)
+	})
+}
+
+// With only a member whose PVC is terminating in the pool, the claim must not
+// adopt it, so it cold-starts on a PVC of its own. The member keeps its pool
+// ownership.
+func TestAdoptSandboxFromCandidatesSkipsMemberWithTerminatingPVC(t *testing.T) {
+	ctx := context.Background()
+	c, reconciler, claim, keys := newPVCTerminatingFixture(t, sandboxv1beta1.SandboxReasonPVCTerminating)
+
+	adopted, pending, err := reconciler.adoptSandboxFromCandidates(ctx, claim)
+	require.NoError(t, err)
+	require.Nil(t, adopted, "the claim must not adopt a member whose PVC is terminating")
+	require.Zero(t, pending)
+
+	live := &sandboxv1beta1.Sandbox{}
+	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: keys[0].Namespace, Name: keys[0].Name}, live))
+	require.False(t, metav1.IsControlledBy(live, claim), "the member must keep its pool ownership")
+}

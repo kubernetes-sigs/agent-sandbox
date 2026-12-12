@@ -37,6 +37,7 @@ Summarizes whether the Sandbox can serve traffic. It is `True` only when the bac
 | `False` | `PodSucceeded` | The Pod completed successfully. |
 | `False` | `PodFailed` | The Pod failed. |
 | `False` | `PodTerminating` | The Pod has a deletion timestamp, even if it already reached Failed or Succeeded. `Finished` stays unchanged rather than reporting that phase. With `spec.failedPodPolicy: Recreate`, the controller replaces a Failed Pod instead, so Ready is `DependenciesNotReady` and `Finished` stays absent unless it was already set. |
+| `False` | `PVCTerminating` | A PVC from `spec.volumeClaimTemplates` has a deletion timestamp. The `kubernetes.io/pvc-protection` finalizer keeps it while the Pod uses it, so the Pod can keep running, but the PVC and its data are removed once the Pod ends. The controller then creates a new, empty PVC. The controller does not delete the Pod, so a Sandbox that is in use keeps this reason until its Pod ends. A SandboxClaim does not adopt a warm-pool Sandbox with this reason. Takes precedence over `PodTerminating`. |
 | `False` | `SandboxExpired` | `spec.shutdownTime` was reached. Resource cleanup may still be pending or in progress. See [shutdown time]({{< ref "/docs/sandbox/lifecycle" >}}). |
 
 ### Suspended

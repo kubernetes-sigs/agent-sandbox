@@ -2383,26 +2383,27 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 	logger := log.FromContext(ctx)
 	var allErrors error
 
-	// Delete pod only if owned by this sandbox
-	podName := resolvePodName(sandbox)
-	pod := &corev1.Pod{}
-	if err := r.Get(ctx, types.NamespacedName{Name: podName, Namespace: sandbox.Namespace}, pod); err != nil {
-		if !k8serrors.IsNotFound(err) {
-			allErrors = errors.Join(allErrors, fmt.Errorf("failed to get pod: %w", err))
+	// Delete the Pods owned by this sandbox
+	ownedPods, namedPod, podErr := r.getExpiringPods(ctx, sandbox)
+	allErrors = errors.Join(allErrors, podErr)
+	for _, pod := range ownedPods {
+		// The Pods come from the cache. The UID precondition keeps the delete
+		// from removing another Pod that has since taken the listed Pod's name.
+		uid := pod.UID
+		if err := r.Delete(ctx, pod, client.Preconditions{UID: &uid}); err != nil &&
+			!k8serrors.IsNotFound(err) && !k8serrors.IsConflict(err) {
+			allErrors = errors.Join(allErrors, fmt.Errorf("failed to delete pod: %w", err))
 		}
-	} else {
-		ownership, controllerRef := checkOwnership(pod, sandbox)
+	}
+	if namedPod != nil && !isOwnedBySandbox(namedPod, sandbox) {
+		ownership, controllerRef := checkOwnership(namedPod, sandbox)
 		switch ownership {
-		case resourceOwnedBySandbox:
-			if err := r.Delete(ctx, pod); err != nil && !k8serrors.IsNotFound(err) {
-				allErrors = errors.Join(allErrors, fmt.Errorf("failed to delete pod: %w", err))
-			}
 		case resourceUnowned:
 			logger.Info("Skipping pod deletion during expiry: pod has no controllerRef pointing to this sandbox",
-				"Pod.Name", pod.Name, "Sandbox.Name", sandbox.Name)
+				"Pod.Name", namedPod.Name, "Sandbox.Name", sandbox.Name)
 		case resourceOwnedByOther:
 			logger.Info("Skipping pod deletion during expiry: pod is owned by a different controller",
-				"Pod.Name", pod.Name, "Sandbox.Name", sandbox.Name,
+				"Pod.Name", namedPod.Name, "Sandbox.Name", sandbox.Name,
 				"Owner.Kind", controllerRef.Kind, "Owner.Name", controllerRef.Name, "Owner.UID", controllerRef.UID)
 		}
 	}
@@ -2448,6 +2449,43 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 	}
 
 	return false, allErrors
+}
+
+// getExpiringPods returns the Pods an expired Sandbox owns, which expiry
+// deletes, and the Pod named by resolvePodName (nil if it does not exist).
+// Like reconcilePod, it selects Pods by controller owner: it lists the
+// candidates by the name-hash index and adds the named Pod when that Pod is
+// owned but missing from the index. An owned Pod whose name differs from a
+// missing or stale pod-name annotation is therefore still found. Expiry
+// keeps no Pod, so with more than one owned Pod it deletes all of them
+// instead of refusing to choose as reconcilePod does. A failed list is
+// returned as an error together with whatever the named lookup found, so
+// expiry never deletes less than the named lookup alone would.
+func (r *SandboxReconciler) getExpiringPods(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) ([]*corev1.Pod, *corev1.Pod, error) {
+	var listErr error
+	var ownedPods []*corev1.Pod
+	podList := &corev1.PodList{}
+	if err := r.List(ctx, podList,
+		client.InNamespace(sandbox.Namespace),
+		client.MatchingFields{podSandboxNameHashIndex: NameHash(sandbox.Name)},
+	); err != nil {
+		listErr = fmt.Errorf("pod list failed: %w", err)
+	} else {
+		ownedPods = sandboxOwnedPods(podList.Items, sandbox)
+	}
+
+	namedPod := &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Name: resolvePodName(sandbox), Namespace: sandbox.Namespace}, namedPod); err != nil {
+		if !k8serrors.IsNotFound(err) {
+			return ownedPods, nil, errors.Join(listErr, fmt.Errorf("failed to get pod: %w", err))
+		}
+		return ownedPods, nil, listErr
+	}
+	// A tracked Pod may be absent from the label index, as in reconcilePod.
+	if isOwnedBySandbox(namedPod, sandbox) && !containsPod(ownedPods, namedPod) {
+		ownedPods = append(ownedPods, namedPod)
+	}
+	return ownedPods, namedPod, listErr
 }
 
 // checks if the sandbox has expired

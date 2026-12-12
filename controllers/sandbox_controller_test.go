@@ -7915,6 +7915,218 @@ func TestSandboxShutdownExpiryUsesTwoPassAndPreservesFinishedCondition(t *testin
 	}
 }
 
+// expiryTestSandbox returns a Sandbox whose shutdownTime has passed, with the
+// default Retain shutdown policy.
+func expiryTestSandbox(name string) *sandboxv1beta1.Sandbox {
+	past := metav1.NewTime(time.Now().Add(-time.Minute))
+	return &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: sandboxUID, Generation: 1},
+		Spec: sandboxv1beta1.SandboxSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+				PodTemplate: sandboxv1beta1.PodTemplate{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container"}}},
+				},
+			},
+			Lifecycle: sandboxv1beta1.Lifecycle{
+				ShutdownTime:   &past,
+				ShutdownPolicy: ptr.To(sandboxv1beta1.ShutdownPolicyRetain),
+			},
+		},
+		Status: sandboxv1beta1.SandboxStatus{PodIPs: []string{"10.0.0.1"}},
+	}
+}
+
+// expiryTestPod returns a running Pod carrying the tracking label of the
+// Sandbox called sandboxName. owned sets the Sandbox as its controller. The
+// finalizer keeps a deleted Pod readable with a deletion timestamp, as a real
+// Pod stays while it shuts down; the fake client would remove it at once.
+func expiryTestPod(sandboxName, podName string, owned bool) *corev1.Pod {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       podName,
+			Namespace:  "default",
+			UID:        types.UID(podName + "-uid"),
+			Labels:     map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sandboxName)},
+			Finalizers: []string{"test.agents.x-k8s.io/hold"},
+		},
+		Spec:   corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container"}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	if owned {
+		pod.OwnerReferences = []metav1.OwnerReference{sandboxControllerRef(sandboxName)}
+	}
+	return pod
+}
+
+// TestReconcileExpiryDeletesOwnedPods checks that expiry selects the Pods it
+// deletes by controller owner, as reconcilePod does, and not only by the name
+// that the pod-name annotation or the Sandbox name gives. reconcilePod clears
+// a stale annotation and keeps serving the owned Pod under its own name, so
+// such a Pod must not outlive the expiry of a Sandbox it belongs to.
+func TestReconcileExpiryDeletesOwnedPods(t *testing.T) {
+	const name = "expiry-owned"
+	for _, tc := range []struct {
+		name          string
+		annotation    string
+		pods          []*corev1.Pod
+		wantDeleted   []string
+		wantUntouched []string
+	}{
+		{
+			name:        "pod under the sandbox name",
+			pods:        []*corev1.Pod{expiryTestPod(name, name, true)},
+			wantDeleted: []string{name},
+		},
+		{
+			name:        "annotation names the owned pod",
+			annotation:  "adopted-pod",
+			pods:        []*corev1.Pod{expiryTestPod(name, "adopted-pod", true)},
+			wantDeleted: []string{"adopted-pod"},
+		},
+		{
+			name:        "no annotation, owned pod under another name",
+			pods:        []*corev1.Pod{expiryTestPod(name, "adopted-pod", true)},
+			wantDeleted: []string{"adopted-pod"},
+		},
+		{
+			name:        "stale annotation, owned pod under another name",
+			annotation:  "gone-pod",
+			pods:        []*corev1.Pod{expiryTestPod(name, "adopted-pod", true)},
+			wantDeleted: []string{"adopted-pod"},
+		},
+		{
+			name:        "stale annotation, owned pod under the sandbox name",
+			annotation:  "gone-pod",
+			pods:        []*corev1.Pod{expiryTestPod(name, name, true)},
+			wantDeleted: []string{name},
+		},
+		{
+			name:       "annotation names an owned pod missing from the label index",
+			annotation: "adopted-pod",
+			pods: func() []*corev1.Pod {
+				pod := expiryTestPod(name, "adopted-pod", true)
+				pod.Labels = nil
+				return []*corev1.Pod{pod}
+			}(),
+			wantDeleted: []string{"adopted-pod"},
+		},
+		{
+			name:          "unowned pod under the sandbox name, owned pod under another name",
+			pods:          []*corev1.Pod{expiryTestPod(name, name, false), expiryTestPod(name, "adopted-pod", true)},
+			wantDeleted:   []string{"adopted-pod"},
+			wantUntouched: []string{name},
+		},
+		{
+			name:        "two owned pods",
+			pods:        []*corev1.Pod{expiryTestPod(name, name, true), expiryTestPod(name, "adopted-pod", true)},
+			wantDeleted: []string{name, "adopted-pod"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sandbox := expiryTestSandbox(name)
+			if tc.annotation != "" {
+				sandbox.Annotations = map[string]string{sandboxv1beta1.SandboxPodNameAnnotation: tc.annotation}
+			}
+			objs := []runtime.Object{sandbox}
+			for _, pod := range tc.pods {
+				objs = append(objs, pod)
+			}
+			fc := newFakeClient(objs...)
+			r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: "default"}}
+
+			// The first pass marks the Sandbox expired; the second runs cleanup.
+			_, err := r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			_, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+
+			for _, podName := range tc.wantDeleted {
+				var pod corev1.Pod
+				require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Name: podName, Namespace: "default"}, &pod))
+				require.False(t, pod.DeletionTimestamp.IsZero(), "expiry should have deleted owned Pod %q", podName)
+			}
+			for _, podName := range tc.wantUntouched {
+				var pod corev1.Pod
+				require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Name: podName, Namespace: "default"}, &pod))
+				require.True(t, pod.DeletionTimestamp.IsZero(), "expiry must not delete unowned Pod %q", podName)
+			}
+
+			// Cleanup succeeded, so the live status fields are cleared.
+			var got sandboxv1beta1.Sandbox
+			require.NoError(t, fc.Get(t.Context(), req.NamespacedName, &got))
+			require.Empty(t, got.Status.PodIPs)
+			ready := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			require.Equal(t, sandboxv1beta1.SandboxReasonExpired, ready.Reason)
+		})
+	}
+}
+
+// TestHandleSandboxExpiryDoesNotDeleteAReplacementPod checks that expiry
+// deletes a Pod only if it is still the object it listed. The list comes from
+// the informer cache: by the time of the delete, the listed Pod may be gone
+// and another Pod, which this Sandbox does not own, may hold its name. The
+// interceptor plays the API server holding such a replacement and enforces a
+// UID precondition as the API server does.
+func TestHandleSandboxExpiryDoesNotDeleteAReplacementPod(t *testing.T) {
+	const name = "expiry-replaced"
+	sandbox := expiryTestSandbox(name)
+	pod := expiryTestPod(name, name, true)
+	const replacementUID = types.UID("replacement-uid")
+	fc := newFakeClientWithInterceptor(interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				deleteOpts := &client.DeleteOptions{}
+				deleteOpts.ApplyOptions(opts)
+				if deleteOpts.Preconditions != nil && deleteOpts.Preconditions.UID != nil &&
+					*deleteOpts.Preconditions.UID != replacementUID {
+					return k8serrors.NewConflict(corev1.Resource("pods"), obj.GetName(),
+						fmt.Errorf("precondition failed: UID in precondition: %v, UID in object meta: %v",
+							*deleteOpts.Preconditions.UID, replacementUID))
+				}
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	}, sandbox, pod)
+	r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+
+	deleted, err := r.handleSandboxExpiry(t.Context(), sandbox)
+	require.NoError(t, err, "a Pod replaced since the list is already gone")
+	require.False(t, deleted)
+
+	var live corev1.Pod
+	require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Name: pod.Name, Namespace: "default"}, &live))
+	require.True(t, live.DeletionTimestamp.IsZero(), "expiry must not delete the replacement Pod")
+}
+
+// TestHandleSandboxExpiryListFailureStillDeletesNamedPod checks that a failed
+// Pod list does not make expiry delete less than the lookup by name alone:
+// the named owned Pod is still deleted and the list error is returned, so
+// the expired status is not published until a later pass succeeds.
+func TestHandleSandboxExpiryListFailureStillDeletesNamedPod(t *testing.T) {
+	const name = "expiry-list-fails"
+	sandbox := expiryTestSandbox(name)
+	listErr := errors.New("transient pod list failure")
+	fc := newFakeClientWithInterceptor(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				return listErr
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}, sandbox, expiryTestPod(name, name, true))
+	r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+
+	_, err := r.handleSandboxExpiry(t.Context(), sandbox)
+	require.ErrorIs(t, err, listErr)
+
+	var pod corev1.Pod
+	require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Name: name, Namespace: "default"}, &pod))
+	require.False(t, pod.DeletionTimestamp.IsZero(), "expiry should still delete the named owned Pod")
+	require.Equal(t, []string{"10.0.0.1"}, sandbox.Status.PodIPs, "status is kept while cleanup reports an error")
+}
+
 // Suspend deletes the Pod, and the kubelet moves a deleted Pod to a terminal
 // phase before removing it. That must not surface as Finished on the Sandbox.
 func TestReconcileSuspendTerminatingPodInTerminalPhaseDoesNotSetFinished(t *testing.T) {

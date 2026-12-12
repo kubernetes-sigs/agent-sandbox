@@ -41,7 +41,10 @@ type SandboxStatusApplyConfiguration struct {
 	// A pod may have multiple IPs in dual-stack clusters.
 	// This field is populated only while a backing pod exists. It is cleared whenever
 	// the pod is absent, for example when the Sandbox is suspended
-	// (operatingMode: Suspended) or before the pod has been created.
+	// (operatingMode: Suspended) or before the pod has been created. After expiry it
+	// is kept while the deleted pod still serves (condition Serving True) and left
+	// unchanged while the controller cannot determine the pod (condition Serving
+	// Unknown); otherwise it is cleared.
 	PodIPs []string `json:"podIPs,omitempty"`
 	// nodeName is the name of the node where the underlying pod is scheduled.
 	// Like podIPs, it is cleared whenever the pod is absent (e.g. while suspended).

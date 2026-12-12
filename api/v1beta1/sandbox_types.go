@@ -130,11 +130,51 @@ const (
 	// Ready is DependenciesNotReady and Finished stays absent unless it was
 	// already set.
 	SandboxReasonPodTerminating = "PodTerminating"
-	// SandboxReasonPodAbsent indicates the PodScheduled condition is False because
-	// the Sandbox has no backing Pod, for example before the Pod is created, while
-	// a failed Pod is replaced, or while the Sandbox is suspended. While the Sandbox
-	// is suspended, a Pod with its name that it does not own counts as absent.
+	// SandboxReasonPodAbsent indicates the PodScheduled or Serving condition is
+	// False because the Sandbox has no backing Pod, for example before the Pod is
+	// created, while a failed Pod is replaced, or while the Sandbox is suspended.
+	// For PodScheduled, a Pod with the Sandbox's name that it does not own also
+	// counts as absent while the Sandbox is suspended; Serving reports that case
+	// with reason PodNotOwned.
 	SandboxReasonPodAbsent = "PodAbsent"
+
+	// SandboxConditionServing reports whether the backing Pod can serve the work it
+	// already holds. It mirrors the Pod's readiness regardless of termination, the
+	// way EndpointSlice separates "serving" from "ready" (KEP-1672): Status is True
+	// while the Pod is Running and its Pod Ready condition is True with at least one
+	// pod IP assigned, including while the Pod terminates. Ready, by contrast, turns
+	// False with reason PodTerminating as soon as the Pod has a deletion timestamp,
+	// so "Ready=False, Serving=True" means the Pod is draining but still reachable.
+	// Serving ignores the Service that Ready also considers, so Ready=True implies
+	// Serving=True but not the reverse.
+	// Status is False when the Pod is not ready (PodNotReady), does not exist
+	// (PodAbsent), or is owned by something else while the Sandbox is suspended
+	// (PodNotOwned). It is Unknown (PodStateUnknown) when the controller could not
+	// determine which Pod backs the Sandbox: the Pod could not be read or adopted,
+	// a running Sandbox's name is held by a Pod it does not own, or the Sandbox
+	// controls more than one Pod. When the Sandbox owns exactly one Pod, a failed
+	// metadata update of that Pod, or a failed repair of the Sandbox's pod-name
+	// annotation, does not change Serving; Ready reports that error. After expiry,
+	// Serving keeps following the deleted Pod while it drains, and status.podIPs
+	// is kept for as long as Serving is True. After expiry, while Serving is
+	// Unknown, podIPs is left unchanged. Once the Pod no longer serves, Serving
+	// reports False with reason SandboxExpired and podIPs is cleared.
+	SandboxConditionServing ConditionType = "Serving"
+	// SandboxReasonServingPodReady is the Serving=True reason: the backing Pod is
+	// Running and Ready with an assigned IP.
+	SandboxReasonServingPodReady = "PodReady"
+	// SandboxReasonServingPodNotReady is a Serving=False reason: the backing Pod
+	// exists but is not Running and Ready with an assigned IP.
+	SandboxReasonServingPodNotReady = "PodNotReady"
+	// SandboxReasonServingPodNotOwned is a Serving=False reason: the Sandbox is
+	// suspended and a Pod it does not own holds its name. A running Sandbox reports
+	// that case as Unknown with reason PodStateUnknown, because reconciling the Pod
+	// fails. Serving reports a missing Pod with reason PodAbsent.
+	SandboxReasonServingPodNotOwned = "PodNotOwned"
+	// SandboxReasonServingPodStateUnknown is the Serving=Unknown reason: the
+	// controller could not determine which Pod backs the Sandbox, so its state
+	// cannot be determined.
+	SandboxReasonServingPodStateUnknown = "PodStateUnknown"
 
 	// SandboxConditionFinished reports whether the backing Pod reached a terminal phase.
 	// It is absent until the Pod first has Succeeded or Failed, and then set (Status
@@ -411,7 +451,10 @@ type Lifecycle struct {
 	// Sandbox object:
 	//   - Retain (default): the Sandbox object is kept after its resources are torn down.
 	//     Its live status fields are cleared and a Ready=False condition with reason
-	//     SandboxExpired is set so the expiry is observable.
+	//     SandboxExpired is set so the expiry is observable. podIPs is the exception:
+	//     it is kept while the deleted Pod drains and still serves (condition Serving
+	//     True), left unchanged while the controller cannot determine the Pod
+	//     (condition Serving Unknown), and cleared once the Pod stops serving.
 	//   - Delete: the Sandbox object is deleted once its underlying resources are removed.
 	// This field has no effect while shutdownTime is unset, since the Sandbox never expires.
 	// +kubebuilder:default=Retain
@@ -445,7 +488,10 @@ type SandboxStatus struct {
 	// A pod may have multiple IPs in dual-stack clusters.
 	// This field is populated only while a backing pod exists. It is cleared whenever
 	// the pod is absent, for example when the Sandbox is suspended
-	// (operatingMode: Suspended) or before the pod has been created.
+	// (operatingMode: Suspended) or before the pod has been created. After expiry it
+	// is kept while the deleted pod still serves (condition Serving True) and left
+	// unchanged while the controller cannot determine the pod (condition Serving
+	// Unknown); otherwise it is cleared.
 	// +optional
 	PodIPs []string `json:"podIPs,omitempty"`
 

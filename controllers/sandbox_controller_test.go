@@ -1315,6 +1315,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod does not exist; Service does not exist"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Pod does not exist"},
 			},
 		},
 		{
@@ -1326,6 +1327,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod does not exist; Service Exists"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Pod does not exist"},
 			},
 		},
 		{
@@ -1337,6 +1339,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod exists with phase: Pending; Service Exists"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1357,6 +1360,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Running but not Ready; Service Exists"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1378,6 +1382,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod is Ready but has no podIPs yet; Service Exists"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1410,6 +1415,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "PodTerminating", Message: "Pod is terminating. Sandbox is suspending"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "SandboxSuspended", Message: "Sandbox is suspending"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1432,6 +1438,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "PodNotOwned", Message: "Refused to delete pod because it is not owned by this sandbox"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "SandboxSuspended", Message: "Sandbox is suspending"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotOwned", Message: "Pod is not owned by this sandbox"},
 			},
 		},
 		{
@@ -1462,6 +1469,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "PodTerminating", Message: "Pod is terminating. Sandbox is suspending"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "ReconcilerError", Message: "Error seen: failed to delete pod: boom"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1480,6 +1488,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Finished", Status: "False", ObservedGeneration: gen, Reason: "NotFinished", Message: "Pod has not reached a terminal phase"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "SandboxSuspended", Message: "Sandbox is suspending"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1491,6 +1500,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "True", ObservedGeneration: gen, Reason: "PodTerminated", Message: "Pod has been terminated. Sandbox is suspended"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "SandboxSuspended", Message: "Sandbox is suspended"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Pod does not exist"},
 			},
 		},
 		{
@@ -1509,6 +1519,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Finished", Status: "True", ObservedGeneration: gen, Reason: "PodSucceeded", Message: "Pod completed successfully"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "SandboxSuspended", Message: "Sandbox is suspended"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Pod does not exist"},
 			},
 		},
 		{
@@ -1523,6 +1534,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "Unknown", ObservedGeneration: gen, Reason: "PodStateUnknown", Message: "Pod state is unknown. Sandbox suspension cannot be confirmed"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod state is unknown. Pod scheduling cannot be determined"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "ReconcilerError", Message: "Error seen: pod get failed"},
+				{Type: "Serving", Status: "Unknown", ObservedGeneration: gen, Reason: "PodStateUnknown", Message: "Pod state is unknown. Serving cannot be determined"},
 			},
 		},
 		{
@@ -1539,6 +1551,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod state is unknown. Pod scheduling cannot be determined"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "ReconcilerError", Message: "Error seen: pod list failed"},
+				{Type: "Serving", Status: "Unknown", ObservedGeneration: gen, Reason: "PodStateUnknown", Message: "Pod state is unknown. Serving cannot be determined"},
 			},
 		},
 		{
@@ -1559,6 +1572,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Finished", Status: "True", ObservedGeneration: gen, Reason: "PodSucceeded", Message: "Pod completed successfully"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod state is unknown. Pod scheduling cannot be determined"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "ReconcilerError", Message: "Error seen: pod get failed"},
+				{Type: "Serving", Status: "Unknown", ObservedGeneration: gen, Reason: "PodStateUnknown", Message: "Pod state is unknown. Serving cannot be determined"},
 			},
 		},
 		{
@@ -1583,6 +1597,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Finished", Status: "False", ObservedGeneration: gen, Reason: "NotFinished", Message: "Pod has not reached a terminal phase"},
 				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "PodTerminating", Message: "Pod is terminating"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1603,6 +1618,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Finished", Status: "False", ObservedGeneration: gen, Reason: "NotFinished", Message: "Sandbox has no backing Pod"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod does not exist; Service Exists"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Pod does not exist"},
 			},
 		},
 		{
@@ -1620,6 +1636,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod does not exist; Service Exists"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Pod does not exist"},
 			},
 		},
 		{
@@ -1631,6 +1648,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod exists with phase: Unknown; Service Exists"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1655,6 +1673,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Finished", Status: "True", ObservedGeneration: gen, Reason: "PodFailed", Message: "Pod failed"},
 				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "PodFailed", Message: "Pod failed"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1679,6 +1698,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Finished", Status: "True", ObservedGeneration: gen, Reason: "PodSucceeded", Message: "Pod completed successfully"},
 				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "PodSucceeded", Message: "Pod completed successfully"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1695,6 +1715,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "PodNotOwned", Message: "Refused to delete pod because it is not owned by this sandbox"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "SandboxSuspended", Message: "Sandbox is suspending"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotOwned", Message: "Pod is not owned by this sandbox"},
 			},
 		},
 		{
@@ -1707,6 +1728,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "ReconcilerError", Message: "Error seen: something went wrong"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Pod does not exist"},
 			},
 		},
 		{
@@ -1728,6 +1750,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "Unschedulable", Message: "0/3 nodes are available: 3 Insufficient cpu."},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod exists with phase: Pending; Service Exists"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1749,6 +1772,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "SchedulingGated", Message: "Scheduling is blocked due to non-empty scheduling gates"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod exists with phase: Pending; Service Exists"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1768,6 +1792,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodSchedulingUnknown"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod exists with phase: Pending; Service Exists"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1782,6 +1807,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod state is unknown. Pod scheduling cannot be determined"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "MultiplePods", Message: "multiple Pods (2) are controlled by this Sandbox; refusing to choose or create a Pod"},
+				{Type: "Serving", Status: "Unknown", ObservedGeneration: gen, Reason: "PodStateUnknown", Message: "Pod state is unknown. Serving cannot be determined"},
 			},
 		},
 		{
@@ -1795,6 +1821,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "InvalidConfiguration", Message: invalidNameErr.Error()},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Pod does not exist"},
 			},
 		},
 		{
@@ -1805,6 +1832,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod exists with phase: Pending; container "app" is waiting: ImagePullBackOff`},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1819,6 +1847,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod exists with phase: Pending; init container "setup" is waiting: CreateContainerConfigError`},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1829,6 +1858,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod is Running but not Ready; container "app" is in CrashLoopBackOff (last exit: Error)`},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1839,6 +1869,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod exists with phase: Pending"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1849,6 +1880,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodAbsent", Message: "Sandbox has no backing Pod"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: "Pod exists with phase: Pending"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotOwned", Message: "Pod is not owned by this sandbox"},
 			},
 		},
 		{
@@ -1859,6 +1891,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "Unknown", ObservedGeneration: gen, Reason: "PodSchedulingUnknown", Message: "Pod has not reported a PodScheduled condition yet"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "DependenciesNotReady", Message: `Pod is Running but not Ready; container "app" is in CrashLoopBackOff`},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1885,6 +1918,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "False", ObservedGeneration: gen, Reason: "PodTerminating", Message: "Pod is terminating"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "PodTerminating", Message: "Pod is terminating"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
@@ -1906,10 +1940,11 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "PodTerminating", Message: "Pod is terminating"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
 			},
 		},
 		{
-			name:    "26. Running Ready Pod with deletionTimestamp is not ready",
+			name:    "26. Running Ready Pod with deletionTimestamp is not ready but still serving",
 			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
 			pod: ownedPod(&corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -1928,6 +1963,7 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "PodTerminating", Message: "Pod is terminating"},
+				{Type: "Serving", Status: "True", ObservedGeneration: gen, Reason: "PodReady", Message: "Pod is terminating and still Ready"},
 			},
 		},
 		{
@@ -1949,6 +1985,73 @@ func TestComputeConditions(t *testing.T) {
 				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
 				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
 				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "PodTerminating", Message: "Pod is terminating"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
+			},
+		},
+		{
+			name:    "28. Running Ready Pod is Ready and Serving",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod: ownedPod(&corev1.Pod{
+				Status: corev1.PodStatus{
+					Phase:  corev1.PodRunning,
+					PodIPs: []corev1.PodIP{{IP: "10.244.0.1"}},
+					Conditions: []corev1.PodCondition{
+						{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+						{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+					},
+				},
+			}),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
+				{Type: "Ready", Status: "True", ObservedGeneration: gen, Reason: "DependenciesReady", Message: "Pod is Ready"},
+				{Type: "Serving", Status: "True", ObservedGeneration: gen, Reason: "PodReady", Message: "Pod is Ready"},
+			},
+		},
+		{
+			name:    "29. Terminating Running Pod whose Ready condition turned False stops serving",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeRunning),
+			pod: ownedPod(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					DeletionTimestamp: new(metav1.Now()),
+				},
+				Status: corev1.PodStatus{
+					Phase:  corev1.PodRunning,
+					PodIPs: []corev1.PodIP{{IP: "10.244.0.1"}},
+					Conditions: []corev1.PodCondition{
+						{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+						{Type: corev1.PodReady, Status: corev1.ConditionFalse},
+					},
+				},
+			}),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "NotSuspended", Message: "Sandbox is not suspended"},
+				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "PodTerminating", Message: "Pod is terminating"},
+				{Type: "Serving", Status: "False", ObservedGeneration: gen, Reason: "PodNotReady", Message: "Pod is not Running and Ready with an assigned IP"},
+			},
+		},
+		{
+			name:    "30. Suspending Sandbox whose Pod is still Ready keeps serving",
+			sandbox: sbWithMode(sandboxv1beta1.SandboxOperatingModeSuspended),
+			pod: ownedPod(&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					DeletionTimestamp: new(metav1.Now()),
+				},
+				Status: corev1.PodStatus{
+					Phase:  corev1.PodRunning,
+					PodIPs: []corev1.PodIP{{IP: "10.244.0.1"}},
+					Conditions: []corev1.PodCondition{
+						{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+						{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+					},
+				},
+			}),
+			expectedConditions: []metav1.Condition{
+				{Type: "Suspended", Status: "False", ObservedGeneration: gen, Reason: "PodTerminating", Message: "Pod is terminating. Sandbox is suspending"},
+				{Type: "PodScheduled", Status: "True", ObservedGeneration: gen, Reason: "PodScheduled"},
+				{Type: "Ready", Status: "False", ObservedGeneration: gen, Reason: "SandboxSuspended", Message: "Sandbox is suspending"},
+				{Type: "Serving", Status: "True", ObservedGeneration: gen, Reason: "PodReady", Message: "Pod is terminating and still Ready"},
 			},
 		},
 	}
@@ -1962,6 +2065,711 @@ func TestComputeConditions(t *testing.T) {
 			if diff := cmp.Diff(tc.expectedConditions, conditions, opts...); diff != "" {
 				t.Fatalf("unexpected conditions (-want,+got):\n%s", diff)
 			}
+			// Serving drops only the Service and termination checks from Ready,
+			// so a Ready Sandbox is always Serving.
+			if meta.IsStatusConditionTrue(conditions, string(sandboxv1beta1.SandboxConditionReady)) &&
+				!meta.IsStatusConditionTrue(conditions, string(sandboxv1beta1.SandboxConditionServing)) {
+				t.Fatalf("Ready=True must imply Serving=True: %+v", conditions)
+			}
+		})
+	}
+}
+
+// TestReconcileTerminatingReadyPodKeepsServing runs the real reconcile path for
+// a running Sandbox whose Pod has a deletion timestamp and still reports Ready.
+// The Sandbox must report Ready=False/PodTerminating, as #2021 made it, and
+// Serving=True. Once the Pod reports Ready=False, Serving turns False too.
+func TestReconcileTerminatingReadyPodKeepsServing(t *testing.T) {
+	sbName := "terminating-serving"
+	sbNs := "default"
+	nameHash := NameHash(sbName)
+
+	sandbox := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: sbName, Namespace: sbNs,
+			UID:        sandboxUID,
+			Generation: 1,
+		},
+		Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "c", Image: "img"}},
+			},
+		}}, OperatingMode: sandboxv1beta1.SandboxOperatingModeRunning,
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: sbName, Namespace: sbNs,
+			// The finalizer keeps the deleted Pod in the fake client, the way a
+			// graceful shutdown keeps it on a real cluster.
+			Finalizers:        []string{"agents.x-k8s.io/test-hold"},
+			DeletionTimestamp: new(metav1.Now()),
+			Labels:            map[string]string{sandboxv1beta1.SandboxNameHashLabel: nameHash},
+			OwnerReferences:   []metav1.OwnerReference{sandboxControllerRef(sbName)},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "c", Image: "img"}},
+		},
+		Status: corev1.PodStatus{
+			Phase:  corev1.PodRunning,
+			PodIPs: []corev1.PodIP{{IP: "10.0.0.1"}},
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+
+	fc := newFakeClient(sandbox, pod)
+	r := &SandboxReconciler{
+		Client: fc,
+		Scheme: Scheme,
+		Tracer: asmetrics.NewNoOp(),
+	}
+	ctx := t.Context()
+	key := types.NamespacedName{Name: sbName, Namespace: sbNs}
+
+	_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	var got sandboxv1beta1.Sandbox
+	require.NoError(t, fc.Get(ctx, key, &got))
+
+	ready := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, metav1.ConditionFalse, ready.Status)
+	require.Equal(t, sandboxv1beta1.SandboxReasonPodTerminating, ready.Reason)
+	serving := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing))
+	require.NotNil(t, serving)
+	require.Equal(t, metav1.ConditionTrue, serving.Status)
+	require.Equal(t, sandboxv1beta1.SandboxReasonServingPodReady, serving.Reason)
+
+	// The Pod's readiness probe starts failing (or its containers exit).
+	var livePod corev1.Pod
+	require.NoError(t, fc.Get(ctx, key, &livePod))
+	livePod.Status.Conditions[1].Status = corev1.ConditionFalse
+	require.NoError(t, fc.Status().Update(ctx, &livePod))
+
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.NoError(t, fc.Get(ctx, key, &got))
+	serving = meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing))
+	require.NotNil(t, serving)
+	require.Equal(t, metav1.ConditionFalse, serving.Status)
+	require.Equal(t, sandboxv1beta1.SandboxReasonServingPodNotReady, serving.Reason)
+	ready = meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, sandboxv1beta1.SandboxReasonPodTerminating, ready.Reason)
+}
+
+// servingTestPod returns a Running, Ready Pod with an IP that the named
+// Sandbox owns. The finalizer keeps a deleted Pod in the fake client, the way
+// a preStop drain keeps it on a real cluster.
+func servingTestPod(name string) *corev1.Pod {
+	return &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: "default",
+			Finalizers:      []string{"agents.x-k8s.io/test-hold"},
+			Labels:          map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(name)},
+			OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(name)},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
+		Status: corev1.PodStatus{
+			Phase:  corev1.PodRunning,
+			PodIPs: []corev1.PodIP{{IP: "10.0.0.1"}},
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+}
+
+func servingTestSandbox(name string, shutdownTime *metav1.Time) *sandboxv1beta1.Sandbox {
+	return &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: sandboxUID, Generation: 1},
+		Spec: sandboxv1beta1.SandboxSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
+			}},
+			OperatingMode: sandboxv1beta1.SandboxOperatingModeRunning,
+			Lifecycle: sandboxv1beta1.Lifecycle{
+				ShutdownTime:   shutdownTime,
+				ShutdownPolicy: ptr.To(sandboxv1beta1.ShutdownPolicyRetain),
+			},
+		},
+	}
+}
+
+// reconcileAndGetServingStatus runs one reconcile and returns Ready, Serving
+// and status.podIPs, the address a consumer uses when Serving is True.
+func reconcileAndGetServingStatus(t *testing.T, r *SandboxReconciler, key types.NamespacedName) (ready, serving *metav1.Condition, podIPs []string) {
+	t.Helper()
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	var got sandboxv1beta1.Sandbox
+	require.NoError(t, r.Get(t.Context(), key, &got))
+	return meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady)),
+		meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing)),
+		got.Status.PodIPs
+}
+
+// TestReconcileExpiryKeepsServingWhileDrainingPod checks that expiry does not
+// turn Serving False while the deleted Pod still drains and reports Ready, and
+// that status.podIPs stays set for that whole window even though expiry with
+// shutdownPolicy Retain clears the rest of the live status and deletes the
+// Service. Serving=True must always come with an address. Serving turns False
+// with reason SandboxExpired, and podIPs is cleared, once the Pod stops
+// serving.
+func TestReconcileExpiryKeepsServingWhileDrainingPod(t *testing.T) {
+	name := "expiry-drain"
+	key := types.NamespacedName{Name: name, Namespace: "default"}
+	past := metav1.NewTime(time.Now().Add(-time.Minute))
+	sandbox := servingTestSandbox(name, &past)
+	sandbox.Status.PodIPs = []string{"10.0.0.1"}
+	sandbox.Status.NodeName = "node-a"
+	sandbox.Status.Service = name
+	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+		Name: name, Namespace: "default",
+		OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(name)},
+	}}
+	fc := newFakeClient(sandbox, servingTestPod(name), service)
+	r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+	wantIPs := []string{"10.0.0.1"}
+
+	// The first pass marks the Sandbox expired. The Pod is untouched.
+	ready, serving, podIPs := reconcileAndGetServingStatus(t, r, key)
+	require.Equal(t, sandboxv1beta1.SandboxReasonExpired, ready.Reason)
+	require.NotNil(t, serving)
+	require.Equal(t, metav1.ConditionTrue, serving.Status)
+	require.Equal(t, sandboxv1beta1.SandboxReasonServingPodReady, serving.Reason)
+	require.Equal(t, wantIPs, podIPs)
+
+	// The second pass deletes the Pod, which keeps running its preStop drain,
+	// deletes the Service and clears the live status except podIPs.
+	ready, serving, podIPs = reconcileAndGetServingStatus(t, r, key)
+	require.Equal(t, sandboxv1beta1.SandboxReasonExpired, ready.Reason)
+	require.Equal(t, metav1.ConditionTrue, serving.Status)
+	require.Equal(t, wantIPs, podIPs, "a Serving=True Sandbox must keep the address of its draining Pod")
+	var got sandboxv1beta1.Sandbox
+	require.NoError(t, fc.Get(t.Context(), key, &got))
+	require.Empty(t, got.Status.NodeName, "expiry still clears the other live status fields")
+	require.Empty(t, got.Status.Service, "expiry still clears the other live status fields")
+	require.True(t, k8serrors.IsNotFound(fc.Get(t.Context(), key, &corev1.Service{})), "expiry should have deleted the Service")
+	var pod corev1.Pod
+	require.NoError(t, fc.Get(t.Context(), key, &pod))
+	require.False(t, pod.DeletionTimestamp.IsZero(), "expiry should have deleted the Pod")
+
+	// The Pod reports the deletion, and a later pass sees it draining.
+	_, serving, podIPs = reconcileAndGetServingStatus(t, r, key)
+	require.Equal(t, metav1.ConditionTrue, serving.Status)
+	require.Equal(t, "Pod is terminating and still Ready", serving.Message)
+	require.Equal(t, wantIPs, podIPs)
+
+	// The Pod stops serving (its readiness probe fails) but is not gone yet.
+	require.NoError(t, fc.Get(t.Context(), key, &pod))
+	pod.Status.Conditions[1].Status = corev1.ConditionFalse
+	require.NoError(t, fc.Status().Update(t.Context(), &pod))
+	ready, serving, podIPs = reconcileAndGetServingStatus(t, r, key)
+	require.Equal(t, sandboxv1beta1.SandboxReasonExpired, ready.Reason)
+	require.Equal(t, metav1.ConditionFalse, serving.Status)
+	require.Equal(t, sandboxv1beta1.SandboxReasonExpired, serving.Reason)
+	require.Empty(t, podIPs, "podIPs must be cleared once the Pod stops serving")
+
+	// The drain ends and the Pod goes away.
+	require.NoError(t, fc.Get(t.Context(), key, &pod))
+	pod.Finalizers = nil
+	require.NoError(t, fc.Update(t.Context(), &pod))
+	ready, serving, podIPs = reconcileAndGetServingStatus(t, r, key)
+	require.Equal(t, sandboxv1beta1.SandboxReasonExpired, ready.Reason)
+	require.Equal(t, metav1.ConditionFalse, serving.Status)
+	require.Equal(t, sandboxv1beta1.SandboxReasonExpired, serving.Reason)
+	require.Empty(t, podIPs)
+}
+
+// TestReconcileExpiredBeforeUpgradeGetsServing covers a Sandbox that expired
+// under a controller without the Serving condition. Its Ready condition
+// already carries reason SandboxExpired, so the first-expiry pass never runs
+// again, yet Serving must still appear.
+func TestReconcileExpiredBeforeUpgradeGetsServing(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		drainingPod bool
+		wantStatus  metav1.ConditionStatus
+		wantReason  string
+		wantPodIPs  []string
+	}{
+		{name: "pod gone", wantStatus: metav1.ConditionFalse, wantReason: sandboxv1beta1.SandboxReasonExpired},
+		{name: "pod still draining", drainingPod: true, wantStatus: metav1.ConditionTrue, wantReason: sandboxv1beta1.SandboxReasonServingPodReady, wantPodIPs: []string{"10.0.0.1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "expired-before-upgrade"
+			key := types.NamespacedName{Name: name, Namespace: "default"}
+			past := metav1.NewTime(time.Now().Add(-time.Hour))
+			sandbox := servingTestSandbox(name, &past)
+			sandbox.Status.Conditions = []metav1.Condition{{
+				Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionFalse,
+				ObservedGeneration: 1, Reason: sandboxv1beta1.SandboxReasonExpired,
+				Message: "Sandbox has expired", LastTransitionTime: past,
+			}}
+			objs := []runtime.Object{sandbox}
+			if tc.drainingPod {
+				pod := servingTestPod(name)
+				pod.DeletionTimestamp = &past
+				objs = append(objs, pod)
+			}
+			r := &SandboxReconciler{Client: newFakeClient(objs...), Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+
+			// The old controller cleared podIPs at expiry, so a draining Pod's
+			// address has to be restored, not merely kept.
+			_, serving, podIPs := reconcileAndGetServingStatus(t, r, key)
+			require.NotNil(t, serving, "an expired Sandbox must gain the Serving condition")
+			require.Equal(t, tc.wantStatus, serving.Status)
+			require.Equal(t, tc.wantReason, serving.Reason)
+			require.Equal(t, tc.wantPodIPs, podIPs)
+		})
+	}
+}
+
+// TestReconcileExpiryCleanupFailureKeepsServingAddressInStep covers expiry
+// passes that do not clear the live status, because cleanup failed. Serving
+// and podIPs must still move together: the address of a serving Pod is kept,
+// and the stale address of a Pod that stopped serving is dropped.
+func TestReconcileExpiryCleanupFailureKeepsServingAddressInStep(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		podReady    corev1.ConditionStatus
+		wantServing metav1.ConditionStatus
+		wantPodIPs  []string
+	}{
+		{name: "pod still serving", podReady: corev1.ConditionTrue, wantServing: metav1.ConditionTrue, wantPodIPs: []string{"10.0.0.1"}},
+		{name: "pod stopped serving", podReady: corev1.ConditionFalse, wantServing: metav1.ConditionFalse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "expiry-cleanup-fails"
+			key := types.NamespacedName{Name: name, Namespace: "default"}
+			past := metav1.NewTime(time.Now().Add(-time.Minute))
+			sandbox := servingTestSandbox(name, &past)
+			sandbox.Status.PodIPs = []string{"10.0.0.1"}
+			pod := servingTestPod(name)
+			pod.Status.Conditions[1].Status = tc.podReady
+			service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: "default",
+				OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(name)},
+			}}
+			deleteErr := errors.New("transient delete failure")
+			fc := newFakeClientWithInterceptor(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*corev1.Service); ok {
+						return deleteErr
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}, sandbox, pod, service)
+			r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+
+			// The first pass marks the Sandbox expired; the second runs cleanup,
+			// which fails on the Service.
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.ErrorIs(t, err, deleteErr)
+
+			var got sandboxv1beta1.Sandbox
+			require.NoError(t, fc.Get(t.Context(), key, &got))
+			serving := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing))
+			require.NotNil(t, serving)
+			require.Equal(t, tc.wantServing, serving.Status)
+			require.Equal(t, tc.wantPodIPs, got.Status.PodIPs)
+		})
+	}
+}
+
+// TestSetSandboxExpiredConditionLeavesServing checks that marking a Sandbox
+// expired does not overwrite Serving. The controller can notice expiry at the
+// end of a pass, right after it computed Serving from the live Pod.
+func TestSetSandboxExpiredConditionLeavesServing(t *testing.T) {
+	sandbox := servingTestSandbox("expired-mid-pass", nil)
+	serving := metav1.Condition{
+		Type: string(sandboxv1beta1.SandboxConditionServing), Status: metav1.ConditionTrue,
+		ObservedGeneration: 1, Reason: sandboxv1beta1.SandboxReasonServingPodReady, Message: "Pod is Ready",
+	}
+	meta.SetStatusCondition(&sandbox.Status.Conditions, serving)
+
+	setSandboxExpiredCondition(sandbox)
+
+	got := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing))
+	require.NotNil(t, got)
+	require.Equal(t, metav1.ConditionTrue, got.Status)
+	require.Equal(t, sandboxv1beta1.SandboxReasonServingPodReady, got.Reason)
+}
+
+// TestReconcileServingForPodOwnedByAnotherController pins which reason a Pod
+// owned by another controller produces. While the Sandbox runs, reconciling
+// its Pod fails, so Serving is Unknown. Only a suspended Sandbox reads the Pod
+// without that error and reports PodNotOwned.
+func TestReconcileServingForPodOwnedByAnotherController(t *testing.T) {
+	for _, tc := range []struct {
+		mode       sandboxv1beta1.SandboxOperatingMode
+		wantStatus metav1.ConditionStatus
+		wantReason string
+	}{
+		{sandboxv1beta1.SandboxOperatingModeRunning, metav1.ConditionUnknown, sandboxv1beta1.SandboxReasonServingPodStateUnknown},
+		{sandboxv1beta1.SandboxOperatingModeSuspended, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonServingPodNotOwned},
+	} {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			name := "foreign-pod"
+			key := types.NamespacedName{Name: name, Namespace: "default"}
+			sandbox := servingTestSandbox(name, nil)
+			sandbox.Spec.OperatingMode = tc.mode
+			pod := servingTestPod(name)
+			pod.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: "apps/v1", Kind: "ReplicaSet", Name: "other", UID: "other-uid", Controller: new(true),
+			}}
+			r := &SandboxReconciler{Client: newFakeClient(sandbox, pod), Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+
+			_, _ = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			var got sandboxv1beta1.Sandbox
+			require.NoError(t, r.Get(t.Context(), key, &got))
+			serving := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing))
+			require.NotNil(t, serving)
+			require.Equal(t, tc.wantStatus, serving.Status)
+			require.Equal(t, tc.wantReason, serving.Reason)
+		})
+	}
+}
+
+// TestReconcileServingFollowsPodWhenPodPatchFails checks that a failed metadata
+// patch on a live Pod is reported by Ready, as before, but does not turn
+// Serving Unknown: the Pod was read, so Serving, PodScheduled and podIPs keep
+// describing it. A failed adoption is different: the Pod is not this
+// Sandbox's yet, so Serving stays Unknown and no address is published.
+func TestReconcileServingFollowsPodWhenPodPatchFails(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		unownedPod    bool
+		wantServing   metav1.ConditionStatus
+		wantReason    string
+		wantPodIPs    []string
+		wantScheduled metav1.ConditionStatus
+	}{
+		{
+			name:          "owned pod metadata patch",
+			wantServing:   metav1.ConditionTrue,
+			wantReason:    sandboxv1beta1.SandboxReasonServingPodReady,
+			wantPodIPs:    []string{"10.0.0.1"},
+			wantScheduled: metav1.ConditionTrue,
+		},
+		{
+			name:          "adoption patch",
+			unownedPod:    true,
+			wantServing:   metav1.ConditionUnknown,
+			wantReason:    sandboxv1beta1.SandboxReasonServingPodStateUnknown,
+			wantScheduled: metav1.ConditionUnknown,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "patch-fails"
+			key := types.NamespacedName{Name: name, Namespace: "default"}
+			sandbox := servingTestSandbox(name, nil)
+			// A template label the Pod lacks makes the controller patch the Pod.
+			sandbox.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{"team": "a"}
+			pod := servingTestPod(name)
+			if tc.unownedPod {
+				pod.OwnerReferences = nil
+			}
+			patchErr := errors.New("transient patch failure")
+			fc := newFakeClientWithInterceptor(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*corev1.Pod); ok {
+						return patchErr
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}, sandbox, pod)
+			r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.ErrorIs(t, err, patchErr, "the patch error must still be returned")
+
+			var got sandboxv1beta1.Sandbox
+			require.NoError(t, fc.Get(t.Context(), key, &got))
+			ready := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			require.Equal(t, metav1.ConditionFalse, ready.Status)
+			require.Equal(t, sandboxv1beta1.SandboxReasonReconcilerError, ready.Reason)
+			require.Contains(t, ready.Message, "failed to patch pod")
+
+			serving := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing))
+			require.NotNil(t, serving)
+			require.Equal(t, tc.wantServing, serving.Status)
+			require.Equal(t, tc.wantReason, serving.Reason)
+			require.Equal(t, tc.wantPodIPs, got.Status.PodIPs)
+
+			scheduled := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodScheduled))
+			require.NotNil(t, scheduled)
+			require.Equal(t, tc.wantScheduled, scheduled.Status)
+		})
+	}
+}
+
+// servingTestOwnedPodNamed returns a Ready Pod that the Sandbox called sandboxName
+// owns under another name, as a Pod adopted from a warm pool before the pool
+// created full Sandboxes is.
+func servingTestOwnedPodNamed(sandboxName, podName string) *corev1.Pod {
+	pod := servingTestPod(podName)
+	pod.Labels[sandboxv1beta1.SandboxNameHashLabel] = NameHash(sandboxName)
+	pod.OwnerReferences = []metav1.OwnerReference{sandboxControllerRef(sandboxName)}
+	return pod
+}
+
+// TestReconcileServingFollowsOwnedPodWhenAnnotationRepairFails checks that a
+// failed write of the Sandbox while the controller repairs a stale pod-name
+// annotation does not hide the owned Pod. The error is still returned and
+// Ready reports it, but Serving and podIPs keep describing the owned Pod,
+// which still serves.
+func TestReconcileServingFollowsOwnedPodWhenAnnotationRepairFails(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		foreignPod bool
+	}{
+		{name: "annotation names a missing pod"},
+		{name: "annotation names a pod the sandbox does not own", foreignPod: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "repair-fails"
+			key := types.NamespacedName{Name: name, Namespace: "default"}
+			sandbox := servingTestSandbox(name, nil)
+			sandbox.Annotations = map[string]string{sandboxv1beta1.SandboxPodNameAnnotation: "tracked-pod"}
+			objs := []runtime.Object{sandbox, servingTestOwnedPodNamed(name, "owned-pod")}
+			if tc.foreignPod {
+				foreign := servingTestPod("tracked-pod")
+				foreign.Labels = nil
+				foreign.OwnerReferences = nil
+				objs = append(objs, foreign)
+			}
+			patchErr := errors.New("transient sandbox patch failure")
+			fc := newFakeClientWithInterceptor(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*sandboxv1beta1.Sandbox); ok {
+						return patchErr
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}, objs...)
+			r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local"}
+
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.ErrorIs(t, err, patchErr, "the patch error must still be returned")
+
+			var got sandboxv1beta1.Sandbox
+			require.NoError(t, fc.Get(t.Context(), key, &got))
+			ready := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			require.Equal(t, sandboxv1beta1.SandboxReasonReconcilerError, ready.Reason)
+			require.Contains(t, ready.Message, "failed to clear pod name annotation")
+
+			serving := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing))
+			require.NotNil(t, serving)
+			require.Equal(t, metav1.ConditionTrue, serving.Status)
+			require.Equal(t, sandboxv1beta1.SandboxReasonServingPodReady, serving.Reason)
+			require.Equal(t, []string{"10.0.0.1"}, got.Status.PodIPs)
+		})
+	}
+}
+
+// TestReconcileExpiryServingFollowsOwnedPod checks that Serving at expiry
+// describes the Pod the Sandbox owns, as normal reconciliation does, and not
+// only the Pod that the pod-name annotation or the Sandbox name gives. A Ready
+// owned Pod under another name must keep Serving True with its address.
+// Which Pods expiry deletes is not changed by Serving.
+func TestReconcileExpiryServingFollowsOwnedPod(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		annotation string
+		podName    string
+	}{
+		{name: "no annotation, pod under another name", podName: "owned-pod"},
+		{name: "stale annotation, pod under the sandbox name", annotation: "gone-pod", podName: "owned-expiry"},
+		{name: "stale annotation, pod under another name", annotation: "gone-pod", podName: "owned-pod"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "owned-expiry"
+			key := types.NamespacedName{Name: name, Namespace: "default"}
+			past := metav1.NewTime(time.Now().Add(-time.Minute))
+			sandbox := servingTestSandbox(name, &past)
+			if tc.annotation != "" {
+				sandbox.Annotations = map[string]string{sandboxv1beta1.SandboxPodNameAnnotation: tc.annotation}
+			}
+			sandbox.Status.PodIPs = []string{"10.0.0.1"}
+			fc := newFakeClient(sandbox, servingTestOwnedPodNamed(name, tc.podName))
+			r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+			wantIPs := []string{"10.0.0.1"}
+
+			// The first pass marks the Sandbox expired.
+			ready, serving, podIPs := reconcileAndGetServingStatus(t, r, key)
+			require.Equal(t, sandboxv1beta1.SandboxReasonExpired, ready.Reason)
+			require.NotNil(t, serving)
+			require.Equal(t, metav1.ConditionTrue, serving.Status, "the owned Pod is Ready")
+			require.Equal(t, wantIPs, podIPs)
+
+			// The second pass runs cleanup. The owned Pod still serves.
+			_, serving, podIPs = reconcileAndGetServingStatus(t, r, key)
+			require.Equal(t, metav1.ConditionTrue, serving.Status)
+			require.Equal(t, wantIPs, podIPs)
+		})
+	}
+}
+
+// TestReconcileExpiryWithMultipleOwnedPods checks Serving at expiry when the
+// Sandbox owns more than one Pod. Which one backs the Sandbox cannot be
+// determined, so Serving is Unknown and podIPs is left unchanged. As in
+// normal reconciliation, the ambiguity is not returned as an error, so the
+// expiry itself completes. Expiry still deletes only the Pod it finds by name.
+func TestReconcileExpiryWithMultipleOwnedPods(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		podNames    []string
+		wantDeleted string
+	}{
+		{name: "one pod under the sandbox name", podNames: []string{"expiry-multiple", "owned-pod-b"}, wantDeleted: "expiry-multiple"},
+		{name: "no pod under the sandbox name", podNames: []string{"owned-pod-a", "owned-pod-b"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "expiry-multiple"
+			key := types.NamespacedName{Name: name, Namespace: "default"}
+			past := metav1.NewTime(time.Now().Add(-time.Minute))
+			sandbox := servingTestSandbox(name, &past)
+			sandbox.Status.PodIPs = []string{"10.0.0.1"}
+			sandbox.Status.Service = name
+			objs := []runtime.Object{sandbox}
+			for _, podName := range tc.podNames {
+				objs = append(objs, servingTestOwnedPodNamed(name, podName))
+			}
+			fc := newFakeClient(objs...)
+			r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+
+			// The first pass marks the Sandbox expired; the second runs cleanup.
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+
+			for _, podName := range tc.podNames {
+				var pod corev1.Pod
+				require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Name: podName, Namespace: "default"}, &pod))
+				require.Equal(t, podName == tc.wantDeleted, !pod.DeletionTimestamp.IsZero(),
+					"expiry deletes only the Pod named after the Sandbox, here %q", podName)
+			}
+			var got sandboxv1beta1.Sandbox
+			require.NoError(t, fc.Get(t.Context(), key, &got))
+			serving := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing))
+			require.NotNil(t, serving)
+			require.Equal(t, metav1.ConditionUnknown, serving.Status)
+			require.Equal(t, sandboxv1beta1.SandboxReasonServingPodStateUnknown, serving.Reason)
+			require.Equal(t, []string{"10.0.0.1"}, got.Status.PodIPs, "podIPs is left unchanged while Serving is Unknown")
+			require.Empty(t, got.Status.Service, "the expiry completed and cleared the other live fields")
+		})
+	}
+}
+
+// TestReconcileExpiryRequeuesForUntrackedServingPod checks that an expired
+// Sandbox whose Serving follows a Pod without the tracking label is checked
+// again. The Pod watch only passes labelled Pods, so neither the Pod's
+// readiness change nor its removal would wake the controller to turn Serving
+// False and clear podIPs. A labelled Pod relies on the watch.
+func TestReconcileExpiryRequeuesForUntrackedServingPod(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		labelled    bool
+		wantRequeue bool
+	}{
+		{name: "pod without the tracking label", wantRequeue: true},
+		{name: "pod with the tracking label", labelled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "expiry-untracked"
+			key := types.NamespacedName{Name: name, Namespace: "default"}
+			past := metav1.NewTime(time.Now().Add(-time.Minute))
+			sandbox := servingTestSandbox(name, &past)
+			pod := servingTestPod(name)
+			if !tc.labelled {
+				pod.Labels = nil
+			}
+			fc := newFakeClient(sandbox, pod)
+			r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+			req := ctrl.Request{NamespacedName: key}
+
+			// The first pass marks the Sandbox expired; the second runs cleanup.
+			_, err := r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			result, err := r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+
+			var got sandboxv1beta1.Sandbox
+			require.NoError(t, fc.Get(t.Context(), key, &got))
+			require.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing)),
+				"the deleted Pod still drains")
+			if tc.wantRequeue {
+				require.Greater(t, result.RequeueAfter, time.Duration(0), "nothing else wakes the controller for this Pod")
+			} else {
+				require.Zero(t, result.RequeueAfter)
+			}
+		})
+	}
+}
+
+// TestReconcileSuspendReportsUnknownWhenAnnotationRepairFails checks that a
+// failed repair of the pod-name annotation of a suspended Sandbox does not
+// report the owned Pod as terminating. The repair fails before the Pod is
+// deleted, so the suspension cannot be confirmed. Serving and podIPs keep
+// describing the Pod, which still serves.
+func TestReconcileSuspendReportsUnknownWhenAnnotationRepairFails(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		foreignPod bool
+	}{
+		{name: "annotation names a missing pod"},
+		{name: "annotation names a pod the sandbox does not own", foreignPod: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "suspend-repair-fails"
+			key := types.NamespacedName{Name: name, Namespace: "default"}
+			sandbox := servingTestSandbox(name, nil)
+			sandbox.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+			sandbox.Annotations = map[string]string{sandboxv1beta1.SandboxPodNameAnnotation: "tracked-pod"}
+			objs := []runtime.Object{sandbox, servingTestOwnedPodNamed(name, "owned-pod")}
+			if tc.foreignPod {
+				foreign := servingTestPod("tracked-pod")
+				foreign.Labels = nil
+				foreign.OwnerReferences = nil
+				objs = append(objs, foreign)
+			}
+			patchErr := errors.New("transient sandbox patch failure")
+			fc := newFakeClientWithInterceptor(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*sandboxv1beta1.Sandbox); ok {
+						return patchErr
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}, objs...)
+			r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local"}
+
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.ErrorIs(t, err, patchErr)
+
+			var pod corev1.Pod
+			require.NoError(t, fc.Get(t.Context(), types.NamespacedName{Name: "owned-pod", Namespace: "default"}, &pod))
+			require.True(t, pod.DeletionTimestamp.IsZero(), "the repair failed before the Pod was deleted")
+
+			var got sandboxv1beta1.Sandbox
+			require.NoError(t, fc.Get(t.Context(), key, &got))
+			suspended := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionSuspended))
+			require.NotNil(t, suspended)
+			require.Equal(t, metav1.ConditionUnknown, suspended.Status)
+			require.Equal(t, sandboxv1beta1.SandboxReasonSuspendedPodStateUnknown, suspended.Reason)
+			require.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing)))
+			require.Equal(t, []string{"10.0.0.1"}, got.Status.PodIPs)
 		})
 	}
 }
@@ -2126,6 +2934,13 @@ func TestReconcile(t *testing.T) {
 						Reason:             sandboxv1beta1.SandboxReasonDependenciesNotReady,
 						Message:            "Pod exists with phase: ",
 					},
+					{
+						Type:               "Serving",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonServingPodNotReady,
+						Message:            "Pod is not Running and Ready with an assigned IP",
+					},
 				},
 			},
 			wantObjs: []client.Object{
@@ -2191,6 +3006,13 @@ func TestReconcile(t *testing.T) {
 						ObservedGeneration: 1,
 						Reason:             sandboxv1beta1.SandboxReasonDependenciesNotReady,
 						Message:            "Pod exists with phase: ; Service Exists",
+					},
+					{
+						Type:               "Serving",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonServingPodNotReady,
+						Message:            "Pod is not Running and Ready with an assigned IP",
 					},
 				},
 			},
@@ -2300,6 +3122,13 @@ func TestReconcile(t *testing.T) {
 						ObservedGeneration: 1,
 						Reason:             sandboxv1beta1.SandboxReasonDependenciesNotReady,
 						Message:            "Pod exists with phase: ; Service Exists",
+					},
+					{
+						Type:               "Serving",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonServingPodNotReady,
+						Message:            "Pod is not Running and Ready with an assigned IP",
 					},
 				},
 			},
@@ -2443,6 +3272,13 @@ func TestReconcile(t *testing.T) {
 						Reason:             sandboxv1beta1.SandboxReasonDependenciesReady,
 						Message:            "Pod is Ready; Service Exists",
 					},
+					{
+						Type:               "Serving",
+						Status:             "True",
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonServingPodReady,
+						Message:            "Pod is Ready",
+					},
 				},
 			},
 			wantObjs: []client.Object{
@@ -2523,6 +3359,13 @@ func TestReconcile(t *testing.T) {
 						Reason:             sandboxv1beta1.SandboxReasonDependenciesReady,
 						Message:            "Pod is Ready; Service Exists",
 					},
+					{
+						Type:               "Serving",
+						Status:             "True",
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonServingPodReady,
+						Message:            "Pod is Ready",
+					},
 				},
 			},
 			wantObjs: []client.Object{
@@ -2602,6 +3445,13 @@ func TestReconcile(t *testing.T) {
 						Reason:             sandboxv1beta1.SandboxReasonDependenciesReady,
 						Message:            "Pod is Ready",
 					},
+					{
+						Type:               "Serving",
+						Status:             "True",
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonServingPodReady,
+						Message:            "Pod is Ready",
+					},
 				},
 			},
 		},
@@ -2649,6 +3499,13 @@ func TestReconcile(t *testing.T) {
 					{
 						Type:               string(sandboxv1beta1.SandboxConditionPodScheduled),
 						Status:             metav1.ConditionFalse,
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonExpired,
+						Message:            "Sandbox has expired",
+					},
+					{
+						Type:               "Serving",
+						Status:             "False",
 						ObservedGeneration: 1,
 						Reason:             sandboxv1beta1.SandboxReasonExpired,
 						Message:            "Sandbox has expired",
@@ -2709,6 +3566,13 @@ func TestReconcile(t *testing.T) {
 						Status:             "False",
 						ObservedGeneration: 1,
 						Reason:             "SandboxExpired",
+						Message:            "Sandbox has expired",
+					},
+					{
+						Type:               "Serving",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonExpired,
 						Message:            "Sandbox has expired",
 					},
 				},
@@ -2810,6 +3674,13 @@ func TestReconcile(t *testing.T) {
 						Reason:             "SandboxExpired",
 						Message:            "Sandbox has expired",
 					},
+					{
+						Type:               "Serving",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonExpired,
+						Message:            "Sandbox has expired",
+					},
 				},
 			},
 			// Pod should NOT be deleted (owned by other), Service SHOULD be deleted (owned by sandbox)
@@ -2864,6 +3735,13 @@ func TestReconcile(t *testing.T) {
 						Reason:             "SandboxExpired",
 						Message:            "Sandbox has expired",
 					},
+					{
+						Type:               "Serving",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonExpired,
+						Message:            "Sandbox has expired",
+					},
 				},
 			},
 			wantDeletedObjs: []client.Object{
@@ -2898,6 +3776,13 @@ func TestReconcile(t *testing.T) {
 						Status:             "False",
 						ObservedGeneration: 1,
 						Reason:             "SandboxExpired",
+						Message:            "Sandbox has expired",
+					},
+					{
+						Type:               "Serving",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonExpired,
 						Message:            "Sandbox has expired",
 					},
 				},
@@ -2954,6 +3839,13 @@ func TestReconcile(t *testing.T) {
 						Reason:             sandboxv1beta1.SandboxReasonSuspended,
 						Message:            "Sandbox is suspending",
 					},
+					{
+						Type:               "Serving",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonServingPodNotReady,
+						Message:            "Pod is not Running and Ready with an assigned IP",
+					},
 				},
 			},
 			wantSurvivingObjs: []client.Object{
@@ -2992,6 +3884,13 @@ func TestReconcile(t *testing.T) {
 						ObservedGeneration: 1,
 						Reason:             sandboxv1beta1.SandboxReasonSuspended,
 						Message:            "Sandbox is suspended",
+					},
+					{
+						Type:               "Serving",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonPodAbsent,
+						Message:            "Pod does not exist",
 					},
 				},
 			},
@@ -8189,8 +9088,8 @@ func TestSandboxReconcile_ConditionsDoNotAccumulate(t *testing.T) {
 
 	var got sandboxv1beta1.Sandbox
 	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: sbName, Namespace: sbNs}, &got))
-	// Steady state for a running, ready sandbox: Suspended, PodScheduled, Ready.
-	require.Len(t, got.Status.Conditions, 3,
+	// Steady state for a running, ready sandbox: Suspended, PodScheduled, Ready, Serving.
+	require.Len(t, got.Status.Conditions, 4,
 		"conditions slice must not grow across %d reconcile iterations — controller must upsert not append", iters)
 }
 

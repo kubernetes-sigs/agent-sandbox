@@ -192,6 +192,18 @@ func isMultipleSandboxPodsError(err error) bool {
 	return asMultipleSandboxPodsError(err) != nil
 }
 
+// podNameAnnotationRepairError reports that reconcilePod failed to clear a
+// missing or stale pod-name annotation. reconcilePod returns the owned Pod
+// with it so status keeps describing that Pod. The repair fails before a
+// suspended Sandbox's Pod is deleted, so the suspension cannot be confirmed.
+type podNameAnnotationRepairError struct {
+	err error
+}
+
+func (e *podNameAnnotationRepairError) Error() string { return e.err.Error() }
+
+func (e *podNameAnnotationRepairError) Unwrap() error { return e.err }
+
 // sandboxOwnedPods filters tracking-label candidates by controller owner UID.
 // The tracking label is only an index; ownership is the authoritative mapping.
 func sandboxOwnedPods(pods []corev1.Pod, sandbox *sandboxv1beta1.Sandbox) []*corev1.Pod {
@@ -459,6 +471,10 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		r.recreateBackoff.clear(req.NamespacedName)
 		if !sandboxMarkedExpired(sandbox) {
 			setSandboxExpiredCondition(sandbox)
+			// The Pod is not deleted yet. Read it so that a Sandbox expiring
+			// before its first reconcile also reports Serving in this write.
+			pod, _, podErr := r.getExpiringPods(ctx, sandbox)
+			r.setExpiredServingStatus(sandbox, pod, podErr)
 			if statusUpdateErr := r.updateStatus(ctx, oldStatus, oldResourceVersion, sandbox); statusUpdateErr != nil {
 				return ctrl.Result{}, statusUpdateErr
 			}
@@ -466,7 +482,7 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 
 		logger.Info("Sandbox has expired, deleting child resources and checking shutdown policy")
-		sandboxDeleted, err = r.handleSandboxExpiry(ctx, sandbox)
+		sandboxDeleted, result.RequeueAfter, err = r.handleSandboxExpiry(ctx, sandbox)
 	} else {
 		// Per-pass deferral view for the recoverable pod metadata patch
 		// (--sandbox-write-behind-window > 0). The pod patch bound caps the
@@ -638,8 +654,72 @@ func (r *SandboxReconciler) computeConditions(sandbox *sandboxv1beta1.Sandbox, e
 	conditions = append(conditions, r.computePodScheduledCondition(sandbox, pod, podErr))
 
 	conditions = append(conditions, r.computeReadyCondition(sandbox, err, svc, pod))
+	conditions = append(conditions, r.computeServingCondition(sandbox, pod, podErr))
 
 	return conditions
+}
+
+// computeServingCondition reports whether the backing Pod is Running and Ready
+// with an assigned IP, whether or not it is terminating. Ready turns False with
+// reason PodTerminating for the whole termination window, but a Pod with a
+// graceful shutdown keeps serving the work it already holds until it reports
+// Ready=False. The Sandbox recreates its Pod under the same name only after the
+// old Pod is gone, so during that window the terminating Pod is the only one
+// that can serve. This mirrors the EndpointSlice split between "serving" and
+// "ready" (KEP-1672).
+func (r *SandboxReconciler) computeServingCondition(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod, podErr error) metav1.Condition {
+	condition := metav1.Condition{
+		Type:               string(sandboxv1beta1.SandboxConditionServing),
+		ObservedGeneration: sandbox.Generation,
+		Status:             metav1.ConditionFalse,
+	}
+
+	// Reconciling the Pod failed, so a nil pod does not prove the Pod is gone.
+	if pod == nil && podErr != nil {
+		condition.Status = metav1.ConditionUnknown
+		condition.Reason = sandboxv1beta1.SandboxReasonServingPodStateUnknown
+		condition.Message = "Pod state is unknown. Serving cannot be determined"
+		return condition
+	}
+	if pod == nil {
+		condition.Reason = sandboxv1beta1.SandboxReasonPodAbsent
+		condition.Message = "Pod does not exist"
+		return condition
+	}
+	if !isOwnedBySandbox(pod, sandbox) {
+		condition.Reason = sandboxv1beta1.SandboxReasonServingPodNotOwned
+		condition.Message = "Pod is not owned by this sandbox"
+		return condition
+	}
+	if !podServing(pod) {
+		condition.Reason = sandboxv1beta1.SandboxReasonServingPodNotReady
+		condition.Message = "Pod is not Running and Ready with an assigned IP"
+		return condition
+	}
+
+	condition.Status = metav1.ConditionTrue
+	condition.Reason = sandboxv1beta1.SandboxReasonServingPodReady
+	if pod.DeletionTimestamp.IsZero() {
+		condition.Message = "Pod is Ready"
+	} else {
+		condition.Message = "Pod is terminating and still Ready"
+	}
+	return condition
+}
+
+// podServing reports whether the Pod is Running with its Ready condition True
+// and at least one pod IP. It ignores the deletion timestamp on purpose; see
+// computeServingCondition.
+func podServing(pod *corev1.Pod) bool {
+	if pod.Status.Phase != corev1.PodRunning || len(pod.Status.PodIPs) == 0 {
+		return false
+	}
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodReady {
+			return condition.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 // computePodScheduledCondition mirrors the backing Pod's PodScheduled
@@ -740,6 +820,14 @@ func (r *SandboxReconciler) computeSuspendedCondition(sandbox *sandboxv1beta1.Sa
 	if !isOwnedBySandbox(pod, sandbox) {
 		suspended.Reason = sandboxv1beta1.SandboxReasonSuspendedPodNotOwned
 		suspended.Message = "Refused to delete pod because it is not owned by this sandbox"
+		return suspended
+	}
+
+	// A failed annotation repair stops reconcilePod before it deletes the Pod.
+	if _, repairFailed := errors.AsType[*podNameAnnotationRepairError](podErr); repairFailed && pod.DeletionTimestamp.IsZero() {
+		suspended.Status = metav1.ConditionUnknown
+		suspended.Reason = sandboxv1beta1.SandboxReasonSuspendedPodStateUnknown
+		suspended.Message = "Pod state is unknown. Sandbox suspension cannot be confirmed"
 		return suspended
 	}
 
@@ -1784,6 +1872,11 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 		if podNameAnnotationExists {
 			logger.Info("Pod referenced by annotation not found, clearing annotation to recover state", "podName", podName)
 			if err := r.clearPodNameAnnotation(ctx, sandbox); err != nil {
+				if len(ownedPods) == 1 {
+					// Only the Sandbox write failed. Return the owned Pod
+					// with the error so status keeps describing it.
+					return ownedPods[0].DeepCopy(), 0, &podNameAnnotationRepairError{err: err}
+				}
 				return nil, 0, err
 			}
 		}
@@ -1808,7 +1901,10 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 			logger.Info("Tracked Pod differs from the owned Pod, repairing mapping",
 				"trackedPodName", podName, "ownedPodName", ownedPods[0].Name)
 			if err := r.clearPodNameAnnotation(ctx, sandbox); err != nil {
-				return nil, 0, err
+				// Only the Sandbox write failed. Return the owned Pod with
+				// the error so status keeps describing it (Serving, podIPs)
+				// while Ready reports the error.
+				return ownedPods[0].DeepCopy(), 0, &podNameAnnotationRepairError{err: err}
 			}
 		}
 		pod = ownedPods[0].DeepCopy()
@@ -1953,7 +2049,18 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 				deferred := deferrable && !wd.shouldWrite()
 				if !deferred {
 					if err := r.Patch(ctx, pod, patch); err != nil {
-						return nil, 0, fmt.Errorf("failed to patch pod: %w", err)
+						patchErr := fmt.Errorf("failed to patch pod: %w", err)
+						if needsUpdate {
+							// The adoption did not persist: SetControllerReference
+							// changed only this in-memory copy, so the Pod is not
+							// this Sandbox's yet.
+							return nil, 0, patchErr
+						}
+						// The Pod is owned and was read; only its metadata
+						// write failed. Return it with the error so status keeps
+						// describing the live Pod (Serving, podIPs) while Ready
+						// reports the error.
+						return pod, 0, patchErr
 					}
 				}
 			}
@@ -2379,30 +2486,34 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 }
 
 // handles sandbox expiry by deleting child resources and the sandbox itself if needed.
-func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) (bool, error) {
+// The returned duration is when to check the Pod that Serving follows again,
+// for a Pod whose changes do not wake the controller.
+func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) (bool, time.Duration, error) {
 	logger := log.FromContext(ctx)
 	var allErrors error
 
+	servingPod, namedPod, podErr := r.getExpiringPods(ctx, sandbox)
+	// As in reconcileChildResources, more than one owned Pod is reported
+	// through the conditions (Serving), not returned: a retry cannot resolve
+	// it, and the owned Pods' events wake the controller.
+	if !isMultipleSandboxPodsError(podErr) {
+		allErrors = errors.Join(allErrors, podErr)
+	}
+
 	// Delete pod only if owned by this sandbox
-	podName := resolvePodName(sandbox)
-	pod := &corev1.Pod{}
-	if err := r.Get(ctx, types.NamespacedName{Name: podName, Namespace: sandbox.Namespace}, pod); err != nil {
-		if !k8serrors.IsNotFound(err) {
-			allErrors = errors.Join(allErrors, fmt.Errorf("failed to get pod: %w", err))
-		}
-	} else {
-		ownership, controllerRef := checkOwnership(pod, sandbox)
+	if namedPod != nil {
+		ownership, controllerRef := checkOwnership(namedPod, sandbox)
 		switch ownership {
 		case resourceOwnedBySandbox:
-			if err := r.Delete(ctx, pod); err != nil && !k8serrors.IsNotFound(err) {
+			if err := r.Delete(ctx, namedPod); err != nil && !k8serrors.IsNotFound(err) {
 				allErrors = errors.Join(allErrors, fmt.Errorf("failed to delete pod: %w", err))
 			}
 		case resourceUnowned:
 			logger.Info("Skipping pod deletion during expiry: pod has no controllerRef pointing to this sandbox",
-				"Pod.Name", pod.Name, "Sandbox.Name", sandbox.Name)
+				"Pod.Name", namedPod.Name, "Sandbox.Name", sandbox.Name)
 		case resourceOwnedByOther:
 			logger.Info("Skipping pod deletion during expiry: pod is owned by a different controller",
-				"Pod.Name", pod.Name, "Sandbox.Name", sandbox.Name,
+				"Pod.Name", namedPod.Name, "Sandbox.Name", sandbox.Name,
 				"Owner.Kind", controllerRef.Kind, "Owner.Name", controllerRef.Name, "Owner.UID", controllerRef.UID)
 		}
 	}
@@ -2434,7 +2545,7 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 		if err := r.Delete(ctx, sandbox); err != nil && !k8serrors.IsNotFound(err) {
 			allErrors = errors.Join(allErrors, fmt.Errorf("failed to delete sandbox: %w", err))
 		} else {
-			return true, nil
+			return true, 0, nil
 		}
 	}
 
@@ -2442,12 +2553,105 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 	// Only update "expired" status if cleanup was successful
 	if allErrors == nil {
 		// Drop live-resource status while retaining terminal conditions.
+		// podIPs is left to setExpiredServingStatus below: it sets podIPs
+		// while the Pod serves, clears it once the Pod no longer serves, and
+		// leaves it unchanged while Serving is Unknown.
 		conditions := sandbox.Status.Conditions
-		sandbox.Status = sandboxv1beta1.SandboxStatus{Conditions: conditions}
+		sandbox.Status = sandboxv1beta1.SandboxStatus{Conditions: conditions, PodIPs: sandbox.Status.PodIPs}
 		setSandboxExpiredCondition(sandbox)
 	}
+	// Report Serving even when cleanup failed, because it describes the Pod,
+	// not the cleanup. This pass runs for every expired Sandbox, so it also
+	// adds Serving to one that expired before the condition existed.
+	r.setExpiredServingStatus(sandbox, servingPod, podErr)
 
-	return false, allErrors
+	// The Pod watch passes only Pods with the tracking label. While Serving
+	// follows a Pod without it, nothing else would wake the controller to
+	// turn Serving False and clear podIPs once that Pod stops serving.
+	var requeueAfter time.Duration
+	if servingPod != nil && meta.IsStatusConditionTrue(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionServing)) {
+		if _, tracked := servingPod.Labels[sandboxv1beta1.SandboxNameHashLabel]; !tracked {
+			requeueAfter = expiredUntrackedPodRecheckInterval
+		}
+	}
+
+	return false, requeueAfter, allErrors
+}
+
+// expiredUntrackedPodRecheckInterval is how often an expired Sandbox is
+// checked again while Serving follows a Pod that the Pod watch does not pass.
+const expiredUntrackedPodRecheckInterval = 5 * time.Second
+
+// getExpiringPods returns the Pod that Serving describes for an expired
+// Sandbox, and the Pod named by resolvePodName (nil if it does not exist),
+// which expiry deletes if the Sandbox owns it. Like reconcilePod, Serving
+// selects the Pod by controller owner, so an owned Pod whose name differs
+// from a missing or stale pod-name annotation is still found. With no owned
+// Pod, Serving describes the named Pod. With more than one owned Pod, which
+// one backs the Sandbox cannot be determined: no Pod is returned for Serving,
+// with a multipleSandboxPodsError. A failed list leaves Serving with no Pod
+// and an error, and still returns the named Pod.
+func (r *SandboxReconciler) getExpiringPods(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) (servingPod, namedPod *corev1.Pod, err error) {
+	namedPod = &corev1.Pod{}
+	if err := r.Get(ctx, types.NamespacedName{Name: resolvePodName(sandbox), Namespace: sandbox.Namespace}, namedPod); err != nil {
+		if !k8serrors.IsNotFound(err) {
+			return nil, nil, fmt.Errorf("failed to get pod: %w", err)
+		}
+		namedPod = nil
+	}
+
+	podList := &corev1.PodList{}
+	if err := r.List(ctx, podList,
+		client.InNamespace(sandbox.Namespace),
+		client.MatchingFields{podSandboxNameHashIndex: NameHash(sandbox.Name)},
+	); err != nil {
+		return nil, namedPod, fmt.Errorf("pod list failed: %w", err)
+	}
+	ownedPods := sandboxOwnedPods(podList.Items, sandbox)
+	// A tracked Pod may be absent from the label index, as in reconcilePod.
+	if namedPod != nil && isOwnedBySandbox(namedPod, sandbox) && !containsPod(ownedPods, namedPod) {
+		ownedPods = append(ownedPods, namedPod)
+	}
+
+	switch len(ownedPods) {
+	case 0:
+		return namedPod, namedPod, nil
+	case 1:
+		return ownedPods[0], namedPod, nil
+	default:
+		return nil, namedPod, &multipleSandboxPodsError{count: len(ownedPods)}
+	}
+}
+
+// setExpiredServingStatus sets Serving for an expired Sandbox together with the
+// address that goes with it. While the deleted Pod still serves, status.podIPs
+// is set from that Pod, so a consumer told Serving=True can reach it even
+// though expiry cleared the rest of the live status and deleted the Service.
+// Once the Pod stops serving, podIPs is cleared. When the Pod could not be
+// read (Serving=Unknown), podIPs is left as it was.
+func (r *SandboxReconciler) setExpiredServingStatus(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod, podErr error) {
+	serving := r.computeExpiredServingCondition(sandbox, pod, podErr)
+	meta.SetStatusCondition(&sandbox.Status.Conditions, serving)
+	switch serving.Status {
+	case metav1.ConditionTrue:
+		sandbox.Status.PodIPs = podIPsFromStatus(pod.Status.PodIPs)
+	case metav1.ConditionFalse:
+		sandbox.Status.PodIPs = nil
+	}
+}
+
+// computeExpiredServingCondition reports Serving for an expired Sandbox. Expiry
+// deletes the Pod, and a Pod with a graceful shutdown keeps serving the work it
+// holds until it reports Ready=False, so Serving follows that Pod as it does for
+// any other deletion. Once the Pod no longer serves, the reason is
+// SandboxExpired, because expiry is why it stopped.
+func (r *SandboxReconciler) computeExpiredServingCondition(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod, podErr error) metav1.Condition {
+	condition := r.computeServingCondition(sandbox, pod, podErr)
+	if condition.Status == metav1.ConditionFalse {
+		condition.Reason = sandboxv1beta1.SandboxReasonExpired
+		condition.Message = "Sandbox has expired"
+	}
+	return condition
 }
 
 // checks if the sandbox has expired
@@ -2479,6 +2683,8 @@ func setSandboxExpiredCondition(sandbox *sandboxv1beta1.Sandbox) {
 		Reason:             sandboxv1beta1.SandboxReasonExpired,
 		Message:            "Sandbox has expired",
 	})
+	// Serving is left alone because it describes the Pod, which may keep
+	// serving while it drains. handleSandboxExpiry keeps it current from the Pod.
 	// Expiry tears down the backing pod and skips reconcileChildResources
 	// (where PodScheduled is normally maintained), so report the final state
 	// here or the condition would keep its stale pre-expiry contents.

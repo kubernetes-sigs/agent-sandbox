@@ -85,6 +85,8 @@ var ErrWarmPoolNotFound = errors.New("SandboxWarmPool not found")
 // AdoptionConflict reason instead of ReconcilerError.
 var errAdoptionConflict = errors.New("adoption write conflict")
 
+var errAdoptionMetadataUnverified = errors.New("cannot verify Pod metadata")
+
 type warmCandidatesPendingError struct {
 	pendingCandidates int
 	retryAfter        time.Duration
@@ -618,20 +620,8 @@ func (r *SandboxClaimReconciler) reconcileActive(ctx context.Context, claim *ext
 			var mergedMeta v1beta1.PodMetadata
 			template.Spec.PodTemplate.ObjectMeta.DeepCopyInto(&mergedMeta)
 
-			// Preserve system-injected labels
-			if mergedMeta.Labels == nil {
-				mergedMeta.Labels = make(map[string]string)
-			}
 			templateHash := SandboxTemplateRefHash(template.Name)
-			mergedMeta.Labels[extensionsv1beta1.SandboxIDLabel] = string(claim.UID)
-			mergedMeta.Labels[sandboxTemplateRefHash] = templateHash
-			// Sync the created-by label to the Pod template. If the claim does not have it,
-			// we remove it to ensure consistency with cold starts and prevent stale label values.
-			if val, ok := claim.Labels[v1beta1.CreatedByLabel]; ok && val != "" {
-				mergedMeta.Labels[v1beta1.CreatedByLabel] = val
-			} else {
-				delete(mergedMeta.Labels, v1beta1.CreatedByLabel)
-			}
+			mergedMeta.Labels = ensureClaimPodTemplateLabels(mergedMeta.Labels, claim, templateHash)
 
 			if err := r.mergePodMetadata(&mergedMeta, &claim.Spec.AdditionalPodMetadata); err != nil {
 				return sandbox, err
@@ -1209,6 +1199,14 @@ func ensureClaimIdentityLabels(labels map[string]string, claim *extensionsv1beta
 	return labels
 }
 
+func ensureClaimPodTemplateLabels(labels map[string]string, claim *extensionsv1beta1.SandboxClaim, templateHash string) map[string]string {
+	labels = ensureClaimIdentityLabels(labels, claim)
+	if templateHash != "" {
+		labels[sandboxTemplateRefHash] = templateHash
+	}
+	return labels
+}
+
 func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extensionsv1beta1.SandboxClaim) (*v1beta1.Sandbox, queue.SandboxKey, int, error) {
 	logger := log.FromContext(ctx)
 
@@ -1452,12 +1450,11 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 			}
 
 			// Update claim to record adoption (optimistic lock)
-			assignment := claim.DeepCopy()
-			if assignment.Annotations == nil {
-				assignment.Annotations = make(map[string]string)
+			if claim.Annotations == nil {
+				claim.Annotations = make(map[string]string)
 			}
-			assignment.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation] = adopted.Name
-			if err := r.Update(ctx, assignment); err != nil {
+			claim.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation] = adopted.Name
+			if err := r.Update(ctx, claim); err != nil {
 				if !k8errors.IsConflict(err) {
 					r.WarmSandboxQueue.Add(namespacedWarmPoolNameForQueue, adoptedKey)
 					logger.Error(err, "Failed to update claim for adoption", "claim", claim.Name, "sandbox", adopted.Name)
@@ -1480,8 +1477,6 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 					}
 					return false, retryErr
 				}
-			} else {
-				*claim = *assignment
 			}
 
 			if err := r.applyAdoption(ctx, claim, adopted, prepared); err != nil {
@@ -1574,14 +1569,26 @@ func (r *SandboxClaimReconciler) prepareAdoption(ctx context.Context, claim *ext
 
 	// Propagate claim identity labels for discovery and NetworkPolicy targeting.
 	adopted.Labels = ensureClaimIdentityLabels(adopted.Labels, claim)
-	adopted.Spec.PodTemplate.ObjectMeta.Labels = ensureClaimIdentityLabels(adopted.Spec.PodTemplate.ObjectMeta.Labels, claim)
 
-	// Resolve the template hash and metadata used by reconcileActive.
+	// Use the current template for conflict checks, falling back to the candidate's metadata.
+	podMeta := &adopted.Spec.PodTemplate.ObjectMeta
 	template, templateErr := r.getTemplate(ctx, claim)
-	if templateHash == "" && template != nil {
+	if templateErr == nil {
 		templateHash = SandboxTemplateRefHash(template.Name)
-	} else if templateHash == "" && templateErr != nil {
-		log.FromContext(ctx).V(1).Info("Unable to set template ref hash label during adoption because template lookup failed", "sandbox", adopted.Name, "claim", claim.Name, "error", templateErr.Error())
+		template.Spec.PodTemplate.ObjectMeta.DeepCopyInto(podMeta)
+		// Apply the template's PVC retention policy before the Sandbox holds user data.
+		adopted.Spec.PersistentVolumeClaimRetentionPolicy = template.Spec.PersistentVolumeClaimRetentionPolicy.DeepCopy()
+	} else {
+		if templateHash == "" {
+			log.FromContext(ctx).V(1).Info("Unable to set template ref hash label during adoption because template lookup failed", "sandbox", adopted.Name, "claim", claim.Name, "error", templateErr.Error())
+		}
+		// Retain the PVCs when the template's intended policy is unknown.
+		if adopted.Spec.PersistentVolumeClaimRetentionPolicy.EffectiveWhenDeleted() != v1beta1.PersistentVolumeClaimRetentionPolicyRetain {
+			prepared.retentionFallbackErr = templateErr
+		}
+		adopted.Spec.PersistentVolumeClaimRetentionPolicy = &v1beta1.PersistentVolumeClaimRetentionPolicy{
+			WhenDeleted: v1beta1.PersistentVolumeClaimRetentionPolicyRetain,
+		}
 	}
 
 	// Keep the template ref hash on the adopted sandbox's top-level labels so
@@ -1590,53 +1597,13 @@ func (r *SandboxClaimReconciler) prepareAdoption(ctx context.Context, claim *ext
 		adopted.Labels[sandboxTemplateRefHash] = templateHash
 	}
 
-	if templateErr == nil && template != nil {
-		var mergedMeta v1beta1.PodMetadata
-		template.Spec.PodTemplate.ObjectMeta.DeepCopyInto(&mergedMeta)
-
-		if mergedMeta.Labels == nil {
-			mergedMeta.Labels = make(map[string]string)
+	podMeta.Labels = ensureClaimPodTemplateLabels(podMeta.Labels, claim, templateHash)
+	if err := r.mergePodMetadata(podMeta, &claim.Spec.AdditionalPodMetadata); err != nil {
+		if templateErr != nil {
+			// A conflict with the candidate may already be fixed in the current template.
+			return nil, fmt.Errorf("%w for warm sandbox %q: %w", errAdoptionMetadataUnverified, adopted.Name, templateErr)
 		}
-		mergedMeta.Labels[extensionsv1beta1.SandboxIDLabel] = string(claim.UID)
-		if templateHash != "" {
-			mergedMeta.Labels[sandboxTemplateRefHash] = templateHash
-		}
-		// Propagate created-by label to the Pod template during adoption. If absent,
-		// explicitly delete it to ensure it is not kept from the pre-warmed sandbox.
-		if val, ok := claim.Labels[v1beta1.CreatedByLabel]; ok && val != "" {
-			mergedMeta.Labels[v1beta1.CreatedByLabel] = val
-		} else {
-			delete(mergedMeta.Labels, v1beta1.CreatedByLabel)
-		}
-
-		if err := r.mergePodMetadata(&mergedMeta, &claim.Spec.AdditionalPodMetadata); err != nil {
-			return nil, err
-		}
-
-		// Force an exact match
-		adopted.Spec.PodTemplate.ObjectMeta = mergedMeta
-
-		// A pool member carries no PVC retention policy. Apply the template's
-		// at handover, before the Sandbox holds a user's data.
-		adopted.Spec.PersistentVolumeClaimRetentionPolicy = template.Spec.PersistentVolumeClaimRetentionPolicy.DeepCopy()
-	} else {
-		// Fallback (just in case template is somehow missing)
-		if templateHash != "" {
-			adopted.Spec.PodTemplate.ObjectMeta.Labels[sandboxTemplateRefHash] = templateHash
-		}
-
-		if err := r.mergePodMetadata(&adopted.Spec.PodTemplate.ObjectMeta, &claim.Spec.AdditionalPodMetadata); err != nil {
-			return nil, err
-		}
-
-		// Without the template, the policy it would apply is unknown, so
-		// fall back to Retain, which never loses data.
-		if adopted.Spec.PersistentVolumeClaimRetentionPolicy.EffectiveWhenDeleted() != v1beta1.PersistentVolumeClaimRetentionPolicyRetain {
-			prepared.retentionFallbackErr = templateErr
-		}
-		adopted.Spec.PersistentVolumeClaimRetentionPolicy = &v1beta1.PersistentVolumeClaimRetentionPolicy{
-			WhenDeleted: v1beta1.PersistentVolumeClaimRetentionPolicyRetain,
-		}
+		return nil, fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
 	}
 
 	return prepared, nil
@@ -1667,19 +1634,27 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 	if err == nil {
 		return r.applyAdoption(ctx, claim, candidate, prepared)
 	}
-	if !errors.Is(err, ErrInvalidMetadata) {
+	invalidMetadata := errors.Is(err, ErrInvalidMetadata)
+	if !invalidMetadata && !errors.Is(err, errAdoptionMetadataUnverified) {
 		return err
 	}
 
 	// The cache may still show a pool member after the ownership transfer.
-	// Confirm the owner before clearing the claim's pending assignment.
+	// Check the owner before treating the cached metadata as an adoption failure.
 	var fresh v1beta1.Sandbox
 	if readErr := r.authoritativeReader().Get(ctx, client.ObjectKeyFromObject(candidate), &fresh); readErr != nil {
-		return fmt.Errorf("checking ownership of sandbox %q before clearing the assignment: %w", candidate.Name, readErr)
+		return fmt.Errorf("checking ownership of sandbox %q after a metadata conflict: %w", candidate.Name, readErr)
 	}
 	if metav1.IsControlledBy(&fresh, claim) {
 		*candidate = fresh
 		return nil
+	}
+	if !invalidMetadata {
+		if candidateErr := verifySandboxCandidate(&fresh, claim); candidateErr != nil {
+			return fmt.Errorf("%w: assigned sandbox %q is no longer adoptable: %w", errAdoptionConflict, candidate.Name, candidateErr)
+		}
+		// A still-adoptable sandbox can be retried once the template is readable.
+		return err
 	}
 	if cleanupErr := r.removeAssignedSandboxReference(ctx, claim, candidate.Name); cleanupErr != nil {
 		// Retry the cleanup before surfacing the configuration error.
@@ -1780,8 +1755,8 @@ func (r *SandboxClaimReconciler) retryAdoptionAnnotation(ctx context.Context, cl
 	return prepared, err
 }
 
-// resolveAdoptionCompletion resolves a completeAdoption 404/409 against
-// authoritative reads, upholding one invariant: a committed assignment is
+// resolveAdoptionCompletion checks the recorded assignment after a 404, 409,
+// or adoption conflict. It uses authoritative reads so an assignment is
 // never abandoned for another candidate inside the same pass. Outcomes:
 // no-op when the adoption already completed; one fresh-base re-patch when
 // the sandbox is still pool-owned and adoptable; otherwise terminal cleanup
@@ -1985,21 +1960,10 @@ func (r *SandboxClaimReconciler) validateAdditionalPodMetadata(claimMeta *v1beta
 // rejecting overrides with different values.
 func (r *SandboxClaimReconciler) mergePodMetadata(templateMeta *v1beta1.PodMetadata, claimMeta *v1beta1.PodMetadata) error {
 	if err := r.validateAdditionalPodMetadata(claimMeta); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
+		return err
 	}
-
-	// Check for overrides in labels
-	for k, v := range claimMeta.Labels {
-		if tv, ok := templateMeta.Labels[k]; ok && tv != v {
-			return fmt.Errorf("%w: metadata override conflict: label %q is defined in template with value %q, but claim requests %q", ErrInvalidMetadata, k, tv, v)
-		}
-	}
-
-	// Check for overrides in annotations
-	for k, v := range claimMeta.Annotations {
-		if tv, ok := templateMeta.Annotations[k]; ok && tv != v {
-			return fmt.Errorf("%w: metadata override conflict: annotation %q is defined in template with value %q, but claim requests %q", ErrInvalidMetadata, k, tv, v)
-		}
+	if err := checkPodMetadataConflicts(templateMeta, claimMeta); err != nil {
+		return err
 	}
 
 	// Merge labels
@@ -2018,6 +1982,20 @@ func (r *SandboxClaimReconciler) mergePodMetadata(templateMeta *v1beta1.PodMetad
 		maps.Copy(templateMeta.Annotations, claimMeta.Annotations)
 	}
 
+	return nil
+}
+
+func checkPodMetadataConflicts(templateMeta, claimMeta *v1beta1.PodMetadata) error {
+	for k, v := range claimMeta.Labels {
+		if tv, ok := templateMeta.Labels[k]; ok && tv != v {
+			return fmt.Errorf("metadata override conflict: label %q is defined in template with value %q, but claim requests %q", k, tv, v)
+		}
+	}
+	for k, v := range claimMeta.Annotations {
+		if tv, ok := templateMeta.Annotations[k]; ok && tv != v {
+			return fmt.Errorf("metadata override conflict: annotation %q is defined in template with value %q, but claim requests %q", k, tv, v)
+		}
+	}
 	return nil
 }
 
@@ -2126,11 +2104,10 @@ func (r *SandboxClaimReconciler) createSandbox(ctx context.Context, claim *exten
 	sandbox.Labels = ensureClaimIdentityLabels(sandbox.Labels, claim)
 	sandbox.Labels[v1beta1.SandboxLaunchTypeLabel] = v1beta1.SandboxLaunchTypeCold
 	sandbox.Labels[sandboxTemplateRefHash] = templateHash
-	sandbox.Spec.PodTemplate.ObjectMeta.Labels = ensureClaimIdentityLabels(sandbox.Spec.PodTemplate.ObjectMeta.Labels, claim)
-	sandbox.Spec.PodTemplate.ObjectMeta.Labels[sandboxTemplateRefHash] = templateHash
+	sandbox.Spec.PodTemplate.ObjectMeta.Labels = ensureClaimPodTemplateLabels(sandbox.Spec.PodTemplate.ObjectMeta.Labels, claim, templateHash)
 
 	if err := r.mergePodMetadata(&sandbox.Spec.PodTemplate.ObjectMeta, &claim.Spec.AdditionalPodMetadata); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
 	}
 
 	// Inject environment variables from the SandboxClaim
@@ -2451,12 +2428,10 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 					}
 				} else {
 					if err := r.completeAdoption(ctx, claim, sandbox); err != nil {
-						if !k8errors.IsNotFound(err) && !k8errors.IsConflict(err) {
+						if !k8errors.IsNotFound(err) && !k8errors.IsConflict(err) && !errors.Is(err, errAdoptionConflict) {
 							return nil, fmt.Errorf("failed to complete adoption of %q: %w", sbName, err)
 						}
-						// A 404/409 only proves the cached view is stale; never
-						// fall through to another candidate while the claim
-						// references this one — resolve authoritatively.
+						// Resolve this assignment before returning to candidate selection on a later pass.
 						resolved, resolveErr := r.resolveAdoptionCompletion(ctx, claim, sbName)
 						if resolveErr != nil {
 							return nil, resolveErr
@@ -2760,6 +2735,10 @@ func (r *SandboxClaimReconciler) mapSandboxTemplateToClaims(ctx context.Context,
 		return nil
 	}
 
+	return r.templateClaimRequests(ctx, template, nil)
+}
+
+func (r *SandboxClaimReconciler) templateClaimRequests(ctx context.Context, template *extensionsv1beta1.SandboxTemplate, include func(*extensionsv1beta1.SandboxClaim) bool) []ctrl.Request {
 	var warmPools extensionsv1beta1.SandboxWarmPoolList
 	if err := r.List(ctx, &warmPools, client.InNamespace(template.Namespace), client.MatchingFields{extensionsv1beta1.TemplateRefField: template.Name}); err != nil {
 		log.FromContext(ctx).Error(err, "failed to list SandboxWarmPools for SandboxTemplate", "namespace", template.Namespace, "name", template.Name)
@@ -2777,7 +2756,7 @@ func (r *SandboxClaimReconciler) mapSandboxTemplateToClaims(ctx context.Context,
 		}
 		for j := range claims {
 			claim := &claims[j]
-			if !claim.DeletionTimestamp.IsZero() {
+			if !claim.DeletionTimestamp.IsZero() || (include != nil && !include(claim)) {
 				continue
 			}
 			key := types.NamespacedName{Namespace: claim.Namespace, Name: claim.Name}
@@ -2791,16 +2770,48 @@ func (r *SandboxClaimReconciler) mapSandboxTemplateToClaims(ctx context.Context,
 	return requests
 }
 
-// sandboxTemplateCreatePredicate admits only template create events. Template
-// updates are handled by warm-pool rollout semantics and must not fan out to
-// claims through this latency-oriented watch.
-func sandboxTemplateCreatePredicate() predicate.Funcs {
-	return predicate.Funcs{
-		CreateFunc:  func(event.CreateEvent) bool { return true },
-		UpdateFunc:  func(event.UpdateEvent) bool { return false },
-		DeleteFunc:  func(event.DeleteEvent) bool { return false },
-		GenericFunc: func(event.GenericEvent) bool { return false },
+// sandboxTemplateEvents also wakes unbound claims when a template edit resolves
+// a Pod metadata conflict. Other template updates belong to warm-pool rollout.
+func (r *SandboxClaimReconciler) sandboxTemplateEvents() handler.EventHandler {
+	onCreate := handler.EnqueueRequestsFromMapFunc(r.mapSandboxTemplateToClaims)
+	return handler.Funcs{
+		CreateFunc: onCreate.Create,
+		UpdateFunc: func(ctx context.Context, e event.UpdateEvent, q workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			oldTemplate, oldOK := e.ObjectOld.(*extensionsv1beta1.SandboxTemplate)
+			newTemplate, newOK := e.ObjectNew.(*extensionsv1beta1.SandboxTemplate)
+			if !oldOK || !newOK {
+				return
+			}
+
+			oldMeta := oldTemplate.Spec.PodTemplate.ObjectMeta
+			newMeta := newTemplate.Spec.PodTemplate.ObjectMeta
+			if maps.Equal(oldMeta.Labels, newMeta.Labels) && maps.Equal(oldMeta.Annotations, newMeta.Annotations) {
+				return
+			}
+
+			// A template edit can arrive before the claim's InvalidMetadata
+			// status reaches the cache. Compare the specs to catch that race.
+			templateHash := SandboxTemplateRefHash(newTemplate.Name)
+			for _, req := range r.templateClaimRequests(ctx, newTemplate, func(claim *extensionsv1beta1.SandboxClaim) bool {
+				if claim.Status.SandboxStatus.Name != "" {
+					return false
+				}
+				return hasTemplatePodMetadataConflict(oldMeta, claim, templateHash) &&
+					!hasTemplatePodMetadataConflict(newMeta, claim, templateHash)
+			}) {
+				q.Add(req)
+			}
+		},
 	}
+}
+
+func hasTemplatePodMetadataConflict(templateMeta v1beta1.PodMetadata, claim *extensionsv1beta1.SandboxClaim, templateHash string) bool {
+	claimMeta := &claim.Spec.AdditionalPodMetadata
+	if len(claimMeta.Labels) > 0 {
+		// The watch event may share its labels with the informer cache.
+		templateMeta.Labels = ensureClaimPodTemplateLabels(maps.Clone(templateMeta.Labels), claim, templateHash)
+	}
+	return checkPodMetadataConflicts(&templateMeta, claimMeta) != nil
 }
 
 // sandboxStatusRelevantChange reports whether a Sandbox update changed a field
@@ -2903,11 +2914,7 @@ func (r *SandboxClaimReconciler) SetupWithManager(mgr ctrl.Manager, concurrentWo
 			// ErrWarmPoolNotFound / ErrTemplateNotFound.
 			builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 		).
-		Watches(
-			&extensionsv1beta1.SandboxTemplate{},
-			handler.EnqueueRequestsFromMapFunc(r.mapSandboxTemplateToClaims),
-			builder.WithPredicates(sandboxTemplateCreatePredicate()),
-		).
+		Watches(&extensionsv1beta1.SandboxTemplate{}, r.sandboxTemplateEvents()).
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentWorkers}).
 		Complete(r)
 }

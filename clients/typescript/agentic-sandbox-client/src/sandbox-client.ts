@@ -332,18 +332,25 @@ function validateSandboxReadyTimeout(seconds: number | undefined): void {
   }
 }
 
-/** Fails when the claim under this name is no longer the one being waited on. */
+/**
+ * Fails when the claim under this name is no longer the one being waited on,
+ * or is being deleted. An undefined expectedUid disables both checks.
+ */
 function assertClaimUid(
   claim: Record<string, unknown> | undefined,
   claimName: string,
   expectedUid: string | undefined,
 ): void {
+  if (!expectedUid) {
+    return;
+  }
   const uid = (claim?.metadata as Record<string, unknown> | undefined)?.uid;
-  if (expectedUid && uid !== expectedUid) {
+  if (uid !== expectedUid) {
     throw new SandboxNotFoundError(
       `SandboxClaim '${claimName}' was replaced while waiting for it to be resolved.`,
     );
   }
+  assertNotTerminating(claim, claimName);
 }
 
 /** Fails when the claim is being deleted, so getSandbox() does not attach to it. */
@@ -952,6 +959,10 @@ export class SandboxClient {
           ? opts.resolveTimeout * 1000
           : undefined,
         opts?.waitForReady ?? true,
+        // Pins the wait to this claim, so it also fails if the claim starts
+        // terminating or is replaced before it resolves.
+        (claim as Record<string, Record<string, unknown>> | undefined)?.metadata
+          ?.uid as string | undefined,
       );
     } catch (err) {
       sandboxTracingManager?.endLifecycleSpan();

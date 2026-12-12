@@ -1380,6 +1380,49 @@ describe("SandboxClient (registry)", () => {
       expect(sandbox.isActive).toBe(true);
     });
 
+    it("rejects a claim that starts terminating before the wait reads it again", async () => {
+      mockGetNamespacedCustomObject.mockResolvedValueOnce({
+        metadata: { uid: "claim-uid" },
+      });
+      mockGetNamespacedCustomObject.mockResolvedValueOnce({
+        metadata: {
+          uid: "claim-uid",
+          deletionTimestamp: "2026-12-06T00:00:00Z",
+        },
+      });
+
+      const client = new SandboxClient();
+      await expect(client.getSandbox("terminating-claim")).rejects.toThrow(
+        "SandboxClaim 'terminating-claim' is terminating.",
+      );
+    });
+
+    it("rejects a claim that starts terminating during the watch", async () => {
+      mockGetNamespacedCustomObject.mockResolvedValue({
+        metadata: { uid: "claim-uid" },
+      });
+      mockWatchFn.mockImplementationOnce(
+        (
+          _path: string,
+          _query: unknown,
+          callback: (type: string, obj: Record<string, unknown>) => void,
+        ) => {
+          callback("MODIFIED", {
+            metadata: {
+              uid: "claim-uid",
+              deletionTimestamp: "2026-12-06T00:00:00Z",
+            },
+          });
+          return Promise.resolve(new AbortController());
+        },
+      );
+
+      const client = new SandboxClient();
+      await expect(client.getSandbox("terminating-claim")).rejects.toThrow(
+        "SandboxClaim 'terminating-claim' is terminating.",
+      );
+    });
+
     it("throws when claim not found in Kubernetes", async () => {
       mockGetNamespacedCustomObject.mockRejectedValueOnce(
         Object.assign(new Error("Not Found"), { code: 404 }),

@@ -10270,3 +10270,149 @@ func TestSandboxClaimStatusBindingCacheLag(t *testing.T) {
 	require.Equal(t, "warm-sb-1", updated.Status.SandboxStatus.Name)
 	require.Equal(t, "warm-sb-1", updated.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation])
 }
+
+func TestCheckExpirationTTLAfterCreated(t *testing.T) {
+	ttl := int32(60)
+	created := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	future := metav1.NewTime(time.Now().Add(time.Hour))
+
+	tests := []struct {
+		name        string
+		lifecycle   *extensionsv1beta1.Lifecycle
+		annotations map[string]string
+		sandboxName string
+		wantExpired bool
+		wantPending bool
+	}{
+		{name: "unbound past ttl expires", lifecycle: &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl}, wantExpired: true},
+		{name: "assigned sandbox in status never expires", lifecycle: &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl}, sandboxName: "sb"},
+		{
+			name:        "reservation annotation without a bound sandbox expires",
+			lifecycle:   &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl},
+			annotations: map[string]string{extensionsv1beta1.AssignedSandboxNameAnnotation: "sb"},
+			wantExpired: true,
+		},
+		{
+			name:        "claim that was ever ready never expires",
+			lifecycle:   &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl},
+			annotations: map[string]string{asmetrics.ClaimFirstReadyAnnotation: "2026-01-01T00:00:00Z"},
+		},
+		{name: "unset ttl does not expire", lifecycle: &extensionsv1beta1.Lifecycle{ShutdownTime: &future}},
+		{name: "earlier ttl wins over shutdownTime", lifecycle: &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl, ShutdownTime: &future}, wantExpired: true},
+		{
+			name:        "ttl not reached is pending",
+			lifecycle:   &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: new(int32(3600))},
+			wantPending: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			claim := &extensionsv1beta1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{CreationTimestamp: created, Annotations: tc.annotations},
+				Spec:       extensionsv1beta1.SandboxClaimSpec{Lifecycle: tc.lifecycle},
+			}
+			claim.Status.SandboxStatus.Name = tc.sandboxName
+
+			expired, left, err := (&SandboxClaimReconciler{Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(claim.DeepCopy()).Build()}).checkExpiration(context.Background(), claim, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantExpired, expired)
+			if tc.wantPending {
+				require.Positive(t, left)
+			}
+		})
+	}
+}
+
+func TestCheckExpirationUsesFreshTTL(t *testing.T) {
+	created := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+	newClaim := func(ttl int32) *extensionsv1beta1.SandboxClaim {
+		return &extensionsv1beta1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "c", Namespace: "ns", CreationTimestamp: created},
+			Spec:       extensionsv1beta1.SandboxClaimSpec{Lifecycle: &extensionsv1beta1.Lifecycle{TTLAfterCreatedSeconds: &ttl}},
+		}
+	}
+	cached := newClaim(60)
+	r := &SandboxClaimReconciler{Client: fake.NewClientBuilder().WithScheme(newScheme(t)).WithObjects(newClaim(3600)).Build()}
+
+	expired, left, err := r.checkExpiration(context.Background(), cached, false)
+	require.NoError(t, err)
+	require.False(t, expired)
+	require.Positive(t, left)
+}
+
+func TestSandboxClaimTTLAfterCreatedReconcile(t *testing.T) {
+	expiredTTL := int32(60)
+	pendingTTL := int32(130)
+	created := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+
+	tests := []struct {
+		name        string
+		ttl         int32
+		policy      extensionsv1beta1.ShutdownPolicy
+		boundName   string
+		apiBound    bool
+		wantDeleted bool
+		wantExpired bool
+	}{
+		{name: "pending ttl requeues at the deadline", ttl: pendingTTL, policy: extensionsv1beta1.ShutdownPolicyRetain},
+		{name: "expired unbound claim is retained", ttl: expiredTTL, policy: extensionsv1beta1.ShutdownPolicyRetain, wantExpired: true},
+		{name: "expired unbound claim is deleted", ttl: expiredTTL, policy: extensionsv1beta1.ShutdownPolicyDelete, wantDeleted: true, wantExpired: true},
+		{name: "claim that lost its sandbox in this pass does not expire", ttl: expiredTTL, policy: extensionsv1beta1.ShutdownPolicyDelete, boundName: "gone"},
+		{name: "stale cache with an API server binding does not expire", ttl: expiredTTL, policy: extensionsv1beta1.ShutdownPolicyDelete, apiBound: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newScheme(t)
+			newClaim := func(boundName string) *extensionsv1beta1.SandboxClaim {
+				claim := &extensionsv1beta1.SandboxClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: "ttl-claim", Namespace: "default", UID: "ttl-claim", CreationTimestamp: created,
+						Annotations: map[string]string{asmetrics.ObservabilityAnnotation: time.Now().Format(time.RFC3339Nano)},
+					},
+					Spec: extensionsv1beta1.SandboxClaimSpec{
+						WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "missing-warmpool"},
+						Lifecycle:   &extensionsv1beta1.Lifecycle{ShutdownPolicy: tc.policy, TTLAfterCreatedSeconds: &tc.ttl},
+					},
+				}
+				claim.Status.SandboxStatus.Name = boundName
+				return claim
+			}
+			cached := fake.NewClientBuilder().WithScheme(scheme).WithObjects(newClaim(tc.boundName)).WithStatusSubresource(&extensionsv1beta1.SandboxClaim{}).Build()
+			reconciler := &SandboxClaimReconciler{
+				Client:           cached,
+				Scheme:           scheme,
+				Recorder:         events.NewFakeRecorder(10),
+				Tracer:           asmetrics.NewNoOp(),
+				WarmSandboxQueue: queue.NewSimpleSandboxQueue(),
+			}
+			if tc.apiBound {
+				reconciler.APIReader = fake.NewClientBuilder().WithScheme(scheme).WithObjects(newClaim("bound")).Build()
+			}
+
+			ctx := context.Background()
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "ttl-claim", Namespace: "default"}}
+			result, err := reconciler.Reconcile(ctx, req)
+			require.NoError(t, err)
+			if tc.wantExpired {
+				require.Equal(t, immediateRequeueDelay, result.RequeueAfter)
+				result, err = reconciler.Reconcile(ctx, req)
+				require.NoError(t, err)
+			}
+
+			got := &extensionsv1beta1.SandboxClaim{}
+			err = cached.Get(ctx, req.NamespacedName, got)
+			if tc.wantDeleted {
+				require.True(t, k8errors.IsNotFound(err))
+				return
+			}
+			require.NoError(t, err)
+			ready := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			require.Equal(t, tc.wantExpired, ready.Reason == extensionsv1beta1.ClaimExpiredReason)
+			if tc.ttl == pendingTTL {
+				require.Positive(t, result.RequeueAfter)
+				require.LessOrEqual(t, result.RequeueAfter, 10*time.Second)
+			}
+		})
+	}
+}

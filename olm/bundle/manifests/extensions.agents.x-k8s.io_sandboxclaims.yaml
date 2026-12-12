@@ -79,6 +79,10 @@ spec:
                   shutdownTime:
                     format: date-time
                     type: string
+                  ttlAfterCreatedSeconds:
+                    format: int32
+                    minimum: 1
+                    type: integer
                   ttlSecondsAfterFinished:
                     format: int32
                     minimum: 0

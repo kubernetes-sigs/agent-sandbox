@@ -194,8 +194,12 @@ REGISTRY_PUSH_ATTEMPTS = 2
 
 
 def build_and_push_image_with_retry(args, service_name, srcdir, dockerfile_path, image_tag):
-    """Builds one image, retrying a failed registry push once."""
-    attempts = REGISTRY_PUSH_ATTEMPTS if args.docker_build_output_type == "registry" else 1
+    """Builds one image, retrying a failed registry push or build-only build once."""
+    # A build-only run has no credential to refresh, but it pulls base images
+    # and packages for every image, and one network error must not report an
+    # image as broken.
+    retried_output_types = ("registry", "cacheonly")
+    attempts = REGISTRY_PUSH_ATTEMPTS if args.docker_build_output_type in retried_output_types else 1
     for attempt in range(1, attempts + 1):
         try:
             build_and_push_image(args, service_name, srcdir, dockerfile_path, image_tag)
@@ -405,7 +409,7 @@ def make_parser():
     parser.add_argument("--published-only",
                         dest="published_only",
                         action="store_true",
-                        help="Only build and push the images that the project publishes: "
+                        help="Limit the run to the images that the project publishes: "
                              "the images promoted on release, plus the staging-only "
                              "images that documents in the repo pull.")
     parser.add_argument("--image-tag",
@@ -424,9 +428,17 @@ def make_parser():
                              "Default: linux/amd64,linux/arm64. "
                              "Use the cluster's architecture to avoid QEMU "
                              "emulation of the others. Ignored with "
-                             "--kind-cluster-name (host platform only).",
+                             "--kind-cluster-name and --build-only (host "
+                             "platform only).",
                         type=str,
                         default=None)
+    parser.add_argument("--build-only",
+                        dest="build_only",
+                        action="store_true",
+                        help="Build each image for the host platform and discard "
+                             "the result. Nothing is pushed or loaded. Works with "
+                             "--images, --controller-only and --published-only. "
+                             "Cannot be combined with --kind-cluster-name.")
     parser.add_argument("--container-engine",
                         dest="container_engine",
                         help="Container engine to use (docker or podman). "
@@ -435,6 +447,20 @@ def make_parser():
                         choices=["docker", "podman"],
                         default=os.getenv("CONTAINER_ENGINE", "docker"))
     return parser
+
+
+def docker_build_output_type(args):
+    """Returns the buildx output type for the destination that args selects."""
+    if args.build_only:
+        if args.container_engine == "podman":
+            sys.exit("ERROR: --build-only requires --container-engine=docker")
+        if args.kind_cluster_name:
+            sys.exit("ERROR: --build-only cannot be combined with --kind-cluster-name")
+        # buildx runs the whole build and exports nothing.
+        return "cacheonly"
+    if args.kind_cluster_name:
+        return "docker"
+    return "registry"
 
 
 if __name__ == "__main__":
@@ -448,9 +474,6 @@ if __name__ == "__main__":
         sys.exit(f"ERROR: unsupported container engine {args.container_engine!r} "
                  "(choose docker or podman, or unset CONTAINER_ENGINE)")
 
-    if args.kind_cluster_name:
-        args.docker_build_output_type = "docker"
-    else:
-        args.docker_build_output_type = "registry"
+    args.docker_build_output_type = docker_build_output_type(args)
 
     main(args)

@@ -126,6 +126,17 @@ class BuildxDockerfileArgTest(unittest.TestCase):
         )
         self.assertEqual(captured["cwd"], ".")
 
+    def test_build_only_exports_nothing(self):
+        cmd = self._captured_build_cmd(
+            srcdir=".",
+            dockerfile_path=os.path.join(".", "Dockerfile"),
+            docker_build_output_type="cacheonly",
+        )["cmd"]
+        self.assertIn("--output=type=cacheonly", cmd)
+        # Registry cache and multi-platform builds belong to registry pushes.
+        self.assertEqual(
+            [a for a in cmd if a.startswith(("--cache-", "--platform="))], [])
+
     def _platform_args(self, service_name="svc", **arg_overrides):
         cmd = self._captured_build_cmd(
             srcdir=".",
@@ -636,6 +647,16 @@ class BuildOrderAndFailureTest(unittest.TestCase):
         self.assertEqual(built.count("aider-sandbox"), 1)
         self.assertIsNotNone(exit_message)
 
+    def test_build_only_builds_are_retried(self):
+        def fail_aider(args, service_name, *rest):
+            if service_name == "aider-sandbox":
+                raise subprocess.CalledProcessError(1, ["docker", "buildx", "build"])
+
+        with mock.patch.object(push_images.sys, "stderr"):
+            built, exit_message = self._run(build_side_effect=fail_aider, output_type="cacheonly")
+        self.assertEqual(built.count("aider-sandbox"), 2)
+        self.assertIsNotNone(exit_message)
+
     def test_failed_builder_setup_does_not_stop_later_images(self):
         calls = {"n": 0}
 
@@ -893,6 +914,36 @@ class CLITest(unittest.TestCase):
     def test_published_only_flag(self):
         self.assertFalse(self._make_parser().parse_args([]).published_only)
         self.assertTrue(self._make_parser().parse_args(["--published-only"]).published_only)
+
+    def test_output_type_follows_the_destination(self):
+        # The parser reads these variables when it is built.
+        os.environ.pop("KIND_CLUSTER_NAME", None)
+        os.environ.pop("CONTAINER_ENGINE", None)
+        parser = self._make_parser()
+        cases = [
+            ([], "registry"),
+            (["--kind-cluster-name", "kind"], "docker"),
+            (["--build-only"], "cacheonly"),
+            (["--build-only", "--published-only"], "cacheonly"),
+        ]
+        for argv, want in cases:
+            with self.subTest(argv=argv):
+                args = parser.parse_args(argv)
+                self.assertEqual(push_images.docker_build_output_type(args), want)
+
+    def test_build_only_rejects_kind_cluster(self):
+        os.environ.pop("CONTAINER_ENGINE", None)
+        args = self._make_parser().parse_args(
+            ["--build-only", "--kind-cluster-name", "kind"])
+        with self.assertRaisesRegex(SystemExit, "--build-only cannot be combined"):
+            push_images.docker_build_output_type(args)
+
+    def test_build_only_rejects_podman(self):
+        os.environ.pop("KIND_CLUSTER_NAME", None)
+        args = self._make_parser().parse_args(
+            ["--build-only", "--container-engine", "podman"])
+        with self.assertRaisesRegex(SystemExit, "--build-only requires"):
+            push_images.docker_build_output_type(args)
 
     def test_podman_requires_kind_cluster(self):
         """main() exits with an error when podman is used without --kind-cluster-name."""

@@ -75,7 +75,8 @@ const (
 	// Service already exists even though one was not explicitly requested.
 	// In all other states Status is False with a reason describing why: the Sandbox is
 	// still provisioning (DependenciesNotReady), suspended (SandboxSuspended), its Pod
-	// is terminating (PodTerminating) or terminal (PodSucceeded/PodFailed), it has
+	// is terminating (PodTerminating) or terminal (PodSucceeded/PodFailed), a PVC
+	// from its volumeClaimTemplates is terminating (PVCTerminating), it has
 	// expired (SandboxExpired), or the controller hit an error (ReconcilerError).
 	SandboxConditionReady ConditionType = "Ready"
 	// SandboxReasonDependenciesReady is the Ready=True reason: the Pod (and Service, if
@@ -105,6 +106,18 @@ const (
 	// SandboxReasonSuspended is a Ready=False reason: the Sandbox has been administratively
 	// suspended (i.e., intentional action by the user to suspend the Sandbox).
 	SandboxReasonSuspended = "SandboxSuspended"
+	// SandboxReasonPVCTerminating is a Ready=False reason: a PersistentVolumeClaim
+	// that the Sandbox mounts from its volumeClaimTemplates has a deletion
+	// timestamp. The kubernetes.io/pvc-protection finalizer keeps the PVC while
+	// the Pod uses it, so the Pod can keep running, but the PVC is removed once
+	// the Pod ends, and the controller then creates a new, empty one. The
+	// controller does not recreate a PVC while it is terminating, and it does
+	// not delete the Pod, so a Sandbox in use keeps this reason until its Pod
+	// ends. A SandboxClaim does not adopt a warm-pool Sandbox with this reason,
+	// and the warm pool replaces it after its readiness grace period. This reason
+	// takes precedence over PodTerminating, because a replacement Pod would not
+	// get the same data back.
+	SandboxReasonPVCTerminating = "PVCTerminating"
 
 	// SandboxConditionPodScheduled mirrors the backing Pod's PodScheduled
 	// condition so consumers can see why a Sandbox is not scheduled (e.g.

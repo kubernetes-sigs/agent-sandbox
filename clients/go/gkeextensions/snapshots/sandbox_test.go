@@ -343,7 +343,7 @@ func TestRestore_SpecificSnapshot(t *testing.T) {
 }
 
 func TestSnapshotResumeAndRestore_WatchForbidden(t *testing.T) {
-	const target = "snap-a"
+	const target = "snapshot"
 	ready := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
 	ready.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
 	ready.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{restoreAnnotation: target}
@@ -366,6 +366,7 @@ func TestSnapshotResumeAndRestore_WatchForbidden(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		restore      bool
+		noSnapshot   bool
 		before       []*corev1.Pod
 		preReadErr   error
 		watchCtxErr  error
@@ -378,6 +379,7 @@ func TestSnapshotResumeAndRestore_WatchForbidden(t *testing.T) {
 	}{
 		{name: "Resume"},
 		{name: "Restore", restore: true},
+		{name: "NoReadySnapshot", noSnapshot: true},
 		{name: "OldPod", restore: true, before: []*corev1.Pod{old}},
 		{name: "UnknownOldPod", before: []*corev1.Pod{old}, preReadErr: unavailable},
 		{name: "DeletingPod", before: []*corev1.Pod{deleting}},
@@ -388,12 +390,18 @@ func TestSnapshotResumeAndRestore_WatchForbidden(t *testing.T) {
 		{name: "SupersededRestore", restore: true, newerTarget: "snap-b", wantPin: "snap-b"},
 		{name: "ReplacedClaim", restore: true, replaceClaim: true, wantPin: target},
 		{name: "NoPodPermission", getErr: k8serrors.NewForbidden(corev1.Resource("pods"), ready.Name, errors.New("get denied")), wantPin: target},
-		{name: "PersistentFailure", getErr: unavailable, wantPin: target},
+		{name: "PersistentFailure", restore: true, before: []*corev1.Pod{old}, getErr: unavailable, wantPin: target},
+		{name: "UnknownPodOnReconnect", before: []*corev1.Pod{old}, preReadErr: unavailable, getErr: unavailable, wantPin: target},
+		{name: "NewTargetOnReconnect", getErr: unavailable, newerTarget: "snap-b", wantPin: target},
+		{name: "NewClaimOnReconnect", getErr: unavailable, replaceClaim: true, wantPin: target},
 		{name: "Canceled", cancel: true, wantPin: target},
 		{name: "Deadline", timeout: 750 * time.Millisecond, wantPin: target},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cr := ready.DeepCopy()
+			if tc.noSnapshot {
+				cr.Spec.PodTemplate.ObjectMeta.Annotations = nil
+			}
 			sb, agentsCS, extCS, dyn, coreCS, h := newOpenedSandboxExt(t, cr)
 			w := newSandbox(sb, h, cr.Namespace, logr.Discard())
 			ctx := context.Background()
@@ -407,10 +415,21 @@ func TestSnapshotResumeAndRestore_WatchForbidden(t *testing.T) {
 			if _, err := sandboxes.Update(ctx, cr, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
-			if err := dyn.Tracker().Add(newPodSnapshot(target, "hash-1", true, time.Now())); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, dyn.Tracker().Add(newPodSnapshot(target, "hash-1", !tc.noSnapshot, time.Now())))
 			claims := h.ExtensionsClient.SandboxClaims(cr.Namespace)
+			changeClaim := func(t *testing.T, claim *extv1beta1.SandboxClaim) {
+				t.Helper()
+				if tc.replaceClaim {
+					require.NoError(t, claims.Delete(ctx, claim.Name, metav1.DeleteOptions{}))
+					claim.UID, claim.ResourceVersion = "replacement-claim", ""
+					require.NoError(t, extCS.Tracker().Add(claim))
+				}
+				if tc.newerTarget != "" {
+					claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation] = tc.newerTarget
+					_, err := claims.Update(ctx, claim, metav1.UpdateOptions{})
+					require.NoError(t, err)
+				}
+			}
 			attempt, created := 0, false
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -448,18 +467,10 @@ func TestSnapshotResumeAndRestore_WatchForbidden(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, target, claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation])
 					created = true
-					if tc.newerTarget != "" {
-						claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation] = tc.newerTarget
-						_, err = claims.Update(ctx, claim, metav1.UpdateOptions{})
-						require.NoError(t, err)
-					}
-					if tc.replaceClaim {
-						require.NoError(t, claims.Delete(ctx, claim.Name, metav1.DeleteOptions{}))
-						claim.UID, claim.ResourceVersion = "replacement-claim", ""
-						require.NoError(t, extCS.Tracker().Add(claim))
-					}
+					changeClaim(t, claim)
 					return true, pod, nil
 				})
+				start := time.Now()
 				var err error
 				if tc.restore {
 					_, err = w.Restore(ctx, target)
@@ -474,16 +485,55 @@ func TestSnapshotResumeAndRestore_WatchForbidden(t *testing.T) {
 				require.ErrorIs(t, err, forbidden)
 				require.True(t, k8serrors.IsForbidden(err))
 				require.NotErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+				require.LessOrEqual(t, time.Since(start), 5*time.Second)
 			})
 			claim, err := claims.Get(ctx, w.ClaimName(), metav1.GetOptions{})
 			require.NoError(t, err)
 			require.Equal(t, tc.wantPin, claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation], "restore pin after first call")
+			if tc.noSnapshot {
+				require.Zero(t, attempt, "an unpinned resume must not poll the Pod")
+				return
+			}
 			if tc.watchCtxErr == nil {
 				require.Positive(t, attempt, "expected Pod polling after requesting Running")
 			}
 			if tc.wantPin == "" {
 				require.True(t, created, "cleared the target before Pod creation")
 			}
+			if tc.getErr == nil {
+				return
+			}
+
+			// The Pod becomes readable only after the first call returned.
+			_, err = sandboxes.UpdateStatus(ctx, ready.DeepCopy(), metav1.UpdateOptions{})
+			require.NoError(t, err)
+			reconnect := func(current *corev1.Pod, restoredFrom, want string) {
+				t.Helper()
+				restored := current.DeepCopy()
+				restored.Status.Conditions = []corev1.PodCondition{{
+					Type: "PodRestored", Status: corev1.ConditionTrue, Message: "restored from snapshot " + restoredFrom,
+				}}
+				coreCS.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+					return true, restored, nil
+				})
+				_, err := w.Resume(ctx)
+				require.NoError(t, err)
+				claim, err := claims.Get(ctx, w.ClaimName(), metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Equal(t, want, claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation], "restore pin after reconnect")
+			}
+			if len(tc.before) > 0 {
+				reconnect(old, target, target)
+			}
+			reconnect(pod, target+"-2", target)
+			reconnect(foreign, target, target)
+			reconnect(deleting, target, target)
+			changeClaim(t, claim)
+			want := tc.newerTarget
+			if tc.replaceClaim {
+				want = target
+			}
+			reconnect(pod, target, want)
 		})
 	}
 }

@@ -19,6 +19,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -374,32 +376,68 @@ func (e *Engine) previousPodUID(ctx context.Context, sb *sandboxv1beta1.Sandbox)
 	return pod.UID, pod.UID != ""
 }
 
+type restorePin struct {
+	target      string
+	claimUID    types.UID
+	sandboxUID  types.UID
+	oldPodUID   types.UID
+	oldPodKnown bool
+}
+
 // The controller creates the replacement Pod under the Sandbox name, even
-// after warm pool adoption. Cleanup need not wait for PodRestored or Ready.
-func (e *Engine) waitForRestorePod(ctx context.Context, sb *sandboxv1beta1.Sandbox, target string, oldUID types.UID, known bool) error {
+// after warm pool adoption.
+func (e *Engine) restorePod(ctx context.Context, pin *restorePin) (*corev1.Pod, error) {
+	pod, err := e.k8s.CoreClient.Pods(e.namespace).Get(ctx, e.sandboxName, metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) {
+		pin.oldPodKnown = true
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("snapshots: read pod %s: %w", e.sandboxName, err)
+	}
+	// The controller can copy annotations to an existing Pod. A later
+	// metadata update cannot make that Pod a new restore.
+	owner := metav1.GetControllerOfNoCopy(pod)
+	if !pin.oldPodKnown || pod.DeletionTimestamp != nil || owner == nil ||
+		owner.UID != pin.sandboxUID || pod.Annotations[restoreAnnotation] != pin.target {
+		pin.oldPodUID, pin.oldPodKnown = pod.UID, true
+		return nil, nil
+	}
+	if pod.UID == "" || pod.UID == pin.oldPodUID {
+		return nil, nil
+	}
+	return pod, nil
+}
+
+// Initial cleanup need not wait for PodRestored or Ready.
+func (e *Engine) waitForRestorePod(ctx context.Context, pin *restorePin) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	return wait.PollUntilContextCancel(ctx, propagationPollInterval, true, func(ctx context.Context) (bool, error) {
-		pod, err := e.k8s.CoreClient.Pods(e.namespace).Get(ctx, sb.Name, metav1.GetOptions{})
-		if err != nil {
-			if permanentAPIError(err) {
-				return false, fmt.Errorf("snapshots: read pod %s: %w", sb.Name, err)
-			}
-			if k8serrors.IsNotFound(err) {
-				known = true
-			}
-			return false, nil
+		pod, err := e.restorePod(ctx, pin)
+		if permanentAPIError(err) {
+			return false, err
 		}
-		// The controller can copy annotations to an existing Pod. A later
-		// metadata update cannot make that Pod a new restore.
-		if !known || pod.DeletionTimestamp != nil ||
-			!metav1.IsControlledBy(pod, sb) || pod.Annotations[restoreAnnotation] != target {
-			oldUID, known = pod.UID, true
-			return false, nil
-		}
-		return pod.UID != "" && pod.UID != oldUID, nil
+		return pod != nil, nil
 	})
+}
+
+// A reconnect can succeed long after the initial Pod polling budget expired.
+func (e *Engine) retryRestoreCleanup(ctx context.Context, claimName string) {
+	pin := e.pendingRestore
+	if pin == nil {
+		return
+	}
+	pod, err := e.restorePod(ctx, pin)
+	if pod != nil {
+		err = verifyPodRestored(pod, pin.target)
+	}
+	if err != nil {
+		e.log.Error(err, "cannot verify restore after reconnect, keeping restore annotation")
+	} else if pod != nil {
+		e.clearPin(ctx, claimName, pin)
+	}
 }
 
 // checkPodRestored verifies the GKE controller restored the pod from the
@@ -410,14 +448,26 @@ func checkPodRestored(ctx context.Context, core corev1client.CoreV1Interface, na
 	if err != nil {
 		return fmt.Errorf("snapshots: read pod %s: %w", podName, err)
 	}
+	return verifyPodRestored(pod, uid)
+}
+
+// Snapshot UIDs are object names. Skip the description (even "snapshot" is
+// a valid name) and match whole names, including dotted labels.
+var (
+	restorePrefix = regexp.MustCompile(`(?i)^.*\brestored\s+from\s+(?:snapshot\s+)?`)
+	snapshotNames = regexp.MustCompile(`[\w-]+(?:\.[\w-]+)*`)
+)
+
+func verifyPodRestored(pod *corev1.Pod, uid string) error {
 	for _, cond := range pod.Status.Conditions {
 		if cond.Type != "PodRestored" {
 			continue
 		}
-		if cond.Status == corev1.ConditionTrue && strings.Contains(cond.Message, uid) {
+		message := restorePrefix.ReplaceAllString(cond.Message, "")
+		if cond.Status == corev1.ConditionTrue && slices.Contains(snapshotNames.FindAllString(message, -1), uid) {
 			return nil
 		}
 		return fmt.Errorf("%w: PodRestored=%s reason=%s message=%q", ErrRestoreVerification, cond.Status, cond.Reason, cond.Message)
 	}
-	return fmt.Errorf("%w: pod %s started as a fresh instance (no PodRestored condition)", ErrRestoreVerification, podName)
+	return fmt.Errorf("%w: pod %s started as a fresh instance (no PodRestored condition)", ErrRestoreVerification, pod.Name)
 }

@@ -226,6 +226,7 @@ func (s *Sandbox) Resume(ctx context.Context, opts ...CallOption) (*RestoreResul
 		if err := s.core().Resume(ctx, baseCallOpts(opts)...); err != nil {
 			return nil, err
 		}
+		s.Snapshots().retryRestoreCleanup(ctx, s.ClaimName())
 		return &RestoreResult{}, nil
 	}
 
@@ -251,12 +252,14 @@ func (s *Sandbox) Resume(ctx context.Context, opts ...CallOption) (*RestoreResul
 
 // clearPin removes this request's restore target unless a newer request
 // replaced it. The cleanup is best-effort: the operation's outcome stands.
-func (e *Engine) clearPin(ctx context.Context, claimName, uid string, claimUID types.UID) {
+func (e *Engine) clearPin(ctx context.Context, claimName string, pin *restorePin) {
 	ctx, cancel := context.WithTimeout(ctx, closeCleanupBudget)
 	defer cancel()
-	if err := clearRestoreAnnotationIf(ctx, e.k8s.ExtensionsClient, e.namespace, claimName, uid, claimUID); err != nil {
+	if err := clearRestoreAnnotationIf(ctx, e.k8s.ExtensionsClient, e.namespace, claimName, pin.target, pin.claimUID); err != nil {
 		e.log.Error(err, "restore annotation cleanup failed", "claim", claimName)
+		return
 	}
+	e.pendingRestore = nil
 }
 
 // Restore brings a suspended sandbox back from a specific snapshot. The
@@ -320,28 +323,30 @@ func (s *Sandbox) resumeWithTarget(ctx context.Context, e *Engine, claimName, ta
 	if err != nil {
 		return nil, err
 	}
-	var oldUID types.UID
-	var oldUIDKnown bool
+	e.pendingRestore = nil
+	pin := restorePin{target: targetUID, claimUID: claimUID}
 	sb, err := waitForRestoreAnnotation(ctx, e.k8s.AgentsClient, e.namespace, e.sandboxName, targetUID)
 	if err == nil {
 		if targetUID != "" {
-			oldUID, oldUIDKnown = e.previousPodUID(ctx, sb)
+			pin.sandboxUID = sb.UID
+			pin.oldPodUID, pin.oldPodKnown = e.previousPodUID(ctx, sb)
 		}
 		err = s.core().Resume(ctx, baseCallOpts(opts)...)
 	}
 	if targetUID != "" {
 		cleanupCtx := context.Background()
 		if _, forbidden := errors.AsType[*lifecycle.SandboxWatchForbiddenError](err); forbidden {
+			e.pendingRestore = &pin
 			// Bound both the Pod wait and the patch by the remaining call budget.
 			var cancel context.CancelFunc
 			cleanupCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
 			defer cancel()
-			if waitErr := e.waitForRestorePod(cleanupCtx, sb, targetUID, oldUID, oldUIDKnown); waitErr != nil {
+			if waitErr := e.waitForRestorePod(cleanupCtx, &pin); waitErr != nil {
 				s.log.Error(waitErr, "cannot confirm Pod creation, keeping restore annotation", "claim", claimName)
 				return nil, err
 			}
 		}
-		defer e.clearPin(cleanupCtx, claimName, targetUID, claimUID)
+		defer e.clearPin(cleanupCtx, claimName, &pin)
 	}
 	if err != nil {
 		return nil, err

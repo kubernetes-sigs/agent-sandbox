@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
@@ -43,11 +44,20 @@ func fullPodFixture() *corev1.Pod {
 			RestartPolicy: corev1.RestartPolicyOnFailure,
 			Containers: []corev1.Container{{
 				Name: "c", Image: "debian:latest",
-				Env: []corev1.EnvVar{{Name: "A", Value: "B"}},
+				Env:           []corev1.EnvVar{{Name: "A", Value: "B"}},
+				RestartPolicy: new(corev1.ContainerRestartPolicyNever),
+				RestartPolicyRules: []corev1.ContainerRestartRule{{
+					Action:    corev1.ContainerRestartRuleActionRestart,
+					ExitCodes: &corev1.ContainerRestartRuleOnExitCodes{Operator: corev1.ContainerRestartRuleOnExitCodesOpIn, Values: []int32{42}},
+				}},
 			}},
-			InitContainers: []corev1.Container{{Name: "init", Image: "busybox"}},
-			Volumes:        []corev1.Volume{{Name: "v"}},
-			Tolerations:    []corev1.Toleration{{Key: "k"}},
+			InitContainers: []corev1.Container{
+				{Name: "init", Image: "busybox", Command: []string{"true"}},
+				{Name: "sidecar", Image: "proxy", RestartPolicy: new(corev1.ContainerRestartPolicyAlways),
+					Ports: []corev1.ContainerPort{{ContainerPort: 8080}}},
+			},
+			Volumes:     []corev1.Volume{{Name: "v"}},
+			Tolerations: []corev1.Toleration{{Key: "k"}},
 		},
 		Status: corev1.PodStatus{
 			Phase:  corev1.PodRunning,
@@ -62,7 +72,8 @@ func fullPodFixture() *corev1.Pod {
 
 // TestPodCacheTransform verifies exactly what the informer transform keeps
 // and drops: everything the controllers read survives (metadata, status,
-// spec.nodeName, spec.restartPolicy); managedFields and the bulky spec payload do not.
+// spec.nodeName, spec.restartPolicy, and each container's name, restartPolicy
+// and restartPolicyRules); managedFields and the bulky spec payload do not.
 func TestPodCacheTransform(t *testing.T) {
 	out, err := PodCacheTransform(fullPodFixture())
 	if err != nil {
@@ -80,18 +91,27 @@ func TestPodCacheTransform(t *testing.T) {
 	if pod.Finalizers != nil {
 		t.Error("finalizers not stripped")
 	}
-	if len(pod.Spec.Containers) != 0 || len(pod.Spec.InitContainers) != 0 ||
-		len(pod.Spec.Volumes) != 0 || len(pod.Spec.Tolerations) != 0 {
-		t.Errorf("pod spec not stripped: %+v", pod.Spec)
+	wantSpec := corev1.PodSpec{
+		NodeName:      "node-7",
+		RestartPolicy: corev1.RestartPolicyOnFailure,
+		Containers: []corev1.Container{{
+			Name:          "c",
+			RestartPolicy: new(corev1.ContainerRestartPolicyNever),
+			RestartPolicyRules: []corev1.ContainerRestartRule{{
+				Action:    corev1.ContainerRestartRuleActionRestart,
+				ExitCodes: &corev1.ContainerRestartRuleOnExitCodes{Operator: corev1.ContainerRestartRuleOnExitCodesOpIn, Values: []int32{42}},
+			}},
+		}},
+		InitContainers: []corev1.Container{
+			{Name: "init"},
+			{Name: "sidecar", RestartPolicy: new(corev1.ContainerRestartPolicyAlways)},
+		},
+	}
+	if diff := cmp.Diff(wantSpec, pod.Spec); diff != "" {
+		t.Errorf("pod spec not stripped to what the controllers read (-want,+got):\n%s", diff)
 	}
 
 	// Kept: the fields the controllers actually read.
-	if pod.Spec.NodeName != "node-7" {
-		t.Errorf("spec.nodeName lost: %q", pod.Spec.NodeName)
-	}
-	if pod.Spec.RestartPolicy != corev1.RestartPolicyOnFailure {
-		t.Errorf("spec.restartPolicy lost: %q", pod.Spec.RestartPolicy)
-	}
 	if pod.Labels[sandboxv1beta1.SandboxNameHashLabel] != "hash-1" {
 		t.Error("labels lost")
 	}

@@ -180,3 +180,11 @@ func TestStartSpanEndFuncEndsSpan(t *testing.T) {
 	require.Len(t, spans, 1)
 	require.False(t, spans[0].EndTime.IsZero(), "end func must call span.End")
 }
+
+func TestWarmPoolExpectationsTimeoutRecording(t *testing.T) {
+	WarmPoolExpectationsTimeoutTotal.Reset()
+	RecordWarmPoolExpectationsTimeout("default", "pool-a")
+	RecordWarmPoolExpectationsTimeout("default", "pool-a")
+	require.InDelta(t, float64(2), testutil.ToFloat64(
+		WarmPoolExpectationsTimeoutTotal.WithLabelValues("default", "pool-a")), 1e-9)
+}

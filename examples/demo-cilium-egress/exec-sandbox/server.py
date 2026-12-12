@@ -18,7 +18,7 @@
 # by design — it's how the demo drives `git clone` to exercise the egress
 # policy). Do NOT expose this on a shared/long-lived cluster. The optional
 # ingress add-on fronts it with a public Gateway only for the throwaway demo;
-# for real use run the router authenticated (ROUTER_AUTH_TOKEN) / keep it private.
+# for real use run the router authenticated (--authz-mode) / keep it private.
 # Endpoints:
 #   GET  /healthz  -> {"status":"ok"}   (used by the GKE Gateway health check path too)
 #   POST /execute  -> body {"command":"..."} runs the command and returns

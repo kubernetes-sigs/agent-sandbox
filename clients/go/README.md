@@ -385,7 +385,9 @@ All options are documented on the `Options` struct in
 - `WarmPoolName`: passed per-sandbox to `CreateSandbox`.
 - `Env`: environment variables to inject into the `SandboxClaim`. Setting this
   forces a cold start from the warm pool template instead of adopting a
-  pre-warmed pod, which may increase startup latency.
+  pre-warmed pod, which may increase startup latency. SandboxTemplate must
+  set `envVarsInjectionPolicy: Allowed`, or `Overrides` to also replace
+  variables the template sets.
 - `Labels`: labels added to every `SandboxClaim` the client creates.
 - `ShutdownAfter`: expire every claim this client creates after this long, so a
   crashed client does not leak sandboxes. Unset by default (no expiry).
@@ -710,3 +712,10 @@ go test ./clients/go/sandbox/ -tags=integration -v -timeout=300s \
 go test ./clients/go/sandbox/ -tags=integration -v -timeout=300s \
     -args --api-url=http://sandbox-router-svc.agent-sandbox-system.svc.cluster.local:8080
 ```
+
+## GKE Pod Snapshots
+
+The opt-in [`gkeextensions/snapshots`](gkeextensions/snapshots/) package adds
+GKE Pod Snapshot support: snapshot a running sandbox, suspend with a
+snapshot, resume from the latest snapshot, or restore a specific one. It
+requires the GKE Pod Snapshot Controller; see the package README for setup.

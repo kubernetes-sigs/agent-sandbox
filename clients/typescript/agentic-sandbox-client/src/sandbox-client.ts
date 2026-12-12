@@ -332,16 +332,36 @@ function validateSandboxReadyTimeout(seconds: number | undefined): void {
   }
 }
 
-/** Fails when the claim under this name is no longer the one being waited on. */
+/**
+ * Fails when the claim under this name is no longer the one being waited on,
+ * or is being deleted. An undefined expectedUid disables both checks.
+ */
 function assertClaimUid(
   claim: Record<string, unknown> | undefined,
   claimName: string,
   expectedUid: string | undefined,
 ): void {
+  if (!expectedUid) {
+    return;
+  }
   const uid = (claim?.metadata as Record<string, unknown> | undefined)?.uid;
-  if (expectedUid && uid !== expectedUid) {
+  if (uid !== expectedUid) {
     throw new SandboxNotFoundError(
       `SandboxClaim '${claimName}' was replaced while waiting for it to be resolved.`,
+    );
+  }
+  assertNotTerminating(claim, claimName);
+}
+
+/** Fails when the claim is being deleted, so getSandbox() does not attach to it. */
+function assertNotTerminating(claim: unknown, claimName: string): void {
+  const metadata =
+    ((claim as Record<string, unknown> | undefined)?.metadata as
+      | Record<string, unknown>
+      | undefined) ?? {};
+  if (metadata.deletionTimestamp) {
+    throw new SandboxNotFoundError(
+      `SandboxClaim '${claimName}' is terminating.`,
     );
   }
 }
@@ -831,6 +851,8 @@ export class SandboxClient {
           { cause: err },
         );
       }
+      // The claim still exists, so the handle stays registered for cleanup.
+      assertNotTerminating(claimObj, claimName);
 
       // Detect sandboxRef name change since the handle was cached.
       const claimStatus =
@@ -897,8 +919,9 @@ export class SandboxClient {
     }
 
     // Verify the claim exists in Kubernetes
+    let claim: unknown;
     try {
-      await this.customObjectsApi.getNamespacedCustomObject({
+      claim = await this.customObjectsApi.getNamespacedCustomObject({
         group: CLAIM_API_GROUP,
         version: CLAIM_API_VERSION,
         namespace: ns,
@@ -918,6 +941,7 @@ export class SandboxClient {
         { cause: err },
       );
     }
+    assertNotTerminating(claim, claimName);
 
     const { sandboxTracingManager, sandboxTracer } =
       await this.beginSandboxTracing();
@@ -935,6 +959,10 @@ export class SandboxClient {
           ? opts.resolveTimeout * 1000
           : undefined,
         opts?.waitForReady ?? true,
+        // Pins the wait to this claim, so it also fails if the claim starts
+        // terminating or is replaced before it resolves.
+        (claim as Record<string, Record<string, unknown>> | undefined)?.metadata
+          ?.uid as string | undefined,
       );
     } catch (err) {
       sandboxTracingManager?.endLifecycleSpan();

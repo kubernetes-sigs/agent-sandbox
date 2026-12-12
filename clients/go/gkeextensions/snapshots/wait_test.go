@@ -36,14 +36,14 @@ func TestPatchRestoreAnnotation(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: "default"},
 	})
 	ctx := context.Background()
-	if err := patchRestoreAnnotation(ctx, ext.ExtensionsV1beta1(), "default", "claim-1", "snap-a"); err != nil {
+	if _, err := patchRestoreAnnotation(ctx, ext.ExtensionsV1beta1(), "default", "claim-1", "snap-a"); err != nil {
 		t.Fatalf("set: %v", err)
 	}
 	claim, _ := ext.ExtensionsV1beta1().SandboxClaims("default").Get(ctx, "claim-1", metav1.GetOptions{})
 	if claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation] != "snap-a" {
 		t.Fatalf("annotation not set: %v", claim.Spec.AdditionalPodMetadata.Annotations)
 	}
-	if err := patchRestoreAnnotation(ctx, ext.ExtensionsV1beta1(), "default", "claim-1", ""); err != nil {
+	if _, err := patchRestoreAnnotation(ctx, ext.ExtensionsV1beta1(), "default", "claim-1", ""); err != nil {
 		t.Fatalf("clear: %v", err)
 	}
 	claim, _ = ext.ExtensionsV1beta1().SandboxClaims("default").Get(ctx, "claim-1", metav1.GetOptions{})
@@ -63,11 +63,11 @@ func TestWaitForRestoreAnnotation(t *testing.T) {
 	ctx := context.Background()
 
 	// Absent already: waiting for absence succeeds immediately.
-	if err := waitForRestoreAnnotation(ctx, cs.AgentsV1beta1(), "default", "sb-1", ""); err != nil {
+	if _, err := waitForRestoreAnnotation(ctx, cs.AgentsV1beta1(), "default", "sb-1", ""); err != nil {
 		t.Fatalf("absence: %v", err)
 	}
 	// Waiting for a value that never lands times out.
-	err := waitForRestoreAnnotation(ctx, cs.AgentsV1beta1(), "default", "sb-1", "snap-a")
+	_, err := waitForRestoreAnnotation(ctx, cs.AgentsV1beta1(), "default", "sb-1", "snap-a")
 	if !errors.Is(err, sandbox.ErrTimeout) {
 		t.Fatalf("err = %v, want sandbox.ErrTimeout", err)
 	}
@@ -76,7 +76,7 @@ func TestWaitForRestoreAnnotation(t *testing.T) {
 	if _, err := cs.AgentsV1beta1().Sandboxes("default").Update(ctx, cr, metav1.UpdateOptions{}); err != nil {
 		t.Fatalf("update: %v", err)
 	}
-	if err := waitForRestoreAnnotation(ctx, cs.AgentsV1beta1(), "default", "sb-1", "snap-a"); err != nil {
+	if _, err := waitForRestoreAnnotation(ctx, cs.AgentsV1beta1(), "default", "sb-1", "snap-a"); err != nil {
 		t.Fatalf("present: %v", err)
 	}
 }

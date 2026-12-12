@@ -51,6 +51,9 @@ type Engine struct {
 
 	closeCtx    context.Context // canceled by beginClose to abort in-flight Creates
 	closeCancel context.CancelFunc
+
+	// Wrappers sharing this engine serialize Resume and Restore with lifecycleMu.
+	pendingRestore *restorePin
 }
 
 func newEngine(k8s *sandbox.K8sHelper, namespace, sandboxName string, log logr.Logger) *Engine {

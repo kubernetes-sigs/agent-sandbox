@@ -1420,6 +1420,42 @@ func TestWaitForSandboxReady_FailsFastOnTerminalSandbox(t *testing.T) {
 	}
 }
 
+func TestWaitForSandboxReady_WatchForbidden(t *testing.T) {
+	pending := newOperatingModeCR("target", sandboxv1beta1.SandboxOperatingModeRunning)
+	sb, agentsCS := newSuspendTestSandbox(t, pending, false)
+	forbidden := k8serrors.NewForbidden(sandboxGVR.GroupResource(), "", errors.New("watch permission denied"))
+	agentsCS.PrependWatchReactor("sandboxes", ktesting.DefaultWatchReactor(nil, forbidden))
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err := sb.k8s.WaitForSandboxReady(ctx, pending.Name, pending.Namespace)
+	if !k8serrors.IsForbidden(err) || !strings.Contains(err.Error(), "watch sandbox default/target") {
+		t.Fatalf("got %v, want Forbidden with watch operation and sandbox identity", err)
+	}
+}
+
+func TestWaitForSandboxReady_RetriesWatchOnServiceUnavailable(t *testing.T) {
+	pending := newOperatingModeCR("target", sandboxv1beta1.SandboxOperatingModeRunning)
+	sb, agentsCS := newSuspendTestSandbox(t, pending, false)
+	fw := watch.NewRaceFreeFake()
+	defer fw.Stop()
+	firstWatch := true
+	agentsCS.PrependWatchReactor("sandboxes", func(ktesting.Action) (bool, watch.Interface, error) {
+		if firstWatch {
+			firstWatch = false
+			return true, nil, k8serrors.NewServiceUnavailable("API temporarily unavailable")
+		}
+		fw.Modify(readySandbox(pending.Name))
+		return true, fw, nil
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := sb.k8s.WaitForSandboxReady(ctx, pending.Name, pending.Namespace); err != nil {
+		t.Fatalf("WaitForSandboxReady() after ServiceUnavailable: %v", err)
+	}
+}
+
 // TestWaitForSandboxReady_UsesSandboxName verifies the ready check uses the
 // resolved sandbox name, not the claim name.
 func TestWaitForSandboxReady_UsesSandboxName(t *testing.T) {

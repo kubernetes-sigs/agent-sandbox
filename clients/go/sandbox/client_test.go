@@ -1220,6 +1220,8 @@ func TestClaimFailure(t *testing.T) {
 		{"ReconcilerError", nil},
 		// Transient while the Pod is being deleted. The outcome is on Finished.
 		{sandboxv1beta1.SandboxReasonPodTerminating, nil},
+		// Not terminal: once the Pod ends, the controller creates a new PVC.
+		{sandboxv1beta1.SandboxReasonPVCTerminating, nil},
 	} {
 		t.Run(tc.reason, func(t *testing.T) {
 			err := claimFailure(claimNotReady("c", tc.reason))
@@ -1375,6 +1377,9 @@ func TestSandboxFailure(t *testing.T) {
 	}
 	if err := sandboxFailure(notReady(sandboxv1beta1.SandboxReasonPodTerminating)); err != nil {
 		t.Fatalf("expected no failure while the Pod is terminating, got: %v", err)
+	}
+	if err := sandboxFailure(notReady(sandboxv1beta1.SandboxReasonPVCTerminating)); err != nil {
+		t.Fatalf("expected no failure while a PVC is terminating, got: %v", err)
 	}
 	stale := notReady("PodFailed")
 	stale.Status.Conditions[0].ObservedGeneration = 1

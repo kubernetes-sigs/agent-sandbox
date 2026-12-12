@@ -1357,6 +1357,19 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 			continue
 		}
 
+		// Never hand out a member whose data is going away, not even as the
+		// unready fallback. A member whose PVC is terminating still has a
+		// running Pod with PodIPs, so the checks below would accept it, and the
+		// claim would start on a disk that is removed once that Pod ends. Keep
+		// the member queued instead of dropping it, so that it is offered again
+		// if it recovers. The pool replaces it once it stays not Ready past the
+		// pool's readiness grace period.
+		if reason, ending := sandboxEndingReason(adopted); ending {
+			logger.V(4).Info("Skipping candidate whose data is going away", "sandbox", adopted.Name, "warmPool", claim.Spec.WarmPoolRef.Name, "reason", reason)
+			skipped = append(skipped, adoptedKey)
+			continue
+		}
+
 		// Enforce blueprint version consistency only under the Recreate strategy (issue #764).
 		recreate, expectedHash, expectedTemplate, err := resolveRecreate()
 		if err != nil {
@@ -1829,6 +1842,21 @@ func (r *SandboxClaimReconciler) removeAssignedSandboxReference(ctx context.Cont
 		return nil
 	}
 	return err
+}
+
+// sandboxEndingReason returns the Sandbox's Ready reason when that reason
+// says the Sandbox is about to lose what a claim would rely on, so a claim
+// must not adopt it.
+func sandboxEndingReason(sb *v1beta1.Sandbox) (string, bool) {
+	ready := meta.FindStatusCondition(sb.Status.Conditions, string(v1beta1.SandboxConditionReady))
+	if ready == nil || ready.Status == metav1.ConditionTrue {
+		return "", false
+	}
+	switch ready.Reason {
+	case v1beta1.SandboxReasonPVCTerminating:
+		return ready.Reason, true
+	}
+	return "", false
 }
 
 // isSandboxReady checks if a sandbox has Ready=True condition.

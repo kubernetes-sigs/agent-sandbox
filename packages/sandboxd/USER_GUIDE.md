@@ -570,7 +570,9 @@ The Python gRPC path requires the `grpc` extra: `pip install k8s-agent-sandbox[g
   is already trusted to name the command, so whoever can call the API can run
   a command as any user in the range. Code inside the sandbox must not be able
   to make that call, so `sandboxd` starts with these flags only when it has
-  `--auth-token-sha256`, which keeps the token out of the sandbox. See
+  `--auth-token-sha256`, which keeps the token out of the sandbox. The file
+  API still runs as the daemon's user, root, and a named user can redirect it
+  with a symbolic link. See
   [Running a command as another user](#running-a-command-as-another-user).
 
 ## Client authentication
@@ -731,19 +733,29 @@ runs, run `kill -9 -1` as that user.
 
 The REST file API does not take a user. It reads and writes as the daemon's
 own user, which is root with these flags, and it follows symbolic links that
-stay inside `--root-dir`.
+stay inside `--root-dir`. A named user can create such a link wherever it may
+write, so a file API call on a path that a named user can write to is not
+safe:
 
-- With only the four capabilities, file modes apply to it as they do to any
-  other user. It cannot read a file that only its owner may read, and it
-  cannot write into a directory that only its owner may write to. A file it
-  creates belongs to root.
+- Root owns the files and directories that the file API creates, and any
+  others that the image or the daemon placed under `--root-dir`. With only
+  the four capabilities, root still passes the owner check on them. A named
+  user can point a symbolic link at a root-owned file or directory, and a
+  file API call on the link reads that file, even one with mode `0600`,
+  replaces it, or creates a file in that directory, although the user itself
+  could do none of these.
 - With `CAP_DAC_OVERRIDE`, which a container holds unless it drops it, the
-  file API ignores file modes. A user can then point a symbolic link at
-  another user's file, and a file API call on the link reads or replaces that
-  file.
+  file API also ignores the modes of other users' files. A link then lets a
+  named user read or replace any file under `--root-dir`.
+- With only the four capabilities, the file API cannot read a file that only
+  another non-root user may read, and cannot write into a directory that only
+  another non-root user may write to.
 
-Until the file API takes a user, read and write a user's files with a command
-that runs as that user, for example `cat` or `tee`.
+Until the file API takes a user, do not call it on a path that passes through
+a directory a named user can write to. Read and write a user's files with a
+command that runs as that user, for example `cat` or `tee`. Keep a file that a
+named user must not read or change outside `--root-dir`, or give it an owner
+other than root and a mode that keeps the named users out.
 
 A runtime that predates `ProcessConfig.user` ignores the field and runs the
 command as its own user. Before relying on the field, confirm that the runtime

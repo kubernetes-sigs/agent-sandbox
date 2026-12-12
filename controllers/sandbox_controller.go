@@ -90,8 +90,10 @@ const (
 //   - metadata.finalizers: never read on Pods by any controller in this repo
 //     (the sandboxes/finalizers RBAC is for the Sandbox CR itself, not Pods).
 //     Stripping is safe and saves a trivial amount of memory.
-//   - spec: the only spec field any controller reads is spec.nodeName
-//     (propagated to Sandbox status), so it is the only field preserved. The
+//   - spec: the only spec fields any controller reads are spec.nodeName
+//     (propagated to Sandbox status) and spec.restartPolicy (whether an exited
+//     container will be restarted, for the crash-loop message), so they are
+//     the only fields preserved. The
 //     pod spec the controller WRITES is built from the Sandbox's PodTemplate
 //     (reconcilePod's create path), never from the cached pod, and every pod write in this
 //     repo is a metadata-only merge patch diffed against the same transformed
@@ -109,7 +111,7 @@ func PodCacheTransform(obj any) (any, error) {
 	}
 	pod.ManagedFields = nil
 	pod.Finalizers = nil
-	pod.Spec = corev1.PodSpec{NodeName: pod.Spec.NodeName}
+	pod.Spec = corev1.PodSpec{NodeName: pod.Spec.NodeName, RestartPolicy: pod.Spec.RestartPolicy}
 	return pod, nil
 }
 
@@ -865,12 +867,17 @@ var startingWaitingReasons = map[string]bool{
 // podContainerIssue describes the first container of pod that cannot start, or
 // "" if there is none. Init containers come first because they gate the rest.
 func podContainerIssue(pod *corev1.Pod) string {
-	restartOnFailure := pod.Spec.RestartPolicy != corev1.RestartPolicyNever
+	policy := pod.Spec.RestartPolicy
+	// The apiserver defaults an empty policy to Always.
+	if policy == "" {
+		policy = corev1.RestartPolicyAlways
+	}
+	restartOnFailure := policy != corev1.RestartPolicyNever
 	// Init containers run to completion, so only a failed one is restarted.
 	if issue := containerIssue("init container", pod.Status.InitContainerStatuses, restartOnFailure, false); issue != "" {
 		return issue
 	}
-	return containerIssue("container", pod.Status.ContainerStatuses, restartOnFailure, pod.Spec.RestartPolicy == corev1.RestartPolicyAlways)
+	return containerIssue("container", pod.Status.ContainerStatuses, restartOnFailure, policy == corev1.RestartPolicyAlways)
 }
 
 // containerIssue is built from stable fields only (name, reason, last exit
@@ -911,6 +918,15 @@ func containerIssue(kind string, statuses []corev1.ContainerStatus, restartOnFai
 // kubelet resets its restart backoff (the documented default).
 const crashLoopBackOffResetPeriod = 10 * time.Minute
 
+// ranLongEnoughToResetBackoff reports a run long enough that the kubelet
+// reset the container's restart backoff when it ended. A container that
+// failed to start (StartError) reports StartedAt as the Unix epoch, so its run
+// length says nothing about a backoff reset.
+func ranLongEnoughToResetBackoff(terminated *corev1.ContainerStateTerminated) bool {
+	started := terminated.StartedAt
+	return started.Unix() > 0 && terminated.FinishedAt.Sub(started.Time) >= crashLoopBackOffResetPeriod
+}
+
 // restartingExit returns the current termination of a container that has
 // restarted before and that the kubelet will restart again, or nil. The first
 // exit is not reported: the kubelet restarts it without a backoff. Neither is
@@ -921,9 +937,7 @@ func restartingExit(cs corev1.ContainerStatus, restartOnFailure, restartOnSucces
 	if terminated == nil || cs.RestartCount == 0 {
 		return nil
 	}
-	// A container that failed to start (StartError) reports StartedAt as the
-	// Unix epoch, so its run length says nothing about a backoff reset.
-	if started := terminated.StartedAt; started.Unix() > 0 && terminated.FinishedAt.Sub(started.Time) >= crashLoopBackOffResetPeriod {
+	if ranLongEnoughToResetBackoff(terminated) {
 		return nil
 	}
 	if (terminated.ExitCode == 0 && !restartOnSuccess) || (terminated.ExitCode != 0 && !restartOnFailure) {
@@ -946,11 +960,7 @@ func restartedBeforeStarting(cs corev1.ContainerStatus) bool {
 	if cs.State.Running == nil || cs.Started == nil || *cs.Started || cs.RestartCount < 2 || last == nil {
 		return false
 	}
-	// As in restartingExit: a StartError run says nothing about a backoff reset.
-	if started := last.StartedAt; started.Unix() > 0 && last.FinishedAt.Sub(started.Time) >= crashLoopBackOffResetPeriod {
-		return false
-	}
-	return true
+	return !ranLongEnoughToResetBackoff(last)
 }
 
 // crashLoopIssue is the message for a crash-looping container, shared by the

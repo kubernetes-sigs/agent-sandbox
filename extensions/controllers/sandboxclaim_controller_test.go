@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -10269,4 +10270,72 @@ func TestSandboxClaimStatusBindingCacheLag(t *testing.T) {
 	require.NoError(t, cachedClient.Get(ctx, req.NamespacedName, &updated))
 	require.Equal(t, "warm-sb-1", updated.Status.SandboxStatus.Name)
 	require.Equal(t, "warm-sb-1", updated.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation])
+}
+
+func TestSandboxClaimColdCreateInvalidSandboxIsTerminal(t *testing.T) {
+	scheme := newScheme(t)
+	claimName := strings.Repeat("a", 64)
+
+	template := &extensionsv1beta1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
+		Spec: extensionsv1beta1.SandboxTemplateSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+			PodTemplate: sandboxv1beta1.PodTemplate{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
+			},
+			Service: ptr.To(true), // nolint:modernize
+		}},
+	}
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pool", Namespace: "default"},
+		Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+			Replicas:    ptr.To(int32(0)), // nolint:modernize
+			TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: "test-template"},
+		},
+	}
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default", UID: "claim-uid"},
+		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-pool"}},
+	}
+
+	creates := 0
+	fakeClient := interceptor.NewClient(
+		fake.NewClientBuilder().WithScheme(scheme).WithObjects(template, warmPool, claim).WithStatusSubresource(claim).Build(),
+		interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*sandboxv1beta1.Sandbox); ok {
+					creates++
+					return k8errors.NewInvalid(
+						schema.GroupKind{Group: sandboxv1beta1.GroupVersion.Group, Kind: "Sandbox"},
+						obj.GetName(),
+						field.ErrorList{field.Invalid(field.NewPath("metadata", "name"), obj.GetName(),
+							"metadata.name must not exceed 63 characters when spec.service is true")},
+					)
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		},
+	)
+
+	reconciler := &SandboxClaimReconciler{
+		Client:           fakeClient,
+		Scheme:           scheme,
+		Recorder:         events.NewFakeRecorder(10),
+		Tracer:           asmetrics.NewNoOp(),
+		WarmSandboxQueue: queue.NewSimpleSandboxQueue(),
+	}
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: claimName, Namespace: "default"}}
+
+	res, err := reconciler.Reconcile(context.Background(), req)
+	require.Equal(t, 1, creates, "expected one Sandbox create attempt")
+	require.NoError(t, err, "a create the API server rejects as Invalid can't succeed on retry, so Reconcile must not return it")
+	require.True(t, res.IsZero(), "expected no requeue, got %+v", res)
+
+	updated := &extensionsv1beta1.SandboxClaim{}
+	require.NoError(t, fakeClient.Get(context.Background(), req.NamespacedName, updated))
+	ready := meta.FindStatusCondition(updated.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, metav1.ConditionFalse, ready.Status)
+	require.Equal(t, sandboxv1beta1.SandboxReasonInvalidConfiguration, ready.Reason,
+		"SDKs treat InvalidConfiguration as terminal and ReconcilerError as transient")
+	require.Contains(t, ready.Message, "must not exceed 63 characters")
 }

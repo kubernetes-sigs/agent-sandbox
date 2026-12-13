@@ -77,6 +77,9 @@ var ErrInvalidMetadata = errors.New("invalid additionalPodMetadata")
 // ErrSandboxNotOwned indicates the Sandbox exists but is not controlled by this claim.
 var ErrSandboxNotOwned = errors.New("sandbox not owned by this claim")
 
+// ErrSandboxInvalid indicates the API server rejected the claim's Sandbox as invalid.
+var ErrSandboxInvalid = errors.New("sandbox rejected as invalid")
+
 // ErrWarmPoolNotFound is a sentinel error indicating a SandboxWarmPool was not found.
 var ErrWarmPoolNotFound = errors.New("SandboxWarmPool not found")
 
@@ -197,6 +200,7 @@ var ErrVolumeClaimTemplatesInvalid = errors.New("invalid volume claim templates"
 var suppressErrors = []error{
 	ErrInvalidMetadata,
 	ErrSandboxNotOwned,
+	ErrSandboxInvalid,
 	ErrEnvVarsInjectionRejected,
 	ErrVolumeClaimTemplatesDisallowed,
 	ErrVolumeClaimTemplatesOverrideForbidden,
@@ -1038,6 +1042,15 @@ func (r *SandboxClaimReconciler) computeReadyCondition(claim *extensionsv1beta1.
 				Type:               string(v1beta1.SandboxConditionReady),
 				Status:             metav1.ConditionFalse,
 				Reason:             reason,
+				Message:            err.Error(),
+				ObservedGeneration: claim.Generation,
+			}
+		}
+		if errors.Is(err, ErrSandboxInvalid) {
+			return metav1.Condition{
+				Type:               string(v1beta1.SandboxConditionReady),
+				Status:             metav1.ConditionFalse,
+				Reason:             v1beta1.SandboxReasonInvalidConfiguration,
 				Message:            err.Error(),
 				ObservedGeneration: claim.Generation,
 			}
@@ -2171,6 +2184,10 @@ func (r *SandboxClaimReconciler) createSandbox(ctx context.Context, claim *exten
 			}
 			logger.V(4).Info("Recovered just-created sandbox via authoritative read after AlreadyExists", "claim", claim.Name, "sandbox", liveSandbox.Name)
 			return liveSandbox, nil
+		}
+		if k8errors.IsInvalid(err) {
+			logger.V(4).Info("Refusing to create Sandbox: invalid configuration", "claimName", claim.Name, "error", err)
+			return nil, fmt.Errorf("%w: %w", ErrSandboxInvalid, err)
 		}
 		err = fmt.Errorf("sandbox create error: %w", err)
 		logger.Error(err, "Error creating sandbox for claim", "claimName", claim.Name)

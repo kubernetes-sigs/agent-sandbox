@@ -180,3 +180,12 @@ func TestStartSpanEndFuncEndsSpan(t *testing.T) {
 	require.Len(t, spans, 1)
 	require.False(t, spans[0].EndTime.IsZero(), "end func must call span.End")
 }
+
+func TestSandboxStageLatencyRecording(t *testing.T) {
+	SandboxStageLatency.Reset()
+	RecordSandboxStageLatency(2*time.Second, "default", LaunchTypeCold, "test-tmpl", StagePodReady)
+	require.Equal(t, 1, testutil.CollectAndCount(SandboxStageLatency))
+
+	RecordSandboxStageLatency(-time.Second, "default", LaunchTypeCold, "test-tmpl", StagePodScheduled)
+	require.Equal(t, 1, testutil.CollectAndCount(SandboxStageLatency))
+}

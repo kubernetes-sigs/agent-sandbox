@@ -392,8 +392,9 @@ func TestReconcilePool_OrphanTerminatingCountsAgainstTarget(t *testing.T) {
 	}
 	poolKey := types.NamespacedName{Namespace: poolNamespace, Name: poolName}
 
-	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: poolKey})
+	result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: poolKey})
 	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter, "the pool needs to observe the orphan leaving capacity")
 	require.True(t, r.exp().SatisfiedExpectations(poolKey))
 
 	var sandboxes sandboxv1beta1.SandboxList

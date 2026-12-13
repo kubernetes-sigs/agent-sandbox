@@ -36,6 +36,9 @@ import (
 
 const defaultSnapshotTimeout = 180 * time.Second
 
+// triggerPrefixLimit leaves 25 bytes for the "-<timestamp>-<8 hex>" suffix.
+const triggerPrefixLimit = 38
+
 // Engine manages PodSnapshots for one sandbox. The Sandbox wrapper owns an
 // Engine; callers reach it through Snapshots().
 type Engine struct {
@@ -87,19 +90,64 @@ func (e *Engine) recordTrigger(name string) {
 // sanitizeTriggerName keeps the trigger within the 63-character Kubernetes
 // name limit: the "-<timestamp>-<8 hex>" suffix takes 25 characters.
 func sanitizeTriggerName(name string, now time.Time) string {
-	safe := strings.ReplaceAll(strings.ToLower(name), "_", "-")
-	if len(safe) > 38 {
-		safe = safe[:38]
-	}
-	// Truncation can leave a trailing dot or hyphen; Kubernetes names must
-	// start and end alphanumeric.
-	safe = strings.Trim(safe, "-.")
-	if safe == "" {
-		safe = "snap"
-	}
+	safe := sanitizeTriggerPrefix(name)
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	return fmt.Sprintf("%s-%s-%s", safe, now.UTC().Format("20060102-150405"), hex.EncodeToString(b[:]))
+}
+
+// sanitizeTriggerPrefix normalizes arbitrary input to a DNS-1123 subdomain
+// prefix. The fixed buffer bounds memory independently of the input size.
+func sanitizeTriggerPrefix(name string) string {
+	var prefix [triggerPrefixLimit]byte
+	length := 0
+	var separator byte
+
+	for i := range len(name) {
+		c := name[i]
+		var normalized byte
+		switch {
+		case c >= 'A' && c <= 'Z':
+			normalized = c - 'A' + 'a'
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9':
+			normalized = c
+		default:
+			if length == 0 {
+				continue
+			}
+			// A dot wins over every other separator so valid labels survive
+			// inputs such as "my_.v1" and "foo-.bar".
+			if c == '.' {
+				separator = '.'
+			} else if separator == 0 {
+				separator = '-'
+			}
+			continue
+		}
+
+		needed := 1
+		if separator != 0 {
+			needed++
+		}
+		if length+needed > len(prefix) {
+			break
+		}
+		if separator != 0 {
+			prefix[length] = separator
+			length++
+			separator = 0
+		}
+		prefix[length] = normalized
+		length++
+		if length == len(prefix) {
+			break
+		}
+	}
+
+	if length == 0 {
+		return "snap"
+	}
+	return string(prefix[:length])
 }
 
 // Create triggers a snapshot of the sandbox's current pod and waits for the

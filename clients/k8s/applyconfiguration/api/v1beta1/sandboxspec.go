@@ -45,6 +45,13 @@ type SandboxSpecApplyConfiguration struct {
 	// actually up (see SandboxConditionReady).
 	// Defaults to Running if not specified.
 	OperatingMode *apiv1beta1.SandboxOperatingMode `json:"operatingMode,omitempty"`
+	// disruptionProtection makes the controller create a PodDisruptionBudget that
+	// selects only this Sandbox's Pod and requires it to stay available, for the
+	// requested duration. The controller removes the PodDisruptionBudget when the period
+	// ends, when this field is removed, and when the Sandbox expires or is deleted.
+	// Progress is reported by the DisruptionProtected condition and
+	// status.disruptionProtection.
+	DisruptionProtection *DisruptionProtectionApplyConfiguration `json:"disruptionProtection,omitempty"`
 }
 
 // SandboxSpecApplyConfiguration constructs a declarative configuration of the SandboxSpec type for use with
@@ -119,5 +126,13 @@ func (b *SandboxSpecApplyConfiguration) WithShutdownPolicy(value apiv1beta1.Shut
 // If called multiple times, the OperatingMode field is set to the value of the last call.
 func (b *SandboxSpecApplyConfiguration) WithOperatingMode(value apiv1beta1.SandboxOperatingMode) *SandboxSpecApplyConfiguration {
 	b.OperatingMode = &value
+	return b
+}
+
+// WithDisruptionProtection sets the DisruptionProtection field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the DisruptionProtection field is set to the value of the last call.
+func (b *SandboxSpecApplyConfiguration) WithDisruptionProtection(value *DisruptionProtectionApplyConfiguration) *SandboxSpecApplyConfiguration {
+	b.DisruptionProtection = value
 	return b
 }

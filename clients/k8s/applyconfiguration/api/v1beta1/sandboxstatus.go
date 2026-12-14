@@ -46,6 +46,9 @@ type SandboxStatusApplyConfiguration struct {
 	// nodeName is the name of the node where the underlying pod is scheduled.
 	// Like podIPs, it is cleared whenever the pod is absent (e.g. while suspended).
 	NodeName *string `json:"nodeName,omitempty"`
+	// disruptionProtection reports the period of the PodDisruptionBudget requested
+	// by spec.disruptionProtection. It is cleared when that field is removed.
+	DisruptionProtection *DisruptionProtectionStatusApplyConfiguration `json:"disruptionProtection,omitempty"`
 }
 
 // SandboxStatusApplyConfiguration constructs a declarative configuration of the SandboxStatus type for use with
@@ -106,5 +109,13 @@ func (b *SandboxStatusApplyConfiguration) WithPodIPs(values ...string) *SandboxS
 // If called multiple times, the NodeName field is set to the value of the last call.
 func (b *SandboxStatusApplyConfiguration) WithNodeName(value string) *SandboxStatusApplyConfiguration {
 	b.NodeName = &value
+	return b
+}
+
+// WithDisruptionProtection sets the DisruptionProtection field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the DisruptionProtection field is set to the value of the last call.
+func (b *SandboxStatusApplyConfiguration) WithDisruptionProtection(value *DisruptionProtectionStatusApplyConfiguration) *SandboxStatusApplyConfiguration {
+	b.DisruptionProtection = value
 	return b
 }

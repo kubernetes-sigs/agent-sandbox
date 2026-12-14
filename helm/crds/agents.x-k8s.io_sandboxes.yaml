@@ -38,6 +38,16 @@ spec:
             type: object
           spec:
             properties:
+              disruptionProtection:
+                properties:
+                  duration:
+                    type: string
+                    x-kubernetes-validations:
+                    - message: duration must be greater than 0s and at most 24h
+                      rule: duration(self) > duration('0s') && duration(self) <= duration('24h')
+                required:
+                - duration
+                type: object
               failedPodPolicy:
                 default: Retain
                 enum:
@@ -4153,6 +4163,12 @@ spec:
                   - type
                   type: object
                 type: array
+              disruptionProtection:
+                properties:
+                  protectedUntil:
+                    format: date-time
+                    type: string
+                type: object
               nodeName:
                 type: string
               podIPs:

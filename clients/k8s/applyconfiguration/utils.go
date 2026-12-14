@@ -30,6 +30,10 @@ import (
 func ForKind(kind schema.GroupVersionKind) interface{} {
 	switch kind {
 	// Group=agents.x-k8s.io, Version=v1beta1
+	case v1beta1.SchemeGroupVersion.WithKind("DisruptionProtection"):
+		return &apiv1beta1.DisruptionProtectionApplyConfiguration{}
+	case v1beta1.SchemeGroupVersion.WithKind("DisruptionProtectionStatus"):
+		return &apiv1beta1.DisruptionProtectionStatusApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("EmbeddedObjectMetadata"):
 		return &apiv1beta1.EmbeddedObjectMetadataApplyConfiguration{}
 	case v1beta1.SchemeGroupVersion.WithKind("Lifecycle"):

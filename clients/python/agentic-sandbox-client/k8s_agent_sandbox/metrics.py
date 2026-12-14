@@ -37,8 +37,8 @@ class _LatencyObserver:
 class _LatencyMetric:
     """A latency exported as the deprecated ``<name>_ms`` and as ``<name>_seconds``.
 
-    Dual-emitting lets dashboards move to ``_seconds``, which the Go and
-    TypeScript SDKs already use, before the ``_ms`` histogram is removed.
+    Dual-emitting lets dashboards move to ``_seconds``, which the TypeScript
+    SDK already uses, before the ``_ms`` histogram is removed.
     """
 
     def __init__(self, name: str, documentation: str, labelnames: list[str]) -> None:
@@ -54,6 +54,10 @@ class _LatencyMetric:
             labelnames,
             buckets=_LATENCY_BUCKETS_SECONDS,
         )
+
+    @property
+    def ms(self) -> Histogram:
+        return self._ms
 
     def labels(self, **labels: str) -> _LatencyObserver:
         return _LatencyObserver(self._ms.labels(**labels), self._seconds.labels(**labels))
@@ -82,6 +86,12 @@ sandbox_client_restore_latency = _LatencyMetric(
     'Latency of restoring the sandbox from a snapshot',
     ['status'],
 )
+
+# Deprecated aliases: observing these records milliseconds only.
+sandbox_client_discovery_latency_ms = sandbox_client_discovery_latency.ms
+sandbox_client_suspend_latency_ms = sandbox_client_suspend_latency.ms
+sandbox_client_resume_latency_ms = sandbox_client_resume_latency.ms
+sandbox_client_restore_latency_ms = sandbox_client_restore_latency.ms
 
 
 @contextmanager

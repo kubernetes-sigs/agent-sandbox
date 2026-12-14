@@ -100,6 +100,12 @@ class TestMetrics(unittest.TestCase):
         self.assertAlmostEqual(sample('sandbox_client_suspend_latency_seconds_sum'), before_s + 1.5)
         self.assertEqual(sample('sandbox_client_suspend_latency_seconds_count'), before_count + 1)
 
+    def test_deprecated_ms_names_still_importable(self):
+        from k8s_agent_sandbox import metrics
+        for kind in ('discovery', 'suspend', 'resume', 'restore'):
+            old = getattr(metrics, f'sandbox_client_{kind}_latency_ms')
+            self.assertIs(old, getattr(metrics, f'sandbox_client_{kind}_latency').ms)
+
     def test_direct_connection_no_metric(self):
         config = SandboxDirectConnectionConfig(api_url="http://preconfigured.com")
         strategy = DirectConnectionStrategy(config)

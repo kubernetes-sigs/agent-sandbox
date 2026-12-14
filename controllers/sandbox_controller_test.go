@@ -10523,7 +10523,7 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		sb := disruptionProtectionSandbox()
 		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{
 			Name: "protected", Namespace: "default",
-			CreationTimestamp: metav1.NewTime(time.Now().Add(-2 * time.Hour)),
+			Annotations: map[string]string{disruptionProtectionEndAnnotation: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)},
 		}}
 		require.NoError(t, ctrl.SetControllerReference(sb, pdb, Scheme))
 		r := newReconciler(sb, pdb)
@@ -10533,6 +10533,39 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		after, cond := condition(t, r)
 		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionExpired, cond.Reason)
 		require.WithinDuration(t, time.Now().Add(-time.Hour), after.Status.DisruptionProtection.EndTime.Time, time.Minute)
+	})
+
+	t.Run("a changed duration does not move the end of a recovered period", func(t *testing.T) {
+		sb := disruptionProtectionSandbox()
+		sb.Spec.DisruptionProtection.DurationSeconds = 86400
+		end := time.Now().Add(10 * time.Minute).UTC()
+		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{
+			Name: "protected", Namespace: "default",
+			Annotations: map[string]string{disruptionProtectionEndAnnotation: end.Format(time.RFC3339Nano)},
+		}}
+		require.NoError(t, ctrl.SetControllerReference(sb, pdb, Scheme))
+		r := newReconciler(sb, pdb)
+		_, err := reconcile(t, r)
+		require.NoError(t, err)
+		after, _ := condition(t, r)
+		require.WithinDuration(t, end, after.Status.DisruptionProtection.EndTime.Time, time.Second)
+	})
+
+	t.Run("an Active condition drops when the Pod reconcile fails", func(t *testing.T) {
+		sb := disruptionProtectionSandbox()
+		r := newReconciler(sb)
+		_, err := reconcile(t, r)
+		require.NoError(t, err)
+		_, cond := condition(t, r)
+		require.Equal(t, metav1.ConditionTrue, cond.Status)
+
+		stored := &sandboxv1beta1.Sandbox{}
+		require.NoError(t, r.Get(ctx, key, stored))
+		_, err = r.reconcileDisruptionProtection(ctx, stored, NameHash("protected"), errors.New("label patch failed"))
+		require.NoError(t, err)
+		cond = meta.FindStatusCondition(stored.Status.Conditions, string(sandboxv1beta1.SandboxConditionDisruptionProtected))
+		require.Equal(t, metav1.ConditionFalse, cond.Status)
+		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionFailed, cond.Reason)
 	})
 
 	t.Run("sandbox expiry removes the PodDisruptionBudget", func(t *testing.T) {

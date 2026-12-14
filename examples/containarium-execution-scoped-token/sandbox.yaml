@@ -17,14 +17,7 @@
 # :8080. Everything the example runs inside the box goes through
 # ProcessService.
 #
-# Image: sandboxd has no released image yet — see the README section "Why
-# sandboxd is built locally". run-test-kind.sh builds packages/sandboxd/
-# Dockerfile and `kind load`s it under this exact tag before applying this
-# manifest; it is never pulled from a registry (imagePullPolicy: Never), so
-# applying this file outside that script needs the same build-and-load step
-# done by hand. The earlier approach pinned a k8s-staging-images digest, but
-# that registry is periodically garbage-collected — a digest pin there still
-# eventually 404s, so the example does not depend on it.
+# Image: a sandboxd release image. See the README section "Image pins".
 apiVersion: agents.x-k8s.io/v1beta1
 kind: Sandbox
 metadata:
@@ -52,8 +45,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: sandboxd
-          image: sandboxd:execution-scoped-token-local
-          imagePullPolicy: Never
+          image: registry.k8s.io/agent-sandbox/sandboxd:v1.0.14
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

@@ -43,6 +43,8 @@ The `extensions` module provides additional CRDs and controllers that build on t
 
 agent-sandbox follows the Kubernetes controller pattern. Users create a Sandbox custom resource, and the controller manages the underlying runtime resources.
 
+To see how Agent Sandbox fits with isolation runtimes below it, higher-level tools above it, and related projects, read [Scope and Layering](docs/scope-and-layering.md).
+
 ### Architecture Diagram
 
 ```mermaid

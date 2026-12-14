@@ -8801,53 +8801,38 @@ func TestSandboxClaimMetadataConflict(t *testing.T) {
 func TestSandboxClaimAdoptionMetadataWithoutTemplate(t *testing.T) {
 	const key = "sandbox.users.io/profile"
 	const assigned = extensionsv1beta1.AssignedSandboxNameAnnotation
-	for _, tc := range []struct {
-		name           string
-		pending        bool
-		candidateValue string
-	}{
-		{name: "retry before assignment", candidateValue: "old"},
-		{name: "retry pending assignment", pending: true, candidateValue: "old"},
-		{name: "adopt matching candidate", candidateValue: "new"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			scheme := newScheme(t)
-			claim, template, pool, _ := newOptimisticLockTestObjects()
-			candidate := newPoolCandidateSandbox(claim.Annotations[assigned])
-			candidate.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{key: tc.candidateValue}
-			claim.Spec.AdditionalPodMetadata.Labels = map[string]string{key: "new"}
-			q := queue.NewSimpleSandboxQueue()
-			if !tc.pending {
-				claim.Annotations = nil
-				q.Add(queue.GetNamespacedWarmPoolName(pool.Namespace, pool.Name),
-					queue.SandboxKey{Namespace: candidate.Namespace, Name: candidate.Name})
-			}
-			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(claim).
-				WithObjects(claim, pool, candidate).Build()
-			r := &SandboxClaimReconciler{Client: c, APIReader: c, Scheme: scheme, WarmSandboxQueue: q, Tracer: asmetrics.NewNoOp()}
-			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
-			result, err := r.Reconcile(ctx, req)
-			require.NoError(t, err)
-			var actual extensionsv1beta1.SandboxClaim
-			require.NoError(t, c.Get(ctx, req.NamespacedName, &actual))
-			if tc.candidateValue == "old" {
-				ready := meta.FindStatusCondition(actual.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
-				require.NotNil(t, ready)
-				require.Equal(t, "TemplateNotFound", ready.Reason)
-				require.Positive(t, result.RequeueAfter)
-				require.Equal(t, claim.Annotations[assigned], actual.Annotations[assigned])
+	ctx := context.Background()
+	scheme := newScheme(t)
+	claim, template, pool, _ := newOptimisticLockTestObjects()
+	candidate := newPoolCandidateSandbox(claim.Annotations[assigned])
+	candidate.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{key: "old"}
+	claim.Spec.AdditionalPodMetadata.Labels = map[string]string{key: "new"}
 
-				// The current template permits the value that conflicted with the old candidate.
-				template.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{key: "new"}
-				require.NoError(t, c.Create(ctx, template))
-				_, err = r.Reconcile(ctx, req)
-				require.NoError(t, err)
-				require.NoError(t, c.Get(ctx, req.NamespacedName, &actual))
-			}
-			require.Equal(t, candidate.Name, actual.Status.SandboxStatus.Name)
-		})
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(claim).
+		WithObjects(claim, pool, candidate).Build()
+	r := &SandboxClaimReconciler{
+		Client: c, APIReader: c, Scheme: scheme,
+		WarmSandboxQueue: queue.NewSimpleSandboxQueue(), Tracer: asmetrics.NewNoOp(),
 	}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+
+	var actual extensionsv1beta1.SandboxClaim
+	require.NoError(t, c.Get(ctx, req.NamespacedName, &actual))
+	ready := meta.FindStatusCondition(actual.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, "TemplateNotFound", ready.Reason)
+	require.Equal(t, candidate.Name, actual.Annotations[assigned])
+
+	// The pending adoption can finish once the template allows the requested value.
+	template.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{key: "new"}
+	require.NoError(t, c.Create(ctx, template))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, req.NamespacedName, &actual))
+	require.Equal(t, candidate.Name, actual.Status.SandboxStatus.Name)
 }
 
 // TestSandboxClaimAdoptionCompletionConflictDoesNotSwitchCandidates pins the

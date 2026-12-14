@@ -1534,30 +1534,20 @@ func (r *SandboxClaimReconciler) validateAdoptionMetadata(ctx context.Context, c
 		return nil
 	}
 
-	var meta *v1beta1.PodMetadata
-	hash := candidate.Labels[sandboxTemplateRefHash]
-	template, templateErr := r.getTemplate(ctx, claim)
-	if templateErr == nil {
-		meta = &template.Spec.PodTemplate.ObjectMeta
-		if hash == "" {
-			hash = SandboxTemplateRefHash(template.Name)
-		}
-	} else {
-		// Match completeAdoption's fallback without modifying the candidate.
-		meta = candidate.Spec.PodTemplate.ObjectMeta.DeepCopy()
-		if meta.Annotations[autoscalerSafeToEvictAnnotation] == "true" {
-			delete(meta.Annotations, autoscalerSafeToEvictAnnotation)
-		}
+	template, err := r.getTemplate(ctx, claim)
+	if err != nil {
+		// completeAdoption handles the fallback when the template is unavailable.
+		return nil
 	}
+
+	meta := &template.Spec.PodTemplate.ObjectMeta
 	meta.Labels = ensureClaimIdentityLabels(meta.Labels, claim)
-	if hash != "" {
-		meta.Labels[sandboxTemplateRefHash] = hash
+	hash := candidate.Labels[sandboxTemplateRefHash]
+	if hash == "" {
+		hash = SandboxTemplateRefHash(template.Name)
 	}
+	meta.Labels[sandboxTemplateRefHash] = hash
 	if err := r.mergePodMetadata(meta, additional); err != nil {
-		// A stale candidate cannot establish a conflict with the current template.
-		if templateErr != nil {
-			return templateErr
-		}
 		return fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
 	}
 	return nil

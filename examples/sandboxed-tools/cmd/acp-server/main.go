@@ -39,7 +39,7 @@ import (
 
 	"k8s.io/klog/v2"
 
-	"sigs.k8s.io/agent-sandbox/examples/agentclientprotocol/pkg/acp"
+	"sigs.k8s.io/agent-sandbox/examples/sandboxed-tools/pkg/acp"
 	"sigs.k8s.io/agent-sandbox/examples/sandboxed-tools/pkg/agent"
 	"sigs.k8s.io/agent-sandbox/examples/sandboxed-tools/pkg/llm"
 	"sigs.k8s.io/agent-sandbox/examples/sandboxed-tools/pkg/sessions"

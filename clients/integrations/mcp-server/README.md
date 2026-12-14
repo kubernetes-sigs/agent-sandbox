@@ -80,6 +80,18 @@ The MCP server exposes the following tools:
     * `namespace` (str)
   * **Returns**: `status` (one of `SandboxReady`, `SandboxNotReady`, or `SandboxNotFound`), `ready` (True only when the `Ready` condition is True), and `message` (the Kubernetes condition message, empty if none is set).
 
+* **`get_sandbox_health`**: Reports whether `sandboxd` is serving inside a sandbox. Requires the sandboxd runtime.
+  * **Arguments**:
+    * `sandbox_claim_name` (str)
+    * `namespace` (str)
+    * `timeout` (int, default: 60)
+  * **Returns**: `healthy` (True only when `sandboxd` is serving requests), `uptime_seconds` (how long `sandboxd` has been running, null when not healthy), and `message` (a short reason when not healthy, empty otherwise).
+  * **Note**: this complements `get_sandbox_status`, which reports Kubernetes readiness. A sandbox whose
+    Pod is Ready can still report `healthy` false here, because `sandboxd` stops serving while it shuts
+    down. That case returns `healthy` false rather than failing, so an agent can decide whether to wait
+    or create a new sandbox. On the legacy python-runtime the tool fails with an error naming the
+    sandboxd requirement.
+
 *(The server also provides a `get_sandboxes` resource to fetch a list of existing sandboxes.)*
 
 ## Configuration
@@ -153,6 +165,78 @@ readinessProbe:
     port: 8000
   initialDelaySeconds: 5
   periodSeconds: 15
+```
+
+## Use with n8n
+
+[n8n](https://n8n.io/) workflows can call the server's tools through n8n's `MCP Client` node. These steps run the server on your machine and n8n in Docker, against a kind cluster.
+
+1. Follow Steps 1 to 7 of the [quickstart](../../../examples/quickstart/README.md) to create a kind cluster with the controller, the `python-warmpool` warm pool in the `agent-sandbox-demo` namespace, and the router.
+
+1. Forward the router to your machine and leave the command running:
+
+   ```bash
+   kubectl port-forward svc/sandbox-router-svc 8080:8080 -n agent-sandbox-system
+   ```
+
+1. In a new terminal, go to the `clients/integrations/mcp-server` directory and create a `.env` file with this content:
+
+   ```.env
+   K8S_SANDBOX_CONNECTION__TYPE=direct
+   K8S_SANDBOX_CONNECTION__API_URL=http://127.0.0.1:8080
+   ```
+
+1. Install and run the server. It listens on all interfaces so that the n8n container can reach it. The server has no authentication, so run it only on a trusted network (see [Security](#security)).
+
+   ```bash
+   python3 -m venv .venv
+   . .venv/bin/activate
+   pip install --no-cache-dir .
+   uvicorn k8s_agent_sandbox_mcp_server.app:app --host 0.0.0.0 --port 8000
+   ```
+
+1. In a new terminal, run n8n:
+
+   ```bash
+   docker volume create n8n_agent_sandbox
+
+   docker run -it --rm \
+    --name n8n \
+    -p 5678:5678 \
+    --add-host=host.docker.internal:host-gateway \
+    -e GENERIC_TIMEZONE="Etc/UTC" \
+    -e TZ="Etc/UTC" \
+    -e N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true \
+    -e N8N_RUNNERS_ENABLED=true \
+    -v n8n_agent_sandbox:/home/node/.n8n \
+    docker.n8n.io/n8nio/n8n
+   ```
+
+1. Open `http://127.0.0.1:5678`, create the owner account, and add an `MCP Client` node to a new workflow. Set `MCP Endpoint URL` to `http://host.docker.internal:8000/mcp` and `Tool` to `create_sandbox`. n8n reads the tool's arguments from the server and shows a field for each one. Set them as follows:
+
+   - `warmpool`: `python-warmpool`
+   - `namespace`: `agent-sandbox-demo`
+
+1. Click `Execute step`, then check that n8n created a SandboxClaim:
+
+   ```bash
+   kubectl get sandboxclaim -n agent-sandbox-demo
+   ```
+
+   The output looks like this:
+
+   ```log
+   NAME                     READY   SANDBOX                 REASON              AGE
+   sandbox-claim-99b54d6a   True    python-warmpool-76vg8   DependenciesReady   3s
+   ```
+
+The server ties each sandbox to the MCP session that created it, and its other tools reject a sandbox from any other session. These steps therefore cover only `create_sandbox`. Another `MCP Client` node can't run tools on this sandbox unless it uses the same MCP session.
+
+To clean up, stop n8n and the server, then delete the cluster and the n8n data:
+
+```bash
+kind delete cluster --name agent-sandbox-demo
+docker volume rm n8n_agent_sandbox
 ```
 
 ## Security

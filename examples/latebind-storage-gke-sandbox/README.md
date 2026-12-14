@@ -119,8 +119,8 @@ kubectl get pods
 Expected Output 
 
 ```shell
-late-bind-warmpool-b8g4w  2/2   Running  0     37s
-late-bind-warmpool-bvvv6  2/2   Running  0     37s
+late-bind-warmpool-b8g4w  1/1   Running  0     37s
+late-bind-warmpool-bvvv6  1/1   Running  0     37s
 storage-node-daemon-9zq5j  1/1   Running  0     8m59s
 ```
 

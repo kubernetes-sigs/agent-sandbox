@@ -4,6 +4,9 @@ Runs [OpenClaw](https://github.com/openclaw/openclaw) inside the Agent Sandbox u
 `SandboxTemplate` + `SandboxWarmPool` + `SandboxClaim` pattern, under gVisor, with a
 persistent workspace PVC. Ships access flows for both kind (NodePort) and GKE (LoadBalancer + IAP tunnel).
 
+To run the same gateway in its own VM on Azure Kubernetes Service (AKS) instead,
+see the [Kata Containers on AKS variant](#kata-containers-on-aks-variant).
+
 ## What you get
 
 - `SandboxTemplate` with `runtimeClassName: gvisor`, an init container that seeds
@@ -15,7 +18,7 @@ persistent workspace PVC. Ships access flows for both kind (NodePort) and GKE (L
   - `kind-service.yaml` — `NodePort` on `30789`, paired with the kind port mapping below.
   - `gke-service.yaml` — `LoadBalancer`, GKE provisions an external IP.
 - `run-test-kind.sh` that applies everything, verifies the gateway via NodePort,
-  and asserts the PVC survives a pod restart.
+  checks that it rejects the warm-pool spare's token, and asserts the PVC survives a pod restart.
 
 ## Prerequisites
 
@@ -56,14 +59,15 @@ For kind, the easiest path is the end-to-end test script:
 
 It pulls the image, loads it into kind, applies the manifests, waits for the
 claim's pod to become ready, checks the gateway via `http://127.0.0.1:30789`,
-and runs the PVC persistence test.
+checks gateway token isolation, and runs the PVC persistence test. If your CNI
+enforces NetworkPolicy on NodePort traffic, allow ingress from the test host to
+the claimed Pod on TCP port 18789 for the duration of the test.
 
 ### Apply manually
 
 ```bash
-TOKEN="$(openssl rand -hex 32)"
 kubectl apply -f openclaw-config.yaml
-sed "s/dummy-token-for-sandbox/${TOKEN}/g" openclaw-template.yaml | kubectl apply -f -
+kubectl apply -f openclaw-template.yaml
 kubectl apply -f openclaw-warmpool.yaml
 kubectl apply -f openclaw-claim.yaml
 kubectl apply -f kind-service.yaml          # or gke-service.yaml on GKE
@@ -153,17 +157,23 @@ Then browse to `http://localhost:18789`. Common failure modes:
 
 ## Retrieve the gateway token
 
-Whichever access path you took, the UI will prompt for a token. The value is
-the random string `sed` injected into the template's `OPENCLAW_GATEWAY_TOKEN`
-env var at apply time. Pull it back out of the running pod:
+On first startup, each OpenClaw gateway generates a random token and saves it
+in its Pod's writable config. Once the gateway is ready, retrieve the token
+from the Pod belonging to your claim:
 
 ```bash
 SANDBOX_NAME=$(kubectl get sandboxclaim openclaw-sandbox-claim -o jsonpath='{.status.sandbox.name}')
 POD="$SANDBOX_NAME"
-kubectl exec "$POD" -- printenv OPENCLAW_GATEWAY_TOKEN
+kubectl exec "$POD" -c openclaw -- node -p 'require(process.env.OPENCLAW_CONFIG_PATH).gateway.auth.token'
 ```
 
-Copy the printed value into the UI's token form.
+Copy the printed value into the UI's token form. If the controller replaces the
+Pod, retrieve its new token. The workspace and browser pairing stay on the PVC.
+
+Existing claims and warm-pool spares keep their original Pod spec. When upgrading
+from the shared-token template, back up any workspace data, then recreate the
+claim, warm pool, and template using the updated manifests. Deleting the claim
+in this example also deletes its PVC.
 
 ## Browser pairing / device authorization
 
@@ -248,21 +258,13 @@ kubectl delete -f openclaw-template.yaml
 4. Redeploy with the updated template:
 
 ```bash
-TOKEN="$(openssl rand -hex 32)"
-sed "s/dummy-token-for-sandbox/${TOKEN}/g" openclaw-template.yaml | kubectl apply -f -
+kubectl apply -f openclaw-template.yaml
 kubectl apply -f openclaw-warmpool.yaml
 kubectl apply -f openclaw-claim.yaml
 ```
 
-5. Wait for the new pod, retrieve the new gateway token, and re-pair your
-   browser using the "Browser pairing / device authorization" section above:
-
-```bash
-SANDBOX_NAME=$(kubectl get sandboxclaim openclaw-sandbox-claim -o jsonpath='{.status.sandbox.name}')
-POD="$SANDBOX_NAME"
-kubectl wait --for=condition=ready pod/"$POD" --timeout=180s
-kubectl exec "$POD" -- printenv OPENCLAW_GATEWAY_TOKEN
-```
+5. Once the gateway is ready, [retrieve the new token](#retrieve-the-gateway-token)
+   and [pair your browser](#browser-pairing--device-authorization) again.
 
 To inject multiple provider keys at once, use `envFrom` instead:
 
@@ -286,6 +288,152 @@ PVCs are named `<vctName>-<sandboxName>` and owned by the `Sandbox` CR. So:
   → PVC is garbage-collected, data is gone.
 
 Do not put `volumeClaimTemplates` on the `SandboxClaim`. This template leaves `volumeClaimTemplatesPolicy` at its default (`Disallowed`), so a claim carrying its own VCTs is rejected outright; even on templates that allow them, such a claim bypasses the pre-warmed pool and cold-starts a fresh sandbox, defeating the purpose of the warm pool.
+
+## Kata Containers on AKS variant
+
+`openclaw-sandbox-kata-aks.yaml` runs the same OpenClaw gateway Pod under
+[Kata Containers](https://github.com/kata-containers/kata-containers) on AKS,
+through the AKS [Pod Sandboxing](https://learn.microsoft.com/azure/aks/use-pod-sandboxing)
+feature. The Pod runs in its own lightweight VM with a dedicated guest kernel.
+If model-generated code escapes the container, it reaches the Pod VM and not
+the node kernel.
+
+The variant differs from the gVisor manifests in these ways:
+
+- It sets `runtimeClassName: kata-vm-isolation`.
+- It is a single `Sandbox`, so it needs only the core controller and no
+  extensions.
+- It sets resource requests and limits, because AKS sizes the Pod VM from them.
+- Its init container generates the gateway token. In the gVisor manifests, the
+  gateway generates its own token on first startup.
+- `kubectl port-forward` works, so it needs no Service.
+- It pins a newer OpenClaw release than the gVisor template. Compare the
+  `image:` lines of the two manifests before you attribute a difference in
+  behavior to the runtime.
+
+It uses the same `openclaw-config.yaml` ConfigMap.
+
+### Kata prerequisites
+
+1. An AKS cluster with a Pod Sandboxing (Kata) node pool and the
+   `kata-vm-isolation` RuntimeClass. The [kata-aks-sandbox example](../kata-aks-sandbox)
+   provides a `setup.sh` that creates one. See also the
+   [AKS Pod Sandboxing documentation](https://learn.microsoft.com/azure/aks/use-pod-sandboxing).
+2. The Agent Sandbox controller installed on the cluster
+   ([Installation Guide](../../README.md#installation)).
+3. A default StorageClass for the workspace `PersistentVolumeClaim`. AKS
+   provides one.
+
+### Deploy the Kata Sandbox
+
+```bash
+kubectl apply -f openclaw-config.yaml
+kubectl apply -f openclaw-sandbox-kata-aks.yaml
+```
+
+Wait for the Sandbox to become ready:
+
+```bash
+kubectl wait --for=condition=Ready sandbox/openclaw-kata-aks-sandbox --timeout=5m
+kubectl get pod openclaw-kata-aks-sandbox
+```
+
+No readiness probe gates the gateway. It starts listening a few seconds after
+the Pod is Running.
+
+### Reach the Control UI on AKS
+
+```bash
+kubectl port-forward openclaw-kata-aks-sandbox 18789:18789
+```
+
+The init container generates a random gateway token when the Pod starts, so the
+manifest holds no token. Retrieve it from the Pod:
+
+```bash
+TOKEN="$(kubectl exec openclaw-kata-aks-sandbox -c openclaw -- \
+  node -p 'require(process.env.OPENCLAW_CONFIG_PATH).gateway.auth.token')"
+echo "http://localhost:18789/#token=${TOKEN}"
+```
+
+Open the printed URL. The gateway rejects a load without the token fragment. If
+the controller replaces the Pod, the new Pod generates a new token, so retrieve
+it again.
+
+### Add a provider API key to the Kata Sandbox
+
+The gateway starts with `--allow-unconfigured`, so it runs without a model
+provider. To let the agent answer, create the Secret. If the gVisor walkthrough
+already created `openclaw-provider-keys` with an `ANTHROPIC_API_KEY` entry in
+this namespace, skip this command and reuse that Secret.
+
+```bash
+kubectl create secret generic openclaw-provider-keys \
+  --from-literal=ANTHROPIC_API_KEY="sk-ant-..."
+```
+
+Then uncomment the `ANTHROPIC_API_KEY` block in `openclaw-sandbox-kata-aks.yaml`
+and re-apply it. A change to the Pod spec in the template does not affect the
+running Pod, so delete the Pod and wait for the controller to create its replacement:
+
+```bash
+kubectl apply -f openclaw-sandbox-kata-aks.yaml
+kubectl delete pod openclaw-kata-aks-sandbox
+kubectl wait --for=condition=Ready sandbox/openclaw-kata-aks-sandbox --timeout=5m
+```
+
+The replacement Pod generates a new gateway token, and a port-forward to the
+old Pod ends with it. Restart the port-forward and retrieve the token again
+before you open the UI. Run an agent turn from inside the sandbox:
+
+```bash
+kubectl exec openclaw-kata-aks-sandbox -- \
+  openclaw agent --local --session-id demo -m "Say hi in three words"
+```
+
+A turn that runs inside the sandbox stays on the gateway's loopback interface,
+so it skips the device-pairing flow that a remote client needs.
+
+### Verify the Kata isolation
+
+```bash
+# Kernel inside the sandbox (the guest kernel of the Kata Pod VM)
+kubectl exec openclaw-kata-aks-sandbox -- uname -r
+
+# Kernel on the node hosting the sandbox
+SANDBOX_NODE="$(kubectl get pod openclaw-kata-aks-sandbox -o jsonpath='{.spec.nodeName}')"
+kubectl get node "${SANDBOX_NODE}" -o jsonpath='{.status.nodeInfo.kernelVersion}'
+```
+
+The two versions differ, which shows that the agent runtime runs in its own VM
+and does not share the host kernel.
+
+### Pod VM sizing
+
+AKS sizes the Pod VM from the container's resource limits. The Node.js gateway
+needs considerably more memory than the default Pod VM size, and an embedded
+agent turn (`--local`) needs more still. With too little guest memory, the
+kernel in the VM OOM-kills the gateway. The manifest requests 2Gi and limits
+memory to 4Gi, which leaves room for both. See the AKS
+[Pod Sandboxing resource management notes](https://learn.microsoft.com/azure/aks/considerations-pod-sandboxing#resource-management)
+for how Pod VM sizing and RuntimeClass overhead interact.
+
+### Clean up the Kata Sandbox
+
+The gVisor manifests use the same `openclaw-config` ConfigMap and the same
+`openclaw-provider-keys` Secret. If the gVisor `SandboxTemplate`,
+`SandboxWarmPool`, or a `SandboxClaim` still exists in the same namespace,
+run only the first command. A replacement Pod cannot start without the
+ConfigMap, or without the Secret when the template reads it.
+
+```bash
+kubectl delete -f openclaw-sandbox-kata-aks.yaml
+kubectl delete -f openclaw-config.yaml
+kubectl delete secret openclaw-provider-keys --ignore-not-found
+```
+
+The Sandbox owns the workspace `PersistentVolumeClaim`, so deleting the Sandbox
+also deletes the PVC and the agent's state.
 
 ## Known limitations
 

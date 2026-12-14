@@ -28,7 +28,8 @@ func main() {
 
 	// Create client with shared configuration.
 	client, err := sandbox.NewClient(ctx, sandbox.Options{
-		Namespace: "default",
+		Namespace:       "default",
+		RouterNamespace: "agent-sandbox-system",
 	})
 	if err != nil {
 		log.Fatal(err)

@@ -75,10 +75,26 @@ const (
 	//
 	// With RuntimeSandboxd the forward targets the sandbox pod itself, which
 	// does not work for Kata or gVisor pods: their workload does not listen in
-	// the pod's host-side network namespace. Use an in-cluster mode for those.
+	// the pod's host-side network namespace. Use an in-cluster mode, or
+	// ConnectivityRouterPortForward.
 	// RuntimeLegacyPython forwards to the sandbox-router instead and is
 	// unaffected.
 	ConnectivityPortForward Connectivity = "port-forward"
+
+	// ConnectivityRouterPortForward port-forwards the sandbox-router, which
+	// proxies sandboxd's REST API to SandboxdRESTPort and its gRPC API (Run,
+	// Start, and Watchers) to SandboxdGRPCPort. gRPC needs sandbox-router
+	// v1.0.9 or later. Requires RuntimeSandboxd. The legacy runtime already
+	// uses ConnectivityPortForward for the same tunnel. This is the laptop or
+	// CI path for Kata and gVisor sandboxes, which pod port-forward cannot
+	// reach.
+	//
+	// The router strips the Authorization header, so with --auth-token-* the
+	// SDK sends SandboxdAuthToken as X-Sandboxd-Token instead (sandboxd
+	// accepts both). The router also caps each REST request at its
+	// ProxyTimeout (default 180s), so raise ProxyTimeout for longer file
+	// transfers.
+	ConnectivityRouterPortForward Connectivity = "router-port-forward"
 	// ConnectivityInClusterService dials the Sandbox's headless Service by
 	// its in-cluster DNS name (Status.ServiceFQDN), taking the apiserver —
 	// and, for RuntimeLegacyPython, the sandbox-router, off the data path.
@@ -142,17 +158,18 @@ type Options struct {
 	AdoptExisting bool
 
 	// Runtime selects the in-sandbox runtime API. Default: RuntimeLegacyPython.
-	// RuntimeSandboxd talks to the sandbox pod rather than the sandbox-router,
-	// so GatewayName is not supported with it. APIURL remains available as an
-	// advanced/testing escape hatch for the REST endpoint only: Run needs the
-	// gRPC endpoint and returns ErrUnsupportedByRuntime with it.
+	// RuntimeSandboxd talks to sandboxd on the sandbox pod, so GatewayName is
+	// not supported with it. APIURL remains available as an advanced/testing
+	// escape hatch for the REST endpoint only: Run needs the gRPC endpoint and
+	// returns ErrUnsupportedByRuntime with it.
 	Runtime Runtime
 
 	// Connectivity selects the transport. Default: ConnectivityPortForward.
 	//
 	// The in-cluster values conflict with both GatewayName and APIURL, and
 	// require that this process runs inside the same cluster as the sandbox
-	// pods.
+	// pods. ConnectivityRouterPortForward also conflicts with GatewayName and
+	// APIURL.
 	Connectivity Connectivity
 
 	// SandboxdRESTPort is the pod port of sandboxd's Filesystem & Runtime
@@ -163,9 +180,34 @@ type Options struct {
 	// Only used with RuntimeSandboxd. Default: 9090.
 	SandboxdGRPCPort int
 
+	// SandboxdAuthToken is the token for a sandboxd started with
+	// --auth-token-sha256 or --auth-token-file. The SDK sends it on every
+	// REST request and gRPC call, as "Authorization: Bearer <token>" or, with
+	// ConnectivityRouterPortForward, as "X-Sandboxd-Token" because the router
+	// strips Authorization. Only used with RuntimeSandboxd. Must be printable
+	// ASCII with no spaces. The SDK never logs it. It is not encrypted on the
+	// wire. Default: none.
+	SandboxdAuthToken string
+
+	// RouterAuthToken is the token for a sandbox-router started with
+	// --authz-mode=tokenreview, or scoped-token with a v1 or sandbox-scoped v2
+	// token. The SDK sends it as "Authorization: Bearer <token>" on every REST
+	// request and gRPC call. A scoped token binds one Sandbox, so mint it after
+	// the SandboxClaim binds, attach with GetSandbox on a Client of its own,
+	// and set DisablePodIPRouting because the router rejects X-Sandbox-Pod-IP.
+	// The token can't change after New or NewClient, so calls fail as
+	// unauthenticated once it expires. Requires ConnectivityRouterPortForward.
+	// Must be printable ASCII with no spaces. The SDK never logs it.
+	// Default: none.
+	RouterAuthToken string
+
 	// Namespace where the SandboxClaim will be created. Default: "default".
 	// Must be a valid Kubernetes DNS label (lowercase, [a-z0-9-]).
 	Namespace string
+
+	// RouterNamespace is where port-forward modes find sandbox-router-svc
+	// (shipped manifests use "agent-sandbox-system"). Default: Namespace.
+	RouterNamespace string
 
 	// GatewayName enables Gateway mode. The client watches this Gateway resource
 	// for an external IP, then routes through the sandbox-router.
@@ -189,6 +231,8 @@ type Options struct {
 
 	// Env is the list of environment variables to inject into the SandboxClaim.
 	// Setting Env forces a cold start from the warm pool template.
+	// SandboxTemplate must set envVarsInjectionPolicy to Allowed, or Overrides
+	// to also replace variables the template sets.
 	Env []extv1beta1.EnvVar
 
 	// Labels are added to every SandboxClaim this client creates, so they can
@@ -201,6 +245,16 @@ type Options struct {
 	// gets spec.lifecycle.shutdownTime and the Delete shutdown policy; the
 	// deadline is rounded up to a whole second. Zero (the default) means no expiry.
 	ShutdownAfter time.Duration
+
+	// ShutdownPolicy sets spec.lifecycle.shutdownPolicy on every SandboxClaim
+	// this client creates: Delete, DeleteForeground, or Retain. Empty means
+	// Delete when ShutdownAfter or TTLSecondsAfterFinished is set. The API's own
+	// default for an omitted policy is Retain.
+	ShutdownPolicy extv1beta1.ShutdownPolicy
+
+	// TTLSecondsAfterFinished sets spec.lifecycle.ttlSecondsAfterFinished on
+	// every SandboxClaim this client creates. Nil (the default) leaves it unset.
+	TTLSecondsAfterFinished *int32
 
 	// PodLabels are propagated to the backing Sandbox Pod via
 	// spec.additionalPodMetadata.labels (unlike Labels, which are placed on the
@@ -231,6 +285,14 @@ type Options struct {
 	// rollback and Close. Uses a detached context so cleanup succeeds even if
 	// the caller's context is already cancelled. Default: 30s.
 	CleanupTimeout time.Duration
+
+	// WaitForTermination makes Close delete the claim with foreground
+	// propagation and wait until the claim is gone. The wait shares
+	// CleanupTimeout, so raise it above the Pod's termination grace period.
+	// Cancelling the context passed to Close stops the wait. The caller needs
+	// "get" on SandboxClaims. Client.DeleteSandbox on a claim this client does
+	// not track deletes it without waiting. Default: false.
+	WaitForTermination bool
 
 	// RequestTimeout is the total timeout for a single SDK method call
 	// (e.g., Run, Read, Write), encompassing all retry attempts and backoff
@@ -290,9 +352,28 @@ type Options struct {
 	// pod IP is available. Use in environments with strict network policies,
 	// service meshes, or secure overlays where direct pod-to-pod IP routing is
 	// restricted but service-based DNS routing works correctly.
+	//
+	// ConnectivityRouterPortForward sends X-Sandbox-Pod-IP by default. Current
+	// routers dial it only when it is a loopback address and otherwise route
+	// by the Sandbox name. Older routers dial the stored pod IP directly and
+	// skip their cache and DNS lookup. If the sandbox pod was rescheduled,
+	// that stale IP may now belong to another pod. Set DisablePodIPRouting:
+	// true when an older router runs with --cache-enabled or the Sandbox has a
+	// headless Service (spec.service: true), so the router resolves the live
+	// pod by cache or DNS instead. Also set it with --authz-mode=scoped-token,
+	// which rejects requests that carry the header.
 	// Note: this only affects router-based transports that send X-Sandbox-* headers.
 	// Default: false (header is sent when router headers are enabled and a pod IP is present).
 	DisablePodIPRouting bool
+}
+
+// routerNamespace defaults lazily, not in setDefaults, so it follows the
+// per-call Namespace that Client swaps in on CreateSandbox and GetSandbox.
+func (o *Options) routerNamespace() string {
+	if o.RouterNamespace != "" {
+		return o.RouterNamespace
+	}
+	return o.Namespace
 }
 
 func (o *Options) setDefaults() {
@@ -456,6 +537,14 @@ func (o *Options) validateCommon() error {
 	if o.ShutdownAfter < 0 {
 		return fmt.Errorf("sandbox: ShutdownAfter must not be negative, got %s", o.ShutdownAfter)
 	}
+	switch o.ShutdownPolicy {
+	case "", extv1beta1.ShutdownPolicyDelete, extv1beta1.ShutdownPolicyDeleteForeground, extv1beta1.ShutdownPolicyRetain:
+	default:
+		return fmt.Errorf("sandbox: ShutdownPolicy must be Delete, DeleteForeground, or Retain, got %q", o.ShutdownPolicy)
+	}
+	if o.TTLSecondsAfterFinished != nil && *o.TTLSecondsAfterFinished < 0 {
+		return fmt.Errorf("sandbox: TTLSecondsAfterFinished must not be negative, got %d", *o.TTLSecondsAfterFinished)
+	}
 	if o.ClaimName != "" && !isValidDNSSubdomain(o.ClaimName) {
 		return fmt.Errorf("sandbox: ClaimName %q is not a valid Kubernetes DNS subdomain name", o.ClaimName)
 	}
@@ -464,6 +553,9 @@ func (o *Options) validateCommon() error {
 	}
 	if !isValidDNSLabel(o.Namespace) {
 		return fmt.Errorf("sandbox: Namespace %q is not a valid Kubernetes namespace (DNS label)", o.Namespace)
+	}
+	if o.RouterNamespace != "" && !isValidDNSLabel(o.RouterNamespace) {
+		return fmt.Errorf("sandbox: RouterNamespace %q is not a valid Kubernetes namespace (DNS label)", o.RouterNamespace)
 	}
 	if !isValidDNSLabel(o.GatewayNamespace) {
 		return fmt.Errorf("sandbox: GatewayNamespace %q is not a valid Kubernetes namespace (DNS label)", o.GatewayNamespace)
@@ -480,8 +572,11 @@ func (o *Options) validateCommon() error {
 	if o.Runtime != RuntimeLegacyPython && o.Runtime != RuntimeSandboxd {
 		return fmt.Errorf("sandbox: Runtime must be %q or %q, got %q", RuntimeLegacyPython, RuntimeSandboxd, o.Runtime)
 	}
-	if o.Connectivity != ConnectivityPortForward && o.Connectivity != ConnectivityInClusterPodIP && o.Connectivity != ConnectivityInClusterService {
-		return fmt.Errorf("sandbox: Connectivity must be %q, %q or %q, got %q", ConnectivityPortForward, ConnectivityInClusterPodIP, ConnectivityInClusterService, o.Connectivity)
+	switch o.Connectivity {
+	case ConnectivityPortForward, ConnectivityRouterPortForward, ConnectivityInClusterPodIP, ConnectivityInClusterService:
+	default:
+		return fmt.Errorf("sandbox: Connectivity must be %q, %q, %q or %q, got %q",
+			ConnectivityPortForward, ConnectivityRouterPortForward, ConnectivityInClusterPodIP, ConnectivityInClusterService, o.Connectivity)
 	}
 	if o.Connectivity.isInCluster() {
 		if o.APIURL != "" {
@@ -491,9 +586,21 @@ func (o *Options) validateCommon() error {
 			return fmt.Errorf("sandbox: %s connectivity cannot be combined with GatewayName: the gateway routes through the sandbox-router, which in-cluster connectivity bypasses", o.Connectivity)
 		}
 	}
+	if o.Connectivity == ConnectivityRouterPortForward {
+		if o.Runtime != RuntimeSandboxd {
+			return fmt.Errorf("sandbox: %s requires %s: the legacy runtime already port-forwards the sandbox-router when Connectivity is %s",
+				ConnectivityRouterPortForward, RuntimeSandboxd, ConnectivityPortForward)
+		}
+		if o.APIURL != "" {
+			return fmt.Errorf("sandbox: %s connectivity cannot be combined with APIURL: both select an endpoint, so set only one", o.Connectivity)
+		}
+		if o.GatewayName != "" {
+			return fmt.Errorf("sandbox: %s connectivity cannot be combined with GatewayName: both reach the sandbox-router, so set only one", o.Connectivity)
+		}
+	}
 	if o.Runtime == RuntimeSandboxd {
 		if o.GatewayName != "" {
-			return fmt.Errorf("sandbox: RuntimeSandboxd cannot be combined with GatewayName: sandboxd is reached on the sandbox pod, not through the sandbox-router")
+			return fmt.Errorf("sandbox: RuntimeSandboxd cannot be combined with GatewayName: Gateway mode does not support sandboxd yet; use %s, pod port-forward, or an in-cluster mode", ConnectivityRouterPortForward)
 		}
 		if o.SandboxdRESTPort <= 0 || o.SandboxdRESTPort > 65535 {
 			return fmt.Errorf("sandbox: SandboxdRESTPort must be between 1 and 65535, got %d", o.SandboxdRESTPort)
@@ -503,6 +610,23 @@ func (o *Options) validateCommon() error {
 		}
 		if o.SandboxdRESTPort == o.SandboxdGRPCPort {
 			return fmt.Errorf("sandbox: SandboxdRESTPort and SandboxdGRPCPort must differ (both %d)", o.SandboxdRESTPort)
+		}
+	}
+	if o.SandboxdAuthToken != "" {
+		if o.Runtime != RuntimeSandboxd {
+			return fmt.Errorf("sandbox: SandboxdAuthToken requires %s", RuntimeSandboxd)
+		}
+		// The error omits the token so a mistyped secret never reaches a log.
+		if !validToken(o.SandboxdAuthToken) {
+			return fmt.Errorf("sandbox: SandboxdAuthToken must be printable ASCII with no spaces")
+		}
+	}
+	if o.RouterAuthToken != "" {
+		if o.Connectivity != ConnectivityRouterPortForward {
+			return fmt.Errorf("sandbox: RouterAuthToken requires %s", ConnectivityRouterPortForward)
+		}
+		if !validToken(o.RouterAuthToken) {
+			return fmt.Errorf("sandbox: RouterAuthToken must be printable ASCII with no spaces")
 		}
 	}
 	if o.SandboxReadyTimeout <= 0 {
@@ -530,4 +654,14 @@ func (o *Options) validateCommon() error {
 		return fmt.Errorf("sandbox: MaxUploadSize must be positive")
 	}
 	return nil
+}
+
+// validToken reports whether token is printable ASCII with no spaces.
+func validToken(token string) bool {
+	for i := range len(token) {
+		if c := token[i]; c <= ' ' || c > '~' {
+			return false
+		}
+	}
+	return true
 }

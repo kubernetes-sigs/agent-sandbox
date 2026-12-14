@@ -94,7 +94,7 @@ The included `files/experiment.ipynb` shows a typical workflow:
 kubectl port-forward pod/jupyterlab-sandbox 8888:8888
 
 # Open in browser
-# http://localhost:8888/lab/tree/work/experiment.ipynb
+# http://localhost:8888/lab/tree/experiment.ipynb
 ```
 
 Run all cells to see the complete ML workflow in action.
@@ -105,10 +105,12 @@ To add another team member:
 
 ```bash
 # Create sandbox for Bob
-export BOB_TOKEN=<HF-TOKEN>
-
-kubectl create secret generic jupyter-hf-token-bob \
-  --from-literal=token=${BOB_TOKEN}
+# Only if Bob needs gated or private models: create a token Secret and
+# reference it from the setup-environment init container
+# (see "Optional: Gated or Private Models" in README.md)
+# export BOB_TOKEN=<HF-TOKEN>
+# kubectl create secret generic jupyter-hf-token-bob \
+#   --from-literal=token=${BOB_TOKEN}
 
 kubectl apply -f - <<EOF
 apiVersion: agents.x-k8s.io/v1beta1

@@ -167,6 +167,10 @@ module:
     target: assets/additional/integrations-nemo-gym
     files: ["README.md"]
   - disableWatch: true
+    source: ../test/benchmarks/gke-swap
+    target: assets/additional/benchmarks-gke-swap
+    files: ["README.md"]
+  - disableWatch: true
     source: ../packages/sandboxd
     target: assets/additional/sandboxd
     files: ["USER_GUIDE.md"]

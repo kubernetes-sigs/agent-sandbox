@@ -38,18 +38,19 @@ import (
 // (HTTP timeouts, shutdown budget) live in cmd/sandboxd/main.go, mirroring
 // how envd organizes its constants.
 const (
-	// processShutdownGrace is how long managed processes get to exit after
+	// processShutdownGrace is how long child processes get to exit after
 	// SIGTERM before being SIGKILLed during daemon shutdown.
 	processShutdownGrace = 2 * time.Second
 	// pipeDrainGrace bounds how long Start waits for the stdout/stderr pipe
-	// readers, or the PTY reader, to reach EOF after cmd.Wait has reaped the
-	// child process (a grandchild may still hold the write end or the PTY
-	// slave).
+	// readers, or the PTY reader, to reach EOF after the child process has
+	// exited (a grandchild may still hold the write end or the PTY slave).
 	pipeDrainGrace = 5 * time.Second
 	// waitDelay bounds how long cmd.Wait blocks on I/O drain after the
 	// child exits. Without it, a grandchild holding the stdout/stderr
 	// write ends keeps Wait blocked indefinitely.
 	waitDelay = 10 * time.Second
+	// executionCleanupTimeout bounds waiting for unary termination and reaping.
+	executionCleanupTimeout = 10 * time.Second
 )
 
 // Options configures a sandboxd Server.
@@ -64,6 +65,8 @@ type Options struct {
 	// StreamChunkSize is the stdout/stderr streaming buffer size in bytes
 	// for ProcessService.Start. Non-positive selects the 4096-byte default.
 	StreamChunkSize int
+	// ExecutionPolicy applies defaults and ceilings to unary command execution.
+	ExecutionPolicy ExecutionPolicy
 	// AuthTokenSHA256, when set, is the SHA-256 digest of a bearer token
 	// required as "Authorization: Bearer <token>" on every gRPC call and
 	// every REST request except GET /v1/health. Nil leaves the API
@@ -88,6 +91,9 @@ func New(opts Options) (*Server, error) {
 	if opts.RootDir == "" {
 		return nil, errors.New("RootDir is required: refusing to default to \"/\", which would disable sandbox confinement")
 	}
+	if err := opts.ExecutionPolicy.validate(); err != nil {
+		return nil, fmt.Errorf("invalid execution policy: %w", err)
+	}
 	registry := processmanager.NewProcessRegistry()
 	s := &Server{
 		registry:      registry,
@@ -95,6 +101,7 @@ func New(opts Options) (*Server, error) {
 		watcherServer: NewFileWatcherServer(opts.RootDir, opts.Log),
 		restServer:    NewRESTServer(opts.RootDir, opts.MetadataEnvPrefix, opts.Log),
 	}
+	s.processServer.executionPolicy = opts.ExecutionPolicy
 	if opts.AuthTokenSHA256 != nil {
 		if len(opts.AuthTokenSHA256) != AuthTokenDigestSize {
 			return nil, fmt.Errorf("AuthTokenSHA256 must be %d bytes, got %d",
@@ -137,9 +144,9 @@ func (s *Server) SetReady(ready bool) {
 	s.restServer.SetReady(ready)
 }
 
-// ShutdownProcesses terminates all managed processes: SIGTERM, a grace
-// period, then SIGKILL for stragglers. Ending the processes also ends their
-// Start streams, unblocking a subsequent grpc GracefulStop.
+// ShutdownProcesses terminates every command sandboxd started: SIGTERM, a
+// grace period, then SIGKILL for stragglers. Ending them also ends their Start
+// streams and Execute calls, unblocking a subsequent grpc GracefulStop.
 func (s *Server) ShutdownProcesses(ctx context.Context) {
 	s.registry.SignalAll(syscall.SIGTERM)
 
@@ -148,6 +155,12 @@ func (s *Server) ShutdownProcesses(ctx context.Context) {
 	case <-ctx.Done():
 	}
 	s.registry.SignalAll(syscall.SIGKILL)
+}
+
+// RunReaper collects orphaned grandchildren until ctx is done. Run it only when
+// sandboxd is PID 1, the one case where orphans are re-parented to it.
+func (s *Server) RunReaper(ctx context.Context) {
+	s.registry.RunReaper(ctx)
 }
 
 // ShutdownWatches ends all active WatchDir streams with a clean

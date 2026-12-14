@@ -8,24 +8,22 @@
 
 # Build go binary. The builder runs on the build host's native platform and
 # cross-compiles for the target, which is much faster than emulation.
-FROM --platform=$BUILDPLATFORM golang:1.27.3 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.4 AS builder
 ARG TARGETARCH
 
 WORKDIR /workspace
 
 # Download dependencies first to take advantage of Docker layer caching.
 # examples/sandboxed-tools is its own module that replaces the root module
-# and the agentclientprotocol example with local paths, so all three go.mod
-# files must be present for go mod download to resolve the graph.
+# with a local path, so both go.mod files must be present for go mod
+# download to resolve the graph.
 COPY go.mod go.sum ./
-COPY examples/agentclientprotocol/go.mod examples/agentclientprotocol/
 COPY examples/sandboxed-tools/go.mod examples/sandboxed-tools/go.sum examples/sandboxed-tools/
 RUN cd examples/sandboxed-tools && go mod download
 
 # Copy the source packages the server depends on
 COPY api/ api/
 COPY clients/k8s/ clients/k8s/
-COPY examples/agentclientprotocol/ examples/agentclientprotocol/
 COPY examples/sandboxed-tools/ examples/sandboxed-tools/
 
 WORKDIR /workspace/examples/sandboxed-tools

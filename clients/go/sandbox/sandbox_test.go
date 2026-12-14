@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,9 +73,12 @@ func validateAllOptions(o *Options) error {
 	return validateWarmPoolName(o.WarmPoolName)
 }
 
+// testClaimUID is the UID the fakes give the claim named name.
+func testClaimUID(name string) types.UID { return types.UID("uid-" + name) }
+
 func newTestSandbox(opts Options) (*Sandbox, *fakeagents.Clientset, *fakeextensions.Clientset) {
-	agentsCS := fakeagents.NewSimpleClientset()         //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
-	extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+	agentsCS := fakeagents.NewClientset()
+	extensionsCS := fakeextensions.NewClientset()
 	opts.K8sHelper = &K8sHelper{
 		AgentsClient:     agentsCS.AgentsV1beta1(),
 		ExtensionsClient: extensionsCS.ExtensionsV1beta1(),
@@ -88,6 +92,7 @@ func newTestSandbox(opts Options) (*Sandbox, *fakeagents.Clientset, *fakeextensi
 		if claim.Name == "" && claim.GenerateName != "" {
 			claim.Name = claim.GenerateName + "test12345"
 		}
+		claim.UID = testClaimUID(claim.Name)
 		return false, nil, nil // fall through to default handler
 	})
 
@@ -95,7 +100,7 @@ func newTestSandbox(opts Options) (*Sandbox, *fakeagents.Clientset, *fakeextensi
 	extensionsCS.PrependReactor("get", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
 		ga := action.(ktesting.GetAction)
 		return true, &extv1beta1.SandboxClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: ga.GetName(), Namespace: ga.GetNamespace()},
+			ObjectMeta: metav1.ObjectMeta{Name: ga.GetName(), Namespace: ga.GetNamespace(), UID: testClaimUID(ga.GetName())},
 			Status: extv1beta1.SandboxClaimStatus{
 				SandboxStatus: extv1beta1.SandboxStatus{Name: ga.GetName()},
 			},
@@ -110,8 +115,8 @@ func newTestSandbox(opts Options) (*Sandbox, *fakeagents.Clientset, *fakeextensi
 }
 
 func newTestSandboxWithDynamic(opts Options, dynCS *fakedynamic.FakeDynamicClient) (*Sandbox, *fakeagents.Clientset, *fakeextensions.Clientset) {
-	agentsCS := fakeagents.NewSimpleClientset()         //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
-	extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+	agentsCS := fakeagents.NewClientset()
+	extensionsCS := fakeextensions.NewClientset()
 	opts.K8sHelper = &K8sHelper{
 		AgentsClient:     agentsCS.AgentsV1beta1(),
 		ExtensionsClient: extensionsCS.ExtensionsV1beta1(),
@@ -530,7 +535,7 @@ func TestResolveRouterPod_Success(t *testing.T) {
 		}},
 	}
 
-	kubeCS := fakekube.NewSimpleClientset(slice) //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+	kubeCS := fakekube.NewClientset(slice)
 	ts := &tunnelStrategy{
 		discoveryClient: kubeCS.DiscoveryV1(),
 		namespace:       "default",
@@ -554,7 +559,7 @@ func TestResolveRouterPod_NoEndpoints(t *testing.T) {
 		},
 	}
 
-	kubeCS := fakekube.NewSimpleClientset(slice) //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+	kubeCS := fakekube.NewClientset(slice)
 	ts := &tunnelStrategy{
 		discoveryClient: kubeCS.DiscoveryV1(),
 		namespace:       "default",
@@ -964,8 +969,8 @@ func TestOpen_RollbackDeletesClaim(t *testing.T) {
 func TestOpen_TerminalClaimFailsFastAndRollsBack(t *testing.T) {
 	opts := defaultTestOpts()
 	c, _, extensionsCS := newTestSandbox(opts)
-	extensionsCS.PrependReactor("get", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
-		return true, claimNotReady("test-claim", "WarmPoolNotFound"), nil
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(a ktesting.Action) (bool, runtime.Object, error) {
+		return true, claimNotReady(a.(ktesting.GetAction).GetName(), "WarmPoolNotFound"), nil
 	})
 
 	err := c.Open(context.Background())
@@ -1140,7 +1145,7 @@ func TestCreateClaim_Labels(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck // TODO: regenerate clientsets with --with-applyconfig
+			extensionsCS := fakeextensions.NewClientset()
 			var created *extv1beta1.SandboxClaim
 			extensionsCS.PrependReactor("create", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
 				created = action.(ktesting.CreateAction).GetObject().(*extv1beta1.SandboxClaim)
@@ -1177,7 +1182,7 @@ func TestDrainSandboxWatch_ErrorTriggersRelist(t *testing.T) {
 			go func() { fw.Error(&tc.status) }()
 
 			var lastCond string
-			_, done, err := h.drainSandboxWatch(context.Background(), fw, "test-claim", &lastCond)
+			_, done, err := h.drainSandboxWatch(context.Background(), fw, "test-claim", &lastCond, "readiness", "", isSandboxReady)
 			if done {
 				t.Error("expected done=false")
 			}
@@ -1197,7 +1202,7 @@ func TestDrainSandboxWatch_Deleted(t *testing.T) {
 	}()
 
 	var lastCond string
-	_, done, err := h.drainSandboxWatch(context.Background(), fw, "test-claim", &lastCond)
+	_, done, err := h.drainSandboxWatch(context.Background(), fw, "test-claim", &lastCond, "readiness", "", isSandboxReady)
 	if done {
 		t.Error("expected done=false for Deleted event")
 	}
@@ -1549,13 +1554,79 @@ func TestClaimLifecycle_RoundsUpToWholeSecond(t *testing.T) {
 		{time.Hour, now.Truncate(time.Second).Add(time.Hour + time.Second)},
 		{time.Second - 100, now.Truncate(time.Second).Add(time.Second)},
 	} {
-		if got := claimLifecycle(now, tc.ttl).ShutdownTime.Time; !got.Equal(tc.want) {
+		if got := claimLifecycle(now, &Options{ShutdownAfter: tc.ttl}).ShutdownTime.Time; !got.Equal(tc.want) {
 			t.Errorf("ttl %s: shutdownTime = %v, want %v", tc.ttl, got, tc.want)
 		}
 	}
 	whole := now.Truncate(time.Second)
-	if got := claimLifecycle(whole, time.Minute).ShutdownTime.Time; !got.Equal(whole.Add(time.Minute)) {
+	if got := claimLifecycle(whole, &Options{ShutdownAfter: time.Minute}).ShutdownTime.Time; !got.Equal(whole.Add(time.Minute)) {
 		t.Errorf("whole-second deadline moved: %v", got)
+	}
+}
+
+func TestClaimLifecycle_PolicyAndTTL(t *testing.T) {
+	now := time.Now()
+	ttl := int32(30)
+	for _, tc := range []struct {
+		name       string
+		opts       Options
+		wantPolicy extv1beta1.ShutdownPolicy
+		wantTTL    *int32
+		wantTime   bool
+	}{
+		{"policy only", Options{ShutdownPolicy: extv1beta1.ShutdownPolicyRetain}, extv1beta1.ShutdownPolicyRetain, nil, false},
+		{"ttl only defaults to Delete", Options{TTLSecondsAfterFinished: &ttl}, extv1beta1.ShutdownPolicyDelete, &ttl, false},
+		{"zero ttl is kept", Options{TTLSecondsAfterFinished: new(int32)}, extv1beta1.ShutdownPolicyDelete, new(int32), false},
+		{"all set", Options{ShutdownAfter: time.Hour, ShutdownPolicy: extv1beta1.ShutdownPolicyDeleteForeground, TTLSecondsAfterFinished: &ttl}, extv1beta1.ShutdownPolicyDeleteForeground, &ttl, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := claimLifecycle(now, &tc.opts)
+			if got == nil {
+				t.Fatal("expected a lifecycle")
+			}
+			if got.ShutdownPolicy != tc.wantPolicy {
+				t.Errorf("shutdownPolicy = %q, want %q", got.ShutdownPolicy, tc.wantPolicy)
+			}
+			if (got.TTLSecondsAfterFinished == nil) != (tc.wantTTL == nil) || (tc.wantTTL != nil && *got.TTLSecondsAfterFinished != *tc.wantTTL) {
+				t.Errorf("ttlSecondsAfterFinished = %v, want %v", got.TTLSecondsAfterFinished, tc.wantTTL)
+			}
+			if (got.ShutdownTime != nil) != tc.wantTime {
+				t.Errorf("shutdownTime = %v, want set: %v", got.ShutdownTime, tc.wantTime)
+			}
+		})
+	}
+}
+
+func TestCreateOptions_ShutdownPolicyAndTTLOverrideClientLevel(t *testing.T) {
+	clientTTL := int32(60)
+	base := Options{ShutdownPolicy: extv1beta1.ShutdownPolicyRetain, TTLSecondsAfterFinished: &clientTTL}
+
+	var kept createOptions
+	o := base
+	kept.apply(&o)
+	if o.ShutdownPolicy != extv1beta1.ShutdownPolicyRetain || *o.TTLSecondsAfterFinished != 60 {
+		t.Errorf("without per-call options the Client values should apply, got %q and %d", o.ShutdownPolicy, *o.TTLSecondsAfterFinished)
+	}
+
+	var co createOptions
+	WithShutdownPolicy(extv1beta1.ShutdownPolicyDeleteForeground)(&co)
+	WithTTLSecondsAfterFinished(0)(&co)
+	o = base
+	co.apply(&o)
+	if o.ShutdownPolicy != extv1beta1.ShutdownPolicyDeleteForeground || *o.TTLSecondsAfterFinished != 0 {
+		t.Errorf("per-call options should win, got %q and %d", o.ShutdownPolicy, *o.TTLSecondsAfterFinished)
+	}
+	if clientTTL != 60 {
+		t.Errorf("the Client-level TTL was modified: %d", clientTTL)
+	}
+
+	// An explicit empty policy replaces the Client's, restoring the Delete default.
+	var empty createOptions
+	WithShutdownPolicy("")(&empty)
+	o = Options{ShutdownAfter: time.Hour, ShutdownPolicy: extv1beta1.ShutdownPolicyRetain}
+	empty.apply(&o)
+	if got := claimLifecycle(time.Now(), &o).ShutdownPolicy; got != extv1beta1.ShutdownPolicyDelete {
+		t.Errorf("empty per-call policy should restore Delete, got %q", got)
 	}
 }
 
@@ -1732,6 +1803,8 @@ func TestValidation_NegativeTimeouts(t *testing.T) {
 		{"negative PerAttemptTimeout", Options{WarmPoolName: "pool", PerAttemptTimeout: -1}},
 		{"negative MaxDownloadSize", Options{WarmPoolName: "pool", MaxDownloadSize: -1}},
 		{"negative ShutdownAfter", Options{WarmPoolName: "pool", ShutdownAfter: -time.Second}},
+		{"unknown ShutdownPolicy", Options{WarmPoolName: "pool", ShutdownPolicy: "Keep"}},
+		{"negative TTLSecondsAfterFinished", Options{WarmPoolName: "pool", TTLSecondsAfterFinished: new(int32(-1))}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2242,7 +2315,7 @@ func TestDrainSandboxWatch_NonSandboxObject(t *testing.T) {
 	}()
 
 	var lastCond string
-	_, done, err := h.drainSandboxWatch(context.Background(), fw, "test-claim", &lastCond)
+	_, done, err := h.drainSandboxWatch(context.Background(), fw, "test-claim", &lastCond, "readiness", "", isSandboxReady)
 	if done {
 		t.Error("expected done=false for non-sandbox object")
 	}
@@ -3238,6 +3311,9 @@ func TestOpen_ReconnectTransientClaimError(t *testing.T) {
 	if !errors.Is(err, ErrOrphanedClaim) {
 		t.Errorf("expected ErrOrphanedClaim, got: %v", err)
 	}
+	if errors.Is(err, ErrSandboxDeleted) {
+		t.Errorf("a transient claim error must not report ErrSandboxDeleted, got: %v", err)
+	}
 	if c.ClaimName() == "" {
 		t.Error("expected claimName preserved for Close retry")
 	}
@@ -3299,7 +3375,7 @@ func TestDisconnect_ThenReconnect(t *testing.T) {
 	// Wire reactors for reconnect: get claim, get sandbox, watch.
 	extensionsCS.PrependReactor("get", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
 		return true, &extv1beta1.SandboxClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default"},
+			ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default", UID: testClaimUID(claimName)},
 		}, nil
 	})
 	agentsCS.PrependReactor("get", "sandboxes", func(_ ktesting.Action) (bool, runtime.Object, error) {
@@ -3370,7 +3446,7 @@ func TestDisconnect_Timeout(t *testing.T) {
 }
 
 func TestDeleteClaim_EmptyName(t *testing.T) {
-	extensionsCS := fakeextensions.NewSimpleClientset() //nolint:staticcheck
+	extensionsCS := fakeextensions.NewClientset()
 	deleteCalled := false
 	extensionsCS.PrependReactor("delete", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
 		deleteCalled = true
@@ -3386,6 +3462,210 @@ func TestDeleteClaim_EmptyName(t *testing.T) {
 	if deleteCalled {
 		t.Error("deleteClaim(\"\") should not call the k8s API")
 	}
+}
+
+func newClaimHelper(claim *extv1beta1.SandboxClaim) (*K8sHelper, *fakeextensions.Clientset) {
+	var objs []runtime.Object
+	if claim != nil {
+		objs = append(objs, claim)
+	}
+	extensionsCS := fakeextensions.NewClientset(objs...)
+	return &K8sHelper{ExtensionsClient: extensionsCS.ExtensionsV1beta1(), Log: logr.Discard()}, extensionsCS
+}
+
+func TestDeleteClaimForeground_ConflictIsNotAnError(t *testing.T) {
+	h, extensionsCS := newClaimHelper(nil)
+	extensionsCS.PrependReactor("delete", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, k8serrors.NewConflict(schema.GroupResource{Resource: "sandboxclaims"}, "x", errors.New("uid mismatch"))
+	})
+	if err := h.deleteClaimForeground(context.Background(), "x", "default", "old"); err != nil {
+		t.Fatalf("a replaced claim should not fail the delete: %v", err)
+	}
+}
+
+func TestWaitForClaimDeleted(t *testing.T) {
+	meta := metav1.ObjectMeta{Name: "x", Namespace: "default", UID: "old"}
+	forbidden := k8serrors.NewForbidden(schema.GroupResource{Resource: "sandboxclaims"}, "x", errors.New("denied"))
+	for _, tc := range []struct {
+		name    string
+		claim   *extv1beta1.SandboxClaim
+		uid     types.UID
+		getErr  error
+		timeout time.Duration
+		check   func(error) bool
+	}{
+		{"AlreadyGone", nil, "old", nil, 5 * time.Second, func(err error) bool { return err == nil }},
+		{"Replaced", &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "default", UID: "new"}}, "old", nil, 5 * time.Second, func(err error) bool { return err == nil }},
+		{"TimesOut", &extv1beta1.SandboxClaim{ObjectMeta: meta}, "old", nil, time.Second, func(err error) bool { return errors.Is(err, ErrTimeout) }},
+		{"ForbiddenFailsFast", &extv1beta1.SandboxClaim{ObjectMeta: meta}, "old", forbidden, 5 * time.Second, k8serrors.IsForbidden},
+		{"TransientKeptOnTimeout", &extv1beta1.SandboxClaim{ObjectMeta: meta}, "old", k8serrors.NewServiceUnavailable("busy"), time.Second, func(err error) bool {
+			return errors.Is(err, ErrTimeout) && k8serrors.IsServiceUnavailable(err)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, extensionsCS := newClaimHelper(tc.claim)
+			if tc.getErr != nil {
+				extensionsCS.PrependReactor("get", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+					return true, nil, tc.getErr
+				})
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
+			defer cancel()
+			if err := h.waitForClaimDeleted(ctx, "x", "default", tc.uid); !tc.check(err) {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+// newWaitingSandbox returns a Sandbox with WaitForTermination set.
+func newWaitingSandbox() (*Sandbox, *fakeagents.Clientset, *fakeextensions.Clientset) {
+	opts := defaultTestOpts()
+	opts.WaitForTermination = true
+	opts.CleanupTimeout = time.Second
+	return newTestSandbox(opts)
+}
+
+// claimGoneAfter makes claim GETs return NotFound once gone is set.
+func claimGoneAfter(extensionsCS *fakeextensions.Clientset, gone *atomic.Bool) {
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if gone.Load() {
+			return true, nil, k8serrors.NewNotFound(schema.GroupResource{Resource: "sandboxclaims"}, action.(ktesting.GetAction).GetName())
+		}
+		return false, nil, nil
+	})
+}
+
+type claimDelete struct {
+	name string
+	opts metav1.DeleteOptions
+	at   time.Time
+}
+
+// recordClaimDeletes records every SandboxClaim delete the fake receives and
+// returns a func that reads them.
+func recordClaimDeletes(extensionsCS *fakeextensions.Clientset) func() []claimDelete {
+	var mu sync.Mutex
+	var deletes []claimDelete
+	extensionsCS.PrependReactor("delete", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+		da := action.(ktesting.DeleteActionImpl)
+		mu.Lock()
+		deletes = append(deletes, claimDelete{da.GetName(), da.DeleteOptions, time.Now()})
+		mu.Unlock()
+		return false, nil, nil
+	})
+	return func() []claimDelete {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]claimDelete(nil), deletes...)
+	}
+}
+
+// requireForegroundDeletes fails unless there was a delete and every delete
+// used foreground propagation pinned to the UID the fakes give that claim.
+func requireForegroundDeletes(t *testing.T, deletes []claimDelete) {
+	t.Helper()
+	if len(deletes) == 0 {
+		t.Fatal("expected the claim delete to be sent")
+	}
+	for _, d := range deletes {
+		if p := d.opts.PropagationPolicy; p == nil || *p != metav1.DeletePropagationForeground {
+			t.Errorf("delete of %s: propagation = %v, want Foreground", d.name, p)
+		}
+		if pre := d.opts.Preconditions; pre == nil || pre.UID == nil || *pre.UID != testClaimUID(d.name) {
+			t.Errorf("delete of %s: preconditions = %v, want UID %s", d.name, pre, testClaimUID(d.name))
+		}
+	}
+}
+
+func TestClose_WaitForTermination_DeletesInForeground(t *testing.T) {
+	c, agentsCS, extensionsCS := newWaitingSandbox()
+	setupWatchWithReactor(agentsCS, extensionsCS, readySandbox("sb"))
+	deletes := recordClaimDeletes(extensionsCS)
+	if err := c.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	var gone atomic.Bool
+	gone.Store(true)
+	claimGoneAfter(extensionsCS, &gone)
+
+	if err := c.Close(context.Background()); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+	requireForegroundDeletes(t, deletes())
+}
+
+func TestClose_WaitForTermination_CancelledContextStopsWait(t *testing.T) {
+	c, agentsCS, extensionsCS := newWaitingSandbox()
+	setupWatchWithReactor(agentsCS, extensionsCS, readySandbox("sb"))
+	if err := c.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	c.opts.CleanupTimeout = 30 * time.Second
+	deletes := recordClaimDeletes(extensionsCS)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	start := time.Now()
+	err := c.Close(ctx)
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrTimeout) {
+		t.Fatalf("expected a cancellation error, got: %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Errorf("Close kept waiting after the context was cancelled: %v", time.Since(start))
+	}
+	requireForegroundDeletes(t, deletes())
+}
+
+func TestClose_WaitForTermination_DeadlineReportsTimeout(t *testing.T) {
+	c, agentsCS, extensionsCS := newWaitingSandbox()
+	setupWatchWithReactor(agentsCS, extensionsCS, readySandbox("sb"))
+	if err := c.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	c.opts.CleanupTimeout = 30 * time.Second
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := c.Close(ctx)
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("expected ErrTimeout, got: %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Errorf("Close kept waiting after the context deadline: %v", time.Since(start))
+	}
+}
+
+func TestClose_WaitForTermination_DuringOpen(t *testing.T) {
+	c, agentsCS, extensionsCS := newWaitingSandbox()
+	agentsCS.PrependWatchReactor("sandboxes", ktesting.DefaultWatchReactor(watch.NewFake(), nil))
+	var gone atomic.Bool
+	claimGoneAfter(extensionsCS, &gone)
+	deletes := recordClaimDeletes(extensionsCS)
+	openErr := make(chan error, 1)
+	go func() { openErr <- c.Open(context.Background()) }()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for c.ClaimName() == "" {
+		if time.Now().After(deadline) {
+			t.Fatal("Open did not create the claim")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.AfterFunc(300*time.Millisecond, func() { gone.Store(true) })
+
+	start := time.Now()
+	if err := c.Close(context.Background()); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+	if time.Since(start) < 250*time.Millisecond {
+		t.Errorf("Close returned before the claim was gone: %v", time.Since(start))
+	}
+	if err := <-openErr; err == nil {
+		t.Error("expected the interrupted Open to fail")
+	}
+	requireForegroundDeletes(t, deletes())
 }
 
 func TestTrackOp_WhenDraining(t *testing.T) {

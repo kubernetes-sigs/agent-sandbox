@@ -14,7 +14,7 @@
 # limitations under the License.
 
 """
-Unit tests for the analytics-tool example.
+Unit tests for the analytics tool in the jupyterlab example.
 
 main.py runs inside the sandbox container as a FastAPI server; these tests
 exercise its endpoints in-process via FastAPI's TestClient, with
@@ -27,7 +27,7 @@ import subprocess
 import sys
 
 _repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-EXAMPLE_DIR = os.path.join(_repo_root, "examples", "analytics-tool", "analytics-tool")
+EXAMPLE_DIR = os.path.join(_repo_root, "examples", "jupyterlab", "analytics-tool")
 
 
 def main():

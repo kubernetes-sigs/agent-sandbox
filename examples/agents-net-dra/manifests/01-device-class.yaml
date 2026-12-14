@@ -1,0 +1,151 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+# Cluster-admin DeviceClass defining confinement, mandatory mTLS PEP, and
+# namespace scoping, paired with ValidatingAdmissionPolicy guards.
+#
+# Because DeviceClass is cluster-scoped, any namespace could reference it and
+# inherit its PEP endpoint, node mTLS credentials, and custom attributes unless
+# access is restricted. This manifest enforces namespace scoping at two layers:
+#   1. Admission time: ValidatingAdmissionPolicy blocks ResourceClaim and
+#      ResourceClaimTemplate references from namespaces other than
+#      agents-net-demo (covering both exactly and firstAvailable requests).
+#   2. Node prepare time: allowedNamespaces in DriverConfig makes
+#      kube-net-driver reject claims from any other namespace fail-closed.
+#
+# For shared multi-tenant DeviceClasses, omit static tenant attributes and
+# authorize in the PEP using immutable (namespace, serviceAccount) identity
+# from Agents-Net-Principal / Agents-Net-Attributes or KEP-4317 PodCertificate.
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: dra.agents.net-demo
+spec:
+  selectors:
+    - cel:
+        expression: device.driver == "dra.agents.net"
+  config:
+    - opaque:
+        driver: dra.agents.net
+        parameters:
+          apiVersion: dra.agents.net/v1alpha1
+          kind: DriverConfig
+          # Node-enforced namespace allowlist (FromClass-only).
+          allowedNamespaces:
+            - agents-net-demo
+          # Block raw literal IP connections (e.g. 169.254.169.254, ClusterIPs)
+          # locally in kube-netstack before reaching the PEP.
+          allowLiteralIPs: false
+          # NetworkPolicyDenyAll keeps a CNI Pod IP so unmodified agent-sandbox
+          # Sandbox Ready=True and SandboxWarmPool adoption work today.
+          confinementMode: NetworkPolicyDenyAll
+          # DropAll flushes eth0 routes and attaches tc clsact drop filters on
+          # eth0 (failing closed in RunPodSandbox if attachment fails).
+          nicBlockMode: DropAll
+          policyEnforcementPoint:
+            url: https://kube-pep.agents-net-pep.svc.cluster.local:8443
+            tls:
+              serverName: kube-pep.agents-net-pep.svc.cluster.local
+              caCertificateRefs:
+                - type: HostPath
+                  hostPath: /etc/dra-agents-net/ca/ca.crt
+            auth:
+              type: MTLS
+              mtls:
+                certDir: /etc/dra-agents-net/client
+          custom:
+            tenant: team-alpha
+            env: demo
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: restrict-dra-agents-net-demo-claims
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["resource.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["resourceclaims"]
+  variables:
+    - name: usesDemoClass
+      expression: >-
+        has(object.spec.devices) && has(object.spec.devices.requests) &&
+        object.spec.devices.requests.exists(r,
+          (has(r.exactly) && r.exactly.deviceClassName == 'dra.agents.net-demo') ||
+          (has(r.firstAvailable) && r.firstAvailable.exists(s, s.deviceClassName == 'dra.agents.net-demo'))
+        )
+  validations:
+    - expression: "!variables.usesDemoClass || request.namespace == 'agents-net-demo'"
+      messageExpression: "'DeviceClass dra.agents.net-demo is restricted to namespace agents-net-demo (got ' + request.namespace + ')'"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: restrict-dra-agents-net-demo-claims
+spec:
+  policyName: restrict-dra-agents-net-demo-claims
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - agents-net-demo
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: restrict-dra-agents-net-demo-claim-templates
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["resource.k8s.io"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["resourceclaimtemplates"]
+  variables:
+    - name: usesDemoClass
+      expression: >-
+        has(object.spec.spec) && has(object.spec.spec.devices) && has(object.spec.spec.devices.requests) &&
+        object.spec.spec.devices.requests.exists(r,
+          (has(r.exactly) && r.exactly.deviceClassName == 'dra.agents.net-demo') ||
+          (has(r.firstAvailable) && r.firstAvailable.exists(s, s.deviceClassName == 'dra.agents.net-demo'))
+        )
+  validations:
+    - expression: "!variables.usesDemoClass || request.namespace == 'agents-net-demo'"
+      messageExpression: "'DeviceClass dra.agents.net-demo is restricted to namespace agents-net-demo (got ' + request.namespace + ')'"
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: restrict-dra-agents-net-demo-claim-templates
+spec:
+  policyName: restrict-dra-agents-net-demo-claim-templates
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - agents-net-demo

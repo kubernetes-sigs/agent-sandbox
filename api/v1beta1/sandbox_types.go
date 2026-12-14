@@ -75,8 +75,8 @@ const (
 	// Service already exists even though one was not explicitly requested.
 	// In all other states Status is False with a reason describing why: the Sandbox is
 	// still provisioning (DependenciesNotReady), suspended (SandboxSuspended), its Pod
-	// has reached a terminal phase (PodSucceeded/PodFailed), it has expired
-	// (SandboxExpired), or the controller hit an error (ReconcilerError).
+	// is terminating (PodTerminating) or terminal (PodSucceeded/PodFailed), it has
+	// expired (SandboxExpired), or the controller hit an error (ReconcilerError).
 	SandboxConditionReady ConditionType = "Ready"
 	// SandboxReasonDependenciesReady is the Ready=True reason: the Pod (and Service, if
 	// requested) are provisioned and the Pod reports Ready with an assigned IP.
@@ -109,8 +109,11 @@ const (
 	// SandboxConditionPodScheduled mirrors the backing Pod's PodScheduled
 	// condition so consumers can see why a Sandbox is not scheduled (e.g.
 	// Unschedulable, SchedulingGated) without reading the Pod. The Pod
-	// condition's status, reason and message are copied through verbatim;
-	// the condition is absent while the Sandbox has no backing Pod.
+	// condition's status, reason and message are copied through verbatim,
+	// except when an unscheduled Pod is terminating (Status is False with
+	// reason PodTerminating). The condition is never removed: while the
+	// Sandbox has no backing Pod it reports False with reason PodAbsent, and
+	// once the Sandbox has expired, False with reason SandboxExpired.
 	SandboxConditionPodScheduled ConditionType = "PodScheduled"
 	// SandboxReasonPodScheduled indicates the backing Pod has been scheduled
 	// to a node. Used when the Pod's PodScheduled condition carries no reason
@@ -120,17 +123,35 @@ const (
 	// determined: the Pod has not reported PodScheduled yet, reports it without a
 	// reason (and not True), or could not be read.
 	SandboxReasonPodSchedulingUnknown = "PodSchedulingUnknown"
+	// SandboxReasonPodTerminating indicates the backing Pod has a deletion
+	// timestamp. Ready keeps it even after the Pod reaches Failed or Succeeded,
+	// and Finished stays unchanged rather than reporting that phase. With
+	// failedPodPolicy Recreate, the controller replaces a Failed Pod instead, so
+	// Ready is DependenciesNotReady and Finished stays absent unless it was
+	// already set.
+	SandboxReasonPodTerminating = "PodTerminating"
+	// SandboxReasonPodAbsent indicates the PodScheduled condition is False because
+	// the Sandbox has no backing Pod, for example before the Pod is created, while
+	// a failed Pod is replaced, or while the Sandbox is suspended. While the Sandbox
+	// is suspended, a Pod with its name that it does not own counts as absent.
+	SandboxReasonPodAbsent = "PodAbsent"
 
-	// SandboxConditionFinished reports that the backing Pod reached a terminal phase.
-	// It is set (Status True) only after the Pod has Succeeded or Failed, with the reason
-	// recording which; it is absent while the Pod is still running or does not exist.
+	// SandboxConditionFinished reports whether the backing Pod reached a terminal phase.
+	// It is absent until the Pod first has Succeeded or Failed, and then set (Status
+	// True) with the reason recording which. Once set, it is never removed. It keeps
+	// its last value while the Sandbox is suspended, while its Pod is terminating, and
+	// when a later Pod read fails. Otherwise it is False with reason NotFinished until
+	// a later Pod finishes.
 	SandboxConditionFinished ConditionType = "Finished"
 	// SandboxReasonPodSucceeded indicates the backing Pod completed successfully.
 	SandboxReasonPodSucceeded = "PodSucceeded"
 	// SandboxReasonPodFailed indicates the backing Pod completed unsuccessfully.
 	SandboxReasonPodFailed = "PodFailed"
+	// SandboxReasonNotFinished indicates the Finished condition is False because the
+	// Sandbox has no backing Pod or its Pod has not reached a terminal phase.
+	SandboxReasonNotFinished = "NotFinished"
 
-	// SandboxReasonExpired is a Ready=False reason: the Sandbox reached its shutdownTime.
+	// SandboxReasonExpired is a Ready=False and PodScheduled=False reason: the Sandbox reached its shutdownTime.
 	// Teardown of its underlying resources may still be pending (see Lifecycle).
 	SandboxReasonExpired = "SandboxExpired"
 
@@ -166,6 +187,9 @@ const (
 	// Pod, Service and PVC it creates or adopts for a Sandbox. Its value is the
 	// hash of the Sandbox name.
 	SandboxNameHashLabel = "agents.x-k8s.io/sandbox-name-hash"
+	// SandboxUIDLabel identifies the Sandbox incarnation backing a Pod.
+	// Controller-managed Services select Pods using this label.
+	SandboxUIDLabel = "agents.x-k8s.io/sandbox-uid"
 )
 
 type PodMetadata struct {
@@ -225,6 +249,52 @@ type PersistentVolumeClaimTemplate struct {
 	// spec is the PVC's spec
 	// +required
 	Spec corev1.PersistentVolumeClaimSpec `json:"spec"`
+}
+
+// PersistentVolumeClaimRetentionPolicyType describes how PVCs created from
+// volumeClaimTemplates are handled when the owning Sandbox is deleted.
+type PersistentVolumeClaimRetentionPolicyType string
+
+const (
+	// PersistentVolumeClaimRetentionPolicyDelete deletes PVCs when the Sandbox is deleted.
+	PersistentVolumeClaimRetentionPolicyDelete PersistentVolumeClaimRetentionPolicyType = "Delete"
+	// PersistentVolumeClaimRetentionPolicyRetain keeps PVCs when the Sandbox is deleted.
+	PersistentVolumeClaimRetentionPolicyRetain PersistentVolumeClaimRetentionPolicyType = "Retain"
+)
+
+// PersistentVolumeClaimRetentionPolicy controls lifecycle of PVCs created from volumeClaimTemplates.
+// Set whenDeleted to Retain to preserve PVC data after Sandbox deletion; users are
+// responsible for deleting retained PVCs when they are no longer needed. When an
+// existing Sandbox switches from Delete to Retain, the switch takes effect when the
+// controller next reconciles it; deleting the Sandbox before that, or while the
+// controller is unavailable, can leave the owner reference in place and allow
+// garbage collection to delete the PVC. A SandboxClaim that takes a Sandbox from
+// a warm pool whose SandboxTemplate sets Retain is such a switch.
+//
+// A retained PVC keeps its name. A new Sandbox with the same name in the same
+// namespace, and a volumeClaimTemplates entry of the same name, mounts the
+// retained PVC instead of creating one, and the new Sandbox's policy then
+// applies to it. Under Retain the PVC stays unowned.
+// Under Delete the new Sandbox takes ownership of the PVC, and the PVC is
+// deleted with that Sandbox. Delete a retained PVC before reusing its Sandbox's
+// name if the new Sandbox must not see the old data.
+type PersistentVolumeClaimRetentionPolicy struct {
+	// whenDeleted controls whether PVCs created from volumeClaimTemplates are
+	// deleted when the owning Sandbox is deleted. When set to Retain, PVCs are
+	// orphaned and survive Sandbox deletion. Defaults to Delete for backward compatibility.
+	// +kubebuilder:validation:Enum=Delete;Retain
+	// +kubebuilder:default=Delete
+	// +optional
+	WhenDeleted PersistentVolumeClaimRetentionPolicyType `json:"whenDeleted,omitempty"`
+}
+
+// EffectiveWhenDeleted returns the configured PVC retention behavior, defaulting
+// to Delete when the policy or its field is unset.
+func (p *PersistentVolumeClaimRetentionPolicy) EffectiveWhenDeleted() PersistentVolumeClaimRetentionPolicyType {
+	if p == nil || p.WhenDeleted == "" {
+		return PersistentVolumeClaimRetentionPolicyDelete
+	}
+	return p.WhenDeleted
 }
 
 // SandboxOperatingMode defines the desired operational state of the Sandbox.
@@ -289,10 +359,11 @@ type SandboxBlueprint struct {
 	// volumeClaimTemplates is a list of claims that the sandbox pod is allowed to reference.
 	// When creating a sandbox, PVCs will be created from these templates.
 	// Every claim in this list must have at least one matching access mode with a provisioner volume.
-	// Each PVC is named after the template and the Sandbox, joined by a hyphen, and is owned
-	// by the Sandbox. It is kept while the Sandbox is suspended or retained after expiry, so a
-	// resumed Pod reattaches it with its data. It is garbage collected when the Sandbox
-	// object is deleted.
+	// Each PVC is named after the template and the Sandbox, joined by a hyphen. It is kept
+	// while the Sandbox is suspended or retained after expiry, so a resumed Pod reattaches it
+	// with its data. Under the default whenDeleted: Delete, the Sandbox owns each PVC and it is
+	// garbage collected when the Sandbox object is deleted; under whenDeleted: Retain it is not
+	// owned and outlives the Sandbox (see persistentVolumeClaimRetentionPolicy).
 	// On a Sandbox this list is immutable after creation.
 	// NOTE: This list is atomic. Updates to this field will replace the entire list rather than merging with existing entries.
 	// Each entry must have a unique, non-empty metadata.name.
@@ -302,6 +373,17 @@ type SandboxBlueprint struct {
 	// +optional
 	// +listType=atomic
 	VolumeClaimTemplates []PersistentVolumeClaimTemplate `json:"volumeClaimTemplates,omitempty"`
+
+	// persistentVolumeClaimRetentionPolicy controls lifecycle of PVCs created
+	// from volumeClaimTemplates.
+	// Defaults to Delete for backward compatibility.
+	// A SandboxWarmPool creates its Sandboxes without this policy, so the PVCs of a
+	// Sandbox that the pool removes before any SandboxClaim takes it are deleted.
+	// A Sandbox that a SandboxClaim takes from a warm pool gets its SandboxTemplate's
+	// policy at handover, or Retain if the template cannot be read then (with a
+	// warning event on the claim); later template edits don't change a claimed Sandbox.
+	// +optional
+	PersistentVolumeClaimRetentionPolicy *PersistentVolumeClaimRetentionPolicy `json:"persistentVolumeClaimRetentionPolicy,omitempty"`
 
 	// service controls whether the controller should automatically create a
 	// headless Service for the Sandbox workload.

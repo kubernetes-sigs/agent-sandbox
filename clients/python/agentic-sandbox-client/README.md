@@ -36,11 +36,13 @@ Before using the client in Gateway Mode or Tunnel Mode, deploy the `sandbox-rout
 
 2.  **Create a Sandbox Warmpool:**
 
-    Ensure a `SandboxWarmPool` exists in your target namespace. The test_client.py
+    Create a `SandboxTemplate` and `SandboxWarmPool` in your target namespace. The test_client.py
     uses the [python-runtime-sandbox](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/python-runtime-sandbox) image.
 
     ```bash
-    kubectl apply -f python-sandbox-warmpool.yaml
+    export SANDBOX_NAMESPACE=default SANDBOX_TEMPLATE_NAME=python-sandbox-template SANDBOX_WARMPOOL_NAME=python-sandbox-warmpool
+    envsubst < python-sandbox-template.yaml | kubectl apply -f -
+    envsubst < python-sandbox-warmpool.yaml | kubectl apply -f -
     ```
 
 ## Installation
@@ -174,6 +176,13 @@ with SandboxClient(connection_config=SandboxLocalTunnelConnectionConfig()) as cl
     print(sandbox.commands.run("echo 'Hello from Local!'").stdout)
 ```
 
+Neither the `with` block nor the `cleanup=True` atexit hook runs when the
+process receives SIGTERM (`kill`, `docker stop`, Pod shutdown). To also delete
+tracked sandboxes on SIGTERM, call `stop = client.enable_auto_cleanup()` from
+the main thread. Cleanup is cut off after 10 seconds. An application's own
+SIGTERM handler, or an ignored SIGTERM, is left alone. `AsyncSandboxClient` has
+the same method.
+
 You can pass per-claim environment variables when creating a sandbox:
 
 ```python
@@ -186,7 +195,9 @@ sandbox = client.create_sandbox(
 
 Setting `env` populates `SandboxClaim.spec.env`, which forces a cold start
 from the warm pool template instead of adopting a pre-warmed pod. This may
-increase startup latency.
+increase startup latency. SandboxTemplate must set
+`envVarsInjectionPolicy: Allowed`, or `Overrides` to also replace variables the
+template sets.
 
 ### 3. Legacy Runtime In-Cluster Mode (Direct Pod Connection)
 
@@ -322,19 +333,41 @@ written = await sandbox.files.read_to(
 )
 ```
 
+On the sandboxd runtime, `files.mkdir(path, parents=False)`,
+`files.move(source, destination, overwrite=False)` and
+`files.copy(source, destination, overwrite=False)` create, rename and copy
+paths. `files.list(path, recursive=True, max_depth=2)` includes nested entries,
+named relative to `path`. The legacy runtime raises `NotImplementedError` for
+all of these.
+
+`files.write(path, content, append=True)` adds to the end of a file, and
+`create_only=True` fails with a 412 `SandboxRequestError` if the path exists.
+Neither is retried, and an append is not atomic. The legacy runtime raises
+`NotImplementedError`.
+
+`files.extract(path, archive)` unpacks a tar archive, optionally gzipped, into
+a directory, or the sandbox root for `/`. `archive` is `bytes` or a binary file
+object. The legacy runtime raises `NotImplementedError`.
+
+`files.stat(path)` returns the `FileEntry` for one file or directory: its
+`name`, `type`, `size`, `mode` and `modified` time. `/` names the sandbox root.
+A missing path fails with a 404 `SandboxRequestError`. The legacy runtime
+raises `NotImplementedError`.
+
 ### 6. Async Client
 
 For async applications (FastAPI, aiohttp, async agent orchestrators), use the `AsyncSandboxClient`.
 Install the async extras first:
 
 ```bash
-pip install k8s-agent-sandbox[async]
+pip install "k8s-agent-sandbox[async]"
 ```
 
 The async client requires an explicit connection config — `SandboxLocalTunnelConnectionConfig`
 is not supported because it relies on a synchronous `kubectl port-forward` subprocess. Use
 `SandboxGatewayConnectionConfig`, `SandboxDirectConnectionConfig`,
-`SandboxInClusterConnectionConfig`, `SandboxdPodTunnelConnectionConfig`, or
+`SandboxInClusterConnectionConfig`, `SandboxdPodTunnelConnectionConfig`,
+`SandboxdRouterTunnelConnectionConfig`, or
 `SandboxdInClusterConnectionConfig`. For the portable
 `sandboxd` runtime, install
 both optional extras: `pip install 'k8s-agent-sandbox[async,grpc]'`.
@@ -391,8 +424,9 @@ both forwards without blocking the event loop.
 
 This doesn't work on Kata or gVisor: their workload runs in a separate kernel, so the
 pod's host-side network namespace has nothing listening for the port-forward to reach.
-Use `SandboxdInClusterConnectionConfig` for those, with the client running inside the
-cluster (the Sandbox NetworkPolicy must admit the client; see below).
+Use `SandboxdRouterTunnelConnectionConfig` for those from outside the cluster.
+Use `SandboxdInClusterConnectionConfig` when the client runs inside the cluster
+(the Sandbox NetworkPolicy must admit the client; see below).
 
 ```python
 import asyncio
@@ -532,7 +566,53 @@ repr and validation error messages. Configure the matching token on sandboxd
 separately. It is independent of Kubernetes credentials and does not add TLS;
 in-cluster traffic remains plaintext and requires appropriate network isolation.
 
-### 9. Labels and Pod Metadata
+### 9. sandboxd Router Tunnel Mode
+
+Use `SandboxdRouterTunnelConnectionConfig` to reach sandboxd through
+`sandbox-router-svc`. This supports Kata and gVisor Pods that cannot receive a
+direct Pod port-forward. Install `k8s-agent-sandbox[grpc]` for the synchronous
+client or `k8s-agent-sandbox[async,grpc]` for the asynchronous client.
+
+The SDK opens one `kubectl port-forward` to the router's port 8080. REST requests
+and gRPC calls share that tunnel. The SDK sets `X-Sandbox-ID`,
+`X-Sandbox-Namespace`, and `X-Sandbox-Port` as HTTP headers or lowercase gRPC
+metadata. `rest_port` and `grpc_port` select the sandboxd listeners, which default
+to 8080 and 9090. gRPC requires sandbox-router v1.0.9 or later. The client omits
+`X-Sandbox-Pod-IP` unless `pod_ip_routing` is true, so the router selects the
+current Pod from its cache or DNS. Leave the default for `scoped-token`, which
+rejects that header. Current routers ignore the header. Set `pod_ip_routing=True` only
+for an older router with the cache disabled and a Sandbox without a Service.
+
+```python
+from k8s_agent_sandbox import SandboxClient, SandboxdRouterTunnelConnectionConfig
+
+config = SandboxdRouterTunnelConnectionConfig(
+    router_namespace="agent-sandbox-system",
+)
+with SandboxClient(connection_config=config) as client:
+    sandbox = client.create_sandbox(warmpool="sandboxd-warmpool", namespace="default")
+    sandbox.files.write("hello.txt", b"hello through the router\n")
+    print(sandbox.commands.run("cat hello.txt").stdout)
+```
+
+`AsyncSandboxClient` accepts the same config and manages the tunnel without
+blocking the event loop. `router_namespace` identifies the router's namespace,
+independently of the Sandbox namespace. The router must be able to reach the
+Sandbox on both sandboxd ports. The Kubernetes credentials must permit
+port-forwarding to the router Pod through its Service.
+
+This mode is opt-in. `SandboxdPodTunnelConnectionConfig` continues to connect
+directly to the sandbox Pod. The router caps REST request timeouts at its proxy
+timeout. When the router is not in `allow-all` mode, set `router_auth_token`.
+The SDK sends that token as `Authorization` on REST requests and gRPC calls.
+Use a Kubernetes bearer token for `tokenreview`, or a v1 or
+[sandbox-scoped v2](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/README.md#scoped-token-authorizer)
+token for `scoped-token`. Mint a scoped token after its claim binds, then attach
+with `get_sandbox(claim_name)`. The router strips `Authorization`, so the SDK
+sends `auth_token` in `X-Sandboxd-Token` instead. sandboxd accepts that header
+since [#2164](https://github.com/kubernetes-sigs/agent-sandbox/pull/2164).
+
+### 10. Labels and Pod Metadata
 
 `create_sandbox` lets you attach metadata at two different levels:
 
@@ -549,8 +629,8 @@ in-cluster traffic remains plaintext and requires appropriate network isolation.
 sandbox = client.create_sandbox(
     warmpool="python-sandbox-warmpool",
     namespace="default",
-    labels={"team": "platform"},            # on the SandboxClaim object
-    pod_labels={"client-id": "tenant-a"},   # on the running Pod
+    labels={"team": "platform"},  # on the SandboxClaim object
+    pod_labels={"sandbox.users.io/client-id": "tenant-a"},  # on the running Pod
     pod_annotations={"owner": "tenant-a"},  # on the running Pod
 )
 ```
@@ -565,9 +645,10 @@ Behavioral notes:
   Overrides" rule, and the reconcile errors.
 - Client-side validation only checks RFC-1123 label syntax. The controller's
   domain allow-list and system-label restrictions are enforced server-side and
-  are not replicated client-side.
+  are not replicated client-side. `pod_labels` keys need a domain prefix from
+  that allow-list, which defaults to `sandbox.users.io`.
 
-### 10. Deterministic, Retry-Safe Claim Creation
+### 11. Deterministic, Retry-Safe Claim Creation
 
 By default, `create_sandbox` continues to generate a new random
 `SandboxClaim` name for every call. For a workflow that may retry after an
@@ -615,7 +696,7 @@ response provided a UID; without one it retains the existing name-based delete.
 A `409` does not trigger rollback of the conflicting Claim. This feature does
 not add thread-safety guarantees or UID tracking to returned handles.
 
-### 11. Custom Volume Claim Templates
+### 12. Custom Volume Claim Templates
 
 You can dynamically request persistent volumes to be attached to your Sandbox Pod by specifying `volume_claim_templates`. This allows the sandbox to mount custom PersistentVolumeClaims (PVCs).
 
@@ -643,7 +724,7 @@ sandbox = client.create_sandbox(
 
 The volume claim templates are validated against the warmpool template's policy and rules (e.g., whether custom volume claims are allowed or if overrides are permitted).
 
-### 12. Startup Latency: How the SDK Waits for Readiness
+### 13. Startup Latency: How the SDK Waits for Readiness
 
 `create_sandbox()` is fully **watch-based** — it never polls the Kubernetes
 API on an interval, so there is no poll-interval latency added on top of the
@@ -673,11 +754,11 @@ Latency guidance:
   for the `kubectl port-forward` startup; the SDK probes the local port every
   50ms while it comes up. Gateway/in-cluster modes do not have this step.
 
-### 13. Targeting a Specific Cluster or Context
+### 14. Targeting a Specific Cluster or Context
 
 By default, `SandboxClient` and `AsyncSandboxClient` load their Kubernetes credentials via an in-cluster config if running inside a pod, otherwise `KUBECONFIG`, falling back to `~/.kube/config`'s `current-context` if unset. To target a different cluster/context instead, pass a pre-configured `api_client`.
 
-> **Note:** The `kubectl` calls in the local-tunnel and sandboxd pod-tunnel modes target the same cluster as `api_client`. The SDK gives `kubectl` a short-lived kubeconfig built from the client's host, CA, client certificate and bearer token. Basic auth is not carried over.
+> **Note:** The `kubectl` calls in the local-tunnel and sandboxd Pod/router tunnel modes target the same cluster as `api_client`. The SDK gives `kubectl` a short-lived kubeconfig built from the client's host, CA, client certificate and bearer token. Basic auth is not carried over.
 
 **A kubeconfig file outside the default location** (e.g. a `pytest-kind` cluster):
 
@@ -714,7 +795,7 @@ The async client takes the same parameter with a `kubernetes_asyncio.client.ApiC
 
 An injected `api_client` is caller-owned: the SDK never closes it, so closing it is up to you.
 
-### 14. Logging
+### 15. Logging
 
 The SDK logs through the `k8s_agent_sandbox` logger hierarchy and does not configure logging itself. To see its progress messages, configure logging in your application:
 
@@ -767,7 +848,9 @@ finally:
 ```
 
 `signal()` accepts either the cross-SDK name (`"SIGINT"`) or Python's own
-`signal.SIGINT`. `env` and `cwd` work as they do on `run()`. Passing
+`signal.SIGINT`. The `timeout` argument defaults to five seconds and controls
+how long `signal()` waits for a response. If the deadline expires, it raises
+`TimeoutError`. `env` and `cwd` work as they do on `run()`. Passing
 `pty=PtySize(cols=120, rows=40)` (from `k8s_agent_sandbox.models`) allocates a
 pseudo-terminal, which merges stderr into stdout.
 
@@ -784,6 +867,25 @@ async with await sandbox.commands.start("python long_task.py") as handle:
 `start()` is only available on the sandboxd runtime and raises
 `NotImplementedError` on the legacy python-runtime connector, which does not
 expose a streaming exec endpoint.
+
+## Suspend and resume
+
+`suspend()` sets the Sandbox operating mode to `Suspended` and waits for the
+controller to report it. `resume()` sets the mode to `Running` and waits for
+the Sandbox to become ready. The next command or file request reconnects.
+
+```python
+sandbox.suspend()
+print(sandbox.is_suspended())  # True
+sandbox.resume(timeout=60)
+print(sandbox.commands.run("cat /workspace/note.txt").stdout)
+```
+
+Data on a persistent volume survives. Processes, memory, and `emptyDir` volumes
+do not. Both methods raise on failure and take a keyword-only `timeout` in
+seconds, 180 by default. `AsyncSandbox` provides the same methods with `await`.
+For snapshot-backed suspension on GKE, use the
+[GKE snapshot extension](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/k8s_agent_sandbox/gke_extensions/snapshots/README.md).
 
 ## Testing
 

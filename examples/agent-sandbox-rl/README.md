@@ -394,7 +394,7 @@ Two things make this scale (both on by default):
   git-restored, so those images transparently fall back to a fresh claim per task; an
   `exec` failure mid-reset quarantines rather than aborting the batch.
 
-Measured (barkland-brust, no-op, mc=100): at the RL shape (50 problems × 40 rollouts)
+Measured (no-op, mc=100): at the RL shape (50 problems × 40 rollouts)
 reuse **beat** fresh-claim on wall (416s vs 944s), claims (81 vs 1,987, 24.5×), and
 success (100% vs 99.35%) — regular's shallow per-image warm pool saturates under
 same-image contention. At eval shape (many distinct images, 1:1) keep fresh-claim +
@@ -580,6 +580,36 @@ process; `max_live_sandboxes` still caps each process's claims. Clean up the job
 once, at the end, with `reap(run_id=…)` — not from each process's exit hook,
 where it would sweep the other processes' resources too.
 
+### Many users, one cluster
+
+When several people share a cluster, give each a namespace of their own and keep
+the task images shared. The image layers live in the node's image cache, below
+the namespace, so the second user on a node starts without a pull; the running
+pods live in the namespace, so the quota, the RBAC and the network policy are
+per user. [`examples/multi_tenant`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/examples/multi_tenant/README.md) is the
+worked example: an admin provisions `rl-<user>` (Role, ResourceQuota,
+LimitRange, one NetworkPolicy) and pre-pulls the image list once; each user
+runs experiments in their namespace with `run_isolation="names"`, and the
+runner lowers its concurrency to what the namespace quota admits before it
+starts, because a quota rejection happens at pod admission, where fail-fast
+sees no pod.
+
+| Layer | Shared across user namespaces |
+| --- | --- |
+| Image layers on the node (`IfNotPresent`, `fleet.prepull()`, GKE Image Streaming, secondary boot disks) | yes, whoever pulled them |
+| `SandboxTemplate`, `SandboxWarmPool`, warm pods | no, a claim binds only to a pool in its own namespace |
+| `SandboxClaim`, `Sandbox`, pods, quota, RBAC, NetworkPolicy | no, that is the isolation |
+
+Compared with the layouts above: one namespace with hash names (the default) or
+with `run_isolation="names"` shares the quota and lets anyone delete anyone's
+objects; a shared `run_id` or `adopt_existing` is the only layout that shares
+warm pods; `run_isolation="namespace"` gives each run a namespace but needs
+cluster rights to create it. A namespace per user costs the sharing of warm
+pods and nothing else: two users warming the same image hold two pools, on
+image layers they share. With several clusters, the namespace, the quota and
+the pre-pull are needed on each cluster, and the example's "Several clusters"
+section shows the same commands with a context list.
+
 ## Configuration reference
 
 **FleetConfig:** `clusters`, `placement`, `max_concurrent` (1), `max_warmpool_size`
@@ -646,7 +676,7 @@ way to declare a fresh grading sidecar next to the runtime container),
 NetworkPolicy per template; `"Unmanaged"` to run one namespace-wide policy on the
 shared `app=agent-sandbox-rl` pod label instead, and `preflight()` warns if no policy
 selects the fleet's pods; see
-[examples/agent-sandbox-rl-network-policy](../agent-sandbox-rl-network-policy)).
+[`examples/network_policy`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/examples/network_policy/README.md)).
 
 **Dataset rows and image manifests:** `load_tasks` takes a `TaskSource`, a list of
 images, `Task`s, or dataset rows (dicts). A row's image is found under the SDK's

@@ -23,14 +23,13 @@
 # The builder runs on the build host's native platform and cross-compiles for
 # the target, so only the runtime stage below needs emulation when building
 # for a foreign architecture (e.g. amd64 images from an arm64 workstation).
-FROM --platform=$BUILDPLATFORM golang:1.27.3-bookworm AS build
+FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS build
 ARG TARGETARCH
 WORKDIR /src
 # examples/sandboxed-tools is its own module that replaces the root module
-# and the agentclientprotocol example with local paths, so all three go.mod
-# files must be present for go mod download to resolve the graph.
+# with a local path, so both go.mod files must be present for go mod
+# download to resolve the graph.
 COPY go.mod go.sum ./
-COPY examples/agentclientprotocol/go.mod examples/agentclientprotocol/
 COPY examples/sandboxed-tools/go.mod examples/sandboxed-tools/go.sum examples/sandboxed-tools/
 WORKDIR /src/examples/sandboxed-tools
 RUN go mod download

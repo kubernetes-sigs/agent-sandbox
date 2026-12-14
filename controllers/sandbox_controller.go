@@ -140,6 +140,27 @@ func checkOwnership(obj client.Object, sandbox *sandboxv1beta1.Sandbox) (resourc
 	return resourceOwnedByOther, controllerRef
 }
 
+// sandboxCanAdopt reports whether the Sandbox may take ownership of an
+// unowned child. It reads the Sandbox from the API server because the
+// informer cache can show a child released by an orphan delete before it
+// shows the Sandbox's deletionTimestamp. The garbage collector orphans
+// dependents only after the deletion is recorded, so a read made after the
+// child was seen unowned observes it.
+func (r *SandboxReconciler) sandboxCanAdopt(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) (bool, error) {
+	reader := client.Reader(r.Client)
+	if r.APIReader != nil {
+		reader = r.APIReader
+	}
+	live := &sandboxv1beta1.Sandbox{}
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(sandbox), live); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to read Sandbox before adopting a child: %w", err)
+	}
+	return live.UID == sandbox.UID && live.DeletionTimestamp.IsZero(), nil
+}
+
 // isOwnedBySandbox reports whether pod is non-nil and owned by the given Sandbox.
 func isOwnedBySandbox(pod *corev1.Pod, sandbox *sandboxv1beta1.Sandbox) bool {
 	if pod == nil {
@@ -295,6 +316,11 @@ func (m *lifecycleTimeMap) markError(key types.NamespacedName, uid types.UID) bo
 // SandboxReconciler reconciles a Sandbox object.
 type SandboxReconciler struct {
 	client.Client
+	// APIReader reads directly from the API server, bypassing the informer
+	// cache. Used only to confirm that a Sandbox still exists and is not being
+	// deleted before it adopts an unowned child. Falls back to Client when
+	// unset (e.g. in unit tests with a fake client).
+	APIReader     client.Reader
 	Scheme        *runtime.Scheme
 	Recorder      events.EventRecorder
 	Tracer        asmetrics.Instrumenter
@@ -462,6 +488,10 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		var recreateRequeue time.Duration
 		pendingStageLatencies, recreateRequeue, err = r.reconcileChildResources(ctx, sandbox, wd)
+		if _, conflict := errors.AsType[*childResourceConflictError](err); conflict {
+			// Retry without publishing status derived from stale child objects.
+			return ctrl.Result{}, err
+		}
 		expiredAfterReconcile, requeueAfter := checkSandboxExpiry(sandbox, time.Now())
 		result.RequeueAfter = requeueAfter
 		if expiredAfterReconcile {
@@ -512,12 +542,18 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 // Sandbox whose namespace is terminating; normally it is gone by then.
 const namespaceTerminatingRequeue = 30 * time.Second
 
+type childResourceConflictError struct {
+	err error
+}
+
+func (e *childResourceConflictError) Error() string { return e.err.Error() }
+func (e *childResourceConflictError) Unwrap() error { return e.err }
+
 func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, wd *writeDeferral) ([]pendingStageLatency, time.Duration, error) {
 	// Create a hash from the sandbox.Name and use it as label value
 	nameHash := NameHash(sandbox.Name)
 
 	var allErrors error
-	var pending []pendingStageLatency
 	var conditionErrors error
 
 	// recordChildErr routes a child-resource reconcile error. It always feeds the
@@ -543,66 +579,52 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	// Reconcile PVCs from volumeClaimTemplates
 	recordChildErr(r.reconcilePVCs(ctx, sandbox, nameHash))
 
-	// Reconcile Pod
 	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, wd)
-	podMappingConflict := isMultipleSandboxPodsError(podErr)
-	if podMappingConflict {
+	if isMultipleSandboxPodsError(podErr) {
 		conditionErrors = errors.Join(conditionErrors, podErr)
 		r.recordMultiplePodsEvent(sandbox, podErr)
 	} else {
 		recordChildErr(podErr)
 	}
 
-	if pod == nil {
-		sandbox.Status.PodIPs = nil
-		sandbox.Status.NodeName = ""
-	} else {
-		sandbox.Status.LabelSelector = sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash
-		if isOwnedBySandbox(pod, sandbox) {
-			sandbox.Status.PodIPs = podIPsFromStatus(pod.Status.PodIPs)
-			sandbox.Status.NodeName = pod.Spec.NodeName
-		} else {
-			sandbox.Status.PodIPs = nil
-			sandbox.Status.NodeName = ""
-		}
+	// Ambiguous Pod ownership leaves enabled or unset Services unchanged.
+	// Other Pod errors defer existing routing changes, but not creation or ports.
+	// Explicit Service removal does not depend on Pod reconciliation succeeding.
+	serviceDisabled := sandbox.Spec.Service != nil && !*sandbox.Spec.Service
+	var svc *corev1.Service
+	var svcErr error
+	if serviceDisabled || !isMultipleSandboxPodsError(podErr) {
+		svc, svcErr = r.reconcileService(ctx, sandbox, nameHash, podErr == nil)
+		recordChildErr(svcErr)
 	}
 
-	// Do not create or modify a routing Service while the backing Pod mapping is
-	// ambiguous. Existing Services are left untouched for an operator to inspect.
-	var svc *corev1.Service
-	if !podMappingConflict {
-		var svcErr error
-		svc, svcErr = r.reconcileService(ctx, sandbox, nameHash)
-		recordChildErr(svcErr)
+	if k8serrors.IsConflict(podErr) || k8serrors.IsConflict(svcErr) {
+		// Include any independent errors in the retry, but defer all status
+		// changes until the conflicting child writes can be reevaluated.
+		return nil, recreateRequeue, &childResourceConflictError{err: conditionErrors}
+	}
+
+	if svcErr == nil && podErr == nil && sandbox.UID != "" && (pod != nil || sandbox.Status.LabelSelector != "") {
+		sandbox.Status.LabelSelector = sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandbox.UID)
+	}
+	if isOwnedBySandbox(pod, sandbox) {
+		sandbox.Status.PodIPs = podIPsFromStatus(pod.Status.PodIPs)
+		sandbox.Status.NodeName = pod.Spec.NodeName
+	} else {
+		sandbox.Status.PodIPs = nil
+		sandbox.Status.NodeName = ""
 	}
 
 	// Prepare Ready-path stage latencies once per stage (skip while suspending).
 	// Deduplication is local to this controller run.
+	var pending []pendingStageLatency
 	if sandbox.Spec.OperatingMode != sandboxv1beta1.SandboxOperatingModeSuspended {
 		pending = r.prepareStageLatencies(ctx, sandbox, pod, svc)
 	}
 
 	// compute and set overall conditions
-	conditions := r.computeConditions(sandbox, conditionErrors, svc, pod, podErr)
-	// Conditions that are only present while they apply: Finished has no
-	// meaning without a terminal pod, PodScheduled none without a pod at
-	// all. Any of these not computed this pass is removed from status.
-	// Suspended is deliberately NOT in this set: it is persistent and
-	// transitions to False rather than being removed (see #1150).
-	presentWhileApplicable := map[string]bool{
-		string(sandboxv1beta1.SandboxConditionFinished):     false,
-		string(sandboxv1beta1.SandboxConditionPodScheduled): false,
-	}
-	for _, condition := range conditions {
+	for _, condition := range r.computeConditions(sandbox, conditionErrors, svc, pod, podErr) {
 		meta.SetStatusCondition(&sandbox.Status.Conditions, condition)
-		if _, ok := presentWhileApplicable[condition.Type]; ok {
-			presentWhileApplicable[condition.Type] = true
-		}
-	}
-	for condType, present := range presentWhileApplicable {
-		if !present {
-			meta.RemoveStatusCondition(&sandbox.Status.Conditions, condType)
-		}
 	}
 
 	return pending, recreateRequeue, allErrors
@@ -624,13 +646,11 @@ func (r *SandboxReconciler) computeConditions(sandbox *sandboxv1beta1.Sandbox, e
 
 	conditions = append(conditions, r.computeSuspendedCondition(sandbox, pod, podErr))
 
-	if finished := r.computeFinishedCondition(sandbox, pod); finished != nil {
+	if finished := r.computeFinishedCondition(sandbox, pod, podErr); finished != nil {
 		conditions = append(conditions, *finished)
 	}
 
-	if podScheduled := r.computePodScheduledCondition(sandbox, pod, podErr); podScheduled != nil {
-		conditions = append(conditions, *podScheduled)
-	}
+	conditions = append(conditions, r.computePodScheduledCondition(sandbox, pod, podErr))
 
 	conditions = append(conditions, r.computeReadyCondition(sandbox, err, svc, pod))
 
@@ -641,23 +661,24 @@ func (r *SandboxReconciler) computeConditions(sandbox *sandboxv1beta1.Sandbox, e
 // condition into the Sandbox so consumers can tell why a Sandbox is not
 // scheduled (Unschedulable, SchedulingGated, ...) without Pod access. The
 // Pod condition's status, reason and message are copied verbatim so future
-// scheduler reasons flow through unchanged. metav1.Condition requires a
-// non-empty reason, so an empty Pod reason maps to a fallback: PodScheduled
-// for status True (the scheduler sets no reason on success — the expected
-// case) and PodSchedulingUnknown for any other status missing a reason.
-// Returns nil when the Pod is confirmed absent: the condition is removed rather
-// than reporting a misleading False for suspended or expired sandboxes. A Pod
-// this Sandbox does not own is likewise not mirrored, so a foreign Pod holding
-// the name cannot leak its scheduling state into this Sandbox's status.
-func (r *SandboxReconciler) computePodScheduledCondition(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod, podErr error) *metav1.Condition {
-	condition := &metav1.Condition{
+// scheduler reasons flow through unchanged, except when an unscheduled Pod
+// is terminating (DeletionTimestamp is set), which reports False with reason
+// PodTerminating. metav1.Condition requires a non-empty reason, so an empty
+// Pod reason maps to a fallback: PodScheduled for status True (the scheduler
+// sets no reason on success — the expected case) and PodSchedulingUnknown
+// for any other status missing a reason.
+// When the Pod is confirmed absent, the condition reports False with reason
+// PodAbsent. A Pod this Sandbox does not own counts as absent, so a foreign Pod
+// holding the name cannot leak its scheduling state into this Sandbox's status.
+func (r *SandboxReconciler) computePodScheduledCondition(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod, podErr error) metav1.Condition {
+	condition := metav1.Condition{
 		Type:               string(sandboxv1beta1.SandboxConditionPodScheduled),
 		ObservedGeneration: sandbox.Generation,
 	}
 
 	// Reconciling the Pod failed, so a nil pod does not prove the Pod is gone.
-	// Report the scheduling state as unknown instead of dropping the condition,
-	// which would read as "no backing Pod" on a transient API error.
+	// Report the scheduling state as unknown instead of PodAbsent, which would
+	// read as "no backing Pod" on a transient API error.
 	if pod == nil && podErr != nil {
 		condition.Status = metav1.ConditionUnknown
 		condition.Reason = sandboxv1beta1.SandboxReasonPodSchedulingUnknown
@@ -666,12 +687,21 @@ func (r *SandboxReconciler) computePodScheduledCondition(sandbox *sandboxv1beta1
 	}
 
 	if !isOwnedBySandbox(pod, sandbox) {
-		return nil
+		condition.Status = metav1.ConditionFalse
+		condition.Reason = sandboxv1beta1.SandboxReasonPodAbsent
+		condition.Message = "Sandbox has no backing Pod"
+		return condition
 	}
 
 	for _, podCond := range pod.Status.Conditions {
 		if podCond.Type != corev1.PodScheduled {
 			continue
+		}
+		if podCond.Status != corev1.ConditionTrue && !pod.DeletionTimestamp.IsZero() {
+			condition.Status = metav1.ConditionFalse
+			condition.Reason = sandboxv1beta1.SandboxReasonPodTerminating
+			condition.Message = "Pod is terminating"
+			return condition
 		}
 		condition.Status = metav1.ConditionStatus(podCond.Status)
 		condition.Reason = podCond.Reason
@@ -769,6 +799,15 @@ func (r *SandboxReconciler) computeReadyCondition(sandbox *sandboxv1beta1.Sandbo
 		} else {
 			readyCondition.Message = "Sandbox is suspended"
 		}
+		return readyCondition
+	}
+
+	// A terminating Pod stays Running and Ready until its containers exit, and
+	// the kubelet then sets Failed or Succeeded before removing it. Report the
+	// whole window as not ready, including those terminal phases.
+	if pod != nil && !pod.DeletionTimestamp.IsZero() {
+		readyCondition.Reason = sandboxv1beta1.SandboxReasonPodTerminating
+		readyCondition.Message = "Pod is terminating"
 		return readyCondition
 	}
 
@@ -881,39 +920,53 @@ func containerIssue(kind string, statuses []corev1.ContainerStatus) string {
 	return ""
 }
 
-func (r *SandboxReconciler) computeFinishedCondition(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod) *metav1.Condition {
-	// Only a Pod this Sandbox owns may drive its Finished condition
-	if !isOwnedBySandbox(pod, sandbox) {
-		return nil
-	}
+func (r *SandboxReconciler) computeFinishedCondition(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod, podErr error) *metav1.Condition {
+	existing := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
+	suspended := sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended
+	// Reconciling the Pod failed, so a nil pod does not prove the Pod is gone.
+	lookupFailed := pod == nil && podErr != nil
+	terminating := isOwnedBySandbox(pod, sandbox) && !pod.DeletionTimestamp.IsZero()
 
-	// Suspend deletes the Pod, and the kubelet moves a deleted Pod to
-	// Succeeded or Failed before removing it. That terminal phase comes from
-	// our own deletion, not the workload finishing, and SandboxClaim mirrors
-	// Finished to start ttlSecondsAfterFinished. Don't report it as a finish;
-	// keep whatever Finished was recorded before the suspend.
-	if sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended {
-		if existing := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished)); existing != nil {
-			kept := *existing
-			return &kept
+	// Keep the recorded value while suspended, while the Pod is terminating, and
+	// when the Pod can't be read. Deleting the Pod doesn't undo a finished run,
+	// the terminal phase the kubelet sets on a deleted Pod isn't a finish, and a
+	// failed read proves nothing. Changing the status would move
+	// lastTransitionTime, which restarts a SandboxClaim's ttlSecondsAfterFinished
+	// and counts the finish again in agent_sandbox_finished_total.
+	if suspended || terminating || lookupFailed {
+		if existing == nil {
+			return nil
 		}
-		return nil
+		kept := *existing
+		kept.ObservedGeneration = sandbox.Generation
+		return &kept
 	}
 
 	condition := &metav1.Condition{
 		Type:               string(sandboxv1beta1.SandboxConditionFinished),
-		Status:             metav1.ConditionTrue,
+		Status:             metav1.ConditionFalse,
 		ObservedGeneration: sandbox.Generation,
+		Reason:             sandboxv1beta1.SandboxReasonNotFinished,
+		Message:            "Sandbox has no backing Pod",
 	}
 
-	switch pod.Status.Phase {
-	case corev1.PodSucceeded:
-		condition.Reason = sandboxv1beta1.SandboxReasonPodSucceeded
-		condition.Message = "Pod completed successfully"
-	case corev1.PodFailed:
-		condition.Reason = sandboxv1beta1.SandboxReasonPodFailed
-		condition.Message = "Pod failed"
-	default:
+	// Only a Pod this Sandbox owns may drive its Finished condition
+	if isOwnedBySandbox(pod, sandbox) {
+		switch pod.Status.Phase {
+		case corev1.PodSucceeded:
+			condition.Status = metav1.ConditionTrue
+			condition.Reason = sandboxv1beta1.SandboxReasonPodSucceeded
+			condition.Message = "Pod completed successfully"
+		case corev1.PodFailed:
+			condition.Status = metav1.ConditionTrue
+			condition.Reason = sandboxv1beta1.SandboxReasonPodFailed
+			condition.Message = "Pod failed"
+		default:
+			condition.Message = "Pod has not reached a terminal phase"
+		}
+	}
+
+	if existing == nil && condition.Status != metav1.ConditionTrue {
 		return nil
 	}
 
@@ -1248,6 +1301,64 @@ func NameHash(objectName string) string {
 	return string(buf[:])
 }
 
+// releaseRetainedPVC removes the sandbox's owner references from pvc, so a
+// retained PVC is not garbage collected with the sandbox.
+func (r *SandboxReconciler) releaseRetainedPVC(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, pvc *corev1.PersistentVolumeClaim) error {
+	patch := client.MergeFromWithOptions(pvc.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	if !removeSandboxOwnerReferences(pvc, sandbox) {
+		return nil
+	}
+	log.FromContext(ctx).Info("Removing Sandbox owner reference from PVC because retention policy is Retain", "PVC.Name", pvc.Name, "Sandbox.Name", sandbox.Name)
+	if err := r.Patch(ctx, pvc, patch); err != nil {
+		r.recordChildReconcileError(sandbox, asmetrics.ResourcePVC, asmetrics.ReasonOther, err)
+		return fmt.Errorf("failed to patch PVC without owner reference: %w", err)
+	}
+	return nil
+}
+
+// retainExistingPVCs applies a Retain policy to the sandbox's existing PVCs
+// without creating any: it is the expiry path's counterpart of reconcilePVCs,
+// which an expired sandbox no longer reaches. Under Delete it does nothing.
+func (r *SandboxReconciler) retainExistingPVCs(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) error {
+	if sandbox.Spec.PersistentVolumeClaimRetentionPolicy.EffectiveWhenDeleted() != sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
+		return nil
+	}
+	for _, pvcTemplate := range sandbox.Spec.VolumeClaimTemplates {
+		pvc := &corev1.PersistentVolumeClaim{}
+		pvcName := pvcTemplate.Name + "-" + sandbox.Name
+		if err := r.Get(ctx, types.NamespacedName{Name: pvcName, Namespace: sandbox.Namespace}, pvc); err != nil {
+			if k8serrors.IsNotFound(err) {
+				continue
+			}
+			r.recordChildReconcileError(sandbox, asmetrics.ResourcePVC, asmetrics.ReasonOther, err)
+			return fmt.Errorf("failed to get PVC: %w", err)
+		}
+		if err := r.releaseRetainedPVC(ctx, sandbox, pvc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeSandboxOwnerReferences drops every owner reference to sandbox from
+// obj and reports whether any was removed.
+func removeSandboxOwnerReferences(obj client.Object, sandbox *sandboxv1beta1.Sandbox) bool {
+	ownerRefs := obj.GetOwnerReferences()
+	filtered := make([]metav1.OwnerReference, 0, len(ownerRefs))
+	removed := false
+	for _, ref := range ownerRefs {
+		if ref.UID == sandbox.UID {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, ref)
+	}
+	if removed {
+		obj.SetOwnerReferences(filtered)
+	}
+	return removed
+}
+
 // hasSystemReservedPrefix reports whether a key uses a label/annotation prefix
 // reserved for the sandbox system or its extensions.
 func hasSystemReservedPrefix(key string) bool {
@@ -1476,7 +1587,12 @@ func generatedServicePortName(port int32, protocol corev1.Protocol, reservedName
 	}
 }
 
-func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) (*corev1.Service, error) {
+// updateRouting gates selector changes and adoption of existing Services until
+// Pod reconciliation succeeds. New Services can safely use UID routing immediately.
+func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, updateRouting bool) (*corev1.Service, error) {
+	if sandbox.UID == "" {
+		return nil, fmt.Errorf("cannot reconcile Service for Sandbox %q without a UID", sandbox.Name)
+	}
 	logger := log.FromContext(ctx)
 	desired := sandbox.Spec.Service
 	desiredPorts := servicePortsForSandbox(sandbox)
@@ -1502,7 +1618,7 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 				Spec: corev1.ServiceSpec{
 					ClusterIP: "None",
 					Selector: map[string]string{
-						sandboxv1beta1.SandboxNameHashLabel: nameHash,
+						sandboxv1beta1.SandboxUIDLabel: string(sandbox.UID),
 					},
 					Ports: desiredPorts,
 				},
@@ -1568,6 +1684,12 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 			r.clearServiceStatus(sandbox)
 			return nil, nil
 		}
+		if !updateRouting {
+			// Adoption changes ownership and routing together.
+			logger.V(4).Info("Deferring Service adoption until Pod reconciliation succeeds",
+				"Service.Name", service.Name, "Sandbox.Name", sandbox.Name)
+			return nil, nil
+		}
 		// desired is true + unowned service — adopt
 		isAdoptablePool := service.Labels != nil && service.Labels[sandboxv1beta1.SandboxAdoptableLabel] == "true"
 		hasTrackingLabel := service.Labels != nil && service.Labels[sandboxv1beta1.SandboxNameHashLabel] == nameHash
@@ -1590,6 +1712,17 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 			return nil, err
 		}
 
+		canAdopt, err := r.sandboxCanAdopt(ctx, sandbox)
+		if err != nil {
+			return nil, err
+		}
+		if !canAdopt {
+			logger.V(4).Info("Refusing to adopt unowned service: Sandbox is gone or being deleted",
+				"Service.Name", service.Name, "Sandbox.Name", sandbox.Name)
+			r.clearServiceStatus(sandbox)
+			return nil, nil
+		}
+
 		logger.Info("Adopting unowned service", "Service.Name", service.Name, "Sandbox.Name", sandbox.Name)
 
 		if service.Labels == nil {
@@ -1597,7 +1730,7 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 		}
 		service.Labels[sandboxv1beta1.SandboxNameHashLabel] = nameHash
 		service.Spec.Selector = map[string]string{
-			sandboxv1beta1.SandboxNameHashLabel: nameHash,
+			sandboxv1beta1.SandboxUIDLabel: string(sandbox.UID),
 		}
 		service.Spec.Ports = desiredPorts
 
@@ -1612,9 +1745,11 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 
 	case resourceOwnedBySandbox:
 		desiredSelector := map[string]string{
-			sandboxv1beta1.SandboxNameHashLabel: nameHash,
+			sandboxv1beta1.SandboxUIDLabel: string(sandbox.UID),
 		}
-		patch := client.MergeFrom(service.DeepCopy())
+		// All owned-Service updates, including ports and labels, require the
+		// resourceVersion to match so changes after the ownership check cause a retry.
+		patch := client.MergeFromWithOptions(service.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		needsUpdate := false
 
 		if service.Labels == nil {
@@ -1624,7 +1759,7 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 			service.Labels[sandboxv1beta1.SandboxNameHashLabel] = nameHash
 			needsUpdate = true
 		}
-		if !apiequality.Semantic.DeepEqual(service.Spec.Selector, desiredSelector) {
+		if updateRouting && !apiequality.Semantic.DeepEqual(service.Spec.Selector, desiredSelector) {
 			service.Spec.Selector = desiredSelector
 			needsUpdate = true
 		}
@@ -1713,6 +1848,10 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 	defer end()
 
 	sandboxKey := types.NamespacedName{Namespace: sandbox.Namespace, Name: sandbox.Name}
+
+	if sandbox.UID == "" {
+		return nil, 0, fmt.Errorf("cannot reconcile Pod for Sandbox %q without a UID", sandbox.Name)
+	}
 
 	// List all pods carrying this sandbox's tracking label (sandboxv1beta1.SandboxNameHashLabel),
 	// via the cache field index registered in SetupWithManager. The label only
@@ -1827,6 +1966,10 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 		patch := client.MergeFrom(pod.DeepCopy())
 		needsUpdate := false
 		ownership, controllerRef := checkOwnership(pod, sandbox)
+		routingChanged := pod.Labels[sandboxv1beta1.SandboxUIDLabel] != string(sandbox.UID)
+		if routingChanged || ownership == resourceUnowned {
+			patch = client.MergeFromWithOptions(pod.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		}
 		switch ownership {
 		case resourceOwnedByOther:
 			logger.V(4).Info("Refusing to adopt pod: pod is owned by a different controller",
@@ -1854,6 +1997,16 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 					pod.Name, sandboxv1beta1.SandboxAdoptableLabel, sandboxv1beta1.SandboxNameHashLabel)
 				r.recordChildReconcileError(sandbox, asmetrics.ResourcePod, asmetrics.ReasonAdoptRefused, err)
 				return nil, 0, err
+			}
+
+			canAdopt, err := r.sandboxCanAdopt(ctx, sandbox)
+			if err != nil {
+				return nil, 0, err
+			}
+			if !canAdopt {
+				logger.V(4).Info("Refusing to adopt unowned pod: Sandbox is gone or being deleted",
+					"Pod.Name", pod.Name, "Sandbox.Name", sandbox.Name)
+				return pod, 0, nil
 			}
 
 			if err := ctrl.SetControllerReference(sandbox, pod, r.Scheme); err != nil {
@@ -1884,17 +2037,15 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 			// pod, strips the safe-to-evict marker the pool stamped on it, and
 			// updates the propagated-keys tracking annotations.
 			//
-			// Nothing on the Sandbox-Ready path gates on this patch (the Service
-			// selector uses the name-hash label, which never changes), and every
+			// Once the routing label matches the Sandbox UID, every other
 			// key it touches is recomputed from informer state on the next
 			// reconcile — so it is RECOVERABLE and eligible for deferral, with
 			// one bound: the safe-to-evict strip protects the adopted pod from
 			// cluster-autoscaler eviction, so a deferred write must land within
 			// min(window, podMetadataFlushBound) (<1s), well inside any
-			// realistic autoscaler scan interval. Synchronous mode
-			// (WriteBehindWindow 0, the default) keeps the single
-			// optimistic-lock-free merge patch: one API round-trip, no
-			// 409/backoff risk.
+			// realistic autoscaler scan interval. Ordinary metadata updates keep
+			// the optimistic-lock-free merge patch. Ownership and routing
+			// updates require the resourceVersion to match.
 			//
 			// Deferral mechanism (RequeueAfter): while the window has
 			// not elapsed, the patch is SKIPPED — the in-memory pod already
@@ -1905,14 +2056,13 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 			// falls through to the same synchronous r.Patch below: identical
 			// targeted merge patch, no pending-mutation store.
 			//
-			// Deferral only applies when the pod is already owned by this
-			// sandbox: ownership transfers (SetControllerReference above,
-			// needsUpdate=true) are adoption-lock-adjacent and stay synchronous.
+			// Ownership and routing changes stay synchronous and use optimistic
+			// locking so a concurrent ownership change cannot be overwritten.
 			metadataUpdated := r.updatePodMetadata(ctx, pod, sandbox, nameHash)
 			if metadataUpdated || needsUpdate {
 				// deferred: no write this pass; Reconcile requeues this request
 				// for the flush pass.
-				deferrable := wd != nil && ownership == resourceOwnedBySandbox && !needsUpdate
+				deferrable := wd != nil && ownership == resourceOwnedBySandbox && !needsUpdate && !routingChanged
 				deferred := deferrable && !wd.shouldWrite()
 				if !deferred {
 					if err := r.Patch(ctx, pod, patch); err != nil {
@@ -2016,6 +2166,7 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 	}
 	// Assign system-owned labels after merging user input so they cannot be overridden.
 	podLabels[sandboxv1beta1.SandboxNameHashLabel] = nameHash
+	podLabels[sandboxv1beta1.SandboxUIDLabel] = string(sandbox.UID)
 
 	// Propagate extension-owned labels from the Sandbox CR to the Pod, provided the Sandbox is
 	// owned by an extensions controller (SandboxClaim or SandboxWarmPool).
@@ -2122,6 +2273,10 @@ func (r *SandboxReconciler) updatePodMetadata(ctx context.Context, pod *corev1.P
 		pod.Labels[sandboxv1beta1.SandboxNameHashLabel] = nameHash
 		updated = true
 	}
+	if pod.Labels[sandboxv1beta1.SandboxUIDLabel] != string(sandbox.UID) {
+		pod.Labels[sandboxv1beta1.SandboxUIDLabel] = string(sandbox.UID)
+		updated = true
+	}
 	// Propagate pod template labels to the existing pod (e.g., after warm pool adoption),
 	// skipping system-reserved keys so a user-supplied template cannot override them.
 	var managedLabelKeys []string
@@ -2138,7 +2293,7 @@ func (r *SandboxReconciler) updatePodMetadata(ctx context.Context, pod *corev1.P
 	}
 	// Handle deletion of labels removed from the template. System keys recorded in the
 	// propagated list by an older (vulnerable) controller are also scrubbed, except the
-	// controller-owned name-hash label.
+	// controller-owned discovery and routing labels.
 	propagatedLabelsStr := pod.Annotations[sandboxv1beta1.SandboxPropagatedLabelsAnnotation]
 	if propagatedLabelsStr != "" {
 		propagatedLabels := strings.SplitSeq(propagatedLabelsStr, ",")
@@ -2147,7 +2302,7 @@ func (r *SandboxReconciler) updatePodMetadata(ctx context.Context, pod *corev1.P
 				continue
 			}
 			if isSystemLabel(k) {
-				if k == sandboxv1beta1.SandboxNameHashLabel {
+				if k == sandboxv1beta1.SandboxNameHashLabel || k == sandboxv1beta1.SandboxUIDLabel {
 					continue
 				}
 				if _, exists := pod.Labels[k]; exists {
@@ -2252,12 +2407,20 @@ func (r *SandboxReconciler) updatePodMetadata(ctx context.Context, pod *corev1.P
 	return updated
 }
 
+func hasPVCAdoptionLabel(pvc *corev1.PersistentVolumeClaim, nameHash string) bool {
+	trackingLabel, hasTrackingLabel := pvc.Labels[sandboxv1beta1.SandboxNameHashLabel]
+	return pvc.Labels[sandboxv1beta1.SandboxAdoptableLabel] == "true" ||
+		(hasTrackingLabel && trackingLabel == nameHash)
+}
+
 func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) error {
 	logger := log.FromContext(ctx)
 
 	// Start a child span of ReconcileSandbox
 	ctx, end := r.Tracer.StartSpan(ctx, nil, "reconcilePVCs", nil)
 	defer end()
+
+	retentionWhenDeleted := sandbox.Spec.PersistentVolumeClaimRetentionPolicy.EffectiveWhenDeleted()
 
 	for _, pvcTemplate := range sandbox.Spec.VolumeClaimTemplates {
 		pvc := &corev1.PersistentVolumeClaim{}
@@ -2276,9 +2439,7 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 				return err
 
 			case resourceUnowned:
-				isAdoptablePool := pvc.Labels != nil && pvc.Labels[sandboxv1beta1.SandboxAdoptableLabel] == "true"
-				hasTrackingLabel := pvc.Labels != nil && pvc.Labels[sandboxv1beta1.SandboxNameHashLabel] == nameHash
-				if !isAdoptablePool && !hasTrackingLabel {
+				if !hasPVCAdoptionLabel(pvc, nameHash) {
 					logger.V(4).Info("Refusing to adopt unowned PVC: missing pool authorization label or sandbox tracking label",
 						"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name,
 						"RequiredLabel", sandboxv1beta1.SandboxAdoptableLabel, "TrackingLabel", sandboxv1beta1.SandboxNameHashLabel)
@@ -2286,6 +2447,26 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 						pvcName, sandboxv1beta1.SandboxAdoptableLabel, sandboxv1beta1.SandboxNameHashLabel)
 					r.recordChildReconcileError(sandbox, asmetrics.ResourcePVC, asmetrics.ReasonAdoptRefused, err)
 					return err
+				}
+
+				if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
+					logger.V(4).Info("Using unowned PVC without adopting because retention policy is Retain", "PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
+					// A non-controller owner reference to this sandbox would still
+					// make the PVC a garbage-collection dependent; drop it too.
+					if err := r.releaseRetainedPVC(ctx, sandbox, pvc); err != nil {
+						return err
+					}
+					continue
+				}
+
+				canAdopt, err := r.sandboxCanAdopt(ctx, sandbox)
+				if err != nil {
+					return err
+				}
+				if !canAdopt {
+					logger.V(4).Info("Refusing to adopt unowned PVC: Sandbox is gone or being deleted",
+						"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
+					continue
 				}
 
 				logger.Info("Adopting unowned PVC", "PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
@@ -2301,7 +2482,11 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 				}
 
 			case resourceOwnedBySandbox:
-				// Already owned by this sandbox — no action needed.
+				if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
+					if err := r.releaseRetainedPVC(ctx, sandbox, pvc); err != nil {
+						return err
+					}
+				}
 			}
 			continue
 		}
@@ -2328,9 +2513,11 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 			},
 			Spec: pvcTemplate.Spec,
 		}
-		if err := ctrl.SetControllerReference(sandbox, pvc, r.Scheme); err != nil {
-			r.recordChildReconcileError(sandbox, asmetrics.ResourcePVC, asmetrics.ReasonOther, err)
-			return fmt.Errorf("SetControllerReference for PVC failed: %w", err)
+		if retentionWhenDeleted != sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
+			if err := ctrl.SetControllerReference(sandbox, pvc, r.Scheme); err != nil {
+				r.recordChildReconcileError(sandbox, asmetrics.ResourcePVC, asmetrics.ReasonOther, err)
+				return fmt.Errorf("SetControllerReference for PVC failed: %w", err)
+			}
 		}
 		if err := r.Create(ctx, pvc, client.FieldOwner(sandboxControllerFieldOwner)); err != nil {
 			logger.Error(err, "Failed to create PVC", "PVC.Namespace", sandbox.Namespace, "PVC.Name", pvcName)
@@ -2397,7 +2584,14 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 		}
 	}
 
-	if sandbox.Spec.ShutdownPolicy != nil && *sandbox.Spec.ShutdownPolicy == sandboxv1beta1.ShutdownPolicyDelete {
+	// Release retained PVCs before the sandbox can be deleted below, so the
+	// garbage collector never sees them as its dependents.
+	retainErr := r.retainExistingPVCs(ctx, sandbox)
+	if retainErr != nil {
+		allErrors = errors.Join(allErrors, retainErr)
+	}
+
+	if retainErr == nil && sandbox.Spec.ShutdownPolicy != nil && *sandbox.Spec.ShutdownPolicy == sandboxv1beta1.ShutdownPolicyDelete {
 		if err := r.Delete(ctx, sandbox); err != nil && !k8serrors.IsNotFound(err) {
 			allErrors = errors.Join(allErrors, fmt.Errorf("failed to delete sandbox: %w", err))
 		} else {
@@ -2411,14 +2605,7 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 		// Drop live-resource status while retaining terminal conditions.
 		conditions := sandbox.Status.Conditions
 		sandbox.Status = sandboxv1beta1.SandboxStatus{Conditions: conditions}
-		// Update status to mark as expired
-		meta.SetStatusCondition(&sandbox.Status.Conditions, metav1.Condition{
-			Type:               string(sandboxv1beta1.SandboxConditionReady),
-			Status:             metav1.ConditionFalse,
-			ObservedGeneration: sandbox.Generation,
-			Reason:             sandboxv1beta1.SandboxReasonExpired,
-			Message:            "Sandbox has expired",
-		})
+		setSandboxExpiredCondition(sandbox)
 	}
 
 	return false, allErrors
@@ -2454,10 +2641,16 @@ func setSandboxExpiredCondition(sandbox *sandboxv1beta1.Sandbox) {
 		Message:            "Sandbox has expired",
 	})
 	// Expiry tears down the backing pod and skips reconcileChildResources
-	// (where PodScheduled is normally maintained), so drop the mirrored
-	// condition here or it would linger with stale pre-expiry contents.
+	// (where PodScheduled is normally maintained), so report the final state
+	// here or the condition would keep its stale pre-expiry contents.
+	meta.SetStatusCondition(&sandbox.Status.Conditions, metav1.Condition{
+		Type:               string(sandboxv1beta1.SandboxConditionPodScheduled),
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: sandbox.Generation,
+		Reason:             sandboxv1beta1.SandboxReasonExpired,
+		Message:            "Sandbox has expired",
+	})
 	// Finished, by contrast, is deliberately preserved across expiry.
-	meta.RemoveStatusCondition(&sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodScheduled))
 }
 
 // sandboxMarkedExpired checks if the sandbox is already marked as expired.
@@ -2712,13 +2905,14 @@ func serviceReadyTime(svc *corev1.Service, fallback time.Time) time.Time {
 	return fallback
 }
 
-// pvcsBound reports whether every VCT-backed PVC is owned by the Sandbox and
-// Bound. Unowned, foreign-owned, or unbound PVCs fall through to not-bound so
-// the stage is not recorded against a foreign claim.
+// pvcsBound checks that every PVC from a volume claim template is bound and
+// that the Sandbox owns it or can use it under the Retain policy.
 func (r *SandboxReconciler) pvcsBound(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) bool {
 	if len(sandbox.Spec.VolumeClaimTemplates) == 0 {
 		return false
 	}
+	retainPVCs := sandbox.Spec.PersistentVolumeClaimRetentionPolicy.EffectiveWhenDeleted() == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain
+	nameHash := NameHash(sandbox.Name)
 	for _, pvcTemplate := range sandbox.Spec.VolumeClaimTemplates {
 		pvc := &corev1.PersistentVolumeClaim{}
 		pvcName := pvcTemplate.Name + "-" + sandbox.Name
@@ -2726,7 +2920,8 @@ func (r *SandboxReconciler) pvcsBound(ctx context.Context, sandbox *sandboxv1bet
 			return false
 		}
 		ownership, _ := checkOwnership(pvc, sandbox)
-		if ownership != resourceOwnedBySandbox || pvc.Status.Phase != corev1.ClaimBound {
+		retained := retainPVCs && ownership == resourceUnowned && hasPVCAdoptionLabel(pvc, nameHash)
+		if (ownership != resourceOwnedBySandbox && !retained) || pvc.Status.Phase != corev1.ClaimBound {
 			return false
 		}
 	}

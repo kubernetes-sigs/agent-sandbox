@@ -1,6 +1,6 @@
 # Sandbox Router (Go)
 
-A Go reimplementation of the Python [`sandbox-router`](../clients/python/agentic-sandbox-client/sandbox-router/README.md) — a small reverse proxy that fans HTTP and native gRPC traffic out to ephemeral agent sandbox pods in a Kubernetes cluster.
+A Go reimplementation of the Python [`sandbox-router`](../clients/python/agentic-sandbox-client/sandbox-router/README.md) — a small reverse proxy that fans HTTP, native gRPC, and browser gRPC-Web traffic out to ephemeral agent sandbox pods in a Kubernetes cluster.
 
 It preserves the original `X-Sandbox-*` header contract (so existing clients and `Gateway` / `HTTPRoute` resources keep working) and adds the controls needed for enterprise deployments: TLS, mTLS, Prometheus metrics, OpenTelemetry tracing, hot-reloading certs, dial retries, structured logs, and graceful shutdown.
 
@@ -26,26 +26,27 @@ The router **never** creates or looks up Sandbox resources. If the target sandbo
 
 ## Request contract
 
-The table below describes HTTP requests. Native gRPC requires an explicit
-`X-Sandbox-Port`; see [Native gRPC](#native-grpc).
+The table below describes HTTP requests. Native gRPC and gRPC-Web require an
+explicit `X-Sandbox-Port`; see [Native gRPC](#native-grpc) and
+[gRPC-Web](#grpc-web-browser-clients).
 
 | Header | Required | Default | Notes |
 |---|---|---|---|
 | `X-Sandbox-ID` | yes | — | Sandbox name. With `--cache-enabled=true`, combined with the namespace to look up the live PodIP in the cache's name index; otherwise (or on miss) used as the host component of the DNS form. |
-| `X-Sandbox-UID` | no | — | Sandbox CR UID. With `--cache-enabled=true` it names the requested incarnation, but the current owner of an indexed namespace/name wins over it, so a stale UID cannot reach a replacement. On its own it only selects a warm-pool member that no SandboxClaim has adopted yet. Scoped-token v2 does not need it. |
+| `X-Sandbox-UID` | no | — | Sandbox CR UID. With `--cache-enabled=true` it names the requested incarnation, but the current owner of an indexed namespace/name wins over it, so a stale UID still routes to the replacement. Scoped-token v2 rejects a token minted for the old UID. On its own it only selects a warm-pool member that no SandboxClaim has adopted yet. Scoped-token v2 does not need it. |
 | `X-Sandbox-Namespace` | no | `default` | Must be ASCII letters / digits / hyphens, with at least one alphanumeric. |
 | `X-Sandbox-Port` | no | `8888` | Numeric. |
-| `X-Sandbox-Pod-IP` | no | — | When set, bypasses both cache and DNS and dials this IP directly. |
+| `X-Sandbox-Pod-IP` | no | — | The router dials this IP directly only when it is a loopback address allowed by `--allow-loopback-pod-ip`. It still validates any other value but does not dial it. |
 
 Resolution priority (first match wins):
 
-1. `X-Sandbox-Pod-IP` — explicit caller override, used by SDKs that already know the Pod IP.
+1. `X-Sandbox-Pod-IP` — only a loopback address allowed by `--allow-loopback-pod-ip`, for a sandbox running as a sidecar in the router's Pod.
 2. One canonical cache lookup over `X-Sandbox-Namespace`/`X-Sandbox-ID` and `X-Sandbox-UID` — KEP-NNNN's secure fast path, only attempted when `--cache-enabled=true`; deployments running with the cache disabled fall straight through to step 3. When the namespace/name is indexed, its current owner wins, including over a stale `X-Sandbox-UID`. The name index is what keeps warm-pool sandboxes (which have no per-sandbox Service, so step 3 is guaranteed NXDOMAIN) routable for SDK traffic that carries no UID or Pod IP. Warm-pool Pods that no SandboxClaim has adopted yet are excluded from the name index — they remain reachable only by an exact UID whose namespace and name also match, preserving the UID-as-capability property so callers cannot reach an unclaimed pool Pod by guessing pool-generated names.
 3. DNS form — compatibility fallback used without an informer cache or after a cache miss; matches the Python router's behavior. Scoped-token v2 rejects a request that reaches this step, because DNS yields no canonical Sandbox UID.
 
 The router constructs the upstream URL as:
 - DNS form: `http://<ID>.<Namespace>.svc.<cluster-domain>:<port>/<path>?<query>`
-- Pod-IP form (cache hit or override): `http://<Pod-IP>:<port>/<path>?<query>`
+- Pod-IP form (cache hit or loopback override): `http://<Pod-IP>:<port>/<path>?<query>`
 
 It strips the inbound `Host` and `Authorization` headers before forwarding. `Host` is stripped so `net/http` picks the upstream URL's host; `Authorization` is stripped because the router consumes it (e.g. `--authz-mode=tokenreview` validates a Bearer token via the K8s TokenReview API) and forwarding the credential to the sandbox would let any sandbox impersonate the caller against the K8s API. All other headers pass through.
 
@@ -58,7 +59,7 @@ The router validates the routing headers before constructing the upstream URL, m
 | `X-Sandbox-ID` | required; must be a valid DNS-1123 label (`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`, max 63 chars). Rejects DNS injection inputs like `foo.evil.com` and traversal-style inputs like `foo/bar`. |
 | `X-Sandbox-Namespace` | optional (defaults to `default`); same DNS-1123 label check. |
 | `X-Sandbox-Port` | optional (defaults to `8888`); must parse as integer in `[1, 65535]`. |
-| `X-Sandbox-Pod-IP` | optional; must be a valid IP literal AND not loopback / link-local / multicast / unspecified. The class check is the SSRF defense — without it, a caller could set `X-Sandbox-Pod-IP: 169.254.169.254` and have the router proxy to cloud metadata. With `AllowAll` as the default authorizer (Python compatibility), this validation is the only thing preventing the gadget. See `--allow-loopback-pod-ip` for the sidecar case. |
+| `X-Sandbox-Pod-IP` | optional; must be a valid IP literal AND not loopback / link-local / multicast / unspecified. See `--allow-loopback-pod-ip` for the sidecar case. |
 | `X-Sandbox-UID` | optional; used as cache lookup key only, no further validation. |
 
 ### Endpoints
@@ -86,14 +87,15 @@ When the target sandbox can't be dialed (DNS doesn't resolve, or the pod isn't l
 Defaults: 3 retries (4 attempts total), 200 ms → 400 ms → 800 ms backoff. Tunable via `--upstream-max-retries`, `--upstream-retry-initial-delay`, `--upstream-retry-max-delay`. Set retries to `0` to disable.
 
 The HTTP retry budget never exceeds `--proxy-timeout`; the per-request context cuts
-it short. Native gRPC does not use this retry wrapper.
+it short. Native gRPC and gRPC-Web do not use this retry wrapper.
 
 ## Native gRPC
 
 The same proxy listener accepts HTTP/1 and HTTP/2 prior-knowledge (h2c) on 8080;
 the optional TLS listener accepts HTTP/1 and TLS HTTP/2. Native gRPC is identified
-by HTTP/2 POST with `application/grpc` or `application/grpc+<codec>`. gRPC-Web is
-not supported. The router uses h2c to the backend and does not register or decode
+by HTTP/2 POST with `application/grpc` or `application/grpc+<codec>`. Binary
+gRPC-Web requests are transcoded to native gRPC — see
+[gRPC-Web](#grpc-web-browser-clients). The router uses h2c to the backend and does not register or decode
 any business service. Unary and all three streaming forms are forwarded with
 immediate flush, preserving metadata, compression, headers, and terminal trailers.
 
@@ -135,6 +137,92 @@ NetworkPolicy boundaries, and explicit test/cleanup commands. No public SDK's
 connection modes are changed by this feature. Internal h2c is a trusted-network
 hop, not end-to-end encryption.
 
+## gRPC-Web (browser clients)
+
+Browser JavaScript cannot speak native gRPC — `fetch` cannot read HTTP trailers
+and browsers do not offer h2c prior knowledge. The router therefore transcodes
+binary gRPC-Web (`Content-Type: application/grpc-web[+proto]`) to native gRPC on
+the upstream hop, so a browser can call sandboxd's :9090 services directly
+through the router with a standard gRPC-Web client library (grpc-web,
+Connect-Web). Transcoding is always on; there is no master switch. Plain HTTP
+and native gRPC traffic is unaffected.
+
+The capability boundary follows the gRPC-Web protocol itself:
+
+- **Unary and server-streaming RPCs only.** gRPC-Web cannot express
+  client-streaming or bidi calls. This covers the entire sandboxd surface:
+  `Execute`, `WriteStdin`, `SendSignal`, and `ResizeTTY` are unary, and `Start`
+  and `WatchDir` are server-streaming (stdin and signals travel as separate
+  unary RPCs by design).
+- **Binary variant only.** `application/grpc-web-text` (base64) and
+  `application/grpc-web+json` are rejected with an `InvalidArgument` status
+  frame. Modern browsers send binary bodies through `fetch` without issue.
+
+How it works: message frames are byte-identical between the two protocols and
+pass through untouched (including gzip-compressed frames under
+`grpc-encoding`). The router rewrites the outbound `Content-Type` and converts
+the response's terminal HTTP trailers — which a browser could never read — into
+the gRPC-Web trailer frame (`0x80`) appended to the body. Inbound requests may
+arrive over HTTP/1.1 or HTTP/2; the upstream hop is h2c either way.
+
+Routing, deadlines, and errors behave exactly as for native gRPC: send
+`x-sandbox-id` and an explicit `x-sandbox-port` (9090 for sandboxd) on every
+call — `fetch` sets headers freely, so path-based routing is not needed — and
+`grpc-timeout` plus `--grpc-proxy-timeout` bound the RPC the same way. Router
+errors arrive as HTTP 200 with a trailers-only status frame, using the same
+code table as native gRPC. If the upstream stream breaks after messages have
+flowed, the router appends a synthesized `Unavailable` frame so the browser
+client gets an outcome instead of hanging; once a stream has started, a
+router-side failure aborts the body without a frame, same as the native path.
+Access logs and spans report `grpc_status` for gRPC-Web calls even though the
+status never appears in a response header.
+
+### CORS
+
+A cross-origin `fetch` triggers a CORS preflight, and a preflight carries no
+`X-Sandbox-*` values — the browser only lists the header *names* — so the
+router answers `OPTIONS` itself, before any routing or authorization:
+
+- Same-origin requests are always allowed. Cross-origin requests need the
+  origin in `--grpc-web-allowed-origins` (comma-separated
+  `scheme://host[:port]`). The default is empty: cross-origin browser callers
+  get no CORS headers and the browser blocks the response, while non-browser
+  clients are never affected.
+- Only preflights from an explicitly allowlisted origin are intercepted;
+  every other `OPTIONS` request — including same-origin ones, which browsers
+  never actually preflight — is proxied exactly as before this feature
+  existed, so sandboxes that answer their own CORS keep working with the
+  default empty allowlist.
+- The `Access-Control-Allow-Headers` answer is the intersection of the
+  requested headers with a closed set (content-type, grpc-timeout, the
+  X-Sandbox-* routing headers, authorization, x-user-agent, traceparent). This
+  is what keeps CORS scoped to gRPC-Web: a plain-REST preflight asking for
+  anything else cannot get a usable answer, and real (non-preflight) responses
+  only carry CORS headers when the request itself was gRPC-Web.
+- Responses echo the exact origin with `Access-Control-Allow-Credentials:
+  true` (never `*`), so cookie-authenticated deployments
+  (`--authz-cookie-name`) can work from the browser too. Sending and reading
+  are separate conditions: the browser attaches the cookie only when the
+  caller opts into credentials mode — `fetch(url, { credentials: 'include'
+  })`, or the gRPC-Web client library's equivalent (the official `grpc-web`
+  client's `withCredentials`) — and it lets a cross-origin caller read the
+  response only when the origin is listed in `--grpc-web-allowed-origins`.
+  Same-origin calls attach a path-matching cookie with the default
+  credentials mode. When the credential came from a cookie, the separate
+  cookie origin guard still checks `Origin` against
+  `--authz-cookie-allowed-origins` (see [Browser-session
+  credentials](#browser-session-credentials)). One caveat: the bootstrapped
+  cookie is `Path`-scoped to `<path-routing-prefix>/<namespace>/<id>/<port>/`
+  while a gRPC-Web call posts to `/package.Service/Method`, so the browser
+  does not attach it there — cookie auth for gRPC-Web needs a cookie whose
+  `Path` matches the gRPC-Web endpoint, or the caller can send the
+  `Authorization` header instead, which `fetch` sets freely.
+
+Remember that every sandbox behind the router shares one origin (see the
+shared-origin caveat under [Browser-session credentials](#browser-session-credentials)):
+gRPC-Web CORS makes browser calls possible, it does not isolate sandboxes from
+each other in the same browser profile.
+
 ## WebSockets and other protocol upgrades
 
 `Connection: Upgrade` / `Upgrade: websocket` requests are forwarded transparently via `httputil.ReverseProxy`'s built-in upgrade handling. This is what makes things like `code-server` (VS Code in the browser, holds a single long-lived WebSocket per editing session) work through the router unchanged.
@@ -169,6 +257,19 @@ curl -i --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
 # -> 101 Switching Protocols, no X-Sandbox-* header sent anywhere in this request
 ```
 
+#### Keeping redirects and cookies under the prefix
+
+An app that has no base-path setting does not know it was addressed as `<prefix>/<namespace>/<id>/<port>/`. Its redirects and cookies would then send the browser out of that prefix, to a path that is not this sandbox. For path-routed requests, the router therefore rewrites:
+
+- an upstream `Location` that points at the sandbox or at the router's own host, to a path under the prefix (`/login` becomes `<prefix>/<namespace>/<id>/<port>/login`). This happens only in the default strip mode;
+- every `Path` attribute of an upstream `Set-Cookie`, so the browser attaches the cookie only to requests for this sandbox. This happens in both modes. A `__Host-` cookie is left alone, because it must keep `Path=/` to be accepted.
+
+Only `Location` and `Set-Cookie` are touched, and only for path-routed requests. Header-routed requests and gRPC responses pass through unchanged, and response bodies are never buffered. This is collision avoidance, not isolation: sandboxes still share one origin, so the prefix does not stop one sandbox's script from reading another's cookie.
+
+This is on by default, which changes the responses of existing path-routed deployments. Set `--path-routing-rewrite-responses=false` to forward them unmodified.
+
+If the sandbox serves under its own base path (for example JupyterLab started with `--ServerApp.base_url`), set `--path-routing-preserve-prefix` instead. The router then forwards the full `<prefix>/<namespace>/<id>/<port>/` path, and it does not rewrite `Location`, because the app already emits prefixed redirects and a second rewrite would double the prefix. `Set-Cookie` paths are still rescoped under the prefix. Authorization still sees the stripped path in both modes, so existing policies do not change. The path-prefix variant in `examples/jupyterlab` shows this mode.
+
 ## Flags
 
 Run `sandbox-router --help` for the full list. The most relevant:
@@ -192,8 +293,11 @@ Run `sandbox-router --help` for the full list. The most relevant:
 | `--max-request-body-bytes` | `0` (unlimited) | Optional cap on inbound body size. |
 | `--allow-loopback-pod-ip` | `false` | Permit loopback addresses in `X-Sandbox-Pod-IP`. Default-off rejects the router's own loopback as an SSRF target. Enable only when the sandbox runs as a sidecar in the router's Pod, or for integration tests against a localhost backend. Link-local / multicast / unspecified stay rejected regardless. |
 | `--path-routing-prefix` | `""` (disabled) | Optional path prefix (`<prefix>/<namespace>/<id>/<port>/...`) for callers that cannot set `X-Sandbox-*` headers — see [Browser-facing traffic](#browser-facing-traffic-path-based-routing). Falls through to header-based routing for any path that doesn't match. |
-| `--cache-enabled` | `false` | Enable the Pod-IP cache (KEP-NNNN fast path). Requires the RBAC in `deploy/rbac.yaml`. |
-| `--cache-namespace` | `""` (cluster-wide) | Restrict the Pod informer to a single namespace. |
+| `--path-routing-preserve-prefix` | `false` | Forward path-routed requests with the full `<prefix>/<namespace>/<id>/<port>/` path, for a sandbox that serves under its own base path. Requires `--path-routing-prefix`. See [Keeping redirects and cookies under the prefix](#keeping-redirects-and-cookies-under-the-prefix). |
+| `--path-routing-rewrite-responses` | `true` | Rewrite upstream `Location` and `Set-Cookie` Path for path-routed responses so they stay under the prefix. Set-Cookie Path is rewritten in both modes; Location only without `--path-routing-preserve-prefix`. Set `false` to forward responses unmodified. |
+| `--grpc-web-allowed-origins` | `""` (same-origin only) | Comma-separated `scheme://host[:port]` allowlist of browser origins permitted to call the router with gRPC-Web. Gates only gRPC-Web CORS — see [gRPC-Web](#grpc-web-browser-clients). Transcoding itself is always on. |
+| `--cache-enabled` | `false` | Enable the Pod-IP cache (KEP-NNNN fast path). Requires the RBAC in `deploy/rbac.yaml`. With `false`, a Sandbox without `spec.service: true` returns 502, even when the SDK sends its Pod IP. |
+| `--cache-namespace` | `""` (cluster-wide) | Restrict the Pod informer to a single namespace. Sandboxes in other namespaces resolve only through DNS, so a Sandbox without a Service returns 502, and scoped-token v2 rejects the request. |
 | `--kubeconfig` | `""` (in-cluster) | Kubeconfig for the cache's informer client. Honors `KUBECONFIG`. |
 | `--enable-tracing` | auto | OTel traces via OTLP gRPC. Auto-enabled when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is set; pass `--enable-tracing=false` to override. |
 | `--enable-otel-metrics` | auto | Additionally push metrics via OTLP gRPC. Auto-enabled when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set; Prometheus `/metrics` stays active either way. |
@@ -205,7 +309,7 @@ Run `sandbox-router --help` for the full list. The most relevant:
 
 When `--cache-enabled=true`, the router runs an in-process Kubernetes informer that watches sandbox-owned Pods cluster-wide (or scoped to `--cache-namespace`) and maintains a UID → live PodIP map plus a namespace/name secondary index over the same entries. The informer filters server-side on the `agents.x-k8s.io/sandbox-name-hash` label that the controller stamps on every sandbox Pod, so memory and API traffic scale with the number of sandboxes — not the size of the cluster.
 
-For every inbound request, the proxy resolves the upstream in this order: explicit `X-Sandbox-Pod-IP` header → one canonical cache lookup over `X-Sandbox-UID` and `X-Sandbox-Namespace`/`X-Sandbox-ID` (the name index) → DNS form. Cache hits skip the DNS resolution hop entirely, which is the property the KEP requires for high-throughput tenants. The name-index step matters most for warm-pool sandboxes: they have no per-sandbox Service, so for traffic that carries only the ID header the DNS form can never resolve and the name index is the only working path. Cache misses fall through to DNS, but a scoped-token v2 request that misses is rejected, because a miss cannot produce the canonical Sandbox UID its claims bind.
+For every inbound request, the proxy resolves the upstream in this order: loopback `X-Sandbox-Pod-IP` header (sidecar only) → one canonical cache lookup over `X-Sandbox-UID` and `X-Sandbox-Namespace`/`X-Sandbox-ID` (the name index) → DNS form. Cache hits skip the DNS resolution hop entirely, which is the property the KEP requires for high-throughput tenants. The name-index step matters most for warm-pool sandboxes: they have no per-sandbox Service, so for traffic that carries only the ID header the DNS form can never resolve and the name index is the only working path. Cache misses fall through to DNS, but a scoped-token v2 request that misses is rejected, because a miss cannot produce the canonical Sandbox UID its claims bind.
 
 **Active invalidation.** When the proxy dials an IP that came from the cache and the dial fails because the host is unreachable (timeout, no route — the Pod was rescheduled and the cache hasn't caught up), the cache entry that supplied the IP is evicted immediately, by its Sandbox UID whichever index resolved it, so the next request for the same sandbox falls through to DNS instead of retrying the same stale IP. A connection *refusal* does not evict: it proves a live host (typically a caller-selected port the Pod isn't listening on), and evicting on it would strand warm-pool traffic on the DNS path until the next resync. The eviction is additionally conditional on the entry still carrying the Pod UID and IP that failed, so a recreated Pod cached mid-dial is never evicted by a late failure against its predecessor, even when it reuses the address. This is the resilience guarantee called out in the KEP. The `sandbox_router_cache_invalidations_total` counter tracks how often this fires.
 
@@ -219,7 +323,7 @@ For every inbound request, the proxy resolves the upstream in this order: explic
 
 ## Authorization
 
-The router resolves the upstream after header parsing, then runs every request through an `authz.Authorizer` before proxying it, so authorization sees the Sandbox UID the cache selected. The default is `authz.AllowAll`, which preserves the Python router's no-auth contract: anything that reaches the router with a valid `X-Sandbox-ID` is forwarded. Two other built-in authorizers — TokenReview and scoped-token, both described below — are selectable via `--authz-mode`.
+The router resolves the upstream after header parsing, then runs every request through an `authz.Authorizer` before proxying it, so authorization sees the Sandbox UID the cache selected. The default is `authz.AllowAll`, which does not authenticate requests: anything that reaches the router with a valid `X-Sandbox-ID` is forwarded. Two other built-in authorizers — TokenReview and scoped-token, both described below — are selectable via `--authz-mode`.
 
 The `Authorizer` interface is intentionally simple:
 
@@ -255,7 +359,7 @@ RBAC: the router's ServiceAccount needs `create` on `tokenreviews.authentication
 
 Set `--authz-mode=scoped-token` to authorize requests without giving callers a cluster-verifiable K8s credential. The original `v1.<payload>.<signature>` format uses HMAC-SHA256 and binds `(namespace, name, exp)`. It remains the default when only `--authz-scoped-token-secret-file` is set, so existing deployments keep the same behavior.
 
-Scoped-token v2 uses Ed25519 and binds the full `AuthorizationTarget` plus expiry. Its wire format is `v2.<kid>.<payload>.<signature>`. The signature covers the key ID as well as the payload, so changing `kid` cannot select another verification key. Key IDs may contain ASCII letters, digits, hyphens, and underscores. A key file may contain multiple public keys during reader-first rotation. Private signing keys never belong in the router.
+Scoped-token v2 uses Ed25519 and binds the full `AuthorizationTarget` plus expiry, or only the Sandbox for a sandbox-scoped token. Its wire format is `v2.<kid>.<payload>.<signature>`. The signature covers the key ID as well as the payload, so changing `kid` cannot select another verification key. Key IDs may contain ASCII letters, digits, hyphens, and underscores. A key file may contain multiple public keys during reader-first rotation. Private signing keys never belong in the router.
 
 The router reads the verification key file once during startup. It does not reload projected file updates. Use a versioned ConfigMap name in the Pod template so each reader-first key-set change rolls the Deployment, and wait for every router replica to accept the overlapping set before issuers use a new `kid`. The [`examples/scoped-token-v2`](examples/scoped-token-v2/) overlay carries the upstream patch and rotation sequence. Helm values, content-hash annotations, and rollout policy belong to the downstream deployment.
 
@@ -278,7 +382,9 @@ The v2 key file contains unpadded base64url public keys:
 {"keys":[{"kid":"2026-08","publicKey":"<base64url-ed25519-public-key>"}]}
 ```
 
-A v2 token authorizes the bound Sandbox UID, method, port, and path until expiry. Query parameters and request bodies are not signed, and tokens are reusable during that interval. For an endpoint that accepts commands in its query or body, a token holder may change those commands while keeping the signed target unchanged. Enforce command-level policy or one-time execution in the upstream service when required.
+An exact v2 token authorizes the bound Sandbox UID, method, port, and path until expiry. Header-routed requests forward that path byte-for-byte, escaping included, the same way a path-routed request forwards everything after `<port>`. An encoded separator inside one segment (a filename containing `/`, sent as `%2F`) stays escaped on the hop, and the token binds that escaped form. Mint the token for the path the client sends: a token for `/x/y` does not authorize a request sent as `/x%2Fy`. Query parameters and request bodies are not signed, and tokens are reusable during that interval. For an endpoint that accepts commands in its query or body, a token holder may change those commands while keeping the signed target unchanged. Enforce command-level policy or one-time execution in the upstream service when required.
+
+`authz.MintScopedTokenV2Sandbox` mints a sandbox-scoped token instead. It authorizes every port, method, and path of the bound Sandbox UID until expiry, including sidecar ports, so keep its TTL short. Use it for clients that send one token on every call, such as the Python SDK's router mode. Routers without sandbox-scope support reject these tokens with 403, so upgrade every router replica before issuers mint them.
 
 The router reloads keys on restart. `authz.MintScopedTokenV2` is available to controller-side issuers, but the router never mints tokens itself.
 
@@ -359,15 +465,15 @@ All metrics live under a private Prometheus registry (no controller-runtime metr
 | `sandbox_router_requests_total` | counter | `method`, `code`, `sandbox_namespace` |
 | `sandbox_router_request_duration_seconds` | histogram | `method`, `code`, `sandbox_namespace` |
 | `sandbox_router_inflight_requests` | gauge | — |
-| `sandbox_router_upstream_errors_total` | counter | `sandbox_namespace`, `reason` (`dial` / `timeout` / `tls` / `eof` / `other`) |
+| `sandbox_router_upstream_errors_total` | counter | `sandbox_namespace`, `reason` (`dial` / `timeout` / `tls` / `eof` / `client_canceled` / `other`) |
 | `sandbox_router_upstream_retries_total` | counter | `sandbox_namespace` |
 | `sandbox_router_cache_invalidations_total` | counter | `sandbox_namespace` (KEP-NNNN active invalidation: bumped when the proxy evicts a cached IP after a dial failure) |
 | `sandbox_router_authz_decisions_total` | counter | `sandbox_namespace`, `decision` (`allow` / `deny`) |
 | `sandbox_router_cert_reloads_total` | counter | `outcome` (`success` / `failure`) |
 | `sandbox_router_build_info` | gauge (const labels) | `git_version`, `git_commit`, `build_date`, `go_version`, `compiler`, `platform` |
 
-These request, duration and inflight metrics also cover native gRPC traffic;
-HTTP 200 does not imply a successful RPC. Upstream byte-volume counters are not
+These request, duration and inflight metrics also cover native gRPC and
+gRPC-Web traffic; HTTP 200 does not imply a successful RPC. Upstream byte-volume counters are not
 currently exported for either HTTP or native gRPC.
 
 ## Tracing
@@ -408,6 +514,7 @@ tls-min-version: "VersionTLS12"
 tls-cipher-suites: "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384"
 metrics-secure-serving: true
 mtls-mode: "required"
+grpc-web-allowed-origins: "https://app.example.com,https://admin.example.com:8443"
 cluster-domain: "cluster.local"
 proxy-timeout: "180s"
 upstream-max-retries: 3
@@ -483,7 +590,7 @@ The Docker image is built by `dev/tools/push-images`, which is patched to use th
 
 ## Compatibility with the Python router
 
-This Go router is a **drop-in replacement** for the protocol contract: same `sandbox-router-svc:8080` Service name, same headers, same JSON error shape, same `PROXY_TIMEOUT_SECONDS` and `CLUSTER_DOMAIN` env-var support. The Python router's source is retained at `clients/python/agentic-sandbox-client/sandbox-router/` for reference until deprecation is formalized; the Docker images, however, are distinct (`sandbox-router` vs `sandbox-router-go`).
+This Go router is a **drop-in replacement** for the protocol contract: same `sandbox-router-svc:8080` Service name, same headers (except that `X-Sandbox-Pod-IP` is dialed only for loopback), same JSON error shape, same `PROXY_TIMEOUT_SECONDS` and `CLUSTER_DOMAIN` env-var support. It does not enforce `ROUTER_AUTH_TOKEN`, which the Python router requires unless `ALLOW_UNAUTHENTICATED_ROUTER` is `true`, and refuses to start while it is set unless `--authz-mode` rejects tokenless requests (`scoped-token`, or `tokenreview` with `--authz-tokenreview-require-token`). Clients that send the shared token are rejected in both modes, so issue each a matching credential first. The Python router's source is retained at `clients/python/agentic-sandbox-client/sandbox-router/` for reference until deprecation is formalized; the Docker images, however, are distinct (`sandbox-router` vs `sandbox-router-go`).
 
 What's new beyond the Python router:
 
@@ -492,4 +599,5 @@ What's new beyond the Python router:
 - Configurable dial-retry with backoff
 - Graceful shutdown (readiness flip, parallel drain, bounded timeout)
 - Strict request-body size limit (`--max-request-body-bytes`)
+- Native gRPC proxying and gRPC-Web transcoding for browser clients
 - Built as a multi-arch distroless static image

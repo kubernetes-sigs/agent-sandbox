@@ -60,6 +60,25 @@ type SandboxWarmPoolSpec struct {
 	// Defaults to OnReplenish.
 	// +optional
 	UpdateStrategy *SandboxWarmPoolUpdateStrategy `json:"updateStrategy,omitempty"`
+
+	// readinessGracePeriodSeconds is how long a sandbox in this pool may stay
+	// non-Ready before the controller treats it as stuck and replaces it. The
+	// period is counted from the later of the sandbox's creation and its Pod
+	// being scheduled, not from when it last lost readiness. A sandbox whose Pod
+	// is unschedulable or waiting on scheduling gates is held rather than
+	// replaced. Pools backed by slow-starting runtimes generally
+	// need a longer grace period than pools backed by fast ones.
+	// If unset, the controller-level value is used (the
+	// --sandbox-warm-pool-readiness-grace-period flag or the controller
+	// ConfigMap), which defaults to 300 seconds.
+	// Changing this field does not mark existing sandboxes stale. Shortening it
+	// can still replace a non-Ready sandbox that is already older than the new
+	// value.
+	// The minimum is 30 seconds: a shorter period would delete members before
+	// they could start, and the pool would keep recreating them.
+	// +kubebuilder:validation:Minimum=30
+	// +optional
+	ReadinessGracePeriodSeconds *int32 `json:"readinessGracePeriodSeconds,omitempty"`
 }
 
 // SandboxWarmPoolUpdateStrategyType is a string enumeration type that enumerates
@@ -72,10 +91,15 @@ const (
 	// so the pool only holds fresh sandboxes matching the current template. Already-claimed
 	// sandboxes are never touched.
 	// Note: This applies to changes in the template's SandboxBlueprint only. Changes to annotations, labels, or template-level policies do not trigger recreate.
+	// When the SandboxBlueprint changes, the pool resets the podTemplate labels and annotations of
+	// its unclaimed sandboxes to match, dropping any set directly on those sandboxes. The Sandbox
+	// controller applies them to the existing Pods without restarting them. Edits that only matter
+	// at Pod creation, such as an annotation an admission webhook reads, take effect only on new Pods.
 	RecreateSandboxWarmPoolUpdateStrategyType SandboxWarmPoolUpdateStrategyType = "Recreate"
 	// OnReplenishSandboxWarmPoolUpdateStrategyType leaves stale unclaimed sandboxes in place.
 	// A stale sandbox is only replaced with a fresh one when it is manually deleted, or when it
 	// is claimed by a SandboxClaim (which removes it from the pool and triggers replenishment).
+	// It does not apply podTemplate label and annotation edits to existing unclaimed sandboxes.
 	// Already-claimed sandboxes are never touched.
 	OnReplenishSandboxWarmPoolUpdateStrategyType SandboxWarmPoolUpdateStrategyType = "OnReplenish"
 )

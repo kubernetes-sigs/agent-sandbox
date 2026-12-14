@@ -86,7 +86,7 @@ The guide walks you through the process of creating a simple [ADK](https://googl
    func executePython(_ tool.Context, args executePythonArgs) (executePythonResult, error) {
    	ctx := context.Background()
 
-   	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default"})
+   	client, err := sandbox.NewClient(ctx, sandbox.Options{Namespace: "default", RouterNamespace: "agent-sandbox-system"})
    	if err != nil {
    		return executePythonResult{Error: err.Error()}, nil
    	}

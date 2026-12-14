@@ -13,6 +13,7 @@
 # limitations under the License.
 """Validation for explicitly named SandboxClaims without freezing mutable spec fields."""
 
+import json
 import re
 from typing import Any
 
@@ -25,19 +26,38 @@ _DNS1123_SUBDOMAIN_RE = re.compile(
 _DNS1123_SUBDOMAIN_MAX_LENGTH = 253
 
 
+def is_valid_dns_subdomain(name: str) -> bool:
+    """Reports whether name is a valid DNS-1123 subdomain."""
+    return (
+        isinstance(name, str)
+        and 0 < len(name) <= _DNS1123_SUBDOMAIN_MAX_LENGTH
+        and _DNS1123_SUBDOMAIN_RE.fullmatch(name) is not None
+    )
+
+
 def validate_claim_name(name: str) -> None:
     """Validates an explicit SandboxClaim name as a DNS-1123 subdomain."""
-    if (
-        not isinstance(name, str)
-        or not name
-        or len(name) > _DNS1123_SUBDOMAIN_MAX_LENGTH
-        or not _DNS1123_SUBDOMAIN_RE.fullmatch(name)
-    ):
+    if not is_valid_dns_subdomain(name):
         raise ValueError(
             f"Claim name '{name}' must be a valid DNS-1123 subdomain "
             "(lowercase alphanumerics, '-' and '.', starting and ending with an "
             f"alphanumeric; max {_DNS1123_SUBDOMAIN_MAX_LENGTH} characters)."
         )
+
+
+def is_already_exists(error: Any) -> bool:
+    """Report whether an ApiException is a 409 with Status reason AlreadyExists.
+
+    A 409 can also be a plain write Conflict, such as a ResourceQuota update
+    race, where the claim was never created.
+    """
+    if error.status != 409:
+        return False
+    try:
+        body = json.loads(error.body)
+    except (TypeError, ValueError):
+        return False
+    return isinstance(body, dict) and body.get("reason") == "AlreadyExists"
 
 
 def validate_claim_for_adoption(claim: dict[str, Any] | None, claim_name: str, warmpool: str) -> None:

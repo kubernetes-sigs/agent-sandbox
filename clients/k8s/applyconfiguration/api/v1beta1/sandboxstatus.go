@@ -47,7 +47,8 @@ type SandboxStatusApplyConfiguration struct {
 	// Like podIPs, it is cleared whenever the pod is absent (e.g. while suspended).
 	NodeName *string `json:"nodeName,omitempty"`
 	// disruptionProtection reports the period of the PodDisruptionBudget requested
-	// by spec.disruptionProtection. It is cleared when that field is removed.
+	// by spec.disruptionProtection. It is kept when that field is removed, so a
+	// Sandbox gets one period.
 	DisruptionProtection *DisruptionProtectionStatusApplyConfiguration `json:"disruptionProtection,omitempty"`
 }
 

@@ -36,7 +36,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `durationSeconds` _integer_ | durationSeconds is how long the protection lasts. The period starts when the controller<br />first creates the PodDisruptionBudget, and the controller records its end in<br />status.disruptionProtection.endTime. Changing durationSeconds afterwards does<br />not change that end time. To start a new period, remove disruptionProtection and<br />set it again. Must be between 1 and 86400 (24 hours). |  | Maximum: 86400 <br />Minimum: 1 <br />Required: \{\} <br /> |
+| `durationSeconds` _integer_ | durationSeconds is how long the protection lasts. The period starts when the controller<br />first creates the PodDisruptionBudget, and the controller records its end in<br />status.disruptionProtection.endTime. A Sandbox gets one period: changing<br />durationSeconds, or removing and setting disruptionProtection again, does not<br />change that end time. Must be between 1 and 86400 (24 hours). |  | Maximum: 86400 <br />Minimum: 1 <br />Required: \{\} <br /> |
 
 
 #### DisruptionProtectionStatus
@@ -337,7 +337,7 @@ _Appears in:_
 | `selector` _string_ | selector is the label selector for pods. |  | Optional: \{\} <br /> |
 | `podIPs` _string array_ | podIPs are the IP addresses of the underlying pod.<br />A pod may have multiple IPs in dual-stack clusters.<br />This field is populated only while a backing pod exists. It is cleared whenever<br />the pod is absent, for example when the Sandbox is suspended<br />(operatingMode: Suspended) or before the pod has been created. |  | Optional: \{\} <br /> |
 | `nodeName` _string_ | nodeName is the name of the node where the underlying pod is scheduled.<br />Like podIPs, it is cleared whenever the pod is absent (e.g. while suspended). |  | Optional: \{\} <br /> |
-| `disruptionProtection` _[DisruptionProtectionStatus](#disruptionprotectionstatus)_ | disruptionProtection reports the period of the PodDisruptionBudget requested<br />by spec.disruptionProtection. It is cleared when that field is removed. |  | Optional: \{\} <br /> |
+| `disruptionProtection` _[DisruptionProtectionStatus](#disruptionprotectionstatus)_ | disruptionProtection reports the period of the PodDisruptionBudget requested<br />by spec.disruptionProtection. It is kept when that field is removed, so a<br />Sandbox gets one period. |  | Optional: \{\} <br /> |
 
 
 #### ShutdownPolicy

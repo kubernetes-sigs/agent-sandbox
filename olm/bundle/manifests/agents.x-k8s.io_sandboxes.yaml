@@ -50,6 +50,16 @@ spec:
             type: object
           spec:
             properties:
+              disruptionProtection:
+                properties:
+                  durationSeconds:
+                    format: int32
+                    maximum: 86400
+                    minimum: 1
+                    type: integer
+                required:
+                - durationSeconds
+                type: object
               failedPodPolicy:
                 default: Retain
                 enum:
@@ -4165,6 +4175,12 @@ spec:
                   - type
                   type: object
                 type: array
+              disruptionProtection:
+                properties:
+                  endTime:
+                    format: date-time
+                    type: string
+                type: object
               nodeName:
                 type: string
               podIPs:

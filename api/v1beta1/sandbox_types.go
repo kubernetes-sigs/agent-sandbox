@@ -153,8 +153,8 @@ const (
 
 	// SandboxConditionDisruptionProtected reports whether the controller-managed
 	// PodDisruptionBudget requested by spec.disruptionProtection is in place. The
-	// controller sets it on the first reconcile, to False with reason NotRequested
-	// when the Sandbox asks for no protection.
+	// controller sets it when it first reconciles a Sandbox that has not expired,
+	// to False with reason NotRequested when the Sandbox asks for no protection.
 	SandboxConditionDisruptionProtected ConditionType = "DisruptionProtected"
 	// SandboxReasonDisruptionProtectionActive indicates the PodDisruptionBudget exists
 	// and protection lasts until status.disruptionProtection.endTime.
@@ -452,9 +452,9 @@ type SandboxBlueprint struct {
 type DisruptionProtection struct {
 	// durationSeconds is how long the protection lasts. The period starts when the controller
 	// first creates the PodDisruptionBudget, and the controller records its end in
-	// status.disruptionProtection.endTime. Changing durationSeconds afterwards does
-	// not change that end time. To start a new period, remove disruptionProtection and
-	// set it again. Must be between 1 and 86400 (24 hours).
+	// status.disruptionProtection.endTime. A Sandbox gets one period: changing
+	// durationSeconds, or removing and setting disruptionProtection again, does not
+	// change that end time. Must be between 1 and 86400 (24 hours).
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=86400
 	// +required
@@ -583,7 +583,8 @@ type SandboxStatus struct {
 	NodeName string `json:"nodeName,omitempty"`
 
 	// disruptionProtection reports the period of the PodDisruptionBudget requested
-	// by spec.disruptionProtection. It is cleared when that field is removed.
+	// by spec.disruptionProtection. It is kept when that field is removed, so a
+	// Sandbox gets one period.
 	// +optional
 	DisruptionProtection *DisruptionProtectionStatus `json:"disruptionProtection,omitempty"`
 }

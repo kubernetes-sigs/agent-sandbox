@@ -153,8 +153,8 @@ const (
 
 	// SandboxConditionDisruptionProtected reports whether the controller-managed
 	// PodDisruptionBudget requested by spec.disruptionProtection is in place. The
-	// controller sets it when it first reconciles a Sandbox that has not expired,
-	// to False with reason NotRequested when the Sandbox asks for no protection.
+	// controller sets it on the first reconcile, to False with reason NotRequested
+	// when the Sandbox asks for no protection.
 	SandboxConditionDisruptionProtected ConditionType = "DisruptionProtected"
 	// SandboxReasonDisruptionProtectionActive indicates the PodDisruptionBudget exists
 	// and protection lasts until status.disruptionProtection.endTime.

@@ -2696,6 +2696,13 @@ func TestReconcile(t *testing.T) {
 						Reason:             sandboxv1beta1.SandboxReasonExpired,
 						Message:            "Sandbox has expired",
 					},
+					{
+						Type:               string(sandboxv1beta1.SandboxConditionDisruptionProtected),
+						Status:             metav1.ConditionFalse,
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested,
+						Message:            "Disruption protection is not requested",
+					},
 				},
 			},
 			wantDeletedObjs: []client.Object{
@@ -2753,6 +2760,13 @@ func TestReconcile(t *testing.T) {
 						ObservedGeneration: 1,
 						Reason:             "SandboxExpired",
 						Message:            "Sandbox has expired",
+					},
+					{
+						Type:               string(sandboxv1beta1.SandboxConditionDisruptionProtected),
+						Status:             metav1.ConditionFalse,
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested,
+						Message:            "Disruption protection is not requested",
 					},
 				},
 			},
@@ -2853,6 +2867,13 @@ func TestReconcile(t *testing.T) {
 						Reason:             "SandboxExpired",
 						Message:            "Sandbox has expired",
 					},
+					{
+						Type:               string(sandboxv1beta1.SandboxConditionDisruptionProtected),
+						Status:             metav1.ConditionFalse,
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested,
+						Message:            "Disruption protection is not requested",
+					},
 				},
 			},
 			// Pod should NOT be deleted (owned by other), Service SHOULD be deleted (owned by sandbox)
@@ -2906,6 +2927,13 @@ func TestReconcile(t *testing.T) {
 						ObservedGeneration: 1,
 						Reason:             "SandboxExpired",
 						Message:            "Sandbox has expired",
+					},
+					{
+						Type:               string(sandboxv1beta1.SandboxConditionDisruptionProtected),
+						Status:             metav1.ConditionFalse,
+						ObservedGeneration: 1,
+						Reason:             sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested,
+						Message:            "Disruption protection is not requested",
 					},
 				},
 			},
@@ -10561,12 +10589,45 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 			requeue, err := r.reconcileDisruptionProtection(ctx, stored, NameHash("protected"), nil)
 			require.NoError(t, err)
 			require.NotZero(t, requeue)
-			require.NoError(t, getPDB(r), "the end is not persisted, so the budget must stay")
+			pdb := &policyv1.PodDisruptionBudget{}
+			require.NoError(t, r.Get(ctx, key, pdb), "the end is not persisted, so the budget must stay")
+			require.Equal(t, int32(0), pdb.Spec.MinAvailable.IntVal, "a retained budget must not block evictions")
 		}
 		_, err := reconcile(t, r)
 		require.NoError(t, err)
 		after, _ := condition(t, r)
 		require.WithinDuration(t, end, after.Status.DisruptionProtection.EndTime.Time, time.Second)
+	})
+
+	t.Run("removing the field after a failed status write keeps the end", func(t *testing.T) {
+		sb := disruptionProtectionSandbox()
+		sb.Spec.DisruptionProtection = nil
+		end := time.Now().Add(10 * time.Minute).UTC()
+		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{
+			Name: "protected", Namespace: "default",
+			Annotations: map[string]string{disruptionProtectionEndAnnotation: end.Format(time.RFC3339Nano)},
+		}}
+		require.NoError(t, ctrl.SetControllerReference(sb, pdb, Scheme))
+		r := newReconciler(sb, pdb)
+		_, err := reconcile(t, r)
+		require.NoError(t, err)
+		require.NoError(t, getPDB(r), "the end is not persisted, so the budget must stay")
+		after, _ := condition(t, r)
+		require.WithinDuration(t, end, after.Status.DisruptionProtection.EndTime.Time, time.Second)
+		_, err = reconcile(t, r)
+		require.NoError(t, err)
+		require.True(t, k8serrors.IsNotFound(getPDB(r)))
+	})
+
+	t.Run("keeps the deadline wake-up when the Pod reconcile fails", func(t *testing.T) {
+		r := newReconciler(disruptionProtectionSandbox())
+		_, err := reconcile(t, r)
+		require.NoError(t, err)
+		stored := &sandboxv1beta1.Sandbox{}
+		require.NoError(t, r.Get(ctx, key, stored))
+		requeue, err := r.reconcileDisruptionProtection(ctx, stored, NameHash("protected"), errors.New("pod failed"))
+		require.NoError(t, err)
+		require.Greater(t, requeue, 50*time.Minute)
 	})
 
 	t.Run("a changed duration does not move the end of a recovered period", func(t *testing.T) {
@@ -10619,5 +10680,38 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		after, cond := condition(t, r)
 		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionExpired, cond.Reason)
 		require.NotNil(t, after.Status.DisruptionProtection, "the recorded end must survive expiry")
+	})
+
+	t.Run("an expired Sandbox without the field gets the NotRequested condition", func(t *testing.T) {
+		sb := disruptionProtectionSandbox()
+		sb.Spec.DisruptionProtection = nil
+		sb.Spec.ShutdownTime = ptr.To(metav1.NewTime(time.Now().Add(-time.Minute))) // nolint:modernize
+		r := newReconciler(sb)
+		for range 2 {
+			_, err := reconcile(t, r)
+			require.NoError(t, err)
+		}
+		_, cond := condition(t, r)
+		require.NotNil(t, cond)
+		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested, cond.Reason)
+	})
+
+	t.Run("expiry after removing the field clears an Active condition", func(t *testing.T) {
+		r := newReconciler(disruptionProtectionSandbox())
+		_, err := reconcile(t, r)
+		require.NoError(t, err)
+
+		sb, _ := condition(t, r)
+		sb.Spec.DisruptionProtection = nil
+		sb.Spec.ShutdownTime = ptr.To(metav1.NewTime(time.Now().Add(-time.Minute))) // nolint:modernize
+		require.NoError(t, r.Update(ctx, sb))
+		for range 2 {
+			_, err = reconcile(t, r)
+			require.NoError(t, err)
+		}
+		require.True(t, k8serrors.IsNotFound(getPDB(r)))
+		_, cond := condition(t, r)
+		require.Equal(t, metav1.ConditionFalse, cond.Status)
+		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested, cond.Reason)
 	})
 }

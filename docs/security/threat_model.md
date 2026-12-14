@@ -91,7 +91,14 @@ The controller also relies on a set of **system-reserved** label and annotation 
 - `agents.x-k8s.io/sandbox-name-hash` — retained for discovery and cache indexing, PVC tracking, and snapshot discovery. It is not the Service selector label.
 - `agents.x-k8s.io/propagated-labels`, `agents.x-k8s.io/propagated-annotations`, `agents.x-k8s.io/claim-name`, and `opentelemetry.io/trace-context` — controller-managed annotations.
 
-Extension controllers (warm pool, claim) may set additional system-prefixed labels on the **Sandbox CR** (`metadata.labels`, `spec.podTemplate`, etc.). The core Sandbox reconciler does not propagate those to Pods; extension controllers own that lifecycle separately.
+Extension controllers (warm pool, claim) may set additional system-prefixed labels on the **Sandbox CR** (`metadata.labels`, `spec.podTemplate`, etc.). The core Sandbox reconciler puts only the following extension keys on the Pod, and only while the Sandbox's controller owner is a SandboxClaim or SandboxWarmPool:
+
+- `agents.x-k8s.io/claim-uid` from `Sandbox.metadata.labels`, when a SandboxClaim owns the Sandbox.
+- `agents.x-k8s.io/warm-pool-sandbox` from `Sandbox.metadata.labels`, when a SandboxWarmPool owns the Sandbox.
+- `agents.x-k8s.io/sandbox-template-ref-hash` from `Sandbox.metadata.labels`, when a SandboxClaim or SandboxWarmPool owns the Sandbox.
+- The `agents.x-k8s.io/claim-name` annotation, set to the owning SandboxClaim's name.
+
+The reconciler adds, updates, and removes these keys on the Pod as the owner changes. When a claim adopts a warm pool Sandbox, for example, the Pod loses `warm-pool-sandbox` and gains `claim-uid` and `claim-name`.
 
 ### Threat
 
@@ -112,10 +119,10 @@ The core controller treats any label/annotation key under `agents.x-k8s.io/` or 
 - **Create path (`reconcilePod`)** and **adoption path (`updatePodMetadata`)** filter out system-reserved keys from the user template before applying them.
 - The controller sets `agents.x-k8s.io/sandbox-uid` to the owning Sandbox's UID and `agents.x-k8s.io/sandbox-name-hash` to its name hash. User-supplied template metadata cannot override either label.
 - On adoption/update, system-reserved keys that an older (vulnerable) controller recorded in the `propagated-labels` / `propagated-annotations` lists are scrubbed from the Pod — except the controller-owned `sandbox-uid` and `sandbox-name-hash` labels and the controller-managed annotations (`propagated-labels`, `propagated-annotations`, `claim-name`). The controller resets both labels to their correct values, so stale or spoofed routing and discovery values do not survive adoption.
-- System labels on `Sandbox.metadata.labels` are **not** copied to Pods by the core controller. Only non-system keys from `spec.podTemplate` are propagated.
+- System labels on `Sandbox.metadata.labels` are **not** copied to Pods by the core controller, except the three extension labels listed in Background and `agents.x-k8s.io/created-by`, whose value is normalized to a fixed allow-list. Only non-system keys from `spec.podTemplate` are propagated.
 
 ### Out of Scope
 
-- Extension controllers manage their own labels on Sandbox CRs and may patch Pod metadata through separate reconciliation paths. The core controller intentionally does not encode extension owner-reference or warm-pool tracking logic.
+- Extension controllers set the extension labels on Sandbox CRs and do not write Pod metadata themselves. The core controller uses the Sandbox's controller owner reference to decide which of those labels reach the Pod, as listed in Background.
 - The name hash is still derived with FNV-1a for discovery and tracking, not Service routing. The label-protection controls above hold regardless of the hash algorithm; strengthening the hash (e.g. to a truncated SHA-256) is tracked separately.
 - Network policy is the primary, defense-in-depth control for tenant isolation; this mitigation removes a control-plane bypass of the Service-based routing.

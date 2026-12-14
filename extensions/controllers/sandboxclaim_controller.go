@@ -1536,7 +1536,8 @@ func (r *SandboxClaimReconciler) validateAdoptionMetadata(ctx context.Context, c
 
 	var meta *v1beta1.PodMetadata
 	hash := candidate.Labels[sandboxTemplateRefHash]
-	if template, err := r.getTemplate(ctx, claim); err == nil {
+	template, templateErr := r.getTemplate(ctx, claim)
+	if templateErr == nil {
 		meta = &template.Spec.PodTemplate.ObjectMeta
 		if hash == "" {
 			hash = SandboxTemplateRefHash(template.Name)
@@ -1553,6 +1554,10 @@ func (r *SandboxClaimReconciler) validateAdoptionMetadata(ctx context.Context, c
 		meta.Labels[sandboxTemplateRefHash] = hash
 	}
 	if err := r.mergePodMetadata(meta, additional); err != nil {
+		// A stale candidate cannot establish a conflict with the current template.
+		if templateErr != nil {
+			return templateErr
+		}
 		return fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
 	}
 	return nil
@@ -1648,7 +1653,8 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 		}
 
 		if err := r.mergePodMetadata(&adopted.Spec.PodTemplate.ObjectMeta, &claim.Spec.AdditionalPodMetadata); err != nil {
-			return fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
+			// Retry the lookup before declaring the claim's metadata invalid.
+			return templateErr
 		}
 
 		// Without the template, the policy it would apply is unknown, so

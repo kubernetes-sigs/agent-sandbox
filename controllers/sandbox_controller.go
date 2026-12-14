@@ -377,7 +377,7 @@ type SandboxReconciler struct {
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
-//+kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;delete
 //+kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch
@@ -595,7 +595,11 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	// A failed PodDisruptionBudget is reported by DisruptionProtected, not by
 	// Ready, because the Sandbox still serves traffic without it.
 	protectionRequeue, protectionErr := r.reconcileDisruptionProtection(ctx, sandbox, nameHash, podErr)
-	allErrors = errors.Join(allErrors, protectionErr)
+	// A PodDisruptionBudget held by another owner is a permanent conflict, so
+	// it is reported by DisruptionProtected only, not returned for retry.
+	if !errors.Is(protectionErr, errDisruptionBudgetNotOwned) {
+		allErrors = errors.Join(allErrors, protectionErr)
+	}
 	if protectionRequeue > 0 && (recreateRequeue == 0 || protectionRequeue < recreateRequeue) {
 		recreateRequeue = protectionRequeue
 	}
@@ -2562,7 +2566,6 @@ func (r *SandboxReconciler) reconcileDisruptionProtection(ctx context.Context, s
 		if err := r.deleteOwnedDisruptionBudget(ctx, sandbox, pdb); err != nil {
 			return 0, err
 		}
-		sandbox.Status.DisruptionProtection = nil
 		setDisruptionProtectedCondition(sandbox, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested, "Disruption protection is not requested")
 		return 0, nil
 	}
@@ -2604,6 +2607,10 @@ func (r *SandboxReconciler) reconcileDisruptionProtection(ctx context.Context, s
 	}
 	if err := r.ensureDisruptionBudget(ctx, sandbox, nameHash, pdb, until); err != nil {
 		setDisruptionProtectedCondition(sandbox, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonDisruptionProtectionFailed, err.Error())
+		if errors.Is(err, errDisruptionBudgetNotOwned) {
+			// Nothing watches a PodDisruptionBudget this Sandbox does not own, so poll for its removal.
+			return time.Minute, err
+		}
 		return 0, err
 	}
 	recordEnd()
@@ -2624,6 +2631,8 @@ func setDisruptionProtectedCondition(sandbox *sandboxv1beta1.Sandbox, status met
 // disruptionProtectionEndAnnotation records the protection end on the budget, so a
 // retry after a failed status write keeps the original end.
 const disruptionProtectionEndAnnotation = "agents.x-k8s.io/disruption-protection-end"
+
+var errDisruptionBudgetNotOwned = errors.New("PodDisruptionBudget is not owned by this Sandbox")
 
 func parseDisruptionEnd(pdb *policyv1.PodDisruptionBudget) *time.Time {
 	t, err := time.Parse(time.RFC3339Nano, pdb.Annotations[disruptionProtectionEndAnnotation])
@@ -2682,7 +2691,7 @@ func (r *SandboxReconciler) ensureDisruptionBudget(ctx context.Context, sandbox 
 		return nil
 	}
 	if !ownedBySandbox(existing, sandbox) {
-		return fmt.Errorf("PodDisruptionBudget %q exists and is not owned by this Sandbox", existing.Name)
+		return fmt.Errorf("PodDisruptionBudget %q exists and is not owned by this Sandbox: %w", existing.Name, errDisruptionBudgetNotOwned)
 	}
 	if apiequality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
 		return nil

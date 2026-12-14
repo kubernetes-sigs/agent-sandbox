@@ -56,6 +56,13 @@ func TestSandboxSuspendResumeCycleWithOperatingMode(t *testing.T) {
 			Service: svc, ServiceFQDN: fqdn, LabelSelector: selector,
 			Conditions: []metav1.Condition{
 				{
+					Type:               string(sandboxv1beta1.SandboxConditionDisruptionProtected),
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: gen,
+					Reason:             sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested,
+					Message:            "Disruption protection is not requested",
+				},
+				{
 					Type:               string(sandboxv1beta1.SandboxConditionSuspended),
 					Status:             metav1.ConditionFalse,
 					ObservedGeneration: gen,
@@ -82,6 +89,13 @@ func TestSandboxSuspendResumeCycleWithOperatingMode(t *testing.T) {
 		return sandboxv1beta1.SandboxStatus{
 			Service: svc, ServiceFQDN: fqdn, LabelSelector: selector,
 			Conditions: []metav1.Condition{
+				{
+					Type:               string(sandboxv1beta1.SandboxConditionDisruptionProtected),
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: gen,
+					Reason:             sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested,
+					Message:            "Disruption protection is not requested",
+				},
 				{
 					Type:               string(sandboxv1beta1.SandboxConditionSuspended),
 					Status:             metav1.ConditionTrue,
@@ -184,6 +198,13 @@ func TestSandboxSuspensionWithTerminatingPod(t *testing.T) {
 			LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sandboxObj.Name) + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxObj.UID),
 			Conditions: []metav1.Condition{
 				{
+					Type:               string(sandboxv1beta1.SandboxConditionDisruptionProtected),
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: 1,
+					Reason:             sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested,
+					Message:            "Disruption protection is not requested",
+				},
+				{
 					Type:               string(sandboxv1beta1.SandboxConditionSuspended),
 					Status:             metav1.ConditionFalse,
 					ObservedGeneration: 1,
@@ -263,6 +284,13 @@ func TestSandboxSuspensionWithTerminatingPod(t *testing.T) {
 			LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sandboxObj.Name) + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxObj.UID),
 			Conditions: []metav1.Condition{
 				{
+					Type:               string(sandboxv1beta1.SandboxConditionDisruptionProtected),
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: 2,
+					Reason:             sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested,
+					Message:            "Disruption protection is not requested",
+				},
+				{
 					Type:               string(sandboxv1beta1.SandboxConditionSuspended),
 					Status:             metav1.ConditionFalse,
 					ObservedGeneration: 2,
@@ -318,6 +346,13 @@ func TestSandboxSuspensionWithTerminatingPod(t *testing.T) {
 			LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sandboxObj.Name) + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxObj.UID),
 			Conditions: []metav1.Condition{
 				{
+					Type:               string(sandboxv1beta1.SandboxConditionDisruptionProtected),
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: 2,
+					Reason:             sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested,
+					Message:            "Disruption protection is not requested",
+				},
+				{
 					Type:               string(sandboxv1beta1.SandboxConditionSuspended),
 					Status:             metav1.ConditionTrue,
 					ObservedGeneration: 2,
@@ -369,6 +404,13 @@ func TestSandboxPodDeletionKeepsSuspendedFalse(t *testing.T) {
 		ServiceFQDN:   fmt.Sprintf("my-sandbox.%s.svc.cluster.local", ns.Name),
 		LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sandboxObj.Name) + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxObj.UID),
 		Conditions: []metav1.Condition{
+			{
+				Type:               string(sandboxv1beta1.SandboxConditionDisruptionProtected),
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: 1,
+				Reason:             sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested,
+				Message:            "Disruption protection is not requested",
+			},
 			{
 				Type:               string(sandboxv1beta1.SandboxConditionSuspended),
 				Status:             metav1.ConditionFalse,
@@ -493,6 +535,13 @@ func TestSandboxSuspensionBlockedByUnownedPodConflict(t *testing.T) {
 	expectedStatus := sandboxv1beta1.SandboxStatus{
 		Service: svc, ServiceFQDN: fqdn, LabelSelector: selector,
 		Conditions: []metav1.Condition{
+			{
+				Type:               string(sandboxv1beta1.SandboxConditionDisruptionProtected),
+				Status:             metav1.ConditionFalse,
+				ObservedGeneration: 1,
+				Reason:             sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested,
+				Message:            "Disruption protection is not requested",
+			},
 			{
 				Type:               string(sandboxv1beta1.SandboxConditionSuspended),
 				Status:             metav1.ConditionFalse,

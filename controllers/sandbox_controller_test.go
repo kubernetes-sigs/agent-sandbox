@@ -10144,7 +10144,7 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		require.True(t, k8serrors.IsNotFound(getPDB(r)), "an ended period must not start again")
 	})
 
-	t.Run("removing the field deletes the PodDisruptionBudget and clears the status", func(t *testing.T) {
+	t.Run("removing the field deletes the PodDisruptionBudget and keeps the recorded end", func(t *testing.T) {
 		r := newReconciler(disruptionProtectionSandbox())
 		_, err := reconcile(t, r)
 		require.NoError(t, err)
@@ -10157,15 +10157,22 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 
 		require.True(t, k8serrors.IsNotFound(getPDB(r)))
 		after, cond := condition(t, r)
-		require.Nil(t, after.Status.DisruptionProtection)
+		require.Equal(t, sb.Status.DisruptionProtection.EndTime, after.Status.DisruptionProtection.EndTime)
 		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested, cond.Reason)
+
+		after.Spec.DisruptionProtection = &sandboxv1beta1.DisruptionProtection{DurationSeconds: 3600}
+		require.NoError(t, r.Update(ctx, after))
+		_, err = reconcile(t, r)
+		require.NoError(t, err)
+		again, _ := condition(t, r)
+		require.Equal(t, sb.Status.DisruptionProtection.EndTime, again.Status.DisruptionProtection.EndTime, "re-adding the field must not start a new period")
 	})
 
 	t.Run("does not take over a PodDisruptionBudget it does not own", func(t *testing.T) {
 		foreign := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: "protected", Namespace: "default"}}
 		r := newReconciler(disruptionProtectionSandbox(), foreign)
 		_, err := reconcile(t, r)
-		require.Error(t, err)
+		require.NoError(t, err, "a permanent conflict must not be retried with backoff")
 
 		sb, cond := condition(t, r)
 		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionFailed, cond.Reason)

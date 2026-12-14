@@ -1568,10 +1568,15 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 		template, templateErr = r.getTemplateForWarmPool(ctx, claim.Namespace, warmPool)
 	}
 	// Without the template, a resumed Pod could keep the pool's priority; retry.
-	// If the pool is unreadable, an empty class on the Pod shows the pool set none.
-	poolSetsPriority := adopted.Spec.PodTemplate.Spec.PriorityClassName != ""
+	// If the pool is unreadable, the Pod's class shows the pool set one only when it
+	// differs from the template's class.
+	var poolSetsPriority bool
 	if warmPool != nil {
 		poolSetsPriority = warmPool.Spec.PriorityClassName != ""
+	} else if class := adopted.Spec.PodTemplate.Spec.PriorityClassName; class != "" {
+		tmpl := &extensionsv1beta1.SandboxTemplate{}
+		key := client.ObjectKey{Namespace: claim.Namespace, Name: r.resolveTemplateName(adopted)}
+		poolSetsPriority = r.Get(ctx, key, tmpl) != nil || tmpl.Spec.PodTemplate.Spec.PriorityClassName != class
 	}
 	if templateErr != nil && poolSetsPriority {
 		return fmt.Errorf("failed to resolve template for priority class during adoption: %w", templateErr)

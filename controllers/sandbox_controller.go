@@ -2574,9 +2574,9 @@ func (r *SandboxReconciler) reconcileDisruptionProtection(ctx context.Context, s
 	switch {
 	case status != nil && status.EndTime != nil:
 		until = status.EndTime.Time
-	case pdb != nil && !pdb.CreationTimestamp.IsZero() && ownedBySandbox(pdb, sandbox):
-		// The budget outlived a failed status write, so its age anchors the period.
-		until = pdb.CreationTimestamp.Add(period)
+	case pdb != nil && ownedBySandbox(pdb, sandbox) && parseDisruptionEnd(pdb) != nil:
+		// The budget outlived a failed status write, so its recorded end anchors the period.
+		until = *parseDisruptionEnd(pdb)
 	default:
 		until = now.Add(period)
 	}
@@ -2597,9 +2597,10 @@ func (r *SandboxReconciler) reconcileDisruptionProtection(ctx context.Context, s
 	}
 
 	if podErr != nil {
+		setDisruptionProtectedCondition(sandbox, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonDisruptionProtectionFailed, "Pod is not reconciled: "+podErr.Error())
 		return 0, nil
 	}
-	if err := r.ensureDisruptionBudget(ctx, sandbox, nameHash, pdb); err != nil {
+	if err := r.ensureDisruptionBudget(ctx, sandbox, nameHash, pdb, until); err != nil {
 		setDisruptionProtectedCondition(sandbox, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonDisruptionProtectionFailed, err.Error())
 		return 0, err
 	}
@@ -2616,6 +2617,18 @@ func setDisruptionProtectedCondition(sandbox *sandboxv1beta1.Sandbox, status met
 		Reason:             reason,
 		Message:            message,
 	})
+}
+
+// disruptionProtectionEndAnnotation records the protection end on the budget, so a
+// retry after a failed status write keeps the original end.
+const disruptionProtectionEndAnnotation = "agents.x-k8s.io/disruption-protection-end"
+
+func parseDisruptionEnd(pdb *policyv1.PodDisruptionBudget) *time.Time {
+	t, err := time.Parse(time.RFC3339Nano, pdb.Annotations[disruptionProtectionEndAnnotation])
+	if err != nil {
+		return nil
+	}
+	return &t
 }
 
 func ownedBySandbox(obj client.Object, sandbox *sandboxv1beta1.Sandbox) bool {
@@ -2639,13 +2652,14 @@ func (r *SandboxReconciler) getDisruptionBudget(ctx context.Context, sandbox *sa
 
 // ensureDisruptionBudget creates the PodDisruptionBudget or corrects its spec.
 // It never takes over a PodDisruptionBudget that another owner or a user made.
-func (r *SandboxReconciler) ensureDisruptionBudget(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, existing *policyv1.PodDisruptionBudget) error {
+func (r *SandboxReconciler) ensureDisruptionBudget(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, existing *policyv1.PodDisruptionBudget, until time.Time) error {
 	minAvailable := intstr.FromInt32(1)
 	desired := &policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      sandbox.Name,
-			Namespace: sandbox.Namespace,
-			Labels:    map[string]string{sandboxv1beta1.SandboxNameHashLabel: nameHash},
+			Name:        sandbox.Name,
+			Namespace:   sandbox.Namespace,
+			Labels:      map[string]string{sandboxv1beta1.SandboxNameHashLabel: nameHash},
+			Annotations: map[string]string{disruptionProtectionEndAnnotation: until.UTC().Format(time.RFC3339Nano)},
 		},
 		Spec: policyv1.PodDisruptionBudgetSpec{
 			MinAvailable: &minAvailable,

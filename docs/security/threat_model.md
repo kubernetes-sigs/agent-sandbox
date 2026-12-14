@@ -91,11 +91,11 @@ The controller also relies on a set of **system-reserved** label and annotation 
 - `agents.x-k8s.io/sandbox-name-hash` — retained for discovery and cache indexing, PVC tracking, and snapshot discovery. It is not the Service selector label.
 - `agents.x-k8s.io/propagated-labels`, `agents.x-k8s.io/propagated-annotations`, `agents.x-k8s.io/claim-name`, and `opentelemetry.io/trace-context` — controller-managed annotations.
 
-Extension controllers (warm pool, claim) may set additional system-prefixed labels on the **Sandbox CR** (`metadata.labels`, `spec.podTemplate`, etc.). The core Sandbox reconciler puts only the following extension keys on the Pod, and only while the Sandbox's controller owner is a SandboxClaim or SandboxWarmPool:
+Extension controllers (warm pool, claim) may set additional system-prefixed labels on the **Sandbox CR** (`metadata.labels`, `spec.podTemplate`, etc.). The core Sandbox reconciler puts only the following extension keys on the Pod, and only while the Sandbox's controller owner is in the `extensions.agents.x-k8s.io` API group. Some keys also require a specific owner kind:
 
 - `agents.x-k8s.io/claim-uid` from `Sandbox.metadata.labels`, when a SandboxClaim owns the Sandbox.
 - `agents.x-k8s.io/warm-pool-sandbox` from `Sandbox.metadata.labels`, when a SandboxWarmPool owns the Sandbox.
-- `agents.x-k8s.io/sandbox-template-ref-hash` from `Sandbox.metadata.labels`, when a SandboxClaim or SandboxWarmPool owns the Sandbox.
+- `agents.x-k8s.io/sandbox-template-ref-hash` from `Sandbox.metadata.labels`, for a controller owner of any kind in that group.
 - The `agents.x-k8s.io/claim-name` annotation, set to the owning SandboxClaim's name.
 
 The reconciler adds, updates, and removes these keys on the Pod as the owner changes. When a claim adopts a warm pool Sandbox, for example, the Pod loses `warm-pool-sandbox` and gains `claim-uid` and `claim-name`.

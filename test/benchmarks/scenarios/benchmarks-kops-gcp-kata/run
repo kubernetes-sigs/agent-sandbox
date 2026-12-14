@@ -15,8 +15,8 @@
 
 # Kata Containers e2e tests on a kOps GCE cluster with nested virtualization.
 #
-# Creates a small kOps cluster (3 workers by default), enables nested
-# virtualization on GCE worker instances, installs kata via kata-deploy,
+# Creates a kOps cluster with nested virtualization on GCE workers
+# (3 by default), installs Kata via kata-deploy,
 # deploys the agent-sandbox controller, and runs the RuntimeClass-aware
 # e2e test suite with SANDBOX_RUNTIME_CLASS=kata-qemu.
 #
@@ -31,6 +31,10 @@ set -o nounset
 set -o pipefail
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
+
+# Pin kubernetes/kops#19132 until a release supports nested virtualization
+# on GCE instance groups. Other scenarios use the shared kOps version.
+KOPS_VERSION="${KOPS_VERSION:-v1.37.0-beta.1.0.20261213085618-ba6f59768c18}"
 
 # shellcheck source=dev/ci/shared/kops-gcp-lifecycle.sh
 source "${REPO_ROOT}/dev/ci/shared/kops-gcp-lifecycle.sh"
@@ -57,6 +61,8 @@ kops_create_bucket
 # not support it). Control plane is small since we're running
 # functional tests, not benchmarks.
 kops_create_cluster "sandbox-kata-${UNIQUE_SUFFIX}" "us-central1-a"
+kops edit instancegroup --name "${CLUSTER_NAME}" "nodes-${ZONE}" \
+  --set "spec.nestedVirtualization=true"
 
 kops_apply_and_validate
 

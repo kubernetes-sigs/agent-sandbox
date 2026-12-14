@@ -147,7 +147,7 @@ func podSpecReads(fset *token.FileSet, f *ast.File, info *types.Info, kept, allo
 	var msgs []string
 	writes := map[ast.Expr]bool{}
 	ast.Inspect(f, func(n ast.Node) bool {
-		if a, ok := n.(*ast.AssignStmt); ok {
+		if a, ok := n.(*ast.AssignStmt); ok && a.Tok == token.ASSIGN {
 			for _, l := range a.Lhs {
 				writes[l] = true
 			}
@@ -155,11 +155,10 @@ func podSpecReads(fset *token.FileSet, f *ast.File, info *types.Info, kept, allo
 		return true
 	})
 	for _, d := range f.Decls {
-		fn, ok := d.(*ast.FuncDecl)
-		if !ok || allow[filepath.Base(fset.Position(f.Pos()).Filename)+":"+fn.Name.Name] {
+		if fn, ok := d.(*ast.FuncDecl); ok && allow[filepath.Base(fset.Position(f.Pos()).Filename)+":"+fn.Name.Name] {
 			continue
 		}
-		ast.Inspect(fn, func(n ast.Node) bool {
+		ast.Inspect(d, func(n ast.Node) bool {
 			field, ok := n.(*ast.SelectorExpr)
 			if !ok || writes[field] || kept[field.Sel.Name] {
 				return true
@@ -202,6 +201,10 @@ func byVariable(p *corev1.Pod, item corev1.Pod) {
 func fromAPIReader(p *corev1.Pod) { _ = p.Spec.Containers }
 
 func notAPod(s *corev1.PodTemplateSpec) { _ = s.Spec.Containers }
+
+func compound(p *corev1.Pod) { p.Spec.Hostname += "-x" }
+
+var readHost = func(p *corev1.Pod) string { return p.Spec.Hostname }
 `
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "p.go", src, 0)
@@ -211,11 +214,11 @@ func notAPod(s *corev1.PodTemplateSpec) { _ = s.Spec.Containers }
 	info := typeCheck(t, fset, exportDataImporter(t, fset), "p", []*ast.File{f})
 	kept := map[string]bool{"NodeName": true}
 
-	if got := podSpecReads(fset, f, info, kept, nil); len(got) != 3 {
-		t.Errorf("got %d reads, want 3 (Containers and Volumes in byVariable, Containers in fromAPIReader): %v", len(got), got)
+	if got := podSpecReads(fset, f, info, kept, nil); len(got) != 5 {
+		t.Errorf("got %d reads, want 5 (byVariable x2, fromAPIReader, compound, readHost): %v", len(got), got)
 	}
 	allow := map[string]bool{"p.go:fromAPIReader": true}
-	if got := podSpecReads(fset, f, info, kept, allow); len(got) != 2 {
-		t.Errorf("got %d reads with allowlist, want 2: %v", len(got), got)
+	if got := podSpecReads(fset, f, info, kept, allow); len(got) != 4 {
+		t.Errorf("got %d reads with allowlist, want 4: %v", len(got), got)
 	}
 }

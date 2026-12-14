@@ -152,12 +152,12 @@ const (
 	SandboxReasonNotFinished = "NotFinished"
 
 	// SandboxConditionDisruptionProtected reports whether the controller-managed
-	// PodDisruptionBudget requested by spec.disruptionProtection is in place. It is
-	// absent until the Sandbox first requests protection. Once set, it is never
-	// removed.
+	// PodDisruptionBudget requested by spec.disruptionProtection is in place. The
+	// controller sets it on the first reconcile, to False with reason NotRequested
+	// when the Sandbox asks for no protection.
 	SandboxConditionDisruptionProtected ConditionType = "DisruptionProtected"
 	// SandboxReasonDisruptionProtectionActive indicates the PodDisruptionBudget exists
-	// and protection lasts until status.disruptionProtection.protectedUntil.
+	// and protection lasts until status.disruptionProtection.endTime.
 	SandboxReasonDisruptionProtectionActive = "Active"
 	// SandboxReasonDisruptionProtectionExpired indicates the protection period ended and
 	// the controller removed the PodDisruptionBudget.
@@ -450,23 +450,24 @@ type SandboxBlueprint struct {
 // It does not stop involuntary disruptions such as node failure, spot
 // interruption or a node group scale-in that ignores PodDisruptionBudgets.
 type DisruptionProtection struct {
-	// duration is how long the protection lasts. The period starts when the controller
+	// durationSeconds is how long the protection lasts. The period starts when the controller
 	// first creates the PodDisruptionBudget, and the controller records its end in
-	// status.disruptionProtection.protectedUntil. Changing duration afterwards does
+	// status.disruptionProtection.endTime. Changing durationSeconds afterwards does
 	// not change that end time. To start a new period, remove disruptionProtection and
-	// set it again. Must be greater than zero and at most 24h.
-	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('0s') && duration(self) <= duration('24h')",message="duration must be greater than 0s and at most 24h"
+	// set it again. Must be between 1 and 86400 (24 hours).
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=86400
 	// +required
-	Duration metav1.Duration `json:"duration"`
+	DurationSeconds int32 `json:"durationSeconds"`
 }
 
 // DisruptionProtectionStatus is the observed state of the disruption protection.
 type DisruptionProtectionStatus struct {
-	// protectedUntil is when the protection period ends. The controller sets it once,
+	// endTime is when the protection period ends. The controller sets it once,
 	// when it first creates the PodDisruptionBudget, and keeps it after the period
 	// ends so a later reconcile does not start a new period.
 	// +optional
-	ProtectedUntil *metav1.Time `json:"protectedUntil,omitempty"`
+	EndTime *metav1.Time `json:"endTime,omitempty"`
 }
 
 // SandboxSpec defines the desired state of Sandbox.

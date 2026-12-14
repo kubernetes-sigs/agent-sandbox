@@ -594,7 +594,7 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 
 	// A failed PodDisruptionBudget is reported by DisruptionProtected, not by
 	// Ready, because the Sandbox still serves traffic without it.
-	protectionRequeue, protectionErr := r.reconcileDisruptionProtection(ctx, sandbox, nameHash)
+	protectionRequeue, protectionErr := r.reconcileDisruptionProtection(ctx, sandbox, nameHash, podErr)
 	allErrors = errors.Join(allErrors, protectionErr)
 	if protectionRequeue > 0 && (recreateRequeue == 0 || protectionRequeue < recreateRequeue) {
 		recreateRequeue = protectionRequeue
@@ -2599,7 +2599,7 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 
 	if err := r.deleteDisruptionBudget(ctx, sandbox); err != nil {
 		allErrors = errors.Join(allErrors, err)
-	} else if meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionDisruptionProtected)) != nil {
+	} else if sandbox.Spec.DisruptionProtection != nil {
 		setDisruptionProtectedCondition(sandbox, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonDisruptionProtectionExpired, "Sandbox has expired")
 	}
 
@@ -2621,9 +2621,9 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 	// If we reach here, sandbox is not deleted
 	// Only update "expired" status if cleanup was successful
 	if allErrors == nil {
-		// Drop live-resource status while retaining terminal conditions.
-		conditions := sandbox.Status.Conditions
-		sandbox.Status = sandboxv1beta1.SandboxStatus{Conditions: conditions}
+		// Drop live-resource status while retaining terminal conditions and the
+		// protection end, so a later un-expiry does not start a new period.
+		sandbox.Status = sandboxv1beta1.SandboxStatus{Conditions: sandbox.Status.Conditions, DisruptionProtection: sandbox.Status.DisruptionProtection}
 		setSandboxExpiredCondition(sandbox)
 	}
 
@@ -2632,16 +2632,17 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 
 // reconcileDisruptionProtection keeps a PodDisruptionBudget for the Sandbox's
 // Pod while spec.disruptionProtection asks for one and the protection period
-// has not ended. It returns how long to wait before the period ends.
-func (r *SandboxReconciler) reconcileDisruptionProtection(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) (time.Duration, error) {
+// has not ended. It returns how long to wait before the period ends. A failed
+// Pod reconcile (podErr) defers creating the budget until the Pod carries the
+// labels its selector needs.
+func (r *SandboxReconciler) reconcileDisruptionProtection(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, podErr error) (time.Duration, error) {
+	pdb, err := r.getDisruptionBudget(ctx, sandbox)
+	if err != nil {
+		return 0, err
+	}
 	dp := sandbox.Spec.DisruptionProtection
 	if dp == nil {
-		// The condition exists only if the Sandbox once asked for protection, so
-		// Sandboxes that never did skip the PodDisruptionBudget lookup.
-		if meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionDisruptionProtected)) == nil {
-			return 0, nil
-		}
-		if err := r.deleteDisruptionBudget(ctx, sandbox); err != nil {
+		if err := r.deleteOwnedDisruptionBudget(ctx, sandbox, pdb); err != nil {
 			return 0, err
 		}
 		sandbox.Status.DisruptionProtection = nil
@@ -2650,30 +2651,42 @@ func (r *SandboxReconciler) reconcileDisruptionProtection(ctx context.Context, s
 	}
 
 	now := time.Now()
+	period := time.Duration(dp.DurationSeconds) * time.Second
 	var until time.Time
-	started := sandbox.Status.DisruptionProtection != nil && sandbox.Status.DisruptionProtection.ProtectedUntil != nil
-	if started {
-		until = sandbox.Status.DisruptionProtection.ProtectedUntil.Time
-	} else {
-		until = now.Add(dp.Duration.Duration)
+	status := sandbox.Status.DisruptionProtection
+	switch {
+	case status != nil && status.EndTime != nil:
+		until = status.EndTime.Time
+	case pdb != nil && !pdb.CreationTimestamp.IsZero() && ownedBySandbox(pdb, sandbox):
+		// The budget outlived a failed status write, so its age anchors the period.
+		until = pdb.CreationTimestamp.Add(period)
+	default:
+		until = now.Add(period)
+	}
+	recordEnd := func() {
+		if status == nil || status.EndTime == nil {
+			endTime := metav1.NewTime(until)
+			sandbox.Status.DisruptionProtection = &sandboxv1beta1.DisruptionProtectionStatus{EndTime: &endTime}
+		}
 	}
 
-	if started && !now.Before(until) {
-		if err := r.deleteDisruptionBudget(ctx, sandbox); err != nil {
+	if !now.Before(until) {
+		if err := r.deleteOwnedDisruptionBudget(ctx, sandbox, pdb); err != nil {
 			return 0, err
 		}
+		recordEnd()
 		setDisruptionProtectedCondition(sandbox, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonDisruptionProtectionExpired, "Disruption protection period ended")
 		return 0, nil
 	}
 
-	if err := r.ensureDisruptionBudget(ctx, sandbox, nameHash); err != nil {
+	if podErr != nil {
+		return 0, nil
+	}
+	if err := r.ensureDisruptionBudget(ctx, sandbox, nameHash, pdb); err != nil {
 		setDisruptionProtectedCondition(sandbox, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonDisruptionProtectionFailed, err.Error())
 		return 0, err
 	}
-	if !started {
-		protectedUntil := metav1.NewTime(until)
-		sandbox.Status.DisruptionProtection = &sandboxv1beta1.DisruptionProtectionStatus{ProtectedUntil: &protectedUntil}
-	}
+	recordEnd()
 	setDisruptionProtectedCondition(sandbox, metav1.ConditionTrue, sandboxv1beta1.SandboxReasonDisruptionProtectionActive, "PodDisruptionBudget protects the Pod until "+until.UTC().Format(time.RFC3339))
 	return max(until.Sub(now), time.Second), nil
 }
@@ -2688,9 +2701,28 @@ func setDisruptionProtectedCondition(sandbox *sandboxv1beta1.Sandbox, status met
 	})
 }
 
+func ownedBySandbox(obj client.Object, sandbox *sandboxv1beta1.Sandbox) bool {
+	ownership, _ := checkOwnership(obj, sandbox)
+	return ownership == resourceOwnedBySandbox
+}
+
+// getDisruptionBudget returns the PodDisruptionBudget named after the Sandbox,
+// or nil if there is none.
+func (r *SandboxReconciler) getDisruptionBudget(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) (*policyv1.PodDisruptionBudget, error) {
+	pdb := &policyv1.PodDisruptionBudget{}
+	err := r.Get(ctx, types.NamespacedName{Name: sandbox.Name, Namespace: sandbox.Namespace}, pdb)
+	if k8serrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get PodDisruptionBudget: %w", err)
+	}
+	return pdb, nil
+}
+
 // ensureDisruptionBudget creates the PodDisruptionBudget or corrects its spec.
 // It never takes over a PodDisruptionBudget that another owner or a user made.
-func (r *SandboxReconciler) ensureDisruptionBudget(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) error {
+func (r *SandboxReconciler) ensureDisruptionBudget(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, existing *policyv1.PodDisruptionBudget) error {
 	minAvailable := intstr.FromInt32(1)
 	desired := &policyv1.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2710,18 +2742,13 @@ func (r *SandboxReconciler) ensureDisruptionBudget(ctx context.Context, sandbox 
 		return fmt.Errorf("failed to set owner on PodDisruptionBudget: %w", err)
 	}
 
-	existing := &policyv1.PodDisruptionBudget{}
-	err := r.Get(ctx, client.ObjectKeyFromObject(desired), existing)
-	if k8serrors.IsNotFound(err) {
+	if existing == nil {
 		if err := r.Create(ctx, desired); err != nil {
 			return fmt.Errorf("failed to create PodDisruptionBudget: %w", err)
 		}
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("failed to get PodDisruptionBudget: %w", err)
-	}
-	if ownership, _ := checkOwnership(existing, sandbox); ownership != resourceOwnedBySandbox {
+	if !ownedBySandbox(existing, sandbox) {
 		return fmt.Errorf("PodDisruptionBudget %q exists and is not owned by this Sandbox", existing.Name)
 	}
 	if apiequality.Semantic.DeepEqual(existing.Spec, desired.Spec) {
@@ -2736,17 +2763,23 @@ func (r *SandboxReconciler) ensureDisruptionBudget(ctx context.Context, sandbox 
 
 // deleteDisruptionBudget deletes the Sandbox's PodDisruptionBudget, if it owns one.
 func (r *SandboxReconciler) deleteDisruptionBudget(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) error {
-	pdb := &policyv1.PodDisruptionBudget{}
-	if err := r.Get(ctx, types.NamespacedName{Name: sandbox.Name, Namespace: sandbox.Namespace}, pdb); err != nil {
-		if k8serrors.IsNotFound(err) {
-			return nil
-		}
-		return fmt.Errorf("failed to get PodDisruptionBudget: %w", err)
+	pdb, err := r.getDisruptionBudget(ctx, sandbox)
+	if err != nil {
+		return err
 	}
-	if ownership, _ := checkOwnership(pdb, sandbox); ownership != resourceOwnedBySandbox {
+	return r.deleteOwnedDisruptionBudget(ctx, sandbox, pdb)
+}
+
+// deleteOwnedDisruptionBudget deletes pdb unless it is nil or not owned by the
+// Sandbox. The UID precondition keeps a same-named replacement safe.
+func (r *SandboxReconciler) deleteOwnedDisruptionBudget(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, pdb *policyv1.PodDisruptionBudget) error {
+	if pdb == nil {
 		return nil
 	}
-	if err := r.Delete(ctx, pdb); err != nil && !k8serrors.IsNotFound(err) {
+	if !ownedBySandbox(pdb, sandbox) {
+		return nil
+	}
+	if err := r.Delete(ctx, pdb, client.Preconditions{UID: &pdb.UID}); err != nil && !k8serrors.IsNotFound(err) {
 		return fmt.Errorf("failed to delete PodDisruptionBudget: %w", err)
 	}
 	return nil

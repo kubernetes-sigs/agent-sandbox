@@ -518,8 +518,6 @@ var schemaYAML = typed.YAMLObject(`types:
           elementType:
             namedType: DownwardAPIVolumeFile.v1.core.api.k8s.io
           elementRelationship: atomic
-- name: Duration.v1.meta.apis.pkg.apimachinery.k8s.io
-  scalar: string
 - name: EmptyDirVolumeSource.v1.core.api.k8s.io
   map:
     fields:
@@ -2432,13 +2430,14 @@ var schemaYAML = typed.YAMLObject(`types:
 - name: io.k8s.sigs.agent-sandbox.api.v1beta1.DisruptionProtection
   map:
     fields:
-    - name: duration
+    - name: durationSeconds
       type:
-        namedType: Duration.v1.meta.apis.pkg.apimachinery.k8s.io
+        scalar: numeric
+      default: 0
 - name: io.k8s.sigs.agent-sandbox.api.v1beta1.DisruptionProtectionStatus
   map:
     fields:
-    - name: protectedUntil
+    - name: endTime
       type:
         namedType: Time.v1.meta.apis.pkg.apimachinery.k8s.io
 - name: io.k8s.sigs.agent-sandbox.api.v1beta1.EmbeddedObjectMetadata

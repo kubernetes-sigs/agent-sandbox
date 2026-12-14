@@ -36,7 +36,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `duration` _[Duration](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#duration-v1-meta)_ | duration is how long the protection lasts. The period starts when the controller<br />first creates the PodDisruptionBudget, and the controller records its end in<br />status.disruptionProtection.protectedUntil. Changing duration afterwards does<br />not change that end time. To start a new period, remove disruptionProtection and<br />set it again. Must be greater than zero and at most 24h. |  | Required: \{\} <br /> |
+| `durationSeconds` _integer_ | durationSeconds is how long the protection lasts. The period starts when the controller<br />first creates the PodDisruptionBudget, and the controller records its end in<br />status.disruptionProtection.endTime. Changing durationSeconds afterwards does<br />not change that end time. To start a new period, remove disruptionProtection and<br />set it again. Must be between 1 and 86400 (24 hours). |  | Maximum: 86400 <br />Minimum: 1 <br />Required: \{\} <br /> |
 
 
 #### DisruptionProtectionStatus
@@ -52,7 +52,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `protectedUntil` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | protectedUntil is when the protection period ends. The controller sets it once,<br />when it first creates the PodDisruptionBudget, and keeps it after the period<br />ends so a later reconcile does not start a new period. |  | Optional: \{\} <br /> |
+| `endTime` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | endTime is when the protection period ends. The controller sets it once,<br />when it first creates the PodDisruptionBudget, and keeps it after the period<br />ends so a later reconcile does not start a new period. |  | Optional: \{\} <br /> |
 
 
 #### EmbeddedObjectMetadata

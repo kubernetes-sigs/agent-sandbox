@@ -16,10 +16,6 @@
 
 package v1beta1
 
-import (
-	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-)
-
 // DisruptionProtectionApplyConfiguration represents a declarative configuration of the DisruptionProtection type for use
 // with apply.
 //
@@ -29,12 +25,12 @@ import (
 // It does not stop involuntary disruptions such as node failure, spot
 // interruption or a node group scale-in that ignores PodDisruptionBudgets.
 type DisruptionProtectionApplyConfiguration struct {
-	// duration is how long the protection lasts. The period starts when the controller
+	// durationSeconds is how long the protection lasts. The period starts when the controller
 	// first creates the PodDisruptionBudget, and the controller records its end in
-	// status.disruptionProtection.protectedUntil. Changing duration afterwards does
+	// status.disruptionProtection.endTime. Changing durationSeconds afterwards does
 	// not change that end time. To start a new period, remove disruptionProtection and
-	// set it again. Must be greater than zero and at most 24h.
-	Duration *v1.Duration `json:"duration,omitempty"`
+	// set it again. Must be between 1 and 86400 (24 hours).
+	DurationSeconds *int32 `json:"durationSeconds,omitempty"`
 }
 
 // DisruptionProtectionApplyConfiguration constructs a declarative configuration of the DisruptionProtection type for use with
@@ -43,10 +39,10 @@ func DisruptionProtection() *DisruptionProtectionApplyConfiguration {
 	return &DisruptionProtectionApplyConfiguration{}
 }
 
-// WithDuration sets the Duration field in the declarative configuration to the given value
+// WithDurationSeconds sets the DurationSeconds field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
-// If called multiple times, the Duration field is set to the value of the last call.
-func (b *DisruptionProtectionApplyConfiguration) WithDuration(value v1.Duration) *DisruptionProtectionApplyConfiguration {
-	b.Duration = &value
+// If called multiple times, the DurationSeconds field is set to the value of the last call.
+func (b *DisruptionProtectionApplyConfiguration) WithDurationSeconds(value int32) *DisruptionProtectionApplyConfiguration {
+	b.DurationSeconds = &value
 	return b
 }

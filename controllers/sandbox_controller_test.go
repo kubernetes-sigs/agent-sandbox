@@ -2107,6 +2107,13 @@ func TestReconcile(t *testing.T) {
 				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
 				Conditions: []metav1.Condition{
 					{
+						Type:               "DisruptionProtected",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             "NotRequested",
+						Message:            "Disruption protection is not requested",
+					},
+					{
 						Type:               "Suspended",
 						Status:             "False",
 						ObservedGeneration: 1,
@@ -2172,6 +2179,13 @@ func TestReconcile(t *testing.T) {
 				ServiceFQDN:   "sandbox-name.sandbox-ns.svc.cluster.local",
 				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
 				Conditions: []metav1.Condition{
+					{
+						Type:               "DisruptionProtected",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             "NotRequested",
+						Message:            "Disruption protection is not requested",
+					},
 					{
 						Type:               string(sandboxv1beta1.SandboxConditionSuspended),
 						Status:             metav1.ConditionFalse,
@@ -2281,6 +2295,13 @@ func TestReconcile(t *testing.T) {
 				ServiceFQDN:   "sandbox-name.sandbox-ns.svc.cluster.local",
 				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
 				Conditions: []metav1.Condition{
+					{
+						Type:               "DisruptionProtected",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             "NotRequested",
+						Message:            "Disruption protection is not requested",
+					},
 					{
 						Type:               string(sandboxv1beta1.SandboxConditionSuspended),
 						Status:             metav1.ConditionFalse,
@@ -2425,6 +2446,13 @@ func TestReconcile(t *testing.T) {
 				NodeName:      "node-1",
 				Conditions: []metav1.Condition{
 					{
+						Type:               "DisruptionProtected",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             "NotRequested",
+						Message:            "Disruption protection is not requested",
+					},
+					{
 						Type:               "Suspended",
 						Status:             "False",
 						ObservedGeneration: 1,
@@ -2505,6 +2533,13 @@ func TestReconcile(t *testing.T) {
 				PodIPs:        []string{"10.244.0.5", "fd00::5"},
 				Conditions: []metav1.Condition{
 					{
+						Type:               "DisruptionProtected",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             "NotRequested",
+						Message:            "Disruption protection is not requested",
+					},
+					{
 						Type:               "Suspended",
 						Status:             "False",
 						ObservedGeneration: 1,
@@ -2583,6 +2618,13 @@ func TestReconcile(t *testing.T) {
 				PodIPs:        []string{"10.244.0.5"},
 				NodeName:      "node-2",
 				Conditions: []metav1.Condition{
+					{
+						Type:               "DisruptionProtected",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             "NotRequested",
+						Message:            "Disruption protection is not requested",
+					},
 					{
 						Type:               "Suspended",
 						Status:             "False",
@@ -2935,6 +2977,13 @@ func TestReconcile(t *testing.T) {
 				LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxUID),
 				Conditions: []metav1.Condition{
 					{
+						Type:               "DisruptionProtected",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             "NotRequested",
+						Message:            "Disruption protection is not requested",
+					},
+					{
 						Type:               "Suspended",
 						Status:             "False",
 						ObservedGeneration: 1,
@@ -2973,6 +3022,13 @@ func TestReconcile(t *testing.T) {
 			},
 			wantStatus: sandboxv1beta1.SandboxStatus{
 				Conditions: []metav1.Condition{
+					{
+						Type:               "DisruptionProtected",
+						Status:             "False",
+						ObservedGeneration: 1,
+						Reason:             "NotRequested",
+						Message:            "Disruption protection is not requested",
+					},
 					{
 						Type:               "Suspended",
 						Status:             "True",
@@ -8454,8 +8510,8 @@ func TestSandboxReconcile_ConditionsDoNotAccumulate(t *testing.T) {
 
 	var got sandboxv1beta1.Sandbox
 	require.NoError(t, fc.Get(ctx, types.NamespacedName{Name: sbName, Namespace: sbNs}, &got))
-	// Steady state for a running, ready sandbox: Suspended, PodScheduled, Ready.
-	require.Len(t, got.Status.Conditions, 3,
+	// Steady state for a running, ready sandbox: DisruptionProtected, Suspended, PodScheduled, Ready.
+	require.Len(t, got.Status.Conditions, 4,
 		"conditions slice must not grow across %d reconcile iterations — controller must upsert not append", iters)
 }
 
@@ -10003,7 +10059,7 @@ func disruptionProtectionSandbox() *sandboxv1beta1.Sandbox {
 				},
 			},
 			OperatingMode:        sandboxv1beta1.SandboxOperatingModeRunning,
-			DisruptionProtection: &sandboxv1beta1.DisruptionProtection{Duration: metav1.Duration{Duration: time.Hour}},
+			DisruptionProtection: &sandboxv1beta1.DisruptionProtection{DurationSeconds: 3600},
 		},
 	}
 }
@@ -10049,7 +10105,7 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		require.Equal(t, metav1.ConditionTrue, cond.Status)
 		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionActive, cond.Reason)
 		require.NotNil(t, sb.Status.DisruptionProtection)
-		require.WithinDuration(t, time.Now().Add(time.Hour), sb.Status.DisruptionProtection.ProtectedUntil.Time, time.Minute)
+		require.WithinDuration(t, time.Now().Add(time.Hour), sb.Status.DisruptionProtection.EndTime.Time, time.Minute)
 	})
 
 	t.Run("a later pass keeps the recorded end", func(t *testing.T) {
@@ -10060,7 +10116,7 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		_, err = reconcile(t, r)
 		require.NoError(t, err)
 		second, _ := condition(t, r)
-		require.Equal(t, first.Status.DisruptionProtection.ProtectedUntil, second.Status.DisruptionProtection.ProtectedUntil)
+		require.Equal(t, first.Status.DisruptionProtection.EndTime, second.Status.DisruptionProtection.EndTime)
 	})
 
 	t.Run("removes the PodDisruptionBudget when the period ends and keeps the end", func(t *testing.T) {
@@ -10071,7 +10127,7 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 
 		stored, _ := condition(t, r)
 		past := metav1.NewTime(time.Now().Add(-time.Minute))
-		stored.Status.DisruptionProtection.ProtectedUntil = &past
+		stored.Status.DisruptionProtection.EndTime = &past
 		require.NoError(t, r.Status().Update(ctx, stored))
 
 		res, err := reconcile(t, r)
@@ -10081,7 +10137,7 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		after, cond := condition(t, r)
 		require.Equal(t, metav1.ConditionFalse, cond.Status)
 		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionExpired, cond.Reason)
-		require.WithinDuration(t, past.Time, after.Status.DisruptionProtection.ProtectedUntil.Time, time.Second)
+		require.WithinDuration(t, past.Time, after.Status.DisruptionProtection.EndTime.Time, time.Second)
 
 		_, err = reconcile(t, r)
 		require.NoError(t, err)
@@ -10120,14 +10176,43 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		require.NotEqual(t, sandboxv1beta1.SandboxReasonReconcilerError, ready.Reason)
 	})
 
-	t.Run("a Sandbox that never asked for protection gets no condition", func(t *testing.T) {
+	t.Run("a Sandbox that never asked for protection reports NotRequested", func(t *testing.T) {
 		sb := disruptionProtectionSandbox()
 		sb.Spec.DisruptionProtection = nil
 		r := newReconciler(sb)
 		_, err := reconcile(t, r)
 		require.NoError(t, err)
 		_, cond := condition(t, r)
-		require.Nil(t, cond)
+		require.NotNil(t, cond)
+		require.Equal(t, metav1.ConditionFalse, cond.Status)
+		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested, cond.Reason)
+	})
+
+	t.Run("removes an owned PodDisruptionBudget even when the condition was never recorded", func(t *testing.T) {
+		sb := disruptionProtectionSandbox()
+		sb.Spec.DisruptionProtection = nil
+		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: "protected", Namespace: "default"}}
+		require.NoError(t, ctrl.SetControllerReference(sb, pdb, Scheme))
+		r := newReconciler(sb, pdb)
+		_, err := reconcile(t, r)
+		require.NoError(t, err)
+		require.True(t, k8serrors.IsNotFound(getPDB(r)))
+	})
+
+	t.Run("recovers the period from an owned PodDisruptionBudget when the status was lost", func(t *testing.T) {
+		sb := disruptionProtectionSandbox()
+		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{
+			Name: "protected", Namespace: "default",
+			CreationTimestamp: metav1.NewTime(time.Now().Add(-2 * time.Hour)),
+		}}
+		require.NoError(t, ctrl.SetControllerReference(sb, pdb, Scheme))
+		r := newReconciler(sb, pdb)
+		_, err := reconcile(t, r)
+		require.NoError(t, err)
+		require.True(t, k8serrors.IsNotFound(getPDB(r)), "the original period already ended")
+		after, cond := condition(t, r)
+		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionExpired, cond.Reason)
+		require.WithinDuration(t, time.Now().Add(-time.Hour), after.Status.DisruptionProtection.EndTime.Time, time.Minute)
 	})
 
 	t.Run("sandbox expiry removes the PodDisruptionBudget", func(t *testing.T) {
@@ -10144,7 +10229,8 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 			require.NoError(t, err)
 		}
 		require.True(t, k8serrors.IsNotFound(getPDB(r)))
-		_, cond := condition(t, r)
+		after, cond := condition(t, r)
 		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionExpired, cond.Reason)
+		require.NotNil(t, after.Status.DisruptionProtection, "the recorded end must survive expiry")
 	})
 }

@@ -40,13 +40,13 @@ spec:
             properties:
               disruptionProtection:
                 properties:
-                  duration:
-                    type: string
-                    x-kubernetes-validations:
-                    - message: duration must be greater than 0s and at most 24h
-                      rule: duration(self) > duration('0s') && duration(self) <= duration('24h')
+                  durationSeconds:
+                    format: int32
+                    maximum: 86400
+                    minimum: 1
+                    type: integer
                 required:
-                - duration
+                - durationSeconds
                 type: object
               failedPodPolicy:
                 default: Retain
@@ -4165,7 +4165,7 @@ spec:
                 type: array
               disruptionProtection:
                 properties:
-                  protectedUntil:
+                  endTime:
                     format: date-time
                     type: string
                 type: object

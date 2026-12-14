@@ -25,10 +25,10 @@ import (
 //
 // DisruptionProtectionStatus is the observed state of the disruption protection.
 type DisruptionProtectionStatusApplyConfiguration struct {
-	// protectedUntil is when the protection period ends. The controller sets it once,
+	// endTime is when the protection period ends. The controller sets it once,
 	// when it first creates the PodDisruptionBudget, and keeps it after the period
 	// ends so a later reconcile does not start a new period.
-	ProtectedUntil *v1.Time `json:"protectedUntil,omitempty"`
+	EndTime *v1.Time `json:"endTime,omitempty"`
 }
 
 // DisruptionProtectionStatusApplyConfiguration constructs a declarative configuration of the DisruptionProtectionStatus type for use with
@@ -37,10 +37,10 @@ func DisruptionProtectionStatus() *DisruptionProtectionStatusApplyConfiguration 
 	return &DisruptionProtectionStatusApplyConfiguration{}
 }
 
-// WithProtectedUntil sets the ProtectedUntil field in the declarative configuration to the given value
+// WithEndTime sets the EndTime field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
-// If called multiple times, the ProtectedUntil field is set to the value of the last call.
-func (b *DisruptionProtectionStatusApplyConfiguration) WithProtectedUntil(value v1.Time) *DisruptionProtectionStatusApplyConfiguration {
-	b.ProtectedUntil = &value
+// If called multiple times, the EndTime field is set to the value of the last call.
+func (b *DisruptionProtectionStatusApplyConfiguration) WithEndTime(value v1.Time) *DisruptionProtectionStatusApplyConfiguration {
+	b.EndTime = &value
 	return b
 }

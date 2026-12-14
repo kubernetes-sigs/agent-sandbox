@@ -59,9 +59,11 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/dynamic"
@@ -143,6 +145,9 @@ type Config struct {
 	Namespace         string        `json:"namespace"`
 	OutputDir         string        `json:"outputDir"`
 	Image             string        `json:"image"`
+	SchedulerName     string        `json:"schedulerName,omitempty"`
+	CPURequest        string        `json:"cpuRequest,omitempty"`
+	MemoryRequest     string        `json:"memoryRequest,omitempty"`
 	Cleanup           bool          `json:"cleanup"`
 	Timeout           time.Duration `json:"timeoutNanos"`
 	PerSandboxTimeout time.Duration `json:"perSandboxTimeoutNanos"`
@@ -241,12 +246,33 @@ func main() {
 	}
 }
 
+func (cfg Config) validateScheduling() error {
+	if cfg.SchedulerName != "" {
+		if errors := validation.IsDNS1123Subdomain(cfg.SchedulerName); len(errors) > 0 {
+			return fmt.Errorf("invalid --scheduler-name: %s", strings.Join(errors, ", "))
+		}
+	}
+	for name, value := range map[string]string{"cpu": cfg.CPURequest, "memory": cfg.MemoryRequest} {
+		if value == "" {
+			continue
+		}
+		q, err := resource.ParseQuantity(value)
+		if err != nil || q.Sign() <= 0 {
+			return fmt.Errorf("--%s-request must be a positive Kubernetes quantity, got %q", name, value)
+		}
+	}
+	return nil
+}
+
 func run(ctx context.Context) error {
 	var cfg Config
 	flag.StringVar(&cfg.Namespace, "namespace", "", "Kubernetes namespace to run the test in. If empty, a timestamped name is generated.")
 	flag.StringVar(&cfg.OutputDir, "output-dir", "./stress-results", "Directory to write results to")
 	flag.BoolVar(&cfg.Cleanup, "cleanup", true, "Whether to delete the namespace at the end of the test")
 	flag.StringVar(&cfg.Image, "image", "debian:latest", "Container image to use for Sandboxes (must provide sh and sleep)")
+	flag.StringVar(&cfg.SchedulerName, "scheduler-name", "", "Scheduler profile for Sandbox and SandboxWarmPool pods (empty uses the cluster default)")
+	flag.StringVar(&cfg.CPURequest, "cpu-request", "", "CPU request per sandbox container (e.g. 500m)")
+	flag.StringVar(&cfg.MemoryRequest, "memory-request", "", "Memory request per sandbox container (e.g. 512Mi)")
 	flag.DurationVar(&cfg.Timeout, "timeout", 30*time.Minute, "Timeout for the entire test run")
 	flag.DurationVar(&cfg.PerSandboxTimeout, "per-sandbox-timeout", 5*time.Minute, "Timeout for a single sandbox to become ready / be deleted")
 	flag.IntVar(&cfg.CreateConcurrency, "create-concurrency", 20, "Number of concurrent workers creating Sandboxes (fill and throughput phases)")
@@ -285,6 +311,9 @@ func run(ctx context.Context) error {
 	// configuration up front, before any cluster interaction.
 	phases, err := parsePhases(cfg.Phases, cfg)
 	if err != nil {
+		return err
+	}
+	if err := cfg.validateScheduling(); err != nil {
 		return err
 	}
 	if cfg.Timeout <= 0 || cfg.PerSandboxTimeout <= 0 {

@@ -176,7 +176,7 @@ func (s *stressTest) runClaimsWarmSustainedPhase(ctx context.Context, number Pha
 	for _, nsc := range namespaces {
 		templateID := types.NamespacedName{Name: templateName, Namespace: nsc.name}
 		poolID := types.NamespacedName{Name: poolName, Namespace: nsc.name}
-		if _, err := nsc.template.Create(ctx, buildTemplateObject(templateID, s.cfg.Image), metav1.CreateOptions{}); err != nil {
+		if _, err := nsc.template.Create(ctx, buildTemplateObject(templateID, s.cfg), metav1.CreateOptions{}); err != nil {
 			return fmt.Errorf("[%s#%d] failed to create sandbox template in %s: %w", phase, number, nsc.name, err)
 		}
 		if _, err := nsc.pool.Create(ctx, buildWarmPoolObject(poolID, templateName, poolReplicas), metav1.CreateOptions{}); err != nil {

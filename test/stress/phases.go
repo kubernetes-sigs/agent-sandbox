@@ -60,7 +60,7 @@ type stressTest struct {
 	ctrlProfiler *controllerProfiler
 }
 
-// buildSandboxObject returns a minimal long-running Sandbox.
+// Both raw Sandboxes and warm pools need the same requests for a fair placement comparison.
 // The container sleeps forever; sandboxes are torn down by deletion, so we can
 // measure readiness (launch) independently of workload duration.
 //
@@ -71,7 +71,36 @@ type stressTest struct {
 // while a foreground child is running. terminationGracePeriodSeconds=1 is the
 // backstop if the trap fails. automountServiceAccountToken is disabled so
 // kubelet does not project a token volume (noticeable under high churn).
-func buildSandboxObject(id types.NamespacedName, image string) *unstructured.Unstructured {
+func (cfg Config) podTemplate() map[string]any {
+	container := map[string]any{
+		"name":            "main",
+		"image":           cfg.Image,
+		"imagePullPolicy": "IfNotPresent",
+		"command":         []any{"sh", "-c", "trap 'exit 0' TERM INT; sleep infinity & wait"},
+	}
+	requests := map[string]any{}
+	if cfg.CPURequest != "" {
+		requests["cpu"] = cfg.CPURequest
+	}
+	if cfg.MemoryRequest != "" {
+		requests["memory"] = cfg.MemoryRequest
+	}
+	if len(requests) > 0 {
+		container["resources"] = map[string]any{"requests": requests}
+	}
+	spec := map[string]any{
+		"restartPolicy":                 "Never",
+		"terminationGracePeriodSeconds": int64(1),
+		"automountServiceAccountToken":  false,
+		"containers":                    []any{container},
+	}
+	if cfg.SchedulerName != "" {
+		spec["schedulerName"] = cfg.SchedulerName
+	}
+	return map[string]any{"spec": spec}
+}
+
+func buildSandboxObject(id types.NamespacedName, cfg Config) *unstructured.Unstructured {
 	return &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": "agents.x-k8s.io/v1beta1",
@@ -81,21 +110,7 @@ func buildSandboxObject(id types.NamespacedName, image string) *unstructured.Uns
 				"namespace": id.Namespace,
 			},
 			"spec": map[string]any{
-				"podTemplate": map[string]any{
-					"spec": map[string]any{
-						"restartPolicy":                 "Never",
-						"terminationGracePeriodSeconds": int64(1),
-						"automountServiceAccountToken":  false,
-						"containers": []any{
-							map[string]any{
-								"name":            "main",
-								"image":           image,
-								"imagePullPolicy": "IfNotPresent",
-								"command":         []string{"sh", "-c", "trap 'exit 0' TERM INT; sleep infinity & wait"},
-							},
-						},
-					},
-				},
+				"podTemplate": cfg.podTemplate(),
 			},
 		},
 	}
@@ -105,7 +120,7 @@ func buildSandboxObject(id types.NamespacedName, image string) *unstructured.Uns
 // Create errors are recorded on the SandboxRecord rather than returned:
 // individual failures should not abort the run, they are reported in the summary.
 func (s *stressTest) createSandbox(ctx context.Context, id types.NamespacedName, name PhaseName, number PhaseNumber) error {
-	sandbox := buildSandboxObject(id, s.cfg.Image)
+	sandbox := buildSandboxObject(id, s.cfg)
 	s.tracker.Register(id, name, number)
 	_, err := s.sandboxClient.Create(ctx, sandbox, metav1.CreateOptions{})
 	s.tracker.MarkCreateReturned(id, err)
@@ -326,10 +341,7 @@ func (s *stressTest) runThroughputLevel(ctx context.Context, name PhaseName, num
 // SandboxWarmPool, and SandboxClaim extension resources.
 const extensionsGroupVersion = "extensions.agents.x-k8s.io/v1beta1"
 
-// buildTemplateObject returns a minimal SandboxTemplate wrapping the same
-// long-running pod spec used by the raw-sandbox phases (see buildSandboxObject
-// for why the command traps SIGTERM and the token mount is disabled).
-func buildTemplateObject(id types.NamespacedName, image string) *unstructured.Unstructured {
+func buildTemplateObject(id types.NamespacedName, cfg Config) *unstructured.Unstructured {
 	return &unstructured.Unstructured{
 		Object: map[string]any{
 			"apiVersion": extensionsGroupVersion,
@@ -344,22 +356,8 @@ func buildTemplateObject(id types.NamespacedName, image string) *unstructured.Un
 				// pins the current default (unset spec.service also skips
 				// creation) so the benchmark stays service-free even if the
 				// field's defaulting ever changes.
-				"service": false,
-				"podTemplate": map[string]any{
-					"spec": map[string]any{
-						"restartPolicy":                 "Never",
-						"terminationGracePeriodSeconds": int64(1),
-						"automountServiceAccountToken":  false,
-						"containers": []any{
-							map[string]any{
-								"name":            "main",
-								"image":           image,
-								"imagePullPolicy": "IfNotPresent",
-								"command":         []string{"sh", "-c", "trap 'exit 0' TERM INT; sleep infinity & wait"},
-							},
-						},
-					},
-				},
+				"service":     false,
+				"podTemplate": cfg.podTemplate(),
 			},
 		},
 	}
@@ -483,7 +481,7 @@ func (s *stressTest) runClaimsWarmPhase(ctx context.Context, number PhaseNumber)
 	poolID := types.NamespacedName{Name: fmt.Sprintf("p%d-claims-pool", number), Namespace: s.namespace}
 
 	log.Printf("[%s#%d] provisioning warm pool %s with %d replicas", PhaseClaimsWarm, number, poolID.Name, count)
-	if _, err := s.templateClient.Create(ctx, buildTemplateObject(templateID, s.cfg.Image), metav1.CreateOptions{}); err != nil {
+	if _, err := s.templateClient.Create(ctx, buildTemplateObject(templateID, s.cfg), metav1.CreateOptions{}); err != nil {
 		return fmt.Errorf("[%s#%d] failed to create sandbox template: %w", PhaseClaimsWarm, number, err)
 	}
 	if _, err := s.warmPoolClient.Create(ctx, buildWarmPoolObject(poolID, templateID.Name, count), metav1.CreateOptions{}); err != nil {

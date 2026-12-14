@@ -118,6 +118,11 @@ PYTHON_TEST_SUITES = [
         "dir": os.path.join("examples", "hyperlight-sandbox"),
     },
     {
+        "name": "bin-packing",
+        "dir": os.path.join("test", "benchmarks", "bin-packing"),
+        "extra_packages": ["kubernetes!=36.0.0"],
+    },
+    {
         "name": "gke-swap-python-density",
         # parse_telemetry.py is stdlib-only (csv, json), so the test needs no
         # requirements.txt -- just pytest, installed unconditionally below.

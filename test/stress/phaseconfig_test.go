@@ -17,7 +17,51 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 )
+
+func TestSchedulingOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want map[string]any
+	}{
+		{name: "defaults"},
+		{name: "scheduler only", cfg: Config{SchedulerName: "packed"}},
+		{name: "cpu only", cfg: Config{CPURequest: "250m"}, want: map[string]any{"cpu": "250m"}},
+		{name: "profile with requests", cfg: Config{SchedulerName: "packed", CPURequest: "1", MemoryRequest: "512Mi"}, want: map[string]any{"cpu": "1", "memory": "512Mi"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, tc.cfg.validateScheduling())
+			id := types.NamespacedName{Namespace: "bench", Name: "sample"}
+			for _, obj := range []*unstructured.Unstructured{buildSandboxObject(id, tc.cfg), buildTemplateObject(id, tc.cfg)} {
+				spec, found, err := unstructured.NestedMap(obj.Object, "spec", "podTemplate", "spec")
+				require.NoError(t, err)
+				require.True(t, found)
+				if tc.cfg.SchedulerName == "" {
+					require.NotContains(t, spec, "schedulerName")
+				} else {
+					require.Equal(t, tc.cfg.SchedulerName, spec["schedulerName"])
+				}
+				container := spec["containers"].([]any)[0].(map[string]any)
+				if tc.want == nil {
+					require.NotContains(t, container, "resources")
+				} else {
+					require.Equal(t, map[string]any{"requests": tc.want}, container["resources"])
+				}
+			}
+		})
+	}
+}
+
+func TestInvalidSchedulingOptions(t *testing.T) {
+	for _, cfg := range []Config{{SchedulerName: "invalid profile"}, {CPURequest: "-1"}, {MemoryRequest: "zero"}, {CPURequest: "0"}} {
+		require.Error(t, cfg.validateScheduling())
+	}
+}
 
 func TestParsePhase(t *testing.T) {
 	tests := []struct {

@@ -3531,6 +3531,24 @@ func TestSandboxClaimAdoptionFailsWhenPriorityLookupFails(t *testing.T) {
 	}
 }
 
+func TestSandboxClaimAdoptionIgnoresUnreadablePoolWithoutPriorityClass(t *testing.T) {
+	scheme := newScheme(t)
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "claim-uid"},
+		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-pool"}},
+	}
+	adopted := &sandboxv1beta1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "pool-sb", Namespace: "default"}}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim, adopted).Build()
+	r := &SandboxClaimReconciler{Client: c, Scheme: scheme, Tracer: asmetrics.NewNoOp()}
+
+	require.NoError(t, r.completeAdoption(context.Background(), claim, adopted.DeepCopy()))
+
+	var got sandboxv1beta1.Sandbox
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(adopted), &got))
+	require.True(t, metav1.IsControlledBy(&got, claim))
+}
+
 func TestSandboxClaimDefaults(t *testing.T) {
 	require.Equal(t, 2*time.Second, DefaultWarmCandidateGracePeriod,
 		"DefaultWarmCandidateGracePeriod is the --sandbox-claim-warm-candidate-grace-period default; changing it alters cold-fallback timing for every deployment that does not set the flag")

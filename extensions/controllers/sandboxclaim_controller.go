@@ -1567,8 +1567,13 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 	if templateErr == nil {
 		template, templateErr = r.getTemplateForWarmPool(ctx, claim.Namespace, warmPool)
 	}
-	// Without the pool or template, a resumed Pod could keep the pool's priority; retry.
-	if templateErr != nil && (warmPool == nil || warmPool.Spec.PriorityClassName != "") {
+	// Without the template, a resumed Pod could keep the pool's priority; retry.
+	// If the pool is unreadable, an empty class on the Pod shows the pool set none.
+	poolSetsPriority := adopted.Spec.PodTemplate.Spec.PriorityClassName != ""
+	if warmPool != nil {
+		poolSetsPriority = warmPool.Spec.PriorityClassName != ""
+	}
+	if templateErr != nil && poolSetsPriority {
 		return fmt.Errorf("failed to resolve template for priority class during adoption: %w", templateErr)
 	}
 	if templateHash == "" && template != nil {

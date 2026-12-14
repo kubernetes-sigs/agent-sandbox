@@ -15,9 +15,15 @@
 package controllers
 
 import (
+	"fmt"
 	"go/ast"
+	"go/importer"
 	"go/parser"
 	"go/token"
+	"go/types"
+	"io"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -62,12 +68,16 @@ func keptPodSpecFields(t *testing.T) map[string]bool {
 	return kept
 }
 
+// apiReaderPodReads lists functions ("file.go:Func") that read Pods through
+// APIReader, which returns the full Pod spec, so reading stripped fields is safe.
+var apiReaderPodReads = map[string]bool{}
+
 // TestControllersReadOnlyCachedPodSpecFields fails when controller code reads
 // a Pod spec field that PodCacheTransform strips, because the cached client
 // returns the zero value for it without an error.
 //
-// The check is syntactic: it flags any read of "<name>.Spec.<Field>" where
-// <name> contains "pod". It does not follow a spec copied into another variable.
+// It flags any read of "<expr>.Spec.<Field>" where <expr> has type Pod or *Pod,
+// except in apiReaderPodReads. It does not follow a spec copied into another variable.
 func TestControllersReadOnlyCachedPodSpecFields(t *testing.T) {
 	kept := keptPodSpecFields(t)
 	if !kept["NodeName"] {
@@ -75,11 +85,13 @@ func TestControllersReadOnlyCachedPodSpecFields(t *testing.T) {
 	}
 
 	fset := token.NewFileSet()
+	imp := exportDataImporter(t, fset)
 	for _, dir := range []string{".", "../extensions/controllers"} {
 		matches, err := filepath.Glob(filepath.Join(dir, "*.go"))
 		if err != nil {
 			t.Fatal(err)
 		}
+		var files []*ast.File
 		for _, m := range matches {
 			if strings.HasSuffix(m, "_test.go") {
 				continue
@@ -88,41 +100,122 @@ func TestControllersReadOnlyCachedPodSpecFields(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			writes := map[ast.Expr]bool{}
-			ast.Inspect(f, func(n ast.Node) bool {
-				if a, ok := n.(*ast.AssignStmt); ok {
-					for _, l := range a.Lhs {
-						writes[l] = true
-					}
-				}
-				return true
-			})
-			ast.Inspect(f, func(n ast.Node) bool {
-				field, ok := n.(*ast.SelectorExpr)
-				if !ok || writes[field] || kept[field.Sel.Name] {
-					return true
-				}
-				spec, ok := field.X.(*ast.SelectorExpr)
-				if !ok || spec.Sel.Name != "Spec" || !isPodName(spec.X) {
-					return true
-				}
-				t.Errorf("%s reads Pod spec field %s, which PodCacheTransform strips", fset.Position(field.Pos()), field.Sel.Name)
-				return true
-			})
+			files = append(files, f)
+		}
+		info := typeCheck(t, fset, imp, dir, files)
+		for _, f := range files {
+			for _, msg := range podSpecReads(fset, f, info, kept, apiReaderPodReads) {
+				t.Error(msg)
+			}
 		}
 	}
 }
 
-// isPodName reports whether e is an identifier or field named after a Pod.
-// It skips a Sandbox's own PodTemplate, which never comes from the cache.
-func isPodName(e ast.Expr) bool {
-	var name string
-	switch e := e.(type) {
-	case *ast.Ident:
-		name = e.Name
-	case *ast.SelectorExpr:
-		name = e.Sel.Name
+// exportDataImporter imports dependencies from the compiler export data that
+// "go list -export" builds, which is much faster than type-checking from source.
+func exportDataImporter(t *testing.T, fset *token.FileSet) types.Importer {
+	t.Helper()
+	out, err := exec.Command("go", "list", "-deps", "-export", "-f", "{{.ImportPath}}={{.Export}}", ".", "../extensions/controllers").Output()
+	if err != nil {
+		t.Fatalf("go list: %v", err)
 	}
-	name = strings.ToLower(name)
-	return strings.Contains(name, "pod") && !strings.Contains(name, "template")
+	exports := map[string]string{}
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if path, file, ok := strings.Cut(line, "="); ok && file != "" {
+			exports[path] = file
+		}
+	}
+	return importer.ForCompiler(fset, "gc", func(path string) (io.ReadCloser, error) {
+		file, ok := exports[path]
+		if !ok {
+			return nil, fmt.Errorf("no export data for %s", path)
+		}
+		return os.Open(file)
+	})
+}
+
+func typeCheck(t *testing.T, fset *token.FileSet, imp types.Importer, name string, files []*ast.File) *types.Info {
+	t.Helper()
+	info := &types.Info{Types: map[ast.Expr]types.TypeAndValue{}}
+	conf := types.Config{Importer: imp, Error: func(err error) { t.Logf("type-checking %s: %v", name, err) }}
+	_, _ = conf.Check(name, fset, files, info)
+	return info
+}
+
+// podSpecReads returns a message for each read in f of a Pod spec field outside kept.
+func podSpecReads(fset *token.FileSet, f *ast.File, info *types.Info, kept, allow map[string]bool) []string {
+	var msgs []string
+	writes := map[ast.Expr]bool{}
+	ast.Inspect(f, func(n ast.Node) bool {
+		if a, ok := n.(*ast.AssignStmt); ok {
+			for _, l := range a.Lhs {
+				writes[l] = true
+			}
+		}
+		return true
+	})
+	for _, d := range f.Decls {
+		fn, ok := d.(*ast.FuncDecl)
+		if !ok || allow[filepath.Base(fset.Position(f.Pos()).Filename)+":"+fn.Name.Name] {
+			continue
+		}
+		ast.Inspect(fn, func(n ast.Node) bool {
+			field, ok := n.(*ast.SelectorExpr)
+			if !ok || writes[field] || kept[field.Sel.Name] {
+				return true
+			}
+			spec, ok := field.X.(*ast.SelectorExpr)
+			if !ok || spec.Sel.Name != "Spec" || !isPod(info.TypeOf(spec.X)) {
+				return true
+			}
+			msgs = append(msgs, fmt.Sprintf("%s reads Pod spec field %s, which PodCacheTransform strips", fset.Position(field.Pos()), field.Sel.Name))
+			return true
+		})
+	}
+	return msgs
+}
+
+// isPod reports whether typ is corev1.Pod or a pointer to it.
+func isPod(typ types.Type) bool {
+	if p, ok := typ.(*types.Pointer); ok {
+		typ = p.Elem()
+	}
+	named, ok := typ.(*types.Named)
+	if !ok || named.Obj().Pkg() == nil {
+		return false
+	}
+	return named.Obj().Pkg().Path() == "k8s.io/api/core/v1" && named.Obj().Name() == "Pod"
+}
+
+func TestPodSpecReads(t *testing.T) {
+	src := `package p
+
+import corev1 "k8s.io/api/core/v1"
+
+func byVariable(p *corev1.Pod, item corev1.Pod) {
+	_ = p.Spec.Containers
+	_ = item.Spec.Volumes
+	_ = p.Spec.NodeName
+	p.Spec.Containers = nil
+}
+
+func fromAPIReader(p *corev1.Pod) { _ = p.Spec.Containers }
+
+func notAPod(s *corev1.PodTemplateSpec) { _ = s.Spec.Containers }
+`
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "p.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := typeCheck(t, fset, exportDataImporter(t, fset), "p", []*ast.File{f})
+	kept := map[string]bool{"NodeName": true}
+
+	if got := podSpecReads(fset, f, info, kept, nil); len(got) != 3 {
+		t.Errorf("got %d reads, want 3 (Containers and Volumes in byVariable, Containers in fromAPIReader): %v", len(got), got)
+	}
+	allow := map[string]bool{"p.go:fromAPIReader": true}
+	if got := podSpecReads(fset, f, info, kept, allow); len(got) != 2 {
+		t.Errorf("got %d reads with allowlist, want 2: %v", len(got), got)
+	}
 }

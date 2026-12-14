@@ -2518,10 +2518,14 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 		}
 	}
 
-	if err := r.deleteDisruptionBudget(ctx, sandbox); err != nil {
+	if pdb, err := r.getDisruptionBudget(ctx, sandbox); err != nil {
+		allErrors = errors.Join(allErrors, err)
+	} else if _, err := r.retireDisruptionBudget(ctx, sandbox, pdb); err != nil {
 		allErrors = errors.Join(allErrors, err)
 	} else if sandbox.Spec.DisruptionProtection != nil {
 		setDisruptionProtectedCondition(sandbox, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonDisruptionProtectionExpired, "Sandbox has expired")
+	} else {
+		setDisruptionProtectedCondition(sandbox, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested, "Disruption protection is not requested")
 	}
 
 	// Release retained PVCs before the sandbox can be deleted below, so the
@@ -2563,10 +2567,14 @@ func (r *SandboxReconciler) reconcileDisruptionProtection(ctx context.Context, s
 	}
 	dp := sandbox.Spec.DisruptionProtection
 	if dp == nil {
-		if err := r.deleteOwnedDisruptionBudget(ctx, sandbox, pdb); err != nil {
+		retained, err := r.retireDisruptionBudget(ctx, sandbox, pdb)
+		if err != nil {
 			return 0, err
 		}
 		setDisruptionProtectedCondition(sandbox, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested, "Disruption protection is not requested")
+		if retained {
+			return time.Second, nil
+		}
 		return 0, nil
 	}
 
@@ -2583,26 +2591,23 @@ func (r *SandboxReconciler) reconcileDisruptionProtection(ctx context.Context, s
 	default:
 		until = now.Add(period)
 	}
-	recordEnd := func() {
-		if status == nil || status.EndTime == nil {
-			endTime := metav1.NewTime(until)
-			sandbox.Status.DisruptionProtection = &sandboxv1beta1.DisruptionProtectionStatus{EndTime: &endTime}
-		}
-	}
 
 	if !now.Before(until) {
-		endPersisted := status != nil && status.EndTime != nil
-		recordEnd()
+		retained, err := r.retireDisruptionBudget(ctx, sandbox, pdb)
+		recordDisruptionEnd(sandbox, until)
 		setDisruptionProtectedCondition(sandbox, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonDisruptionProtectionExpired, "Disruption protection period ended")
-		if !endPersisted && pdb != nil && ownedBySandbox(pdb, sandbox) {
-			// Keep the budget (and its end) until the status write persists the end.
-			return time.Second, nil
+		if retained {
+			return time.Second, err
 		}
-		return 0, r.deleteOwnedDisruptionBudget(ctx, sandbox, pdb)
+		return 0, err
 	}
 
 	if podErr != nil {
 		setDisruptionProtectedCondition(sandbox, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonDisruptionProtectionFailed, "Pod is not reconciled: "+podErr.Error())
+		if (status != nil && status.EndTime != nil) || (pdb != nil && ownedBySandbox(pdb, sandbox) && parseDisruptionEnd(pdb) != nil) {
+			// Keep the wake-up for the end of an existing period.
+			return max(until.Sub(now), time.Second), nil
+		}
 		return 0, nil
 	}
 	if err := r.ensureDisruptionBudget(ctx, sandbox, nameHash, pdb, until); err != nil {
@@ -2613,7 +2618,7 @@ func (r *SandboxReconciler) reconcileDisruptionProtection(ctx context.Context, s
 		}
 		return 0, err
 	}
-	recordEnd()
+	recordDisruptionEnd(sandbox, until)
 	setDisruptionProtectedCondition(sandbox, metav1.ConditionTrue, sandboxv1beta1.SandboxReasonDisruptionProtectionActive, "PodDisruptionBudget protects the Pod until "+until.UTC().Format(time.RFC3339))
 	return max(until.Sub(now), time.Second), nil
 }
@@ -2640,6 +2645,13 @@ func parseDisruptionEnd(pdb *policyv1.PodDisruptionBudget) *time.Time {
 		return nil
 	}
 	return &t
+}
+
+func recordDisruptionEnd(sandbox *sandboxv1beta1.Sandbox, until time.Time) {
+	if status := sandbox.Status.DisruptionProtection; status == nil || status.EndTime == nil {
+		endTime := metav1.NewTime(until)
+		sandbox.Status.DisruptionProtection = &sandboxv1beta1.DisruptionProtectionStatus{EndTime: &endTime}
+	}
 }
 
 func ownedBySandbox(obj client.Object, sandbox *sandboxv1beta1.Sandbox) bool {
@@ -2703,13 +2715,32 @@ func (r *SandboxReconciler) ensureDisruptionBudget(ctx context.Context, sandbox 
 	return nil
 }
 
-// deleteDisruptionBudget deletes the Sandbox's PodDisruptionBudget, if it owns one.
-func (r *SandboxReconciler) deleteDisruptionBudget(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) error {
-	pdb, err := r.getDisruptionBudget(ctx, sandbox)
-	if err != nil {
-		return err
+// retireDisruptionBudget deletes pdb once the status records its end. Until
+// then it records the end from pdb and stops pdb blocking evictions, so a retry
+// keeps the original end. It reports whether pdb is retained.
+func (r *SandboxReconciler) retireDisruptionBudget(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, pdb *policyv1.PodDisruptionBudget) (bool, error) {
+	if pdb == nil || !ownedBySandbox(pdb, sandbox) {
+		return false, nil
 	}
-	return r.deleteOwnedDisruptionBudget(ctx, sandbox, pdb)
+	if status := sandbox.Status.DisruptionProtection; status == nil || status.EndTime == nil {
+		if end := parseDisruptionEnd(pdb); end != nil {
+			recordDisruptionEnd(sandbox, *end)
+			return true, r.releaseDisruptionBudget(ctx, pdb)
+		}
+	}
+	return false, r.deleteOwnedDisruptionBudget(ctx, sandbox, pdb)
+}
+
+func (r *SandboxReconciler) releaseDisruptionBudget(ctx context.Context, pdb *policyv1.PodDisruptionBudget) error {
+	zero := intstr.FromInt32(0)
+	if pdb.Spec.MinAvailable != nil && *pdb.Spec.MinAvailable == zero {
+		return nil
+	}
+	pdb.Spec.MinAvailable = &zero
+	if err := r.Update(ctx, pdb); err != nil {
+		return fmt.Errorf("failed to release PodDisruptionBudget: %w", err)
+	}
+	return nil
 }
 
 // deleteOwnedDisruptionBudget deletes pdb unless it is nil or not owned by the

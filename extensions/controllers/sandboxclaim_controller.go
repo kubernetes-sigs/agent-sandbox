@@ -66,6 +66,7 @@ const (
 	// without allowing an unavailable warm pool to postpone cold creation indefinitely.
 	DefaultWarmCandidateGracePeriod = 2 * time.Second
 	warmCandidateRetryInterval      = 100 * time.Millisecond
+	invalidSandboxRetryInterval     = 5 * time.Minute
 )
 
 // ErrTemplateNotFound is a sentinel error indicating a SandboxTemplate was not found.
@@ -521,6 +522,11 @@ func (r *SandboxClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// Suppress user configuration and validation errors to avoid crash loops
 	if shouldSuppressError(reconcileErr) {
 		logger.V(1).Info("Sandboxclaim suppressed error(s) encountered", "error", reconcileErr, "request", req.NamespacedName)
+		// A SandboxTemplate update or an admission policy change can make the
+		// Sandbox valid again, and neither wakes the SandboxClaim.
+		if errors.Is(reconcileErr, ErrSandboxInvalid) && (result.RequeueAfter == 0 || result.RequeueAfter > invalidSandboxRetryInterval) {
+			result.RequeueAfter = invalidSandboxRetryInterval
+		}
 		// Still surface metricsErr so the annotation guard is retried; the
 		// suppressed reconcileErr must not mask a failed first-ready stamp.
 		if metricsErr != nil {

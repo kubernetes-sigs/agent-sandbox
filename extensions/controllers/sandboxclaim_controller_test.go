@@ -10272,7 +10272,7 @@ func TestSandboxClaimStatusBindingCacheLag(t *testing.T) {
 	require.Equal(t, "warm-sb-1", updated.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation])
 }
 
-func TestSandboxClaimColdCreateInvalidSandboxIsTerminal(t *testing.T) {
+func TestSandboxClaimColdCreateInvalidSandboxReportsInvalidConfiguration(t *testing.T) {
 	scheme := newScheme(t)
 	claimName := strings.Repeat("a", 64)
 
@@ -10327,8 +10327,8 @@ func TestSandboxClaimColdCreateInvalidSandboxIsTerminal(t *testing.T) {
 
 	res, err := reconciler.Reconcile(context.Background(), req)
 	require.Equal(t, 1, creates, "expected one Sandbox create attempt")
-	require.NoError(t, err, "a create the API server rejects as Invalid can't succeed on retry, so Reconcile must not return it")
-	require.True(t, res.IsZero(), "expected no requeue, got %+v", res)
+	require.NoError(t, err, "Reconcile must not return a create the API server rejects as Invalid")
+	require.Equal(t, invalidSandboxRetryInterval, res.RequeueAfter)
 
 	updated := &extensionsv1beta1.SandboxClaim{}
 	require.NoError(t, fakeClient.Get(context.Background(), req.NamespacedName, updated))

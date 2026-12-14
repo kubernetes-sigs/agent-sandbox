@@ -15,12 +15,9 @@
 
 # Install Kata Containers on a kOps GCE cluster with nested virtualization.
 #
-# kOps does not natively support GCE nested virtualization (see
-# https://github.com/kubernetes/kops/issues/13671), so this script
-# enables it on worker instances post-creation, then installs kata via
-# the official helm chart.
-#
-# Reusable by any CI job that needs kata on kOps/GCE.
+# kOps does not expose GCE nested virtualization, so this script rolls a new
+# instance template onto the worker group before installing the Kata Helm chart.
+# Run this on fresh CI clusters because the rollout replaces worker instances.
 #
 # Usage:
 #   install-kata-kops --cluster-name my-cluster --zone us-central1-a --project my-project
@@ -71,85 +68,70 @@ echo "  runtime-class: ${RUNTIME_CLASS}"
 echo "  shims:         ${SHIMS}"
 
 # ─── Step 1: Enable nested virtualization on worker nodes ────────────────────
-# kOps creates GCE managed instance groups but does not expose the
-# advancedMachineFeatures.enableNestedVirtualization field. We enable it
-# per-instance after kOps creates the cluster, restarting each worker.
-
+# Apply the setting through the group so every replacement uses the same
+# template. Directly updating a running member can be canceled by GCE.
 echo ""
-echo "=== Enabling nested virtualization on worker nodes ==="
+echo "=== Enabling nested virtualization on the worker instance group ==="
 
-WORK_TMPDIR="$(mktemp -d)"
-cleanup() { rm -rf "${WORK_TMPDIR}"; }
-trap cleanup EXIT
-
-# kOps on GCE creates managed instance groups with predictable names.
-# Worker nodes are in the "a-nodes-<zone>-<cluster>" MIG.
-WORKER_MIG="a-nodes-${ZONE}-${CLUSTER_NAME}"
-WORKER_INSTANCES=$(gcloud compute instance-groups managed list-instances "${WORKER_MIG}" \
-  --zone="${ZONE}" --project="${PROJECT}" \
-  --format="value(instance.basename())" 2>/dev/null || true)
-
-# Fallback: name-based filter if the MIG name doesn't match
-if [[ -z "${WORKER_INSTANCES}" ]]; then
-  echo "MIG '${WORKER_MIG}' not found, falling back to name filter..."
-  WORKER_INSTANCES=$(gcloud compute instances list \
-    --filter="name ~ 'nodes.*${CLUSTER_NAME}' AND zone:${ZONE}" \
-    --format="value(name)" \
-    --project="${PROJECT}" 2>/dev/null || true)
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# Match kOps' NameForInstanceGroupManager even after a capacity fallback
+# moves the cluster to another zone (see kops_control_plane_igm_name).
+WORKER_MIG="${ZONE##*-}-nodes-${ZONE}-${CLUSTER_NAME}"
+WORKER_MIG="${WORKER_MIG//./-}"
+MIG_ARGS=(--zone="${ZONE}" --project="${PROJECT}")
+CURRENT_TEMPLATE=$(gcloud compute instance-groups managed describe "${WORKER_MIG}" \
+  "${MIG_ARGS[@]}" --format='value(versions[0].instanceTemplate)')
+if [[ -z "${CURRENT_TEMPLATE}" ]]; then
+  CURRENT_TEMPLATE=$(gcloud compute instance-groups managed describe "${WORKER_MIG}" \
+    "${MIG_ARGS[@]}" --format='value(instanceTemplate)')
 fi
-
-if [[ -z "${WORKER_INSTANCES}" ]]; then
-  echo "ERROR: no worker instances found for kOps instance group 'nodes-${ZONE}'" >&2
+if [[ -z "${CURRENT_TEMPLATE}" ]]; then
+  echo "ERROR: no instance template found for ${WORKER_MIG}" >&2
   exit 1
 fi
 
-echo "Found worker instances:"
-echo "${WORKER_INSTANCES}" | sed 's/^/  /'
+TEMPLATE_NAME="${CURRENT_TEMPLATE##*/}"
+KATA_TEMPLATE=$(python3 "${SCRIPT_DIR}/kata_kops_template.py" "${PROJECT}" "${TEMPLATE_NAME}")
+if [[ "${KATA_TEMPLATE}" != "${TEMPLATE_NAME}" ]]; then
+  gcloud compute instance-groups managed rolling-action start-update "${WORKER_MIG}" \
+    "${MIG_ARGS[@]}" --version="template=${KATA_TEMPLATE}" \
+    --minimal-action=replace --replacement-method=substitute --max-surge=0 --max-unavailable=1
+fi
 
-for instance in ${WORKER_INSTANCES}; do
-  config_file="${WORK_TMPDIR}/${instance}.yaml"
-  echo "Enabling nested virt on ${instance}..."
+gcloud compute instance-groups managed wait-until "${WORKER_MIG}" "${MIG_ARGS[@]}" \
+  --version-target-reached --timeout=600
+gcloud compute instance-groups managed wait-until "${WORKER_MIG}" "${MIG_ARGS[@]}" \
+  --stable --timeout=600
 
-  gcloud compute instances export "${instance}" \
-    --destination="${config_file}" \
-    --zone="${ZONE}" \
-    --project="${PROJECT}"
+WORKER_INSTANCES=$(gcloud compute instance-groups managed list-instances "${WORKER_MIG}" \
+  "${MIG_ARGS[@]}" --format="value(instance.basename())")
+if [[ -z "${WORKER_INSTANCES}" ]]; then
+  echo "ERROR: no worker instances found in ${WORKER_MIG}" >&2
+  exit 1
+fi
 
-  # Inject advancedMachineFeatures if not already present
-  if ! grep -q "enableNestedVirtualization: true" "${config_file}"; then
-    if grep -q "advancedMachineFeatures:" "${config_file}"; then
-      sed -i '/advancedMachineFeatures:/a\  enableNestedVirtualization: true' "${config_file}"
-    else
-      echo -e "\nadvancedMachineFeatures:\n  enableNestedVirtualization: true" >> "${config_file}"
-    fi
-  else
-    echo "  already enabled, skipping"
-    continue
+# kubectl wait --for=create can fail immediately on multiple NotFound errors.
+# Wait for each replacement by name within one registration deadline.
+worker_nodes=()
+registration_deadline=$((SECONDS + 300))
+while IFS= read -r instance; do
+  remaining=$((registration_deadline - SECONDS))
+  if (( remaining <= 0 )); then
+    echo "ERROR: timed out waiting for worker ${instance} to register" >&2
+    exit 1
   fi
+  # A request started near the deadline can outlive kubectl's polling timeout.
+  # Bound both the request and the entire command by the remaining budget.
+  timeout "${remaining}s" kubectl wait --for=create "node/${instance}" \
+    --timeout="${remaining}s" --request-timeout="${remaining}s" || {
+      status=$?
+      echo "ERROR: failed waiting for worker ${instance} to register (exit ${status})" >&2
+      exit "${status}"
+    }
+  worker_nodes+=("node/${instance}")
+done <<< "${WORKER_INSTANCES}"
 
-  gcloud compute instances update-from-file "${instance}" \
-    --source="${config_file}" \
-    --zone="${ZONE}" \
-    --project="${PROJECT}" \
-    --most-disruptive-allowed-action=RESTART
-done
-
-# Two-phase wait: after gcloud restarts instances, the kubelet may still
-# report Ready for a few seconds before the node controller marks it
-# NotReady. Waiting only for Ready can pass before the reboot takes effect.
-echo "Waiting for worker nodes to go NotReady (reboot in progress)..."
-for i in $(seq 1 30); do
-  not_ready=$(kubectl get nodes --no-headers 2>/dev/null \
-    | grep -c "NotReady" || true)
-  if [[ "${not_ready}" -gt 0 ]]; then
-    echo "  ${not_ready} node(s) NotReady — reboot detected"
-    break
-  fi
-  sleep 2
-done
-
-echo "Waiting for all nodes to be Ready after restart..."
-kubectl wait --for=condition=Ready node --all --timeout=300s
+kubectl wait --for=condition=Ready "${worker_nodes[@]}" --timeout=300s
 
 # Verify /dev/kvm is available via a privileged pod (avoids SSH key
 # requirements; more reliable in CI than gcloud compute ssh).

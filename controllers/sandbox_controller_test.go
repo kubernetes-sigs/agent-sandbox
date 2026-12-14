@@ -10559,7 +10559,7 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{
 			Name: "protected", Namespace: "default",
 			Annotations: map[string]string{disruptionProtectionEndAnnotation: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)},
-		}}
+		}, Spec: policyv1.PodDisruptionBudgetSpec{MinAvailable: &intstr.IntOrString{IntVal: 1}}}
 		require.NoError(t, ctrl.SetControllerReference(sb, pdb, Scheme))
 		r := newReconciler(sb, pdb)
 		_, err := reconcile(t, r)
@@ -10568,6 +10568,9 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionExpired, cond.Reason)
 		require.WithinDuration(t, time.Now().Add(-time.Hour), after.Status.DisruptionProtection.EndTime.Time, time.Minute)
 		require.NoError(t, getPDB(r), "the budget stays until the end is persisted")
+		kept := &policyv1.PodDisruptionBudget{}
+		require.NoError(t, r.Get(ctx, key, kept))
+		require.Equal(t, int32(0), kept.Spec.MinAvailable.IntVal, "a retained budget must not block evictions")
 		_, err = reconcile(t, r)
 		require.NoError(t, err)
 		require.True(t, k8serrors.IsNotFound(getPDB(r)), "the original period already ended")
@@ -10579,7 +10582,7 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{
 			Name: "protected", Namespace: "default",
 			Annotations: map[string]string{disruptionProtectionEndAnnotation: end.Format(time.RFC3339Nano)},
-		}}
+		}, Spec: policyv1.PodDisruptionBudgetSpec{MinAvailable: &intstr.IntOrString{IntVal: 1}}}
 		require.NoError(t, ctrl.SetControllerReference(sb, pdb, Scheme))
 		r := newReconciler(sb, pdb)
 		// Reconcile in memory only, as if the status write failed.

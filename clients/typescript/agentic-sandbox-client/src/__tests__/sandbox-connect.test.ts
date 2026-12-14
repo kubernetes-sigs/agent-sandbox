@@ -198,13 +198,13 @@ async function startRestBackend(
       res.end(JSON.stringify({ env: { SANDBOX_ID: "sb-1" } }));
       return;
     }
-    if (req.url?.endsWith("kill-me.txt")) {
+    if (req.url?.split("?")[0].endsWith("kill-me.txt")) {
       // Simulates a transport-level failure mid-request (e.g. ECONNRESET):
       // destroy the raw socket without ever sending a response.
       req.socket.destroy();
       return;
     }
-    if (req.url?.endsWith("stream-slow.txt")) {
+    if (req.url?.split("?")[0].endsWith("stream-slow.txt")) {
       // Sends one chunk of a streaming download, then hangs — left open so
       // a test can exercise timeout/cancel/in-flight behavior mid-stream,
       // whether or not the consumer keeps reading.
@@ -212,12 +212,12 @@ async function startRestBackend(
       res.write(Buffer.from("first-chunk"));
       return;
     }
-    if (req.url?.endsWith("slow.txt")) {
+    if (req.url?.split("?")[0].endsWith("slow.txt")) {
       // Never responds — left open so a test can abort the caller-side
       // signal while the request is still in flight.
       return;
     }
-    if (req.url?.endsWith("reset-mid-stream.txt")) {
+    if (req.url?.split("?")[0].endsWith("reset-mid-stream.txt")) {
       // Sends headers plus a first chunk, then resets the connection —
       // simulates a transport-level failure partway through a download.
       res.writeHead(200, { "Content-Type": "application/octet-stream" });
@@ -1301,11 +1301,11 @@ describe("Sandbox files.list()", () => {
     await sandbox.files.list("list-dir", { maxDepth: 3 });
 
     expect(restBackend.fileRequests).toEqual([
-      "GET /v1/files/list-dir",
-      "GET /v1/files/list-dir",
-      "GET /v1/files/list-dir?recursive=true&max_depth=2",
-      "GET /v1/files/list-dir?recursive=true",
-      "GET /v1/files/list-dir?max_depth=3",
+      "GET /v1/files/list-dir?type=directory",
+      "GET /v1/files/list-dir?type=directory",
+      "GET /v1/files/list-dir?type=directory&recursive=true&max_depth=2",
+      "GET /v1/files/list-dir?type=directory&recursive=true",
+      "GET /v1/files/list-dir?type=directory&max_depth=3",
     ]);
     expect(restBackend.healthHits).toBe(1);
     expect(events).toContain("attr:sandbox.file.operation=list");

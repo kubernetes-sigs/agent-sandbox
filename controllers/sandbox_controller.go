@@ -2588,12 +2588,14 @@ func (r *SandboxReconciler) reconcileDisruptionProtection(ctx context.Context, s
 	}
 
 	if !now.Before(until) {
-		if err := r.deleteOwnedDisruptionBudget(ctx, sandbox, pdb); err != nil {
-			return 0, err
-		}
+		endPersisted := status != nil && status.EndTime != nil
 		recordEnd()
 		setDisruptionProtectedCondition(sandbox, metav1.ConditionFalse, sandboxv1beta1.SandboxReasonDisruptionProtectionExpired, "Disruption protection period ended")
-		return 0, nil
+		if !endPersisted && pdb != nil && ownedBySandbox(pdb, sandbox) {
+			// Keep the budget (and its end) until the status write persists the end.
+			return time.Second, nil
+		}
+		return 0, r.deleteOwnedDisruptionBudget(ctx, sandbox, pdb)
 	}
 
 	if podErr != nil {

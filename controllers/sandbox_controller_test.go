@@ -10209,10 +10209,37 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		r := newReconciler(sb, pdb)
 		_, err := reconcile(t, r)
 		require.NoError(t, err)
-		require.True(t, k8serrors.IsNotFound(getPDB(r)), "the original period already ended")
 		after, cond := condition(t, r)
 		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionExpired, cond.Reason)
 		require.WithinDuration(t, time.Now().Add(-time.Hour), after.Status.DisruptionProtection.EndTime.Time, time.Minute)
+		require.NoError(t, getPDB(r), "the budget stays until the end is persisted")
+		_, err = reconcile(t, r)
+		require.NoError(t, err)
+		require.True(t, k8serrors.IsNotFound(getPDB(r)), "the original period already ended")
+	})
+
+	t.Run("a failed status write at expiry keeps the budget and its end", func(t *testing.T) {
+		sb := disruptionProtectionSandbox()
+		end := time.Now().Add(-time.Minute).UTC()
+		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{
+			Name: "protected", Namespace: "default",
+			Annotations: map[string]string{disruptionProtectionEndAnnotation: end.Format(time.RFC3339Nano)},
+		}}
+		require.NoError(t, ctrl.SetControllerReference(sb, pdb, Scheme))
+		r := newReconciler(sb, pdb)
+		// Reconcile in memory only, as if the status write failed.
+		for range 2 {
+			stored := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, r.Get(ctx, key, stored))
+			requeue, err := r.reconcileDisruptionProtection(ctx, stored, NameHash("protected"), nil)
+			require.NoError(t, err)
+			require.NotZero(t, requeue)
+			require.NoError(t, getPDB(r), "the end is not persisted, so the budget must stay")
+		}
+		_, err := reconcile(t, r)
+		require.NoError(t, err)
+		after, _ := condition(t, r)
+		require.WithinDuration(t, end, after.Status.DisruptionProtection.EndTime.Time, time.Second)
 	})
 
 	t.Run("a changed duration does not move the end of a recovered period", func(t *testing.T) {

@@ -54,7 +54,7 @@ Users often ask whether Agent Sandbox uses Agent Substrate or OpenShell, and how
 
 ### Agent Substrate
 
-Agent Substrate is a peer project that also runs isolated, stateful workloads on Kubernetes. Its use cases overlap with Agent Sandbox, and neither project depends on the other. Because they operate at the same layer, they are typically used independently rather than stacked.
+Agent Substrate is a peer project that also runs isolated, stateful workloads on Kubernetes. Its use cases overlap with Agent Sandbox, and neither project depends on the other. Because they operate at the same layer, they are not stacked for the same workload, though teams can use either or both for different workloads.
 
 Agent Sandbox models each sandbox as a Kubernetes custom resource (`Sandbox`) backed by its own Pod, keeping per-sandbox lifecycle directly on the Kubernetes API server. Agent Substrate uses Kubernetes for underlying worker capacity while managing individual workloads (called actors) through its own control plane and multiplexing them across worker Pods with checkpoint and restore. See the [Agent Substrate repository](https://github.com/agent-substrate/substrate) for details.
 

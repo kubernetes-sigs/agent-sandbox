@@ -37,6 +37,9 @@ const reapInterval = 10 * time.Second
 func (r *ProcessRegistry) StartChild(cmd *exec.Cmd, start func() error) error {
 	r.childMu.Lock()
 	defer r.childMu.Unlock()
+	if r.shuttingDown {
+		return ErrShuttingDown
+	}
 	if err := start(); err != nil {
 		return err
 	}

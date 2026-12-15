@@ -43,6 +43,9 @@ import (
 // permission denied) into appropriate gRPC status codes (NOT_FOUND,
 // PERMISSION_DENIED) instead of generic INTERNAL error codes.
 func mapCommandError(err error, msg string) error {
+	if errors.Is(err, processmanager.ErrShuttingDown) {
+		return status.Error(codes.Unavailable, err.Error())
+	}
 	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return status.Errorf(codes.NotFound, "%s: command or path not found: %v", msg, err)
 	}

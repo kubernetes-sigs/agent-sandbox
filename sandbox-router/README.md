@@ -335,6 +335,8 @@ type Authorizer interface {
 
 `AuthorizationTarget` carries the namespace, Sandbox name, Sandbox UID, execution port, normalized HTTP method, and the upstream path after path-routing prefixes have been removed. Returning `nil` allows the request; returning `authz.ErrUnauthenticated` produces a 401 JSON response, `authz.ErrForbidden` produces 403, anything else produces 500. Implementations pull whatever credential they need (TLS client cert, Bearer token via `authz.BearerTokenFromRequest`, custom header) directly off the request.
 
+Router authorization is only half of the isolation boundary. The Sandbox controller also creates a per-Sandbox NetworkPolicy for standalone Sandboxes that admits ingress only from the router Pods, so a caller cannot dial the Sandbox Service or Pod IP directly. Template-backed Sandboxes use the SandboxTemplate's shared policy. See [Sandbox Router reachability](../docs/configuration.md#sandbox-router-reachability-direct-path). The OLM bundle, the generic `deploy/` base, and the Helm chart all default to `allow-all`; each ships the tokenreview target-authorization flags as commented-out examples. Select an authorizer explicitly for a multi-tenant install.
+
 The `sandbox_router_authz_decisions_total{decision="allow|deny",sandbox_namespace="…"}` counter records every verdict so deployments can see whether `AllowAll` is actually allowing the traffic shape they expect.
 
 ### TokenReview authorizer

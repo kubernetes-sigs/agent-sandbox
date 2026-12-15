@@ -87,6 +87,8 @@ The following table lists the configurable parameters and their defaults. For fl
 | `controller.leaderElectionNamespace` | Namespace for the leader election resource (auto-detected if empty). The chart does not generate namespace-specific leader-election RBAC; advanced users must configure it when using namespace-scoped RBAC. | `""` |
 | `controller.watchNamespace` | Namespace(s) to watch; comma-separated for multi-namespace mode. Falls back to `WATCH_NAMESPACE` env var. Empty means cluster-scoped. When set, the chart injects `--leader-election-namespace=<release-namespace>`. ClusterRoles and ClusterRoleBindings are not rendered, and NOTES leaves workload and leader-election Roles and RoleBindings to advanced users. See [configuration](../docs/configuration.md#helm-behavior) for details. | `""` |
 | `controller.clusterDomain` | Kubernetes cluster domain for service FQDN generation | `"cluster.local"` |
+| `controller.sandboxRouterNamespace` | Namespace hosting the sandbox-router Pods used by the per-Sandbox ingress policy. Empty disables the policy for standalone Sandboxes | unset (controller default `agent-sandbox-system`) |
+| `controller.sandboxRouterPodSelector` | Comma-separated `key=value` labels that identify the router Pods in that namespace | unset (controller default `app=sandbox-router`) |
 | `controller.kubeApiQps` | Client-side QPS limit for the Kubernetes API client (`-1` = unlimited) | `-1.0` |
 | `controller.kubeApiBurst` | Burst limit for the Kubernetes API client | `10` |
 | `controller.apiConnections` | Number of independent HTTP/2 connections to `kube-apiserver` for non-watch traffic | unset (controller default `1`) |

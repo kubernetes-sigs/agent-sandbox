@@ -389,3 +389,32 @@ func TestSandboxTemplateReconcile_Vulnerability(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildDefaultNetworkPolicySpecUsesRouterConfig(t *testing.T) {
+	spec := buildDefaultNetworkPolicySpec("tpl", "router-ns", map[string]string{"app": "custom-router"})
+	requireSinglePeer := func(t *testing.T, spec networkingv1.NetworkPolicySpec) {
+		t.Helper()
+		if len(spec.Ingress) != 1 || len(spec.Ingress[0].From) != 1 {
+			t.Fatalf("expected one ingress peer, got %+v", spec.Ingress)
+		}
+		peer := spec.Ingress[0].From[0]
+		if got := peer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"]; got != "router-ns" {
+			t.Errorf("namespace selector = %q, want router-ns", got)
+		}
+		if got := peer.PodSelector.MatchLabels["app"]; got != "custom-router" {
+			t.Errorf("pod selector = %q, want custom-router", got)
+		}
+	}
+	requireSinglePeer(t, spec)
+
+	// Empty values fall back to the shipped router namespace and labels so
+	// a controller built without the flags still produces a usable policy.
+	defaultSpec := buildDefaultNetworkPolicySpec("tpl", "", nil)
+	peer := defaultSpec.Ingress[0].From[0]
+	if got := peer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"]; got != "agent-sandbox-system" {
+		t.Errorf("default namespace selector = %q", got)
+	}
+	if got := peer.PodSelector.MatchLabels["app"]; got != "sandbox-router" {
+		t.Errorf("default pod selector = %q", got)
+	}
+}

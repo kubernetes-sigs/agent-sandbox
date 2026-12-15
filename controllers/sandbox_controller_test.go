@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -9990,4 +9991,103 @@ func TestExpiredSandboxAppliesPVCRetention(t *testing.T) {
 			}
 		})
 	}
+}
+
+func newNetworkPolicyTestSandbox() *sandboxv1beta1.Sandbox {
+	return &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "box",
+			Namespace: "team-a",
+			UID:       "box-uid",
+		},
+	}
+}
+
+func newNetworkPolicyTestReconciler(t *testing.T, sandbox *sandboxv1beta1.Sandbox) *SandboxReconciler {
+	t.Helper()
+	return &SandboxReconciler{
+		Client:          newFakeClient(sandbox),
+		Scheme:          Scheme,
+		RouterNamespace: "agent-sandbox-system",
+		RouterPodLabels: map[string]string{"app": "sandbox-router"},
+	}
+}
+
+func TestReconcileNetworkPolicyAllowsOnlyRouter(t *testing.T) {
+	sandbox := newNetworkPolicyTestSandbox()
+	r := newNetworkPolicyTestReconciler(t, sandbox)
+	nameHash := NameHash(sandbox.Name)
+
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
+
+	np := &networkingv1.NetworkPolicy{}
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), np))
+	require.True(t, metav1.IsControlledBy(np, sandbox), "the Sandbox must own the policy so it is garbage collected")
+	require.Equal(t, nameHash, np.Labels[sandboxv1beta1.SandboxNameHashLabel])
+	require.Equal(t, map[string]string{
+		sandboxv1beta1.SandboxNameHashLabel: nameHash,
+		sandboxv1beta1.SandboxUIDLabel:      string(sandbox.UID),
+	}, np.Spec.PodSelector.MatchLabels)
+	require.Equal(t, []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}, np.Spec.PolicyTypes)
+	require.Empty(t, np.Spec.Egress, "standalone Sandboxes own their egress policy")
+	require.Len(t, np.Spec.Ingress, 1)
+	require.Len(t, np.Spec.Ingress[0].From, 1)
+	peer := np.Spec.Ingress[0].From[0]
+	require.Equal(t, map[string]string{"kubernetes.io/metadata.name": "agent-sandbox-system"}, peer.NamespaceSelector.MatchLabels)
+	require.Equal(t, map[string]string{"app": "sandbox-router"}, peer.PodSelector.MatchLabels)
+
+	// A second pass is a no-op, not a duplicate or a conflict.
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
+}
+
+func TestReconcileNetworkPolicySkipsTemplateBackedSandbox(t *testing.T) {
+	sandbox := newNetworkPolicyTestSandbox()
+	sandbox.Annotations = map[string]string{sandboxv1beta1.SandboxTemplateRefAnnotation: "template"}
+	r := newNetworkPolicyTestReconciler(t, sandbox)
+
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, NameHash(sandbox.Name)))
+
+	err := r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), &networkingv1.NetworkPolicy{})
+	require.True(t, k8serrors.IsNotFound(err), "template-backed Sandboxes use the template's shared policy, got %v", err)
+}
+
+func TestReconcileNetworkPolicyDisabledRemovesOwnedPolicy(t *testing.T) {
+	sandbox := newNetworkPolicyTestSandbox()
+	r := newNetworkPolicyTestReconciler(t, sandbox)
+	nameHash := NameHash(sandbox.Name)
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
+
+	r.RouterNamespace = ""
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
+
+	err := r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), &networkingv1.NetworkPolicy{})
+	require.True(t, k8serrors.IsNotFound(err), "disabled direct-path policy should be removed, got %v", err)
+}
+
+func TestReconcileNetworkPolicyRefusesUnownedPolicy(t *testing.T) {
+	sandbox := newNetworkPolicyTestSandbox()
+	foreign := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: sandbox.Name, Namespace: sandbox.Namespace},
+	}
+	r := newNetworkPolicyTestReconciler(t, sandbox)
+	require.NoError(t, r.Create(t.Context(), foreign))
+
+	err := r.reconcileNetworkPolicy(t.Context(), sandbox, NameHash(sandbox.Name))
+	require.ErrorContains(t, err, "does not control it")
+}
+
+func TestReconcileNetworkPolicyRepairsDrift(t *testing.T) {
+	sandbox := newNetworkPolicyTestSandbox()
+	r := newNetworkPolicyTestReconciler(t, sandbox)
+	nameHash := NameHash(sandbox.Name)
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
+
+	np := &networkingv1.NetworkPolicy{}
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), np))
+	np.Spec.Ingress = nil
+	require.NoError(t, r.Update(t.Context(), np))
+
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), np))
+	require.Len(t, np.Spec.Ingress, 1)
 }

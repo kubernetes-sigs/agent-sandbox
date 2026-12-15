@@ -40,6 +40,17 @@ A `SandboxWarmPool` can override the readiness grace period for its own sandboxe
 * `--cache-label-selectors` (default: `false`): Scope the manager's Pod and Service informer caches to objects carrying the sandbox tracking label (`agents.x-k8s.io/sandbox-name-hash`). The controller only ever creates/looks up Pods and Services it labeled itself, so on shared or high-churn clusters this cuts informer list/watch volume, JSON decode CPU, and cache memory from O(cluster) to O(sandboxes). CAVEAT: externally pre-provisioned resources that rely on the `agents.x-k8s.io/adoptable=true` adoption path MUST also carry the tracking label (value = the owning sandbox's name hash) to remain visible to the controller when this flag is enabled.
 * `--sandbox-write-behind-window` (default: `0`): Coalescing window for the Sandbox controller's recoverable metadata-only writes. `0` disables coalescing.
 
+## Sandbox Router reachability (direct path)
+
+The Sandbox controller gives every standalone `Sandbox` a NetworkPolicy that allows ingress only from the `sandbox-router` Pods. This keeps a caller from reaching the Sandbox's Service or Pod IP directly and skipping the router's per-request authorization. Sandboxes created from a `SandboxTemplate` are skipped because the `SandboxTemplate` controller owns their shared policy, or the template opts out with `networkPolicyManagement: Unmanaged`.
+
+* `--sandbox-router-namespace` (default: `agent-sandbox-system`): Namespace that hosts the router Pods. Set it when the router is installed somewhere else. An empty value disables the policy for standalone Sandboxes and removes one the controller created earlier.
+* `--sandbox-router-pod-selector` (default: `app=sandbox-router`): Comma-separated `key=value` labels that identify the router Pods in that namespace.
+
+NetworkPolicies are additive. The controller's policy sets a floor; a namespace owner that needs direct access adds an allow rule with another NetworkPolicy rather than editing the controller-owned one. If the router is not installed in the cluster, set `--sandbox-router-namespace=` to avoid denying every direct path.
+
+The controller's ServiceAccount needs `get`, `list`, `watch`, `create`, `update`, `patch`, and `delete` on `networkpolicies` in every namespace where it reconciles standalone Sandboxes. The shipped ClusterRole includes those rules; a namespace-scoped Role needs them added.
+
 ## Sandbox Service routing upgrades
 
 For clusters using the [GKE Dataplane V2 identity exclusions](../examples/agent-sandbox-rl/examples/network_policy/README.md#gke-dataplane-v2-identities), add the `agents.x-k8s.io/sandbox-uid` exclusion to `labels` in `cilium-config` before upgrading the controller. First follow the guide's checks to confirm no network policy selects this label.

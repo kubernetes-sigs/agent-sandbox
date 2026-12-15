@@ -26,6 +26,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -51,6 +52,18 @@ import (
 )
 
 const (
+	// DefaultSandboxRouterNamespace is the namespace the shipped
+	// sandbox-router manifests use. The controller uses it to build the
+	// ingress peer for the per-Sandbox NetworkPolicy; deployments that
+	// install the router elsewhere override it with
+	// --sandbox-router-namespace.
+	DefaultSandboxRouterNamespace = "agent-sandbox-system"
+	// DefaultSandboxRouterLabelKey and DefaultSandboxRouterLabelValue
+	// identify the router Pods in that namespace. Every shipped
+	// manifest labels them app=sandbox-router.
+	DefaultSandboxRouterLabelKey   = "app"
+	DefaultSandboxRouterLabelValue = "sandbox-router"
+
 	// podSandboxNameHashIndex is the cache field index over the
 	// SandboxNameHashLabel value on Pods, so per-reconcile pod lookups are O(1).
 	podSandboxNameHashIndex     = ".metadata.labels[" + sandboxv1beta1.SandboxNameHashLabel + "]"
@@ -326,6 +339,20 @@ type SandboxReconciler struct {
 	Tracer        asmetrics.Instrumenter
 	ClusterDomain string
 
+	// RouterNamespace and RouterPodLabels identify the sandbox-router
+	// Pods that may reach a standalone Sandbox. reconcileNetworkPolicy
+	// builds a per-Sandbox NetworkPolicy that allows ingress only from
+	// these Pods, so a caller cannot reach the Sandbox's Service or Pod
+	// IP directly and bypass the router's authorization.
+	//
+	// Empty RouterNamespace disables the policy and removes one this
+	// controller created earlier. Sandboxes carrying a
+	// SandboxTemplateRefAnnotation are skipped: their SandboxTemplate
+	// owns the shared policy, or deliberately opts out with
+	// networkPolicyManagement: Unmanaged.
+	RouterNamespace string
+	RouterPodLabels map[string]string
+
 	// suspendStartTimes and resumeStartTimes self-time in-flight suspend and
 	// resume transitions per Sandbox key (NamespacedName), guarded by UID.
 	// In-memory only; transitions in flight across a controller restart are not timed.
@@ -376,6 +403,7 @@ type SandboxReconciler struct {
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch
@@ -589,6 +617,12 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		svc, svcErr = r.reconcileService(ctx, sandbox, nameHash, podErr == nil)
 		recordChildErr(svcErr)
 	}
+
+	// The ingress policy is the L4 half of the router's tenancy boundary:
+	// authorization happens in the router, and this policy keeps callers
+	// from dialing the Sandbox directly. It is independent of Pod/Service
+	// reconciliation health.
+	recordChildErr(r.reconcileNetworkPolicy(ctx, sandbox, nameHash))
 
 	if k8serrors.IsConflict(podErr) || k8serrors.IsConflict(svcErr) {
 		// Include any independent errors in the retry, but defer all status
@@ -1757,6 +1791,112 @@ func servicePortsEqual(a, b []corev1.ServicePort) bool {
 	return true
 }
 
+// reconcileNetworkPolicy gives every standalone Sandbox an ingress policy
+// that only the sandbox-router may cross. Without it, any Pod in any
+// namespace can reach the Sandbox's Service or Pod IP directly and skip
+// the router's per-request authorization entirely.
+//
+// NetworkPolicies are additive: this policy sets the floor, it does not
+// take away access that the namespace owner grants with another policy.
+// A tenant that needs direct access adds an allow rule in its own
+// namespace instead of editing this object.
+//
+// Sandboxes created from a SandboxTemplate are skipped because the
+// SandboxTemplate controller owns their shared policy, or deliberately
+// opts out with networkPolicyManagement: Unmanaged.
+func (r *SandboxReconciler) reconcileNetworkPolicy(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) error {
+	if sandbox.UID == "" {
+		return fmt.Errorf("cannot reconcile NetworkPolicy for Sandbox %q without a UID", sandbox.Name)
+	}
+	logger := log.FromContext(ctx)
+	key := types.NamespacedName{Name: sandbox.Name, Namespace: sandbox.Namespace}
+	existing := &networkingv1.NetworkPolicy{}
+	err := r.Get(ctx, key, existing)
+	found := err == nil
+	if err != nil && !k8serrors.IsNotFound(err) {
+		return fmt.Errorf("networkpolicy get failed: %w", err)
+	}
+
+	managed := r.RouterNamespace != "" && sandbox.Annotations[sandboxv1beta1.SandboxTemplateRefAnnotation] == ""
+	if !managed {
+		if !found || !metav1.IsControlledBy(existing, sandbox) {
+			return nil
+		}
+		if err := r.Delete(ctx, existing); err != nil && !k8serrors.IsNotFound(err) {
+			return fmt.Errorf("failed to delete NetworkPolicy %q: %w", key.Name, err)
+		}
+		logger.Info("Deleted Sandbox NetworkPolicy", "NetworkPolicy.Name", key.Name, "Sandbox.Name", sandbox.Name)
+		return nil
+	}
+
+	desired := r.sandboxNetworkPolicySpec(sandbox, nameHash)
+	if found {
+		if !metav1.IsControlledBy(existing, sandbox) {
+			return fmt.Errorf("refusing to update NetworkPolicy %q because Sandbox %q does not control it", key.Name, sandbox.Name)
+		}
+		if apiequality.Semantic.DeepEqual(existing.Spec, desired) {
+			return nil
+		}
+		existing.Spec = desired
+		if err := r.Update(ctx, existing); err != nil {
+			return fmt.Errorf("failed to update NetworkPolicy %q: %w", key.Name, err)
+		}
+		logger.Info("Reconciled Sandbox NetworkPolicy", "NetworkPolicy.Name", key.Name, "Sandbox.Name", sandbox.Name)
+		return nil
+	}
+
+	np := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      key.Name,
+			Namespace: key.Namespace,
+			Labels: map[string]string{
+				sandboxv1beta1.SandboxNameHashLabel: nameHash,
+			},
+		},
+		Spec: desired,
+	}
+	if err := ctrl.SetControllerReference(sandbox, np, r.Scheme); err != nil {
+		return fmt.Errorf("failed to set NetworkPolicy owner: %w", err)
+	}
+	if err := r.Create(ctx, np); err != nil {
+		return fmt.Errorf("failed to create NetworkPolicy %q: %w", key.Name, err)
+	}
+	logger.Info("Created Sandbox NetworkPolicy", "NetworkPolicy.Name", key.Name, "Sandbox.Name", sandbox.Name)
+	return nil
+}
+
+// sandboxNetworkPolicySpec selects this Sandbox's Pods and allows ingress
+// only from the configured router Pods. Ports are unrestricted because the
+// caller chooses the upstream port with X-Sandbox-Port, and every port
+// belongs to this Sandbox.
+func (r *SandboxReconciler) sandboxNetworkPolicySpec(sandbox *sandboxv1beta1.Sandbox, nameHash string) networkingv1.NetworkPolicySpec {
+	return networkingv1.NetworkPolicySpec{
+		PodSelector: metav1.LabelSelector{
+			MatchLabels: map[string]string{
+				sandboxv1beta1.SandboxNameHashLabel: nameHash,
+				sandboxv1beta1.SandboxUIDLabel:      string(sandbox.UID),
+			},
+		},
+		PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+		Ingress: []networkingv1.NetworkPolicyIngressRule{
+			{
+				From: []networkingv1.NetworkPolicyPeer{
+					{
+						NamespaceSelector: &metav1.LabelSelector{
+							MatchLabels: map[string]string{
+								"kubernetes.io/metadata.name": r.RouterNamespace,
+							},
+						},
+						PodSelector: &metav1.LabelSelector{
+							MatchLabels: r.RouterPodLabels,
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
 // clearPodNameAnnotation removes the pod name annotation from the sandbox if it exists.
 func (r *SandboxReconciler) clearPodNameAnnotation(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) error {
 	if _, exists := sandbox.Annotations[sandboxv1beta1.SandboxPodNameAnnotation]; !exists {
@@ -2613,6 +2753,7 @@ func (r *SandboxReconciler) SetupWithManager(mgr ctrl.Manager, concurrentWorkers
 		For(&sandboxv1beta1.Sandbox{}, builder.WithPredicates(r.sandboxCreationMetricsPredicate())).
 		Owns(&corev1.Pod{}, builder.WithPredicates(labelSelectorPredicate)).
 		Owns(&corev1.Service{}, builder.WithPredicates(labelSelectorPredicate)).
+		Owns(&networkingv1.NetworkPolicy{}, builder.WithPredicates(labelSelectorPredicate)).
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentWorkers}).
 		Complete(r)
 }

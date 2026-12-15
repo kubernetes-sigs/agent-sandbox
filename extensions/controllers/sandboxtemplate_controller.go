@@ -17,6 +17,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -31,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
+	sandboxcontrollers "sigs.k8s.io/agent-sandbox/controllers"
 	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 	asmetrics "sigs.k8s.io/agent-sandbox/internal/metrics"
 )
@@ -41,6 +43,15 @@ type SandboxTemplateReconciler struct {
 	Scheme   *runtime.Scheme
 	Recorder events.EventRecorder
 	Tracer   asmetrics.Instrumenter
+
+	// RouterNamespace and RouterPodLabels identify the sandbox-router
+	// Pods allowed by the default NetworkPolicy. Empty values fall back
+	// to the shipped sandbox-router namespace and app=sandbox-router
+	// label. A template that needs a different peer, or no controller
+	// policy at all, sets spec.networkPolicy or
+	// networkPolicyManagement: Unmanaged.
+	RouterNamespace string
+	RouterPodLabels map[string]string
 }
 
 //+kubebuilder:rbac:groups=extensions.agents.x-k8s.io,resources=sandboxtemplates,verbs=get;list;watch;create;update;patch;delete
@@ -104,7 +115,7 @@ func (r *SandboxTemplateReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	// 4. Construct Desired NetworkPolicy Spec
 	var desiredSpec networkingv1.NetworkPolicySpec
 	if template.Spec.NetworkPolicy == nil {
-		desiredSpec = buildDefaultNetworkPolicySpec(template.Name)
+		desiredSpec = buildDefaultNetworkPolicySpec(template.Name, r.RouterNamespace, r.RouterPodLabels)
 	} else {
 		desiredSpec = networkingv1.NetworkPolicySpec{
 			PodSelector: metav1.LabelSelector{
@@ -189,18 +200,24 @@ func (r *SandboxTemplateReconciler) ensureTemplateRefHashLabel(ctx context.Conte
 }
 
 // buildDefaultNetworkPolicySpec generates the "Secure by Default" network policy.
-func buildDefaultNetworkPolicySpec(templateName string) networkingv1.NetworkPolicySpec {
+func buildDefaultNetworkPolicySpec(templateName, routerNamespace string, routerPodLabels map[string]string) networkingv1.NetworkPolicySpec {
+	if routerNamespace == "" {
+		routerNamespace = sandboxcontrollers.DefaultSandboxRouterNamespace
+	}
+	if len(routerPodLabels) == 0 {
+		routerPodLabels = map[string]string{
+			sandboxcontrollers.DefaultSandboxRouterLabelKey: sandboxcontrollers.DefaultSandboxRouterLabelValue,
+		}
+	}
 	peers := []networkingv1.NetworkPolicyPeer{
 		{
 			NamespaceSelector: &metav1.LabelSelector{
 				MatchLabels: map[string]string{
-					"kubernetes.io/metadata.name": "agent-sandbox-system",
+					"kubernetes.io/metadata.name": routerNamespace,
 				},
 			},
 			PodSelector: &metav1.LabelSelector{
-				MatchLabels: map[string]string{
-					"app": "sandbox-router",
-				},
+				MatchLabels: maps.Clone(routerPodLabels),
 			},
 		},
 	}

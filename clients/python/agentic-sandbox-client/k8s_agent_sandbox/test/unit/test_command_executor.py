@@ -805,6 +805,96 @@ class TestProcessHandleSync(unittest.TestCase):
                     with self.assertRaises(expected):
                         handle.signal(sig.SIGTERM)
 
+    def test_write_sends_str_as_utf8_in_1mib_chunks(self):
+        stream = _FakeStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+
+        with executor.start("cat") as handle:
+            handle.write("h\u00e9llo")
+            handle.write(b"x" * ((1 << 20) + 1), timeout=10)
+
+        calls = stub.WriteStdin.call_args_list
+        self.assertEqual(calls[0].args[0].input, "h\u00e9llo".encode("utf-8"))
+        self.assertEqual(calls[0].args[0].process_id, 5)
+        self.assertEqual(
+            [len(c.args[0].input) for c in calls[1:]], [1 << 20, 1])
+        self.assertLessEqual(calls[1].kwargs["timeout"], 10)
+
+    def test_close_stdin_sends_eof(self):
+        stream = _FakeStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+
+        with executor.start("cat") as handle:
+            handle.close_stdin()
+
+        request = stub.WriteStdin.call_args.args[0]
+        self.assertEqual(request.WhichOneof("payload"), "eof")
+        self.assertEqual(stub.WriteStdin.call_args.kwargs, {"timeout": 5.0})
+
+    def test_resize_sends_the_new_size(self):
+        stream = _FakeStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+
+        with executor.start("sh", pty=PtySize(cols=80, rows=24)) as handle:
+            handle.resize(PtySize(cols=200, rows=50))
+
+        request = stub.ResizeTTY.call_args.args[0]
+        self.assertEqual(
+            (request.process_id, request.cols, request.rows), (5, 200, 50))
+
+    def test_stdin_and_resize_map_grpc_errors(self):
+        import grpc
+
+        rpc_error = grpc.RpcError()
+        rpc_error.code = lambda: grpc.StatusCode.NOT_FOUND
+        rpc_error.details = lambda: "gone"
+        stream = _FakeStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+        stub.WriteStdin.side_effect = rpc_error
+        stub.ResizeTTY.side_effect = rpc_error
+
+        with executor.start("cat") as handle:
+            with self.assertRaises(LookupError):
+                handle.write("x")
+            with self.assertRaises(LookupError):
+                handle.close_stdin()
+            with self.assertRaises(LookupError):
+                handle.resize(PtySize(cols=1, rows=1))
+
+    def test_write_with_an_exhausted_budget_times_out_without_an_rpc(self):
+        stream = _FakeStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+
+        with executor.start("cat") as handle:
+            with self.assertRaises(TimeoutError):
+                handle.write("x", timeout=0)
+        stub.WriteStdin.assert_not_called()
+
+    def test_calls_on_a_closed_handle_raise_without_an_rpc(self):
+        stream = _FakeStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+
+        with executor.start("cat") as handle:
+            pass
+        for call in (lambda: handle.write("x"), handle.close_stdin,
+                     lambda: handle.resize(PtySize(cols=1, rows=1))):
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                call()
+        stub.WriteStdin.assert_not_called()
+        stub.ResizeTTY.assert_not_called()
+
+    def test_wait_discards_output_and_returns_the_exit_event(self):
+        stream = _FakeStream([
+            _make_start_response(self.pb2, init=5),
+            _make_start_response(self.pb2, stdout=b"out"),
+            _make_start_response(self.pb2, exit_code=3),
+        ])
+        executor, _, _ = self._executor_with_stream(stream)
+
+        with executor.start("sh") as handle:
+            self.assertEqual(handle.wait(), ProcessExitEvent(exit_code=3))
+            self.assertEqual(handle.wait(), ProcessExitEvent(exit_code=3))
+
     def test_signal_deadline_preserves_stream(self):
         import grpc
 
@@ -1074,6 +1164,89 @@ class TestAsyncProcessHandle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.signal, self.pb2.SIGNAL_SIGINT)
         self.assertEqual(timeout, 5)
         self.assertEqual(captured[1][1], 10)
+
+    async def test_write_sends_str_as_utf8_in_1mib_chunks(self):
+        stream = _FakeAsyncStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+        stub.WriteStdin = AsyncMock(return_value=None)
+
+        async with await executor.start("cat") as handle:
+            await handle.write("h\u00e9llo")
+            await handle.write(b"x" * ((1 << 20) + 1), timeout=10)
+
+        calls = stub.WriteStdin.call_args_list
+        self.assertEqual(calls[0].args[0].input, "h\u00e9llo".encode("utf-8"))
+        self.assertEqual(
+            [len(c.args[0].input) for c in calls[1:]], [1 << 20, 1])
+        self.assertLessEqual(calls[1].kwargs["timeout"], 10)
+
+    async def test_close_stdin_and_resize_send_their_requests(self):
+        stream = _FakeAsyncStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+        stub.WriteStdin = AsyncMock(return_value=None)
+        stub.ResizeTTY = AsyncMock(return_value=None)
+
+        async with await executor.start("sh", pty=PtySize(cols=80, rows=24)) as handle:
+            await handle.close_stdin()
+            await handle.resize(PtySize(cols=200, rows=50))
+
+        self.assertEqual(
+            stub.WriteStdin.call_args.args[0].WhichOneof("payload"), "eof")
+        request = stub.ResizeTTY.call_args.args[0]
+        self.assertEqual(
+            (request.process_id, request.cols, request.rows), (5, 200, 50))
+
+    async def test_stdin_and_resize_map_grpc_errors(self):
+        import grpc
+
+        rpc_error = grpc.aio.AioRpcError(
+            grpc.StatusCode.NOT_FOUND,
+            grpc.aio.Metadata(), grpc.aio.Metadata(), "gone")
+        stream = _FakeAsyncStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+        stub.WriteStdin = AsyncMock(side_effect=rpc_error)
+        stub.ResizeTTY = AsyncMock(side_effect=rpc_error)
+
+        async with await executor.start("cat") as handle:
+            with self.assertRaises(LookupError):
+                await handle.write("x")
+            with self.assertRaises(LookupError):
+                await handle.close_stdin()
+            with self.assertRaises(LookupError):
+                await handle.resize(PtySize(cols=1, rows=1))
+
+    async def test_write_with_an_exhausted_budget_times_out_without_an_rpc(self):
+        stream = _FakeAsyncStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+        stub.WriteStdin = AsyncMock(return_value=None)
+
+        async with await executor.start("cat") as handle:
+            with self.assertRaises(TimeoutError):
+                await handle.write("x", timeout=0)
+        stub.WriteStdin.assert_not_called()
+
+    async def test_calls_on_a_closed_handle_raise_without_an_rpc(self):
+        stream = _FakeAsyncStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+        stub.WriteStdin = AsyncMock(return_value=None)
+
+        async with await executor.start("cat") as handle:
+            pass
+        with self.assertRaisesRegex(RuntimeError, "closed"):
+            await handle.write("x")
+        stub.WriteStdin.assert_not_called()
+
+    async def test_wait_discards_output_and_returns_the_exit_event(self):
+        stream = _FakeAsyncStream([
+            _make_start_response(self.pb2, init=5),
+            _make_start_response(self.pb2, stdout=b"out"),
+            _make_start_response(self.pb2, exit_code=3),
+        ])
+        executor, _, _ = self._executor_with_stream(stream)
+
+        async with await executor.start("sh") as handle:
+            self.assertEqual(await handle.wait(), ProcessExitEvent(exit_code=3))
+            self.assertEqual(await handle.wait(), ProcessExitEvent(exit_code=3))
 
     async def test_signal_deadline_preserves_stream(self):
         import grpc

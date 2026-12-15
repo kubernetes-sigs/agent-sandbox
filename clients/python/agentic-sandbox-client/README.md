@@ -864,6 +864,15 @@ async with await sandbox.commands.start("python long_task.py") as handle:
     await handle.signal(sig.SIGINT)
 ```
 
+The handle also drives the process's input. `write(data)` sends a `str` (UTF-8)
+or `bytes` to stdin, `close_stdin()` sends EOF, `resize(PtySize(...))` resizes
+the pseudo-terminal, and `wait()` discards the remaining output and returns the
+`ProcessExitEvent`. `write()` takes a `timeout` of 60 seconds for the whole call
+and is not retried, so part of the data may already have arrived if it fails.
+sandboxd rejects `close_stdin()` for a PTY process and `resize()` for a process
+without one. On a PTY, `write("\x04")` (Ctrl-D) ends input. The async handle has
+the same methods with `await`.
+
 `start()` is only available on the sandboxd runtime and raises
 `NotImplementedError` on the legacy python-runtime connector, which does not
 expose a streaming exec endpoint.

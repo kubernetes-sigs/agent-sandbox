@@ -16,17 +16,22 @@
 
 Wraps a server-streaming call as an iterator of typed events
 (``ProcessOutputEvent`` then a terminal ``ProcessExitEvent``) and exposes
-``signal()`` for POSIX cancellation via ProcessService.SendSignal. The handle
-owns the ``process_id`` so callers never handle the raw id, mirroring the Go
-SDK's ``ProcessHandle`` and the TypeScript SDK's ``ProcessHandle``.
+``signal()``, ``write()``, ``close_stdin()`` and ``resize()`` for the other
+ProcessService controls. The handle owns the ``process_id`` so callers never
+handle the raw id, mirroring the Go SDK's ``ProcessHandle`` and the TypeScript
+SDK's ``ProcessHandle``.
 """
 
+import asyncio
+import threading
+import time
 from typing import Any, AsyncIterator, Iterator, cast
 
 from k8s_agent_sandbox.models import (
     ProcessEvent,
     ProcessExitEvent,
     ProcessOutputEvent,
+    PtySize,
 )
 
 # sandboxd's Signal enum accepts only these three. Names match the Go SDK's
@@ -35,6 +40,10 @@ from k8s_agent_sandbox.models import (
 _SIGNAL_NAMES = {"SIGINT": 2, "SIGTERM": 15, "SIGKILL": 9}
 
 _DEFAULT_SIGNAL_TIMEOUT_SECONDS = 5.0
+_DEFAULT_WRITE_TIMEOUT_SECONDS = 60.0
+
+# Matches the Go and TypeScript SDKs' cap on one WriteStdin request.
+_STDIN_CHUNK_BYTES = 1 << 20
 
 
 def _to_proto_signal(proto_module: Any, sig: int | str) -> int:
@@ -130,19 +139,55 @@ def _cancel_quietly(stream_call: Any) -> None:
         pass
 
 
-def _signal_error(exc: Any, code: Any, process_id: int) -> Exception:
-    """Translate a SendSignal gRPC error into the SDK's exception taxonomy."""
+def _rpc_error(operation: str, exc: Any, code: Any, process_id: int) -> Exception:
+    """Translate a ProcessService gRPC error into the SDK's exception taxonomy."""
     import grpc
 
     if code == grpc.StatusCode.DEADLINE_EXCEEDED:
-        return TimeoutError("sandboxd SendSignal timed out: {}".format(exc.details()))
+        return TimeoutError(f"sandboxd {operation} timed out: {exc.details()}")
     if code == grpc.StatusCode.NOT_FOUND:
         return LookupError(f"process {process_id} not found: {exc.details()}")
     if code == grpc.StatusCode.PERMISSION_DENIED:
         return PermissionError(
-            f"not permitted to signal process {process_id}: {exc.details()}"
+            f"not permitted to call {operation} on process {process_id}: "
+            f"{exc.details()}"
         )
-    return RuntimeError(f"sandboxd SendSignal failed ({code}): {exc.details()}")
+    return RuntimeError(f"sandboxd {operation} failed ({code}): {exc.details()}")
+
+
+def _stdin_requests(proto_module: Any, process_id: int,
+                    data: str | bytes) -> Iterator[Any]:
+    """Split ``data`` into WriteStdin requests of at most 1 MiB each."""
+    payload = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    for start in range(0, len(payload), _STDIN_CHUNK_BYTES):
+        yield proto_module.WriteStdinRequest(
+            process_id=process_id,
+            input=payload[start:start + _STDIN_CHUNK_BYTES],
+        )
+
+
+def _eof_request(proto_module: Any, process_id: int) -> Any:
+    request = proto_module.WriteStdinRequest(process_id=process_id)
+    request.eof.SetInParent()
+    return request
+
+
+def _resize_request(proto_module: Any, process_id: int, size: PtySize) -> Any:
+    return proto_module.ResizeTTYRequest(
+        process_id=process_id, cols=size.cols, rows=size.rows)
+
+
+def _check_open(closed: bool) -> None:
+    if closed:
+        raise RuntimeError("process handle is closed")
+
+
+def _remaining(deadline: float, now: float, operation: str) -> float:
+    """Return the seconds left before ``deadline``, or raise TimeoutError."""
+    left = deadline - now
+    if left <= 0:
+        raise TimeoutError(f"sandboxd {operation} timed out: deadline exceeded")
+    return left
 
 
 class ProcessHandle:
@@ -168,6 +213,9 @@ class ProcessHandle:
         self._iter = iter(stream_call) if iterator is None else iterator
         self.process_id = process_id
         self._finished = False
+        self._exit: ProcessExitEvent | None = None
+        self._closed = False
+        self._stdin_lock = threading.Lock()
 
     @classmethod
     def from_stream(cls, stub: Any, proto_module: Any,
@@ -201,6 +249,8 @@ class ProcessHandle:
         try:
             for response in self._iter:
                 event, self._finished = _to_event(response, self._finished)
+                if isinstance(event, ProcessExitEvent):
+                    self._exit = event
                 yield event
         except grpc.RpcError as e:
             rpc_error = cast("grpc.Call", e)
@@ -231,11 +281,77 @@ class ProcessHandle:
             self._stub.SendSignal(request, timeout=timeout)
         except grpc.RpcError as e:
             rpc_error = cast("grpc.Call", e)
-            raise _signal_error(
-                rpc_error, rpc_error.code(), self.process_id) from e
+            raise _rpc_error(
+                "SendSignal", rpc_error, rpc_error.code(), self.process_id) from e
+
+    def write(self, data: str | bytes,
+              timeout: float = _DEFAULT_WRITE_TIMEOUT_SECONDS) -> None:
+        """Send ``data`` to the process's standard input.
+
+        A ``str`` is encoded as UTF-8. Data goes out in chunks of at most
+        1 MiB that share one ``timeout`` budget, and calls on one handle run
+        one at a time. A failed write is not retried, so part of ``data`` may
+        already have reached the process.
+        """
+        import grpc
+
+        _check_open(self._closed)
+        deadline = time.monotonic() + timeout
+        with self._stdin_lock:
+            for request in _stdin_requests(self._proto, self.process_id, data):
+                left = _remaining(deadline, time.monotonic(), "WriteStdin")
+                try:
+                    self._stub.WriteStdin(request, timeout=left)
+                except grpc.RpcError as e:
+                    rpc_error = cast("grpc.Call", e)
+                    raise _rpc_error("WriteStdin", rpc_error,
+                                     rpc_error.code(), self.process_id) from e
+
+    def close_stdin(self,
+                    timeout: float = _DEFAULT_SIGNAL_TIMEOUT_SECONDS) -> None:
+        """Send EOF on the process's standard input.
+
+        sandboxd rejects this for a PTY process. Write ``"\\x04"`` (Ctrl-D)
+        to end input there instead.
+        """
+        import grpc
+
+        _check_open(self._closed)
+        with self._stdin_lock:
+            try:
+                self._stub.WriteStdin(
+                    _eof_request(self._proto, self.process_id), timeout=timeout)
+            except grpc.RpcError as e:
+                rpc_error = cast("grpc.Call", e)
+                raise _rpc_error("WriteStdin", rpc_error,
+                                 rpc_error.code(), self.process_id) from e
+
+    def resize(self, size: PtySize,
+               timeout: float = _DEFAULT_SIGNAL_TIMEOUT_SECONDS) -> None:
+        """Resize the process's pseudo-terminal. sandboxd rejects a non-PTY process."""
+        import grpc
+
+        _check_open(self._closed)
+        try:
+            self._stub.ResizeTTY(
+                _resize_request(self._proto, self.process_id, size),
+                timeout=timeout)
+        except grpc.RpcError as e:
+            rpc_error = cast("grpc.Call", e)
+            raise _rpc_error("ResizeTTY", rpc_error,
+                             rpc_error.code(), self.process_id) from e
+
+    def wait(self) -> ProcessExitEvent:
+        """Discard the remaining output and return the exit event."""
+        if self._exit is None:
+            for _ in self.events():
+                pass
+        assert self._exit is not None
+        return self._exit
 
     def close(self) -> None:
         """Cancel the underlying stream if it is still open."""
+        self._closed = True
         if self._finished:
             return
         try:
@@ -254,6 +370,9 @@ class AsyncProcessHandle:
         self._stream = stream_call
         self.process_id = process_id
         self._finished = False
+        self._exit: ProcessExitEvent | None = None
+        self._closed = False
+        self._stdin_lock = asyncio.Lock()
 
     @classmethod
     async def from_stream(
@@ -296,6 +415,8 @@ class AsyncProcessHandle:
                 if response is grpc.aio.EOF:
                     break
                 event, self._finished = _to_event(response, self._finished)
+                if isinstance(event, ProcessExitEvent):
+                    self._exit = event
                 yield event
         except grpc.aio.AioRpcError as e:
             raise RuntimeError(
@@ -323,10 +444,64 @@ class AsyncProcessHandle:
         try:
             await self._stub.SendSignal(request, timeout=timeout)
         except grpc.aio.AioRpcError as e:
-            raise _signal_error(e, e.code(), self.process_id) from e
+            raise _rpc_error("SendSignal", e, e.code(), self.process_id) from e
+
+    async def write(self, data: str | bytes,
+                    timeout: float = _DEFAULT_WRITE_TIMEOUT_SECONDS) -> None:
+        """Async mirror of :meth:`ProcessHandle.write`."""
+        import grpc
+
+        _check_open(self._closed)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        async with self._stdin_lock:
+            for request in _stdin_requests(self._proto, self.process_id, data):
+                left = _remaining(deadline, loop.time(), "WriteStdin")
+                try:
+                    await self._stub.WriteStdin(request, timeout=left)
+                except grpc.aio.AioRpcError as e:
+                    raise _rpc_error(
+                        "WriteStdin", e, e.code(), self.process_id) from e
+
+    async def close_stdin(
+            self, timeout: float = _DEFAULT_SIGNAL_TIMEOUT_SECONDS) -> None:
+        """Async mirror of :meth:`ProcessHandle.close_stdin`."""
+        import grpc
+
+        _check_open(self._closed)
+        async with self._stdin_lock:
+            try:
+                await self._stub.WriteStdin(
+                    _eof_request(self._proto, self.process_id), timeout=timeout)
+            except grpc.aio.AioRpcError as e:
+                raise _rpc_error(
+                    "WriteStdin", e, e.code(), self.process_id) from e
+
+    async def resize(
+            self, size: PtySize,
+            timeout: float = _DEFAULT_SIGNAL_TIMEOUT_SECONDS) -> None:
+        """Async mirror of :meth:`ProcessHandle.resize`."""
+        import grpc
+
+        _check_open(self._closed)
+        try:
+            await self._stub.ResizeTTY(
+                _resize_request(self._proto, self.process_id, size),
+                timeout=timeout)
+        except grpc.aio.AioRpcError as e:
+            raise _rpc_error("ResizeTTY", e, e.code(), self.process_id) from e
+
+    async def wait(self) -> ProcessExitEvent:
+        """Discard the remaining output and return the exit event."""
+        if self._exit is None:
+            async for _ in self.events():
+                pass
+        assert self._exit is not None
+        return self._exit
 
     async def close(self) -> None:
         """Cancel the underlying stream if it is still open."""
+        self._closed = True
         if self._finished:
             return
         try:

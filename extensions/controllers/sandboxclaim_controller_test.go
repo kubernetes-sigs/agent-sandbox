@@ -10419,3 +10419,272 @@ func TestSandboxClaimStatusBindingCacheLag(t *testing.T) {
 	require.Equal(t, "warm-sb-1", updated.Status.SandboxStatus.Name)
 	require.Equal(t, "warm-sb-1", updated.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation])
 }
+
+func TestVerifySandboxWarmPoolOwner(t *testing.T) {
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-pool",
+			Namespace: "default",
+			UID:       "pool-uid-new",
+		},
+	}
+
+	makeSandbox := func(ownerUID types.UID) *sandboxv1beta1.Sandbox {
+		sb := &sandboxv1beta1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "pool-sb",
+				Namespace: "default",
+			},
+		}
+		if ownerUID != "" {
+			sb.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: extensionsv1beta1.GroupVersion.String(),
+				Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+				Name:       "test-pool",
+				UID:        ownerUID,
+				Controller: new(true),
+			}}
+		}
+		return sb
+	}
+
+	require.NoError(t, verifySandboxWarmPoolOwner(makeSandbox("pool-uid-new"), warmPool))
+	require.ErrorContains(t, verifySandboxWarmPoolOwner(makeSandbox("pool-uid-old"), warmPool), `warm pool UID "pool-uid-old", expected "pool-uid-new"`)
+	require.ErrorContains(t, verifySandboxWarmPoolOwner(makeSandbox(""), warmPool), "unowned")
+	require.NoError(t, verifySandboxWarmPoolOwner(makeSandbox("pool-uid-old"), nil))
+	require.NoError(t, verifySandboxWarmPoolOwner(makeSandbox("pool-uid-old"), &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pool", Namespace: "default"},
+	}))
+}
+
+// TestSandboxClaimSkipsStaleWarmPoolUIDCandidate verifies that a claim does not
+// adopt a warm sandbox owned by a previous incarnation of a deleted-and-recreated
+// SandboxWarmPool with the same name, drops the stale entry from the warm queue,
+// and adopts a fresh candidate owned by the current pool UID instead.
+func TestSandboxClaimSkipsStaleWarmPoolUIDCandidate(t *testing.T) {
+	scheme := newScheme(t)
+	ctx := context.Background()
+
+	template := &extensionsv1beta1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
+		Spec: extensionsv1beta1.SandboxTemplateSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img:new"}}},
+		}}},
+	}
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pool", Namespace: "default", UID: "pool-uid-new"},
+		Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: template.Name}},
+	}
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "claim-uid"},
+		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: warmPool.Name}},
+	}
+
+	makeWarmSandbox := func(name string, poolUID types.UID) *sandboxv1beta1.Sandbox {
+		return &sandboxv1beta1.Sandbox{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      name,
+				Namespace: "default",
+				Labels: map[string]string{
+					warmPoolSandboxLabel:   sandboxcontrollers.NameHash(warmPool.Name),
+					sandboxTemplateRefHash: SandboxTemplateRefHash(template.Name),
+				},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: extensionsv1beta1.GroupVersion.String(),
+					Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+					Name:       warmPool.Name,
+					UID:        poolUID,
+					Controller: new(true),
+				}},
+			},
+			Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+				ObjectMeta: sandboxv1beta1.PodMetadata{Labels: map[string]string{}},
+				Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
+			}}},
+			Status: sandboxv1beta1.SandboxStatus{
+				PodIPs: []string{testNetworkedPodIP},
+				Conditions: []metav1.Condition{{
+					Type:   string(sandboxv1beta1.SandboxConditionReady),
+					Status: metav1.ConditionTrue,
+				}},
+			},
+		}
+	}
+
+	staleSandbox := makeWarmSandbox("stale-sb", "pool-uid-old")
+	freshSandbox := makeWarmSandbox("fresh-sb", "pool-uid-new")
+
+	warmQueue := queue.NewSimpleSandboxQueue()
+	poolKey := queue.GetNamespacedWarmPoolName("default", warmPool.Name)
+	warmQueue.Add(poolKey, queue.SandboxKey{Namespace: "default", Name: staleSandbox.Name})
+	warmQueue.Add(poolKey, queue.SandboxKey{Namespace: "default", Name: freshSandbox.Name})
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(template, warmPool, claim, staleSandbox, freshSandbox).
+		WithStatusSubresource(claim).
+		Build()
+	reconciler := &SandboxClaimReconciler{
+		Client:                          fakeClient,
+		Scheme:                          scheme,
+		WarmSandboxQueue:                warmQueue,
+		Recorder:                        events.NewFakeRecorder(10),
+		Tracer:                          asmetrics.NewNoOp(),
+		DisableObservabilityAnnotations: true,
+	}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: claim.Name}}
+	_, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	var updatedClaim extensionsv1beta1.SandboxClaim
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &updatedClaim))
+	require.Equal(t, freshSandbox.Name, updatedClaim.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation])
+	require.Equal(t, freshSandbox.Name, updatedClaim.Status.SandboxStatus.Name)
+
+	var updatedStale sandboxv1beta1.Sandbox
+	require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(staleSandbox), &updatedStale))
+	staleOwner := metav1.GetControllerOf(&updatedStale)
+	require.NotNil(t, staleOwner)
+	require.Equal(t, types.UID("pool-uid-old"), staleOwner.UID, "stale sandbox must not be adopted")
+
+	_, hasRemaining := warmQueue.GetWithStrategy(poolKey, func(keys []queue.SandboxKey) (queue.SandboxKey, bool) {
+		if len(keys) == 0 {
+			return queue.SandboxKey{}, false
+		}
+		return keys[0], true
+	})
+	require.False(t, hasRemaining, "stale-UID sandbox must be dropped from the queue rather than requeued")
+}
+
+// TestSandboxClaimClearsAssignedSandboxWithStaleWarmPoolUID verifies both
+// mid-adoption recovery paths (getOrCreateSandbox and resolveAdoptionCompletion)
+// reject an assigned warm sandbox whose controller UID belongs to a previous
+// incarnation of the referenced SandboxWarmPool and clear the stale reference.
+func TestSandboxClaimClearsAssignedSandboxWithStaleWarmPoolUID(t *testing.T) {
+	makeFixtures := func(t *testing.T) (*extensionsv1beta1.SandboxTemplate, *extensionsv1beta1.SandboxWarmPool, *extensionsv1beta1.SandboxClaim, *sandboxv1beta1.Sandbox, *sandboxv1beta1.Sandbox) {
+		t.Helper()
+		template := &extensionsv1beta1.SandboxTemplate{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
+			Spec: extensionsv1beta1.SandboxTemplateSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img:new"}}},
+			}}},
+		}
+		warmPool := &extensionsv1beta1.SandboxWarmPool{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-pool", Namespace: "default", UID: "pool-uid-new"},
+			Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: template.Name}},
+		}
+		claim := &extensionsv1beta1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-claim",
+				Namespace: "default",
+				UID:       "claim-uid",
+				Annotations: map[string]string{
+					extensionsv1beta1.AssignedSandboxNameAnnotation: "stale-sb",
+				},
+			},
+			Spec: extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: warmPool.Name}},
+		}
+		makeSandbox := func(name string, poolUID types.UID) *sandboxv1beta1.Sandbox {
+			return &sandboxv1beta1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: "default",
+					Labels: map[string]string{
+						warmPoolSandboxLabel:   sandboxcontrollers.NameHash(warmPool.Name),
+						sandboxTemplateRefHash: SandboxTemplateRefHash(template.Name),
+					},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: extensionsv1beta1.GroupVersion.String(),
+						Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+						Name:       warmPool.Name,
+						UID:        poolUID,
+						Controller: new(true),
+					}},
+				},
+				Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+					ObjectMeta: sandboxv1beta1.PodMetadata{Labels: map[string]string{}},
+					Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "img"}}},
+				}}},
+				Status: sandboxv1beta1.SandboxStatus{
+					PodIPs: []string{testNetworkedPodIP},
+					Conditions: []metav1.Condition{{
+						Type:   string(sandboxv1beta1.SandboxConditionReady),
+						Status: metav1.ConditionTrue,
+					}},
+				},
+			}
+		}
+		return template, warmPool, claim, makeSandbox("stale-sb", "pool-uid-old"), makeSandbox("fresh-sb", "pool-uid-new")
+	}
+
+	t.Run("assigned recovery clears stale reference and adopts fresh candidate", func(t *testing.T) {
+		scheme := newScheme(t)
+		ctx := context.Background()
+		template, warmPool, claim, staleSandbox, freshSandbox := makeFixtures(t)
+
+		warmQueue := queue.NewSimpleSandboxQueue()
+		poolKey := queue.GetNamespacedWarmPoolName("default", warmPool.Name)
+		warmQueue.Add(poolKey, queue.SandboxKey{Namespace: "default", Name: freshSandbox.Name})
+
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(template, warmPool, claim, staleSandbox, freshSandbox).
+			WithStatusSubresource(claim).
+			Build()
+		reconciler := &SandboxClaimReconciler{
+			Client:                          fakeClient,
+			Scheme:                          scheme,
+			WarmSandboxQueue:                warmQueue,
+			Recorder:                        events.NewFakeRecorder(10),
+			Tracer:                          asmetrics.NewNoOp(),
+			DisableObservabilityAnnotations: true,
+		}
+
+		req := reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: claim.Name}}
+		_, err := reconciler.Reconcile(ctx, req)
+		require.NoError(t, err)
+
+		var updatedClaim extensionsv1beta1.SandboxClaim
+		require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &updatedClaim))
+		require.Equal(t, freshSandbox.Name, updatedClaim.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation])
+
+		var updatedStale sandboxv1beta1.Sandbox
+		require.NoError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(staleSandbox), &updatedStale))
+		staleOwner := metav1.GetControllerOf(&updatedStale)
+		require.NotNil(t, staleOwner)
+		require.Equal(t, types.UID("pool-uid-old"), staleOwner.UID)
+	})
+
+	t.Run("authoritative conflict resolution rejects stale warm pool UID", func(t *testing.T) {
+		scheme := newScheme(t)
+		ctx := context.Background()
+		template, warmPool, claim, staleSandbox, _ := makeFixtures(t)
+
+		rawClient := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(template, warmPool, claim, staleSandbox).
+			WithStatusSubresource(claim).
+			Build()
+		reconciler := &SandboxClaimReconciler{
+			Client:                          rawClient,
+			APIReader:                       rawClient,
+			Scheme:                          scheme,
+			WarmSandboxQueue:                queue.NewSimpleSandboxQueue(),
+			Recorder:                        events.NewFakeRecorder(10),
+			Tracer:                          asmetrics.NewNoOp(),
+			DisableObservabilityAnnotations: true,
+		}
+
+		resolved, err := reconciler.resolveAdoptionCompletion(ctx, claim, staleSandbox.Name)
+		require.Nil(t, resolved)
+		require.ErrorIs(t, err, errAdoptionConflict)
+
+		var updatedClaim extensionsv1beta1.SandboxClaim
+		require.NoError(t, rawClient.Get(ctx, client.ObjectKeyFromObject(claim), &updatedClaim))
+		require.NotContains(t, updatedClaim.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
+
+		var updatedStale sandboxv1beta1.Sandbox
+		require.NoError(t, rawClient.Get(ctx, client.ObjectKeyFromObject(staleSandbox), &updatedStale))
+		staleOwner := metav1.GetControllerOf(&updatedStale)
+		require.NotNil(t, staleOwner)
+		require.Equal(t, types.UID("pool-uid-old"), staleOwner.UID)
+	})
+}

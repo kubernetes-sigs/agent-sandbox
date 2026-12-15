@@ -76,7 +76,14 @@ class FileCreatedReward(RewardFn):
         self._awarded = False   # crucial: resets per-episode state
 
     def __call__(self, action, obs, info, task):
-        if not self._awarded and self.target_file in obs:
+        # Match against the raw command output when it is available: the
+        # observation replaces characters outside its charset with "?", so a
+        # non-ASCII target_file would never match it.
+        if "stdout" in info or "stderr" in info:
+            text = "\n".join(p for p in (info.get("stdout"), info.get("stderr")) if p)
+        else:
+            text = obs
+        if not self._awarded and self.target_file in text:
             self._awarded = True
             return 1.0
         return 0.0

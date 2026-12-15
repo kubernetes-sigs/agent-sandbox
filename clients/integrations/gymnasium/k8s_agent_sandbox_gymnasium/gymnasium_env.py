@@ -34,6 +34,9 @@ from .termination_fn import TerminationFn
 
 logger = logging.getLogger(__name__)
 
+_OBS_CHARSET = frozenset(string.printable)
+_OBS_REPLACEMENT_CHAR = "?"
+
 class SandboxEnv(gym.Env):
     """
     A Gymnasium-compatible environment backed by a Kubernetes Agent Sandbox.
@@ -88,7 +91,9 @@ class SandboxEnv(gym.Env):
         self._step_count           = 0
 
         # Gymnasium spaces — text-native; wrap with TokenizedWrapper for RLlib/SB3
+        # min_length=0 because many commands (e.g. `touch file`) print nothing.
         self.observation_space = spaces.Text(
+            min_length=0,
             max_length=max_obs_length,
             charset=string.printable
         )
@@ -160,6 +165,10 @@ class SandboxEnv(gym.Env):
         if stderr:
             parts.append(f"[stderr]\n{stderr}")
         obs = "\n".join(parts)[: self.max_obs_length]
+        # Command output often contains ANSI colour codes or non-ASCII text.
+        # Replace those characters so the observation stays inside
+        # observation_space. info["stdout"] and info["stderr"] keep the raw text.
+        obs = "".join(c if c in _OBS_CHARSET else _OBS_REPLACEMENT_CHAR for c in obs)
 
         info = {
             "exit_code":  exit_code,

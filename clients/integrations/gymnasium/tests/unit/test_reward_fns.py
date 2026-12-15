@@ -77,3 +77,15 @@ def test_file_created_reward():
 
     # First time file is seen in new task
     assert reward("ls", "test.txt", {}, "new_task") == 1.0
+
+
+def test_file_created_reward_matches_raw_output():
+    reward = FileCreatedReward(target_file="caf\u00e9.txt")
+
+    # The observation has the non-ASCII character replaced; info keeps the raw output.
+    info = {"stdout": "caf\u00e9.txt\n", "stderr": ""}
+    assert reward("ls", "caf?.txt\n", info, "task") == 1.0
+    assert reward("ls", "caf?.txt\n", info, "task") == 0.0
+
+    reward.reset("task")
+    assert reward("ls", "caf?.txt\n", {"stdout": "", "stderr": "caf\u00e9.txt"}, "task") == 1.0

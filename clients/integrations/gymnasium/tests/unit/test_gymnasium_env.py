@@ -228,3 +228,42 @@ def test_env_reset_removes_previous_sandbox_from_client(mock_client):
         namespace="default",
     )
     assert mock_client.create_sandbox.call_count == 2
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "",                          # e.g. `touch file` prints nothing
+        "\x1b[32mPASSED\x1b[0m\n",   # ANSI colour codes
+        "café ✓\n",        # non-ASCII text
+    ],
+)
+def test_env_step_observation_is_in_observation_space(mock_client, mock_sandbox, stdout):
+    mock_sandbox.commands.run.return_value.stdout = stdout
+
+    env = SandboxEnv(
+        reward_fn=MockReward(),
+        termination_fn=MockTermination(),
+        client=mock_client
+    )
+
+    obs, _ = env.reset()
+    assert env.observation_space.contains(obs)
+
+    obs, _, _, _, info = env.step("run")
+
+    assert env.observation_space.contains(obs)
+    assert info["stdout"] == stdout
+
+def test_env_step_replaces_characters_outside_observation_charset(mock_client, mock_sandbox):
+    mock_sandbox.commands.run.return_value.stdout = "\x1b[32mcafé\x1b[0m\n"
+
+    env = SandboxEnv(
+        reward_fn=MockReward(),
+        termination_fn=MockTermination(),
+        client=mock_client
+    )
+
+    env.reset()
+    obs, _, _, _, _ = env.step("run")
+
+    assert obs == "?[32mcaf??[0m\n"

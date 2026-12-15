@@ -92,8 +92,9 @@ Both actions and observations map directly to shell-based inputs and outputs.
 
 - **Action Space**: `gymnasium.spaces.Text(max_length=2048)`.
   The agent submits arbitrary shell commands as strings (e.g., `ls -la`, `python script.py`).
-- **Observation Space**: `gymnasium.spaces.Text(max_length=4096)` (configurable).
+- **Observation Space**: `gymnasium.spaces.Text(min_length=0, max_length=4096, charset=string.printable)` (`max_length` is configurable).
   The output of the executed command. By default, it concatenates `stdout` and `stderr`. `stderr` is marked with `[stderr]` tag.
+  The environment replaces characters outside `string.printable`, such as ANSI escape codes and non-ASCII text, with `?`. The raw output stays in `info["stdout"]` and `info["stderr"]`.
 
 ### `info` Dictionary
 

@@ -148,6 +148,13 @@ func (s *Server) SetReady(ready bool) {
 // grace period, then SIGKILL for stragglers. Ending them also ends their Start
 // streams and Execute calls, unblocking a subsequent grpc GracefulStop.
 func (s *Server) ShutdownProcesses(ctx context.Context) {
+	// An idle daemon has nothing to signal and nothing to wait for, so it must
+	// not pay the grace period. BeginShutdown also refuses any command that
+	// races with this check, so nothing starts between it and process exit.
+	if !s.registry.BeginShutdown() {
+		return
+	}
+
 	s.registry.SignalAll(syscall.SIGTERM)
 
 	select {

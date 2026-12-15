@@ -90,3 +90,28 @@ func TestExitCodeRoundTrip(t *testing.T) {
 	p.SetExitCode(42)
 	require.Equal(t, int32(42), p.ExitCode())
 }
+
+func TestBeginShutdownEmptyRegistry(t *testing.T) {
+	r := NewProcessRegistry()
+	require.False(t, r.BeginShutdown(), "an empty registry has nothing to wait for")
+}
+
+func TestBeginShutdownWithChild(t *testing.T) {
+	r := NewProcessRegistry()
+	cmd := exec.Command("sleep", "30")
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	require.NoError(t, r.StartChild(cmd, cmd.Start))
+	t.Cleanup(func() { _ = r.WaitChild(cmd) })
+
+	require.True(t, r.BeginShutdown(), "a recorded child has to be waited for")
+	r.SignalAll(syscall.SIGKILL)
+}
+
+func TestStartChildRefusedAfterShutdown(t *testing.T) {
+	r := NewProcessRegistry()
+	require.False(t, r.BeginShutdown())
+
+	cmd := exec.Command("true")
+	err := r.StartChild(cmd, cmd.Start)
+	require.ErrorIs(t, err, ErrShuttingDown)
+}

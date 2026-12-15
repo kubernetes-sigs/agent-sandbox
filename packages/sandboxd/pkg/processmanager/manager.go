@@ -15,6 +15,7 @@
 package processmanager
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -28,10 +29,17 @@ type ProcessRegistry struct {
 	pidCounter atomic.Int32
 
 	// childMu guards children, which counts the OS PIDs that StartChild
-	// started and WaitChild has not yet collected.
+	// started and WaitChild has not yet collected, and closing.
 	childMu  sync.Mutex
 	children map[int]int
+	// closing is set by BeginShutdown. StartChild refuses new children once
+	// it is set, so nothing can be started between shutdown finding the
+	// registry empty and the process exiting.
+	closing bool
 }
+
+// ErrShuttingDown is returned by StartChild once BeginShutdown has run.
+var ErrShuttingDown = errors.New("sandboxd is shutting down")
 
 // NewProcessRegistry returns an empty registry.
 func NewProcessRegistry() *ProcessRegistry {
@@ -68,6 +76,16 @@ func (r *ProcessRegistry) Remove(pid int32) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.processes, pid)
+}
+
+// BeginShutdown closes the registry to new children and reports whether any
+// child was still recorded. A daemon with none has nothing to signal or wait
+// for, so the caller can skip the child grace period.
+func (r *ProcessRegistry) BeginShutdown() bool {
+	r.childMu.Lock()
+	defer r.childMu.Unlock()
+	r.closing = true
+	return len(r.children) > 0
 }
 
 // SignalAll sends sig to the process group of every child recorded by

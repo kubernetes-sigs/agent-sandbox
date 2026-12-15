@@ -11,6 +11,7 @@ CRDs are bundled in the `crds/` directory and are installed automatically by Hel
 helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
   --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version>
 ```
 
@@ -22,6 +23,7 @@ Extensions add support for `SandboxWarmPool`, `SandboxTemplate`, and `SandboxCla
 helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
   --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version> \
   --set controller.extensions=true
 ```
@@ -160,6 +162,8 @@ topologySpreadConstraints:
 ```bash
 helm upgrade --install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
+  --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version> \
   -f ha-values.yaml
 ```
@@ -174,6 +178,7 @@ To let the Prometheus Operator both scrape the controller and load the chart's s
 helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
   --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version> \
   --set metrics.serviceMonitor.enabled=true \
   --set metrics.prometheusRule.enabled=true \

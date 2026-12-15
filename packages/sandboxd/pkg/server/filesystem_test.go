@@ -2077,3 +2077,51 @@ func TestExtractTarCaps(t *testing.T) {
 		})
 	}
 }
+
+func TestDanglingSymlinkEscapeRejected(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	outside := filepath.Join(base, "outside")
+	require.NoError(t, os.MkdirAll(root, 0o755))
+	require.NoError(t, os.MkdirAll(outside, 0o755))
+	require.NoError(t, os.Symlink(filepath.Join(outside, "missing"), filepath.Join(root, "escape")))
+
+	srv := NewRESTServer(root, "SANDBOX_", logr.Discard())
+	h := srv.Handler()
+
+	// Reading, appending, creating a directory, or extracting a tar through an escaping
+	// dangling symlink must all return 403 Forbidden rather than 404/409/500.
+	rec := doRequest(h, http.MethodGet, "/v1/files/escape", nil, nil)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	rec = doRequest(h, http.MethodPut, "/v1/files/escape?append=true", []byte("data"), nil)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	rec = doRequest(h, http.MethodPut, "/v1/files/escape?type=directory", nil, nil)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	var tarBuf bytes.Buffer
+	tw := tar.NewWriter(&tarBuf)
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name:     "out",
+		Typeflag: tar.TypeSymlink,
+		Linkname: filepath.Join(outside, "missing-dir"),
+	}))
+	payload := []byte("escaped")
+	require.NoError(t, tw.WriteHeader(&tar.Header{
+		Name:     "out/file.txt",
+		Typeflag: tar.TypeReg,
+		Mode:     0o644,
+		Size:     int64(len(payload)),
+	}))
+	_, err := tw.Write(payload)
+	require.NoError(t, err)
+	require.NoError(t, tw.Close())
+
+	rec = doRequest(h, http.MethodPut, "/v1/files/unpack?extract=tar", tarBuf.Bytes(), nil)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	// Deleting the dangling symlink itself still succeeds without following it.
+	rec = doRequest(h, http.MethodDelete, "/v1/files/escape", nil, nil)
+	require.Equal(t, http.StatusNoContent, rec.Code)
+}

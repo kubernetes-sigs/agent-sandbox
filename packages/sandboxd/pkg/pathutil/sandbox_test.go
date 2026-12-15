@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -228,4 +229,63 @@ func TestSanitizeEntryPathRootAndTraversal(t *testing.T) {
 	got, err := SanitizeEntryPath(root, "sub/dir/new.txt")
 	require.NoError(t, err)
 	require.Equal(t, filepath.Join(resolvedRoot, "sub", "dir", "new.txt"), got)
+}
+
+func TestSanitizePathDanglingSymlink(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	outside := filepath.Join(base, "outside")
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "sub", "nested"), 0o755))
+	require.NoError(t, os.MkdirAll(outside, 0o755))
+
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	require.NoError(t, err)
+
+	// Direct absolute and relative dangling symlinks pointing outside root.
+	require.NoError(t, os.Symlink(filepath.Join(outside, "missing.txt"), filepath.Join(root, "abs-escape")))
+	require.NoError(t, os.Symlink(filepath.Join("..", "outside", "missing.txt"), filepath.Join(root, "rel-escape")))
+	// Dangling symlink pointing to a missing directory outside root.
+	require.NoError(t, os.Symlink(filepath.Join(outside, "missing-dir"), filepath.Join(root, "dir-escape")))
+	// Chained dangling symlinks where the final target escapes root.
+	require.NoError(t, os.Symlink("abs-escape", filepath.Join(root, "chain-escape")))
+	// Relative dangling symlink inside a symlinked directory must resolve relative to the real directory.
+	require.NoError(t, os.Symlink(filepath.Join("sub", "nested"), filepath.Join(root, "alias")))
+	require.NoError(t, os.Symlink(filepath.Join("..", "..", "..", "outside", "from-nested.txt"), filepath.Join(root, "sub", "nested", "rel-nested-escape")))
+	// Dangling symlink traversing an existing escaping symlink before ".." must not collapse lexically.
+	require.NoError(t, os.Symlink(outside, filepath.Join(root, "out-dir")))
+	require.NoError(t, os.Symlink("out-dir"+string(os.PathSeparator)+".."+string(os.PathSeparator)+"sibling-missing.txt", filepath.Join(root, "dotdot-escape")))
+
+	for _, p := range []string{
+		"abs-escape",
+		"rel-escape",
+		"dir-escape/sub/new.txt",
+		"chain-escape",
+		"alias/rel-nested-escape",
+		"dotdot-escape",
+	} {
+		_, err := SanitizePath(root, p)
+		require.ErrorIs(t, err, ErrPathEscapes, "dangling symlink path %q should be rejected", p)
+	}
+
+	// In-root dangling symlinks resolve to their confined target path.
+	require.NoError(t, os.Symlink(filepath.Join("sub", "new.txt"), filepath.Join(root, "inroot-dangling")))
+	got, err := SanitizePath(root, "inroot-dangling")
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(resolvedRoot, "sub", "new.txt"), got)
+
+	// Self-referencing dangling symlink cycles must fail with ELOOP rather than looping forever.
+	// "missing-dir/../dangling-loop" forces EvalSymlinks to return ErrNotExist first so the
+	// fallback resolver's hop limit is exercised directly.
+	require.NoError(t, os.Symlink("missing-dir"+string(os.PathSeparator)+".."+string(os.PathSeparator)+"dangling-loop", filepath.Join(root, "dangling-loop")))
+	_, err = SanitizePath(root, "dangling-loop")
+	require.ErrorIs(t, err, syscall.ELOOP)
+
+	// SanitizeEntryPath still keeps a final dangling symlink unresolved so it can be removed,
+	// while rejecting paths beneath an escaping dangling parent.
+	gotEntry, err := SanitizeEntryPath(root, "abs-escape")
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(resolvedRoot, "abs-escape"), gotEntry)
+
+	_, err = SanitizeEntryPath(root, "dir-escape/child.txt")
+	require.ErrorIs(t, err, ErrPathEscapes)
 }

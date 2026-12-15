@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // ErrPathEscapes is returned when a user-supplied path resolves outside the
@@ -43,28 +44,15 @@ func SanitizePath(rootDir, userPath string) (string, error) {
 		return "", err
 	}
 
-	// Resolve symlinks. If the joined path doesn't exist yet (e.g. Write or
-	// MkdirAll targets), walk up to the nearest existing ancestor to resolve
-	// symlinks, re-attaching the not-yet-existing suffix lexically.
+	// Resolve symlinks. When the path or a symlink target does not exist yet,
+	// walk component by component so dangling symlinks are still followed and
+	// confined instead of treated as ordinary missing entries.
 	resolved, err := filepath.EvalSymlinks(joined)
 	if err != nil {
 		if os.IsNotExist(err) {
-			ancestor := joined
-			var suffix []string
-			for {
-				suffix = append([]string{filepath.Base(ancestor)}, suffix...)
-				ancestor = filepath.Dir(ancestor)
-				resolvedAncestor, aErr := filepath.EvalSymlinks(ancestor)
-				if aErr == nil {
-					resolved = filepath.Join(append([]string{resolvedAncestor}, suffix...)...)
-					break
-				}
-				if !os.IsNotExist(aErr) {
-					return "", fmt.Errorf("failed to evaluate symlinks: %w", aErr)
-				}
-				if ancestor == filepath.Dir(ancestor) {
-					return "", fmt.Errorf("access denied: path %q: %w", userPath, ErrPathEscapes)
-				}
+			resolved, err = evalSymlinksAllowMissing(joined)
+			if err != nil {
+				return "", fmt.Errorf("failed to evaluate symlinks: %w", err)
 			}
 		} else {
 			return "", fmt.Errorf("failed to evaluate symlinks: %w", err)
@@ -143,4 +131,76 @@ func dirPrefix(dir string) string {
 		return dir
 	}
 	return dir + string(os.PathSeparator)
+}
+
+// maxSymlinkHops matches POSIX SYMLOOP_MAX / Linux MAXSYMLINKS to bound
+// dangling symlink chains and break self-referencing cycles (e.g. a -> a/x).
+const maxSymlinkHops = 40
+
+// evalSymlinksAllowMissing resolves symlinks in absPath component by component,
+// expanding symlinks even when their targets do not exist on disk.
+func evalSymlinksAllowMissing(absPath string) (string, error) {
+	vol := filepath.VolumeName(absPath)
+	resolved := vol + string(os.PathSeparator)
+	rest := strings.TrimPrefix(absPath[len(vol):], string(os.PathSeparator))
+
+	var parts []string
+	if rest != "" {
+		parts = strings.Split(rest, string(os.PathSeparator))
+	}
+
+	hops := 0
+	for len(parts) > 0 {
+		part := parts[0]
+		parts = parts[1:]
+
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			resolved = filepath.Dir(resolved)
+			continue
+		}
+
+		next := filepath.Join(resolved, part)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			if os.IsNotExist(err) {
+				resolved = next
+				continue
+			}
+			return "", err
+		}
+
+		if fi.Mode()&os.ModeSymlink != 0 {
+			hops++
+			if hops > maxSymlinkHops {
+				return "", syscall.ELOOP
+			}
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			var targetParts []string
+			if filepath.IsAbs(target) {
+				tVol := filepath.VolumeName(target)
+				resolved = tVol + string(os.PathSeparator)
+				trimmed := strings.TrimPrefix(target[len(tVol):], string(os.PathSeparator))
+				if trimmed != "" {
+					targetParts = strings.Split(trimmed, string(os.PathSeparator))
+				}
+			} else {
+				targetParts = strings.Split(target, string(os.PathSeparator))
+			}
+			parts = append(targetParts, parts...)
+			continue
+		}
+
+		if !fi.IsDir() && len(parts) > 0 {
+			return "", syscall.ENOTDIR
+		}
+		resolved = next
+	}
+
+	return resolved, nil
 }

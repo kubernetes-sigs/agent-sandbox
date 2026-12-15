@@ -451,7 +451,7 @@ func TestReconcilePool_MissingTemplate(t *testing.T) {
 		require.NoError(t, r.Create(ctx, template))
 		requeue, err := r.reconcilePool(ctx, pool)
 		require.NoError(t, err)
-		require.Positive(t, requeue, "deleting an orphan sends no owner event to the pool")
+		require.Equal(t, orphanDeletionRequeueDelay, requeue, "recheck promptly after deleting a stale orphan")
 		list := &sandboxv1beta1.SandboxList{}
 		require.NoError(t, r.List(ctx, list))
 		require.Empty(t, list.Items, "the orphan occupies capacity until its deletion is observed")

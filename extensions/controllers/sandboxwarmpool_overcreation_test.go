@@ -394,7 +394,7 @@ func TestReconcilePool_OrphanTerminatingCountsAgainstTarget(t *testing.T) {
 
 	result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: poolKey})
 	require.NoError(t, err)
-	require.Positive(t, result.RequeueAfter, "the pool needs to observe the orphan leaving capacity")
+	require.Equal(t, 10*time.Second, result.RequeueAfter, "poll less often while a finalizer delays deletion")
 	require.True(t, r.exp().SatisfiedExpectations(poolKey))
 
 	var sandboxes sandboxv1beta1.SandboxList

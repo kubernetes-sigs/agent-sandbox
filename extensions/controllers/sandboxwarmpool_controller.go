@@ -74,8 +74,10 @@ const (
 	// pool much sooner; this only guards against lost events.
 	expectationsPendingRequeueDelay = 30 * time.Second
 
-	// An orphan's deletion does not enqueue a pool through the owner watch.
-	orphanDeletionRequeueDelay = 2 * time.Second
+	// The owner watch misses orphan deletions. Check promptly after a delete,
+	// then poll less often if a finalizer keeps the orphan terminating.
+	orphanDeletionRequeueDelay    = 2 * time.Second
+	terminatingOrphanRequeueDelay = 10 * time.Second
 
 	// DefaultUnschedulableRecheckInterval is the rate-limited retry interval
 	// for a pool holding unschedulable or scheduling-gated sandboxes instead of
@@ -540,7 +542,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	// inactiveReplicas counts members that cannot enter active status or delete
 	// paths but still occupy capacity: terminating members and unadopted
 	// orphans.
-	activeSandboxes, inactiveReplicas, orphanPending, allErrors := r.filterActiveSandboxes(ctx, poolKey, warmPool, sandboxList.Items, template, currentPodTemplateHash, currentSandboxBlueprintHash, tmplErr)
+	activeSandboxes, inactiveReplicas, orphanRequeueAfter, allErrors := r.filterActiveSandboxes(ctx, poolKey, warmPool, sandboxList.Items, template, currentPodTemplateHash, currentSandboxBlueprintHash, tmplErr)
 
 	now := r.clockNow()
 	var healthySandboxes []sandboxv1beta1.Sandbox
@@ -821,9 +823,9 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 
 	// Orphans occupy capacity until we can check their blueprint or observe
 	// their deletion. The owner watch only covers pool-owned Sandboxes.
-	waitingForOrphan := orphanPending && currentReplicas < desiredReplicas
+	waitingForOrphan := orphanRequeueAfter > 0 && currentReplicas < desiredReplicas
 	if waitingForOrphan && tmplErr == nil {
-		requeueAfter = minNonZeroDuration(requeueAfter, orphanDeletionRequeueDelay)
+		requeueAfter = minNonZeroDuration(requeueAfter, orphanRequeueAfter)
 	}
 
 	// A full pool needs no template until it must create or adopt a member.
@@ -1053,13 +1055,13 @@ func setWarmLaunchTypeLabelIfNeeded(sb *sandboxv1beta1.Sandbox) bool {
 // deleted but whose deletion the cache has not observed yet, stale members that
 // could not be deleted, and orphans that could not be adopted. Non-active
 // members are excluded from status and delete paths, but the create path must
-// count them against spec.replicas (#1215). The boolean reports whether an
-// orphan is waiting for template validation or deletion.
-func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, poolKey types.NamespacedName, warmPool *extensionsv1beta1.SandboxWarmPool, sandboxes []sandboxv1beta1.Sandbox, template *extensionsv1beta1.SandboxTemplate, currentPodTemplateHash, currentSandboxBlueprintHash string, tmplErr error) ([]sandboxv1beta1.Sandbox, int32, bool, error) {
+// count them against spec.replicas (#1215). The duration gives the earliest
+// recheck for an orphan waiting on template validation or deletion.
+func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, poolKey types.NamespacedName, warmPool *extensionsv1beta1.SandboxWarmPool, sandboxes []sandboxv1beta1.Sandbox, template *extensionsv1beta1.SandboxTemplate, currentPodTemplateHash, currentSandboxBlueprintHash string, tmplErr error) ([]sandboxv1beta1.Sandbox, int32, time.Duration, error) {
 	logger := log.FromContext(ctx)
 	var activeSandboxes []sandboxv1beta1.Sandbox
 	inactiveReplicas := int32(0)
-	var orphanPending bool
+	var orphanRequeueAfter time.Duration
 	var allErrors error
 
 	vettedHashes := make(map[string]bool)
@@ -1092,9 +1094,9 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 
 		// OnReplenish keeps existing members even after a template change.
 		// Check the blueprint before a Claim can take this Sandbox.
-		if isOrphan && (tmplErr != nil || !sb.DeletionTimestamp.IsZero()) {
+		if isOrphan && tmplErr != nil {
 			inactiveReplicas++
-			orphanPending = true
+			orphanRequeueAfter = missingTemplateRequeueDelay
 			continue
 		}
 
@@ -1103,8 +1105,11 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 			// they still occupy capacity until fully gone: count them so
 			// create gating cannot balloon the population while deletes lag
 			// (#1215).
-			if isControlledByPool {
+			if isControlledByPool || isOrphan {
 				inactiveReplicas++
+			}
+			if isOrphan {
+				orphanRequeueAfter = minNonZeroDuration(orphanRequeueAfter, terminatingOrphanRequeueDelay)
 			}
 			continue
 		}
@@ -1156,7 +1161,7 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 					err = r.deletePoolSandbox(ctx, &sb)
 				} else {
 					err = r.Delete(ctx, &sb)
-					orphanPending = true
+					orphanRequeueAfter = minNonZeroDuration(orphanRequeueAfter, orphanDeletionRequeueDelay)
 				}
 				if err != nil {
 					if isControlledByPool {
@@ -1222,7 +1227,7 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 		// in this pass.
 		activeSandboxes = append(activeSandboxes, sb)
 	}
-	return activeSandboxes, inactiveReplicas, orphanPending, allErrors
+	return activeSandboxes, inactiveReplicas, orphanRequeueAfter, allErrors
 }
 
 // applyPoolPodMetadata adds the labels and annotations the pool sets on every pool sandbox

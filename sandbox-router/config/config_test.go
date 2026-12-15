@@ -733,3 +733,31 @@ func TestValidate(t *testing.T) {
 		})
 	}
 }
+
+func TestBaselineSnapshotReflectsOTelEnvAutoEnable(t *testing.T) {
+	newFlagSet := func() *flag.FlagSet {
+		c := Defaults()
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		fs.SetOutput(&strings.Builder{})
+		RegisterFlags(fs, &c, fakeEnv(nil))
+		return fs
+	}
+
+	// No endpoint: the baseline carries the registered defaults.
+	fs := newFlagSet()
+	base := BaselineSnapshot(fs, fakeEnv(nil))
+	if base["enable-tracing"] != "false" || base["enable-otel-metrics"] != "false" {
+		t.Fatalf("baseline without endpoint: %v", base)
+	}
+
+	// OTLP endpoint set: the baseline reflects auto-enable, and the flag itself
+	// is not modified or marked explicit.
+	fs = newFlagSet()
+	base = BaselineSnapshot(fs, fakeEnv(map[string]string{EnvOTLPEndpoint: "http://collector:4317"}))
+	if base["enable-tracing"] != "true" || base["enable-otel-metrics"] != "true" {
+		t.Fatalf("baseline with endpoint: %v", base)
+	}
+	if fs.Lookup("enable-tracing").Value.String() != "false" {
+		t.Fatal("BaselineSnapshot must not modify the flag")
+	}
+}

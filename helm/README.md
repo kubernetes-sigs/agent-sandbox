@@ -159,8 +159,12 @@ topologySpreadConstraints:
         app.kubernetes.io/instance: agent-sandbox  # your Helm release name
 ```
 
+For an existing release, add `-f ha-values.yaml` to the [upgrade command](#upgrading). Use the original release namespace and keep `--reuse-values` to preserve `namespace.create`. If you change it from `true` to `false`, Helm can delete the namespace and everything in it.
+
+For a new release, run the following command.
+
 ```bash
-helm upgrade --install agent-sandbox ./helm/ \
+helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
   --create-namespace \
   --set namespace.create=false \

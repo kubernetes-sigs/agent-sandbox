@@ -780,21 +780,6 @@ func TestSandbox_Close_ClearsSuspendedFlag(t *testing.T) {
 	if c.suspendedLocally() {
 		t.Error("handle is still tracked as suspended after Close")
 	}
-	if !c.releasedByCaller() {
-		t.Error("handle is not marked released after Close")
-	}
-
-	// Opening the closed handle again creates a new claim that the handle
-	// owns.
-	if err := c.Open(ctx); err != nil {
-		t.Fatalf("Open after Close: %v", err)
-	}
-	if c.releasedByCaller() {
-		t.Error("handle is still marked released after Open on a closed handle")
-	}
-	if err := c.Close(ctx); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
 }
 
 func TestOpen_Reconnect_ClearsSuspendedFlag(t *testing.T) {

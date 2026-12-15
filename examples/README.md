@@ -2,6 +2,8 @@
 
 This directory contains examples of how to use the Agent Sandbox. Each subdirectory contains a different example.
 
+To add or change an example, read [CONTRIBUTING.md](CONTRIBUTING.md) first. It says what belongs here, what every example needs, and when the project removes one.
+
 - [**agent-sandbox-gymnasium**](./agent-sandbox-gymnasium): A Gymnasium environment backed by Agent Sandbox warm pools for RL agent training and evaluation.
 - [**agent-sandbox-rl**](./agent-sandbox-rl): Generic, multi-cluster batch orchestration for running SWE-bench-style RL/eval workloads on Agent Sandbox warm pools. Includes a namespace-wide `NetworkPolicy` example for fleets with many templates.
 - [**agents-net-dra**](./agents-net-dra): Confine `Sandbox` and `SandboxWarmPool` egress to an mTLS Policy Enforcement Point with [`dra.agents.net`](https://github.com/aojea/agents.net) and DRA, without sidecars or `HTTP_PROXY`.
@@ -48,11 +50,11 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 - [**podsnapshot-golden-warmpool**](./podsnapshot-golden-warmpool): Golden-snapshot warm pools on GKE — snapshot one primed sandbox (memory + filesystem) and every pool member pre-warmed afterward boots already restored from it, so claims adopt pre-initialized sandboxes.
 - [**policy**](./policy): Examples of restricting sandboxes with admission policies (`ValidatingAdmissionPolicy`, Kyverno, OPA Gatekeeper), template-managed network policies, and client-side command governance.
 - [**python-runtime-sandbox**](./python-runtime-sandbox): An example of a Python runtime sandbox.
-- [**router-scoped-mcp-sandbox**](./router-scoped-mcp-sandbox): An MCP server reached through sandbox-router's scoped-token authorizer — the agent holds a token bound to one sandbox, never a K8s credential or a third-party gateway.
 - [**python-sdk-quickstart**](./python-sdk-quickstart): A quickstart for the Python SDK: create a sandbox, run commands, and manage files without Kubernetes primitives.
 - [**quickstart**](./quickstart): An end-to-end getting-started walkthrough — controller install, warm pool, router, and SDK test client — plus gVisor and Kata isolation variants.
 - [**ray-integration**](./ray-integration): An example of integrating Ray with agent-sandbox for secure Proxy Execution during Agentic Reinforcement Learning (RL) training.
 - [**recall-memory**](./recall-memory): An example of agent memory that outlives the sandbox. Each sandbox trades its projected service account token for a short-lived key to a memory server, scoped to its SandboxClaim.
+- [**router-scoped-mcp-sandbox**](./router-scoped-mcp-sandbox): An MCP server reached through sandbox-router's scoped-token authorizer — the agent holds a token bound to one sandbox, never a K8s credential or a third-party gateway.
 - [**sandbox-headlamp-plugin**](./sandbox-headlamp-plugin): Inspect Agent Sandbox resources in Headlamp with a read-only plugin.
 - [**sandbox-ksa**](./sandbox-ksa): Examples of a sandbox with a service account, namespace, and a basic sandbox.
 - [**sandbox-router-grpc**](./sandbox-router-grpc): An example of calling sandboxd's gRPC API through the sandbox-router with sandboxd's generated Go client, over plaintext h2c or over TLS through Envoy Gateway.

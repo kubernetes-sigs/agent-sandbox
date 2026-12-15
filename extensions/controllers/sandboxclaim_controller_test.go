@@ -8686,6 +8686,155 @@ func newPoolCandidateSandbox(name string) *sandboxv1beta1.Sandbox {
 	}
 }
 
+func TestSandboxClaimMetadataConflict(t *testing.T) {
+	const key = "sandbox.users.io/profile"
+	const assigned = extensionsv1beta1.AssignedSandboxNameAnnotation
+	for _, tc := range []struct {
+		name                  string
+		warm                  bool
+		pending               bool
+		changeClaimOnConflict bool
+	}{
+		{name: "cold path label conflict"},
+		{name: "fresh warm adoption", warm: true},
+		{name: "pending warm adoption", warm: true, pending: true},
+		{name: "claim changes during assignment write", warm: true, changeClaimOnConflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := newScheme(t)
+			claim, template, pool, _ := newOptimisticLockTestObjects()
+			candidate := newPoolCandidateSandbox("pool-sb-1")
+			claim.Annotations = nil
+			if tc.pending {
+				claim.Annotations = map[string]string{assigned: candidate.Name}
+			}
+			if !tc.warm {
+				template.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{key: "template"}
+				claim.Spec.AdditionalPodMetadata.Labels = map[string]string{key: "different"}
+			} else {
+				template.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{key: "template"}
+				claim.Spec.AdditionalPodMetadata.Annotations = map[string]string{key: "different"}
+				if tc.changeClaimOnConflict {
+					claim.Spec.AdditionalPodMetadata.Annotations[key] = "template"
+				}
+			}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+			objects := []client.Object{claim, template, pool}
+			warmQueue := queue.NewSimpleSandboxQueue()
+			if tc.warm {
+				objects = append(objects, candidate)
+				warmQueue.Add(queue.GetNamespacedWarmPoolName(pool.Namespace, pool.Name),
+					queue.SandboxKey{Namespace: candidate.Namespace, Name: candidate.Name})
+			}
+			rawClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(objects...).
+				WithStatusSubresource(claim).
+				Build()
+
+			assignmentWrites := 0
+			cachedClient := interceptor.NewClient(rawClient, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if updated, ok := obj.(*extensionsv1beta1.SandboxClaim); ok && updated.Annotations[assigned] == candidate.Name {
+						assignmentWrites++
+						if tc.changeClaimOnConflict && assignmentWrites == 1 {
+							// Race the assignment with a spec edit. The stale update will get a 409.
+							var fresh extensionsv1beta1.SandboxClaim
+							require.NoError(t, c.Get(ctx, req.NamespacedName, &fresh))
+							fresh.Spec.AdditionalPodMetadata.Annotations[key] = "different"
+							fresh.Generation++
+							require.NoError(t, c.Update(ctx, &fresh))
+						}
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+			reconciler := &SandboxClaimReconciler{
+				Client: cachedClient, APIReader: rawClient, Scheme: scheme,
+				WarmSandboxQueue: warmQueue, Tracer: asmetrics.NewNoOp(),
+			}
+			result, err := reconciler.Reconcile(ctx, req)
+			if tc.changeClaimOnConflict {
+				require.NoError(t, err)
+				require.Equal(t, 1, assignmentWrites)
+				// The spec update enqueues the new generation.
+				result, err = reconciler.Reconcile(ctx, req)
+			} else {
+				require.Zero(t, assignmentWrites)
+			}
+			require.NoError(t, err)
+			require.True(t, result.IsZero())
+			var actual extensionsv1beta1.SandboxClaim
+			require.NoError(t, rawClient.Get(ctx, req.NamespacedName, &actual))
+			require.Empty(t, actual.Status.SandboxStatus.Name)
+			if tc.pending {
+				require.Equal(t, candidate.Name, actual.Annotations[assigned])
+			} else {
+				require.NotContains(t, actual.Annotations, assigned)
+			}
+			ready := meta.FindStatusCondition(actual.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			require.Equal(t, metav1.ConditionFalse, ready.Status)
+			require.Equal(t, "InvalidMetadata", ready.Reason)
+			require.Contains(t, ready.Message, key)
+
+			var sandboxes sandboxv1beta1.SandboxList
+			require.NoError(t, rawClient.List(ctx, &sandboxes, client.InNamespace(claim.Namespace)))
+			if tc.warm {
+				require.Len(t, sandboxes.Items, 1)
+				require.True(t, metav1.IsControlledBy(&sandboxes.Items[0], pool))
+				// Fixing the Claim lets it adopt the same candidate.
+				actual.Spec.AdditionalPodMetadata.Annotations[key] = "template"
+				require.NoError(t, rawClient.Update(ctx, &actual))
+				_, err := reconciler.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, rawClient.Get(ctx, req.NamespacedName, &actual))
+				require.Equal(t, candidate.Name, actual.Status.SandboxStatus.Name)
+			} else {
+				require.Empty(t, sandboxes.Items)
+			}
+		})
+	}
+}
+
+func TestSandboxClaimAdoptionMetadataWithoutTemplate(t *testing.T) {
+	const key = "sandbox.users.io/profile"
+	const assigned = extensionsv1beta1.AssignedSandboxNameAnnotation
+	ctx := context.Background()
+	scheme := newScheme(t)
+	claim, template, pool, _ := newOptimisticLockTestObjects()
+	candidate := newPoolCandidateSandbox(claim.Annotations[assigned])
+	candidate.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{key: "old"}
+	claim.Spec.AdditionalPodMetadata.Labels = map[string]string{key: "new"}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(claim).
+		WithObjects(claim, pool, candidate).Build()
+	r := &SandboxClaimReconciler{
+		Client: c, APIReader: c, Scheme: scheme,
+		WarmSandboxQueue: queue.NewSimpleSandboxQueue(), Tracer: asmetrics.NewNoOp(),
+	}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+
+	var actual extensionsv1beta1.SandboxClaim
+	require.NoError(t, c.Get(ctx, req.NamespacedName, &actual))
+	ready := meta.FindStatusCondition(actual.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, "TemplateNotFound", ready.Reason)
+	require.Equal(t, candidate.Name, actual.Annotations[assigned])
+
+	// The pending adoption can finish once the template allows the requested value.
+	template.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{key: "new"}
+	require.NoError(t, c.Create(ctx, template))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, req.NamespacedName, &actual))
+	require.Equal(t, candidate.Name, actual.Status.SandboxStatus.Name)
+}
+
 // TestSandboxClaimAdoptionCompletionConflictDoesNotSwitchCandidates pins the
 // no-flip invariant: a 409 on the adoption patch is resolved on the SAME
 // candidate, never by switching to the next one mid-pass (measured: stale

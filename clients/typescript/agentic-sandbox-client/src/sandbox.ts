@@ -45,9 +45,11 @@ import {
   SANDBOX_API_GROUP,
   SANDBOX_API_VERSION,
   SANDBOX_PLURAL_NAME,
+  TERMINAL_CLAIM_READY_REASONS,
 } from "./constants.js";
 import {
   isK8s404,
+  SandboxClaimFailedError,
   SandboxClosedError,
   SandboxConnectionError,
   SandboxdApiError,
@@ -215,6 +217,34 @@ export function findReadyCondition(
   obj: Record<string, unknown> | undefined,
 ): Record<string, string> | undefined {
   return readConditions(obj).find((c) => c.type === "Ready");
+}
+
+// A newer spec may already fix a failure from an older generation.
+export function currentNotReady(
+  obj: Record<string, unknown> | undefined,
+): Record<string, string> | undefined {
+  const ready = findReadyCondition(obj);
+  if (ready?.status !== "False") return undefined;
+  const generation = (obj?.metadata as Record<string, unknown>)?.generation;
+  const observed = Number(ready.observedGeneration ?? 0);
+  if (observed && typeof generation === "number" && observed < generation) {
+    return undefined;
+  }
+  return ready;
+}
+
+// The Sandbox can fail after its claim has already resolved to a name.
+export function sandboxTerminalFailure(
+  obj: Record<string, unknown> | undefined,
+  sandboxName: string,
+): SandboxClaimFailedError | undefined {
+  const ready = currentNotReady(obj);
+  if (!ready || !TERMINAL_CLAIM_READY_REASONS.has(ready.reason)) {
+    return undefined;
+  }
+  return new SandboxClaimFailedError(
+    `Sandbox '${sandboxName}' failed with terminal reason ${ready.reason}: ${ready.message ?? ""}`,
+  );
 }
 
 /**
@@ -1114,6 +1144,8 @@ export class Sandbox {
       const obj = await this.abortable(signal, this.readLiveSandbox(uid));
       if (signal.aborted) throw signal.reason;
       if (done(obj)) return obj;
+      const failure = sandboxTerminalFailure(obj, this.sandboxName);
+      if (failure) throw failure;
       const remaining = budget.deadline - Date.now();
       if (remaining <= 0) {
         throw new SandboxTimeoutError(
@@ -1124,6 +1156,7 @@ export class Sandbox {
       const result = await watchSandboxOnce<
         | { obj: Record<string, unknown> }
         | { error: Error }
+        | { failure: SandboxClaimFailedError }
         | "recheck"
         | "closed"
       >({
@@ -1149,12 +1182,15 @@ export class Sandbox {
           ) {
             return "recheck";
           }
-          return done(event) ? { obj: event } : undefined;
+          if (done(event)) return { obj: event };
+          const failure = sandboxTerminalFailure(event, this.sandboxName);
+          return failure ? { failure } : undefined;
         },
       });
       if (result === "recheck") continue;
       if (result !== "closed") {
         if ("obj" in result) return result.obj;
+        if ("failure" in result) throw result.failure;
         throw new SandboxError(
           `Failed to watch Sandbox '${this.sandboxName}' in namespace '${this.namespace}'.`,
           { cause: result.error },

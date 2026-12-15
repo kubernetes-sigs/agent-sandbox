@@ -41,11 +41,13 @@ import { resolveLogger } from "./logger.js";
 import { MetricsManager } from "./metrics.js";
 import type { ResolvedSandboxdOptions, SandboxInit } from "./sandbox.js";
 import {
+  currentNotReady,
   findReadyCondition,
   isWatchCleanClose,
   normalizeSandboxdOptions,
   raceWithTimeout,
   Sandbox,
+  sandboxTerminalFailure,
   watchSandboxOnce,
 } from "./sandbox.js";
 import type { Tracer } from "./trace-manager.js";
@@ -275,23 +277,6 @@ function buildClaimSpecExtras(
 }
 
 /**
- * Returns the Ready=False condition, or undefined if Ready is absent, not
- * False, or describes an older generation than metadata.generation.
- */
-function currentNotReady(
-  obj: Record<string, unknown> | undefined,
-): Record<string, string> | undefined {
-  const ready = findReadyCondition(obj);
-  if (ready?.status !== "False") return undefined;
-  const generation = (obj?.metadata as Record<string, unknown>)?.generation;
-  const observed = Number(ready.observedGeneration ?? 0);
-  if (observed && typeof generation === "number" && observed < generation) {
-    return undefined;
-  }
-  return ready;
-}
-
-/**
  * Throws a typed error when the SandboxClaim reports, for its current
  * generation, a failure the controller will not recover from on its own
  * (TemplateNotFound, WarmPoolNotFound, or any TERMINAL_CLAIM_READY_REASONS
@@ -315,23 +300,6 @@ function inspectClaimConditions(claim: Record<string, unknown>): void {
       `SandboxClaim failed with terminal reason ${cond.reason}: ${cond.message ?? ""}`,
     );
   }
-}
-
-/**
- * The claim wait stops once the claim names its Sandbox, which can be before
- * the claim forwards the Sandbox's terminal reasons, so check them here.
- */
-function sandboxTerminalFailure(
-  obj: Record<string, unknown> | undefined,
-  sandboxName: string,
-): SandboxClaimFailedError | undefined {
-  const ready = currentNotReady(obj);
-  if (!ready || !TERMINAL_CLAIM_READY_REASONS.has(ready.reason)) {
-    return undefined;
-  }
-  return new SandboxClaimFailedError(
-    `Sandbox '${sandboxName}' failed with terminal reason ${ready.reason}: ${ready.message ?? ""}`,
-  );
 }
 
 function isValidDNSLabel(s: string): boolean {

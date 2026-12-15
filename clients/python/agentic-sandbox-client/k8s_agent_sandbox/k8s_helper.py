@@ -360,6 +360,13 @@ class K8sHelper:
                                 w.stop()
                                 pod_ips = status.get('podIPs', [])
                                 return select_pod_ip(pod_ips)
+                        not_ready = current_not_ready(sandbox_object)
+                        if not_ready is not None and not_ready.get("reason") in TERMINAL_CLAIM_READY_REASONS:
+                            w.stop()
+                            raise SandboxClaimFailedError(
+                                f"Sandbox '{name}' failed with terminal reason "
+                                f"{not_ready['reason']}: {not_ready.get('message', '')}"
+                            )
                     elif event["type"] == "DELETED":
                         logger.error(f"Sandbox {name} was deleted before becoming {description}.")
                         w.stop()

@@ -433,8 +433,9 @@ function readSandbox(
  * Loads the ambient Kubernetes configuration, failing fast when there is none:
  * loadFromDefault() otherwise falls back to http://localhost:8080 and every
  * later call would fail with a connection error instead of a clear message.
+ * @internal Shared with the GKE snapshots extension; not part of the public API.
  */
-function loadDefaultKubeConfig(): k8s.KubeConfig {
+export function loadDefaultKubeConfig(): k8s.KubeConfig {
   const kubeConfig = new k8s.KubeConfig();
   kubeConfig.loadFromDefault();
 
@@ -1315,9 +1316,15 @@ export class SandboxClient {
       for (const client of clients) {
         client.autoCleanupActive = false;
       }
-      void Promise.allSettled(
-        clients.map((client) => client.releaseOnExit()),
-      ).finally(() => {
+      void (async () => {
+        // Participants (snapshot trigger cleanup) run before core release so
+        // triggers are deleted while handles are still alive; a rejecting
+        // participant must not skip core release.
+        await SandboxClient.runShutdownParticipants();
+        await Promise.allSettled(
+          clients.map((client) => client.releaseOnExit()),
+        );
+      })().finally(() => {
         // Re-raise so the default handler terminates the process, now that
         // every client is done deleting.
         process.kill(process.pid, sig);
@@ -1341,12 +1348,57 @@ export class SandboxClient {
     SandboxClient.autoCleanupHandlers = null;
   }
 
+  private static readonly participantRuns = new Map<
+    () => Promise<void>,
+    Promise<void>
+  >();
+
+  /**
+   * Awaits an in-flight participant run instead of invoking it twice; once
+   * settled, a later shutdown may re-invoke it (participants gate themselves
+   * on new work, so a failed batch does not retry on every idle event).
+   */
+  private static async runShutdownParticipants(): Promise<void> {
+    const runs = [...SandboxClient.shutdownParticipants].map((fn) => {
+      const existing = SandboxClient.participantRuns.get(fn);
+      if (existing) return existing;
+      const run = fn().finally(() => {
+        SandboxClient.participantRuns.delete(fn);
+      });
+      SandboxClient.participantRuns.set(fn, run);
+      return run;
+    });
+    await Promise.allSettled(runs);
+  }
+
   private static async cleanupAllClients(): Promise<void> {
-    await Promise.allSettled(
-      [...SandboxClient.autoCleanupClients].map((client) =>
-        client.releaseOnExit(),
-      ),
-    );
+    // Capture the cohort before awaiting: clients registered during the
+    // participant phase belong to a subsequent pass, not this one.
+    const clients = [...SandboxClient.autoCleanupClients];
+    await SandboxClient.runShutdownParticipants();
+    await Promise.allSettled(clients.map((client) => client.releaseOnExit()));
+  }
+
+  /**
+   * Extra async cleanup the shared shutdown handlers await before re-raising
+   * the signal, so extensions can coordinate with core auto-cleanup.
+   * @internal Not part of the public API.
+   */
+  private static readonly shutdownParticipants = new Set<() => Promise<void>>();
+
+  /**
+   * Registers a process-shutdown cleanup participant; returns its unregister
+   * function. The shared signal handler awaits it before re-raising.
+   * @internal Not part of the public API.
+   */
+  static registerShutdownParticipant(fn: () => Promise<void>): () => void {
+    SandboxClient.shutdownParticipants.add(fn);
+    let removed = false;
+    return () => {
+      if (removed) return;
+      removed = true;
+      SandboxClient.shutdownParticipants.delete(fn);
+    };
   }
 
   async [Symbol.asyncDispose](): Promise<void> {

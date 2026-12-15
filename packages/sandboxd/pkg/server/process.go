@@ -15,6 +15,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -173,6 +175,50 @@ func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.Proc
 	var ptyFile *os.File
 	var stdoutR, stdoutW, stderrR, stderrW, stdinR, stdinW *os.File
 
+	var streamWg sync.WaitGroup
+	var sendMu sync.Mutex
+	var readerStarted chan struct{}
+
+	// streamOutput copies reader into stdout/stderr stream events until the
+	// reader is exhausted (EOF on pipes, EIO/ErrClosed on a PTY).
+	streamOutput := func(reader io.Reader, isStderr bool, init <-chan bool) {
+		defer streamWg.Done()
+		buf := make([]byte, s.streamChunkSize)
+		if init != nil {
+			close(readerStarted)
+		}
+		for {
+			n, rErr := reader.Read(buf)
+			if n > 0 {
+				// On Darwin we can read before Init, but only send after it succeeds.
+				if init != nil {
+					if !<-init {
+						return
+					}
+					init = nil
+				}
+				chunk := make([]byte, n)
+				copy(chunk, buf[:n])
+				var event *processv1.StartResponse
+				if isStderr {
+					event = &processv1.StartResponse{Event: &processv1.StartResponse_Stderr{Stderr: chunk}}
+				} else {
+					event = &processv1.StartResponse{Event: &processv1.StartResponse_Stdout{Stdout: chunk}}
+				}
+				sendMu.Lock()
+				sErr := stream.Send(event)
+				sendMu.Unlock()
+				if sErr != nil {
+					return
+				}
+			}
+			if rErr != nil {
+				return
+			}
+		}
+	}
+
+	var initResult chan bool
 	usePTY := req.GetPty() != nil
 	if usePTY {
 		// Bail out early if the client already disconnected — no point
@@ -180,25 +226,46 @@ func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.Proc
 		if err := stream.Context().Err(); err != nil {
 			return status.FromContextError(err).Err()
 		}
-		// creack/pty sets Setsid on the child, which already places it in
-		// its own process group (pgid == pid), so process-group signalling
-		// works without Setpgid. Setting both would make fork fail with
-		// EPERM (setpgid is illegal on a session leader).
-		//
-		// The initial size must be applied before the child starts: setting
-		// it afterwards races with a child that reads the terminal size
-		// immediately (e.g. `stty size` would report 0 0).
+		var size *pty.Winsize
 		if req.GetPty().GetCols() > 0 && req.GetPty().GetRows() > 0 {
-			err = s.registry.StartChild(cmd, func() (startErr error) {
-				ptyFile, startErr = pty.StartWithSize(cmd, &pty.Winsize{
-					Cols: uint16(req.GetPty().GetCols()),
-					Rows: uint16(req.GetPty().GetRows()),
-				})
-				return startErr
-			})
+			size = &pty.Winsize{Cols: uint16(req.GetPty().GetCols()), Rows: uint16(req.GetPty().GetRows())}
+		}
+		if runtime.GOOS == "darwin" {
+			// Darwin can discard unread output when the last slave closes.
+			// Start reading before the child can write, even if Init is delayed.
+			var slave *os.File
+			ptyFile, slave, err = pty.Open()
+			if err != nil {
+				return mapCommandError(err, "failed to open PTY")
+			}
+			if size != nil {
+				if err := pty.Setsize(ptyFile, size); err != nil {
+					closeAll(slave, ptyFile)
+					return mapCommandError(err, "failed to size PTY")
+				}
+			}
+			cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true}
+			readerStarted = make(chan struct{})
+			initResult = make(chan bool, 1)
+			// Drain a full terminal read even for very small gRPC chunks.
+			reader := bufio.NewReaderSize(ptyFile, defaultStreamChunkSize)
+			streamWg.Add(1)
+			go streamOutput(reader, false, initResult)
+			<-readerStarted
+			err = s.registry.StartChild(cmd, cmd.Start)
+			if err != nil {
+				close(initResult)
+				closeAll(slave, ptyFile)
+				streamWg.Wait()
+			} else {
+				// The last close may wait for more output to drain. It must
+				// not block Init, which lets the reader send its first chunk.
+				streamWg.Go(func() { _ = slave.Close() })
+			}
 		} else {
 			err = s.registry.StartChild(cmd, func() (startErr error) {
-				ptyFile, startErr = pty.Start(cmd)
+				ptyFile, startErr = pty.StartWithSize(cmd, size)
 				return startErr
 			})
 		}
@@ -259,53 +326,29 @@ func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.Proc
 			Init: &processv1.InitEvent{ProcessId: pid},
 		},
 	}); err != nil {
+		if initResult != nil {
+			close(initResult)
+		}
 		_ = proc.Signal(syscall.SIGKILL)
 		closeAll(stdoutR, stderrR, stdinW)
 		go func() {
 			stopCancelKill()
 			_ = s.registry.WaitChild(cmd)
 			_ = proc.ClosePTY()
+			streamWg.Wait()
 			close(proc.Done)
 		}()
 		return status.Errorf(codes.Internal, "failed to send InitEvent: %v", err)
 	}
 
-	var streamWg sync.WaitGroup
-	var sendMu sync.Mutex
-
-	// streamOutput copies reader into stdout/stderr stream events until the
-	// reader is exhausted (EOF on pipes, EIO/ErrClosed on a PTY).
-	streamOutput := func(reader io.Reader, isStderr bool) {
-		defer streamWg.Done()
-		buf := make([]byte, s.streamChunkSize)
-		for {
-			n, rErr := reader.Read(buf)
-			if n > 0 {
-				chunk := make([]byte, n)
-				copy(chunk, buf[:n])
-				var event *processv1.StartResponse
-				if isStderr {
-					event = &processv1.StartResponse{Event: &processv1.StartResponse_Stderr{Stderr: chunk}}
-				} else {
-					event = &processv1.StartResponse{Event: &processv1.StartResponse_Stdout{Stdout: chunk}}
-				}
-				sendMu.Lock()
-				sErr := stream.Send(event)
-				sendMu.Unlock()
-				if sErr != nil {
-					return
-				}
-			}
-			if rErr != nil {
-				return
-			}
-		}
-	}
-
 	var waitErr error
 	if usePTY {
-		streamWg.Add(1)
-		go streamOutput(ptyFile, false)
+		if initResult != nil {
+			initResult <- true
+		} else {
+			streamWg.Add(1)
+			go streamOutput(ptyFile, false, nil)
+		}
 		// For a PTY the reader unblocks with EIO once the child exits and
 		// the kernel's buffered output is drained. Closing the master right
 		// after Wait would discard that buffer, dropping the output of a
@@ -319,8 +362,8 @@ func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.Proc
 		waitErr = s.registry.WaitChild(cmd)
 	} else {
 		streamWg.Add(2)
-		go streamOutput(stdoutR, false)
-		go streamOutput(stderrR, true)
+		go streamOutput(stdoutR, false, nil)
+		go streamOutput(stderrR, true, nil)
 
 		waitForExit(cmd.Process.Pid)
 		waitForReaders(&streamWg, func() { closeAll(stdoutR, stderrR) })

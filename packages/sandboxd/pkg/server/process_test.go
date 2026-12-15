@@ -485,6 +485,88 @@ func TestResizeTTYWithoutPTYFails(t *testing.T) {
 	drainStart(t, stream)
 }
 
+type ptyInitStream struct {
+	grpc.ServerStream
+	ctx  context.Context
+	send func(*processv1.StartResponse) error
+}
+
+func (s *ptyInitStream) Context() context.Context                { return s.ctx }
+func (s *ptyInitStream) Send(msg *processv1.StartResponse) error { return s.send(msg) }
+
+func TestStartWithPTY_ChildExitsDuringInit(t *testing.T) {
+	registry := processmanager.NewProcessRegistry()
+	// Force the first terminal read to span multiple gRPC chunks.
+	srv := NewProcessServer(t.TempDir(), registry, 1, logr.Discard())
+	var events []string
+	var output bytes.Buffer
+	stream := &ptyInitStream{ctx: testCtx(t), send: func(msg *processv1.StartResponse) error {
+		switch ev := msg.GetEvent().(type) {
+		case *processv1.StartResponse_Init:
+			// Hold Init until the child exits without reaping it.
+			proc, ok := registry.Get(ev.Init.GetProcessId())
+			require.True(t, ok)
+			waitForExit(proc.Cmd.Process.Pid)
+			events = append(events, "init")
+		case *processv1.StartResponse_Stdout:
+			output.Write(ev.Stdout)
+			if len(events) == 0 || events[len(events)-1] != "stdout" {
+				events = append(events, "stdout")
+			}
+		case *processv1.StartResponse_Exit:
+			require.Zero(t, ev.Exit.GetExitCode())
+			events = append(events, "exit")
+		}
+		return nil
+	}}
+	err := srv.Start(&processv1.StartRequest{
+		Config: &processv1.ProcessConfig{Command: []string{"stty", "size"}},
+		Pty:    &processv1.PTY{Cols: 80, Rows: 24},
+	}, stream)
+	require.NoError(t, err)
+	require.Equal(t, "24 80\r\n", output.String())
+	require.Equal(t, []string{"init", "stdout", "exit"}, events)
+}
+
+func TestStartWithPTY_InitFailure(t *testing.T) {
+	registry := processmanager.NewProcessRegistry()
+	srv := NewProcessServer(t.TempDir(), registry, 0, logr.Discard())
+	var done <-chan struct{}
+	stream := &ptyInitStream{ctx: testCtx(t), send: func(msg *processv1.StartResponse) error {
+		init := msg.GetInit()
+		if init == nil {
+			t.Error("unexpected output after Init failure")
+			return context.Canceled
+		}
+		proc, ok := registry.Get(init.GetProcessId())
+		require.True(t, ok)
+		done = proc.Done
+		waitForExit(proc.Cmd.Process.Pid)
+		return context.Canceled
+	}}
+	err := srv.Start(&processv1.StartRequest{
+		Config: &processv1.ProcessConfig{Command: []string{"echo", "hello"}},
+		Pty:    &processv1.PTY{},
+	}, stream)
+	require.ErrorContains(t, err, "failed to send InitEvent")
+	select {
+	case <-done:
+	case <-stream.ctx.Done():
+		t.Fatal("PTY cleanup did not finish")
+	}
+}
+
+func TestStartWithPTY_MissingCommand(t *testing.T) {
+	client := newProcessClient(t, t.TempDir())
+	stream, err := client.Start(testCtx(t), &processv1.StartRequest{
+		Config: &processv1.ProcessConfig{Command: []string{"./missing-command"}},
+		Pty:    &processv1.PTY{},
+	})
+	require.NoError(t, err)
+	_, err = stream.Recv()
+	require.Equal(t, codes.NotFound, status.Code(err))
+}
+
 func TestStartWithPTY(t *testing.T) {
 	client := newProcessClient(t, t.TempDir())
 	ctx := testCtx(t)

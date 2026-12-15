@@ -10754,4 +10754,49 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		require.Equal(t, metav1.ConditionFalse, cond.Status)
 		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested, cond.Reason)
 	})
+
+	t.Run("a budget missing from the cache but already created keeps the condition Active", func(t *testing.T) {
+		sb := disruptionProtectionSandbox()
+		pdb := disruptionBudgetEnding(t, sb, time.Now().Add(time.Hour), 1)
+		hidden := interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*policyv1.PodDisruptionBudget); ok {
+				return k8serrors.NewNotFound(schema.GroupResource{Group: "policy", Resource: "poddisruptionbudgets"}, k.Name)
+			}
+			return c.Get(ctx, k, obj, opts...)
+		}}
+		r := &SandboxReconciler{
+			Client:    newFakeClientWithInterceptor(hidden, sb, pdb.DeepCopy()),
+			APIReader: newFakeClient(pdb.DeepCopy()),
+			Scheme:    Scheme,
+			Tracer:    asmetrics.NewNoOp(),
+		}
+		_, err := reconcile(t, r)
+		require.NoError(t, err)
+		_, cond := condition(t, r)
+		require.NotNil(t, cond)
+		require.Equal(t, metav1.ConditionTrue, cond.Status)
+		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionActive, cond.Reason)
+	})
+
+	t.Run("a budget created by another owner under the same name still fails the condition", func(t *testing.T) {
+		sb := disruptionProtectionSandbox()
+		foreign := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: "protected", Namespace: "default"}}
+		hidden := interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*policyv1.PodDisruptionBudget); ok {
+				return k8serrors.NewNotFound(schema.GroupResource{Group: "policy", Resource: "poddisruptionbudgets"}, k.Name)
+			}
+			return c.Get(ctx, k, obj, opts...)
+		}}
+		r := &SandboxReconciler{
+			Client:    newFakeClientWithInterceptor(hidden, sb, foreign.DeepCopy()),
+			APIReader: newFakeClient(foreign.DeepCopy()),
+			Scheme:    Scheme,
+			Tracer:    asmetrics.NewNoOp(),
+		}
+		_, _ = reconcile(t, r)
+		_, cond := condition(t, r)
+		require.NotNil(t, cond)
+		require.Equal(t, metav1.ConditionFalse, cond.Status)
+		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionFailed, cond.Reason)
+	})
 }

@@ -148,18 +148,22 @@ func checkOwnership(obj client.Object, sandbox *sandboxv1beta1.Sandbox) (resourc
 // dependents only after the deletion is recorded, so a read made after the
 // child was seen unowned observes it.
 func (r *SandboxReconciler) sandboxCanAdopt(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) (bool, error) {
-	reader := client.Reader(r.Client)
-	if r.APIReader != nil {
-		reader = r.APIReader
-	}
 	live := &sandboxv1beta1.Sandbox{}
-	if err := reader.Get(ctx, client.ObjectKeyFromObject(sandbox), live); err != nil {
+	if err := r.liveReader().Get(ctx, client.ObjectKeyFromObject(sandbox), live); err != nil {
 		if k8serrors.IsNotFound(err) {
 			return false, nil
 		}
 		return false, fmt.Errorf("failed to read Sandbox before adopting a child: %w", err)
 	}
 	return live.UID == sandbox.UID && live.DeletionTimestamp.IsZero(), nil
+}
+
+// liveReader returns APIReader, or Client when it is unset.
+func (r *SandboxReconciler) liveReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 // isOwnedBySandbox reports whether pod is non-nil and owned by the given Sandbox.
@@ -318,9 +322,10 @@ func (m *lifecycleTimeMap) markError(key types.NamespacedName, uid types.UID) bo
 type SandboxReconciler struct {
 	client.Client
 	// APIReader reads directly from the API server, bypassing the informer
-	// cache. Used only to confirm that a Sandbox still exists and is not being
-	// deleted before it adopts an unowned child. Falls back to Client when
-	// unset (e.g. in unit tests with a fake client).
+	// cache. Used to confirm that a Sandbox still exists and is not being
+	// deleted before it adopts an unowned child, and to read a child that
+	// Create reported as existing before the cache shows it. Falls back to
+	// Client when unset (e.g. in unit tests with a fake client).
 	APIReader     client.Reader
 	Scheme        *runtime.Scheme
 	Recorder      events.EventRecorder
@@ -2780,10 +2785,18 @@ func (r *SandboxReconciler) ensureDisruptionBudget(ctx context.Context, sandbox 
 	}
 
 	if existing == nil {
-		if err := r.Create(ctx, desired); err != nil {
+		err := r.Create(ctx, desired)
+		if err == nil {
+			return nil
+		}
+		if !k8serrors.IsAlreadyExists(err) {
 			return fmt.Errorf("failed to create PodDisruptionBudget: %w", err)
 		}
-		return nil
+		// The cache has not shown the budget yet. Check the live one.
+		existing = &policyv1.PodDisruptionBudget{}
+		if getErr := r.liveReader().Get(ctx, client.ObjectKeyFromObject(desired), existing); getErr != nil {
+			return fmt.Errorf("PodDisruptionBudget already exists but failed to fetch: %w", getErr)
+		}
 	}
 	if !ownedBySandbox(existing, sandbox) {
 		return fmt.Errorf("PodDisruptionBudget %q exists and is not owned by this Sandbox: %w", existing.Name, errDisruptionBudgetNotOwned)

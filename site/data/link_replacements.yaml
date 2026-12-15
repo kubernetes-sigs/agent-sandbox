@@ -30,6 +30,11 @@ replacements:
     replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/README.md$1)'
     description: "Relative Python SDK README to GitHub"
 
+  # Scope and layering doc - redirect to /docs/getting_started/scope-and-layering/
+  - pattern: '\]\(docs/scope-and-layering\.md(#[^)]+)?\)'
+    replacement: '](/docs/getting_started/scope-and-layering/$1)'
+    description: "Scope and layering guide to docs page"
+
   # Examples link - redirect to /docs/use-cases/examples/
   - pattern: '\]\(examples/\)'
     replacement: '](/docs/use-cases/examples/)'

@@ -27,6 +27,12 @@ DEFAULT_PLATFORMS = "linux/amd64,linux/arm64"
 # They are not promoted, so they default to amd64 only.
 AMD64_ONLY_IMAGES = {"aider-sandbox", "analytics-tool"}
 
+# Images that --published-only builds in addition to utils.IMAGES_TO_PROMOTE.
+# They are not promoted on release, but a document in the repo tells readers
+# to pull them from the staging registry: examples/kata-aks deploys the Python
+# router from its latest-main tag.
+STAGING_ONLY_IMAGES = ["sandbox-router"]
+
 
 def _platforms_for(args, service_name):
     """Returns the registry push platforms for an image."""
@@ -211,6 +217,14 @@ def main(args):
                 f"image(s) via --images: {sorted(non_controller_images)}"
             )
 
+    if args.published_only:
+        if args.controller_only or args.images:
+            sys.exit("ERROR: --published-only cannot be combined with "
+                     "--controller-only or --images")
+        # Reuse the --images selection, so a published image that lost its
+        # Dockerfile fails the run instead of going stale in the registry.
+        args.images = utils.IMAGES_TO_PROMOTE + STAGING_ONLY_IMAGES
+
     if args.container_engine == "podman" and not args.kind_cluster_name:
         sys.exit("ERROR: --container-engine=podman requires --kind-cluster-name "
                  "(podman push to registry is not yet supported; use docker for registry pushes)")
@@ -388,6 +402,12 @@ def make_parser():
                         dest="controller_only",
                         action="store_true",
                         help="Only build and push the agent-sandbox-controller image.")
+    parser.add_argument("--published-only",
+                        dest="published_only",
+                        action="store_true",
+                        help="Only build and push the images that the project publishes: "
+                             "the images promoted on release, plus the staging-only "
+                             "images that documents in the repo pull.")
     parser.add_argument("--image-tag",
                         dest="image_tag",
                         help="Image tag for this build. If not set, a default tag is generated based on date and git commit",

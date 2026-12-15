@@ -63,12 +63,16 @@ In short:
    KEP first, do not review the code in detail. Tell the maintainer to
    consider a hold until the maintainers decide the direction.
 5. Check that the change does what the issue asks.
-6. Read the existing review threads before you form conclusions. Do not repeat
-   a finding that another reviewer already posted. If a maintainer has
-   requested changes or placed a hold, check whether the current head
-   addresses it.
+6. Read the earlier review before you form conclusions: the inline threads,
+   including the resolved ones, the review bodies, and the PR conversation
+   comments. Do not repeat a finding that another reviewer already posted. If
+   a maintainer has requested changes or placed a hold, check whether the
+   current head addresses it.
 7. When the PR was reviewed before, review what changed since the last
-   reviewed head, and check that each earlier finding is fixed.
+   reviewed head, and check that each earlier finding is fixed. If the author
+   made the change that an earlier finding asked for, follow
+   [Keep your requests consistent](#keep-your-requests-consistent) before you
+   object to that change.
 
 ## What to check
 
@@ -154,6 +158,41 @@ Keep each finding short:
   links render badly in review comments.
 - Say each thing once. When the same problem appears in several places,
   comment on the first and name the others.
+
+## Keep your requests consistent
+
+An author cannot satisfy two requests that contradict each other, so check a
+new request against the earlier ones from every reviewer. The maintainer's
+own earlier requests matter most, because your comments appear under the
+same name.
+
+Before you draft a finding that asks for a change, do the following:
+
+- List the options that the author has. Test each option against your
+  concern and against the earlier requests, so that the finding does not
+  undo or rule out a change that an earlier request asked for. Name in the
+  comment an option that passes both.
+- If no option passes both, the choice between them is a design decision. Do
+  not draft a comment that only objects. Describe the options and their
+  costs in your report, recommend one, and let the maintainer decide. A
+  blocking problem is the exception. Draft it, and say in the comment which
+  earlier request it conflicts with.
+- If the new finding is right and an earlier request was wrong, say in the
+  comment that it replaces the earlier request, and name that request. Do
+  the same when the size check asks the author to remove code that an
+  earlier request produced.
+
+An author can also answer an earlier finding with a reason and leave the code
+as it is. Check the reason against the code before you repeat the finding.
+If the reason holds, drop the finding, and tell the maintainer in your report
+so that they can withdraw it on the thread. An approach that differs from the
+one you proposed is not a finding when it works.
+
+Do not ask for a change on the strength of behavior that you have not
+verified. This applies most to tools outside the repository, such as how
+OLM, Prow, or a cloud API treats an object. Verify the behavior by running
+it, or in the code or the tool's documentation. If you cannot verify it,
+give the finding the severity **question** and state what you do not know.
 
 ## Create the draft review
 
@@ -286,6 +325,9 @@ Give the maintainer who asked for the review what they need to decide:
 - A table of findings: severity, a one-line claim, and the `path:line` anchor.
 - Findings that have no line to anchor to, such as a problem in a file the PR
   does not touch.
+- Each finding that replaces an earlier request, and each earlier finding
+  that the author's answer disproved. For each choice that you left for the
+  maintainer, the options, their costs, and your recommendation.
 - What you verified and how. Separate what you ran from what you only read.
   A statement that you checked something and found it clean is still your
   claim, and the maintainer may want to confirm it.

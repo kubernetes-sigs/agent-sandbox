@@ -9,7 +9,7 @@ The project uses Google Artifact Registry (GAR) for container image storage and 
 ### Registries
 
 -   **Staging Registry**: `us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox`.
-    This is where all intermediate and development images are pushed as postsubmits. See [post-agent-sandbox-push-images job history](https://prow.k8s.io/job-history/gs/kubernetes-ci-logs/logs/post-agent-sandbox-push-images).
+    The postsubmit pushes the published images here on every merge: the images promoted on release, plus the staging-only images listed in `dev/tools/push-images`. It does not push the other example images. See [post-agent-sandbox-push-images job history](https://prow.k8s.io/job-history/gs/kubernetes-ci-logs/logs/post-agent-sandbox-push-images).
 -   **Production Registry**: `registry.k8s.io/agent-sandbox`.
     Official releases are served from this registry.
 
@@ -77,6 +77,10 @@ GCP_PROJECT=<your-gcp-project> ./dev/tools/generate-release-notes --tag vX.Y.Z
 ```
 
 This requires `gh` authentication and a Google Cloud project with access to Gemini on Vertex AI. The script prints the notes and saves them to `release_notes_preview.md`. `GCP_LOCATION` (default: `global`) and `--model` are optional.
+
+### Curating Release Notes with a Coding Agent
+
+Maintainers can also curate and fact-check draft release notes locally with any coding agent using [`.agents/skills/release-notes/SKILL.md`](../.agents/skills/release-notes/SKILL.md), without configuring Google Cloud credentials. The skill delegates deterministic steps to `dev/tools/generate-release-notes`: `--check-draft` inspects draft status, manifest assets, and PyPI availability; `--dump-prompt` assembles the diff-grounded prompt, release signals, and GitHub footer; and `--update-draft` verifies `isDraft == true` before updating the GitHub Draft Release body (`gh release edit --draft`) for final review before publishing.
 
 ### Information Used by Gemini
 

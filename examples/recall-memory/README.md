@@ -88,7 +88,7 @@ kind's default network plugin enforces NetworkPolicy, so the policy is real on a
 ./run-kind.sh
 ```
 
-The script creates a kind cluster named `recall-memory` (or reuses it), installs agent-sandbox v1.0.9, applies the files below, and checks from inside the sandboxes.
+The script creates a kind cluster named `recall-memory` (or reuses it), installs agent-sandbox v1.0.14, applies the files below, and checks from inside the sandboxes.
 
 1. A sandbox still in the warm pool is refused a key (HTTP 401, "still in warm pool"). It only gets the key when claim `run-1` takes that same pod.
 2. Claim `run-1` gets a key for `agents:run-1`, remembers a preference twice, and saves working state.
@@ -131,7 +131,7 @@ curl -sS -H 'Content-Type: application/json' \
 
 ## What we measured
 
-kind v0.33 on an Apple Silicon laptop, Kubernetes v1.37 node, runc, agent-sandbox v1.0.9, recall 0.24.0, polign_db 0.15.0, 2026-10-30. Three runs of `run-kind.sh`, each on a fresh cluster. Each run makes 100 token exchanges and 200 recall calls from inside a claimed sandbox.
+kind v0.33 on an Apple Silicon laptop, Kubernetes v1.37 node, runc, agent-sandbox v1.0.9, recall 0.24.0, polign_db 0.15.0, 2026-10-30. Three runs of `run-kind.sh`, each on a fresh cluster. The script installed agent-sandbox v1.0.9 then; set `AGENT_SANDBOX_VERSION=v1.0.9` to repeat that setup. Each run makes 100 token exchanges and 200 recall calls from inside a claimed sandbox.
 
 | What | Result |
 | --- | --- |

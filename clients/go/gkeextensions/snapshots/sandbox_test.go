@@ -17,7 +17,6 @@ package snapshots
 import (
 	"context"
 	"errors"
-	"strings"
 	"testing"
 	"time"
 
@@ -444,8 +443,8 @@ func TestRestore_RejectsConcurrentLifecycle(t *testing.T) {
 	w.lifecycleMu.Lock()
 	_, err := w.Restore(context.Background(), "snap-a", WithTimeout(time.Second))
 	w.lifecycleMu.Unlock()
-	if err == nil || !strings.Contains(err.Error(), "in progress") {
-		t.Fatalf("err = %v, want concurrent-lifecycle rejection", err)
+	if !errors.Is(err, ErrLifecycleBusy) {
+		t.Fatalf("err = %v, want ErrLifecycleBusy", err)
 	}
 }
 
@@ -457,8 +456,21 @@ func TestResume_RejectsConcurrentLifecycle(t *testing.T) {
 	w.lifecycleMu.Lock()
 	_, err := w.Resume(context.Background(), WithTimeout(time.Second))
 	w.lifecycleMu.Unlock()
-	if err == nil || !strings.Contains(err.Error(), "in progress") {
-		t.Fatalf("err = %v, want concurrent-lifecycle rejection", err)
+	if !errors.Is(err, ErrLifecycleBusy) {
+		t.Fatalf("err = %v, want ErrLifecycleBusy", err)
+	}
+}
+
+func TestSuspend_RejectsConcurrentLifecycle(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, _, _, _, h := newOpenedSandbox(t, cr)
+	w := newSandbox(sb, h, "default", logr.Discard())
+	w.lifecycleMu.Lock()
+	err := w.Suspend(context.Background(), WithSuspendTimeout(time.Second))
+	w.lifecycleMu.Unlock()
+	if !errors.Is(err, ErrLifecycleBusy) {
+		t.Fatalf("err = %v, want ErrLifecycleBusy", err)
 	}
 }
 

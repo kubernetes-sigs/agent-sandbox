@@ -385,7 +385,9 @@ All options are documented on the `Options` struct in
 - `WarmPoolName`: passed per-sandbox to `CreateSandbox`.
 - `Env`: environment variables to inject into the `SandboxClaim`. Setting this
   forces a cold start from the warm pool template instead of adopting a
-  pre-warmed pod, which may increase startup latency.
+  pre-warmed pod, which may increase startup latency. SandboxTemplate must
+  set `envVarsInjectionPolicy: Allowed`, or `Overrides` to also replace
+  variables the template sets.
 - `Labels`: labels added to every `SandboxClaim` the client creates.
 - `ShutdownAfter`: expire every claim this client creates after this long, so a
   crashed client does not leak sandboxes. Unset by default (no expiry).

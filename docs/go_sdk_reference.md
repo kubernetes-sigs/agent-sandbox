@@ -1131,6 +1131,8 @@ type Options struct {
 
     // Env is the list of environment variables to inject into the SandboxClaim.
     // Setting Env forces a cold start from the warm pool template.
+    // SandboxTemplate must set envVarsInjectionPolicy to Allowed, or Overrides
+    // to also replace variables the template sets.
     Env []extv1beta1.EnvVar
 
     // Labels are added to every SandboxClaim this client creates, so they can

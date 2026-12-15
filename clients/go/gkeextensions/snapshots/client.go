@@ -248,9 +248,20 @@ func (c *Client) wrap(ctx context.Context, sb *sandbox.Sandbox, namespace string
 	w := newSandbox(sb, c.k8s, namespace, c.log)
 	w.client, w.cacheKey = c, key
 	w.claimUID, w.sandboxUID = claimUID, sandboxUID
-	if prev := c.wrappers[key]; prev != nil && prev.claimUID == claimUID && prev.sandboxUID == sandboxUID && claimUID != "" {
-		w.engine = prev.engine
-		w.lifecycleMu = prev.lifecycleMu
+	if prev := c.wrappers[key]; prev != nil {
+		switch {
+		case claimUID != "" && prev.claimUID == claimUID && prev.sandboxUID == sandboxUID:
+			w.engine = prev.engine
+			w.lifecycleMu = prev.lifecycleMu
+		case claimUID == "" || prev.claimUID == "":
+			// Identity unconfirmed on either side: keep lifecycle exclusion and
+			// retain the known identity so a later successful read still matches.
+			// Cleanup state stays fail-safe fresh.
+			w.lifecycleMu = prev.lifecycleMu
+			if claimUID == "" {
+				w.claimUID, w.sandboxUID = prev.claimUID, prev.sandboxUID
+			}
+		}
 	}
 	if c.wrappers == nil {
 		c.wrappers = make(map[wrapperKey]*Sandbox)

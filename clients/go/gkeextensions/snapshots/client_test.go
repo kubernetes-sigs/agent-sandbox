@@ -17,6 +17,7 @@ package snapshots
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -24,7 +25,9 @@ import (
 
 	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
+	ktesting "k8s.io/client-go/testing"
 
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	sandbox "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
@@ -136,6 +139,107 @@ func TestClient_GetSandbox_ReusesWrapper(t *testing.T) {
 	}
 	if again.lifecycleMu != w.lifecycleMu {
 		t.Fatal("wrappers sharing an engine must share the lifecycle lock")
+	}
+}
+
+func TestClient_Wrap_UnconfirmedIdentitySharesLock(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	_, _, extCS, _, _, h := newOpenedSandboxExt(t, cr)
+	h.RestConfig = discoveryServer(t, 200, podSnapshotResources)
+	c, err := NewClient(context.Background(), sandbox.Options{
+		Namespace: "default", WarmPoolName: "pool-test",
+		APIURL: "http://localhost:9999", SandboxReadyTimeout: 5 * time.Second,
+		Quiet: true, K8sHelper: h,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	w, err := c.CreateSandbox(context.Background(), "pool-test", "default")
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	defer func() { _ = w.Close(context.Background()) }()
+
+	// Fail the identity reads so wrap cannot confirm the claim/sandbox UIDs.
+	extCS.PrependReactor("get", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, fmt.Errorf("transient API error")
+	})
+	again := c.wrap(context.Background(), w.Sandbox, "default")
+	if again.lifecycleMu != w.lifecycleMu {
+		t.Fatal("unconfirmed identity must keep lifecycle exclusion with the previous handle")
+	}
+	if again.Snapshots() == w.Snapshots() {
+		t.Fatal("unconfirmed identity must keep fail-safe fresh cleanup state")
+	}
+}
+
+func TestClient_Wrap_IdentityRecoveryKeepsLock(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	_, _, extCS, _, _, h := newOpenedSandboxExt(t, cr)
+	h.RestConfig = discoveryServer(t, 200, podSnapshotResources)
+	c, err := NewClient(context.Background(), sandbox.Options{
+		Namespace: "default", WarmPoolName: "pool-test",
+		APIURL: "http://localhost:9999", SandboxReadyTimeout: 5 * time.Second,
+		Quiet: true, K8sHelper: h,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	w, err := c.CreateSandbox(context.Background(), "pool-test", "default")
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	defer func() { _ = w.Close(context.Background()) }()
+
+	fail := false
+	extCS.PrependReactor("get", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		if fail {
+			return true, nil, fmt.Errorf("transient API error")
+		}
+		return false, nil, nil
+	})
+	fail = true
+	unconfirmed := c.wrap(context.Background(), w.Sandbox, "default")
+	fail = false
+	recovered := c.wrap(context.Background(), w.Sandbox, "default")
+	if recovered.lifecycleMu != w.lifecycleMu {
+		t.Fatal("identity recovery must keep lifecycle exclusion with the original handle")
+	}
+	if recovered.Snapshots() != unconfirmed.Snapshots() {
+		t.Fatal("recovered identity must match the retained UIDs and reuse the cached engine")
+	}
+}
+
+func TestClient_Wrap_PrevUnconfirmedSharesLock(t *testing.T) {
+	cr := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	cr.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	sb, _, extCS, _, _, h := newOpenedSandboxExt(t, cr)
+	h.RestConfig = discoveryServer(t, 200, podSnapshotResources)
+	c, err := NewClient(context.Background(), sandbox.Options{
+		Namespace: "default", WarmPoolName: "pool-test",
+		APIURL: "http://localhost:9999", SandboxReadyTimeout: 5 * time.Second,
+		Quiet: true, K8sHelper: h,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	fail := true
+	extCS.PrependReactor("get", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		if fail {
+			return true, nil, fmt.Errorf("transient API error")
+		}
+		return false, nil, nil
+	})
+	first := c.wrap(context.Background(), sb, "default")
+	fail = false
+	second := c.wrap(context.Background(), sb, "default")
+	if second.lifecycleMu != first.lifecycleMu {
+		t.Fatal("a successful read after an unconfirmed wrapper must keep its lifecycle lock")
+	}
+	if second.claimUID == "" {
+		t.Fatal("the confirmed read's identity must be retained for later comparisons")
 	}
 }
 

@@ -48,9 +48,9 @@ type Sandbox struct {
 	claimUID   types.UID
 	sandboxUID types.UID
 
-	// lifecycleMu rejects concurrent Resume/Restore: their annotation steps
-	// run outside the core SDK's lifecycle semaphore. Wrappers sharing an
-	// engine share this lock.
+	// lifecycleMu rejects concurrent Suspend/Resume/Restore: their snapshot
+	// and annotation steps run outside the core SDK's lifecycle semaphore.
+	// Wrappers sharing an engine share this lock.
 	lifecycleMu *sync.Mutex
 }
 
@@ -154,7 +154,15 @@ func WithSuspendTimeout(d time.Duration) SuspendOption {
 // through the core SDK, which waits for the controller to terminate the pod.
 // A snapshot failure aborts before operatingMode changes. An already-suspended
 // sandbox skips the snapshot and completes the suspension (retry-safe).
+// Rejects with ErrLifecycleBusy while another lifecycle operation runs.
 func (s *Sandbox) Suspend(ctx context.Context, opts ...SuspendOption) error {
+	// A suspend overlapping a resume/restore could terminate the pod before
+	// restore verification completes, so it shares the lifecycle lock.
+	if !s.lifecycleMu.TryLock() {
+		return ErrLifecycleBusy
+	}
+	defer s.lifecycleMu.Unlock()
+
 	var o suspendOptions
 	for _, opt := range opts {
 		opt(&o)
@@ -200,11 +208,12 @@ func (s *Sandbox) Suspend(ctx context.Context, opts ...SuspendOption) error {
 // Resume brings a suspended sandbox back from its latest snapshot, pinning
 // the restore target so the controller cannot pick a newer one mid-resume.
 // With no snapshots it clears the target and resumes fresh.
+// Rejects with ErrLifecycleBusy while another lifecycle operation runs.
 func (s *Sandbox) Resume(ctx context.Context, opts ...CallOption) (*RestoreResult, error) {
 	// The annotation steps run outside the core lifecycle semaphore, so
-	// reject a concurrent Resume/Restore instead of interleaving writes.
+	// reject concurrent lifecycle operations instead of interleaving writes.
 	if !s.lifecycleMu.TryLock() {
-		return nil, fmt.Errorf("snapshots: another Resume or Restore is in progress")
+		return nil, ErrLifecycleBusy
 	}
 	defer s.lifecycleMu.Unlock()
 	// One deadline covers listing, annotation propagation, the core resume,
@@ -272,11 +281,12 @@ func (s *Sandbox) clearPin(e *Engine, claimName, uid string) {
 // Restore brings a suspended sandbox back from a specific snapshot. The
 // snapshot must belong to this sandbox; a running sandbox must be suspended
 // first (the controller only restores at pod creation).
+// Rejects with ErrLifecycleBusy while another lifecycle operation runs.
 func (s *Sandbox) Restore(ctx context.Context, snapshotUID string, opts ...CallOption) (*RestoreResult, error) {
 	// The annotation steps run outside the core lifecycle semaphore, so
-	// reject a concurrent Resume/Restore instead of interleaving writes.
+	// reject concurrent lifecycle operations instead of interleaving writes.
 	if !s.lifecycleMu.TryLock() {
-		return nil, fmt.Errorf("snapshots: another Resume or Restore is in progress")
+		return nil, ErrLifecycleBusy
 	}
 	defer s.lifecycleMu.Unlock()
 	// One deadline covers listing, readiness polling, propagation, resume,

@@ -15,8 +15,9 @@
 
 # Install Kata Containers on a kOps GCE cluster with nested virtualization.
 #
-# kOps does not expose GCE nested virtualization, so this script rolls a new
-# instance template onto the worker group before installing the Kata Helm chart.
+# The pinned KOPS_VERSION (v1.36.0) lacks spec.nestedVirtualization for GCE
+# InstanceGroups. Once we upgrade to a release with kubernetes/kops#19132,
+# set the field on the worker InstanceGroup and remove the template rollout.
 # Run this on fresh CI clusters because the rollout replaces worker instances.
 #
 # Usage:

@@ -150,32 +150,36 @@ func (s *RESTServer) writeError(w http.ResponseWriter, httpCode int, code, messa
 	s.writeJSON(w, httpCode, APIError{Code: code, Message: message})
 }
 
-// writeUnexpectedFSError answers a filesystem error that no more specific
-// case matched. A full disk or exhausted quota, and a path or path component
-// longer than the filesystem allows, are the caller's to act on, so they get
-// their own codes; anything else is an internal error.
-func (s *RESTServer) writeUnexpectedFSError(w http.ResponseWriter, err error) {
-	switch {
-	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
-		s.writeError(w, http.StatusInsufficientStorage, "RESOURCE_EXHAUSTED", "no space left in the sandbox filesystem")
-	case errors.Is(err, syscall.ENAMETOOLONG):
-		s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "path or path component is too long for the sandbox filesystem")
-	default:
-		s.writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
-	}
-}
-
 // writeFSError maps a filesystem error to the status the spec documents for it.
+// Handlers check the cases specific to their operation first and then call it.
+// An error that recurs until the caller changes something gets its own code.
+// So does a race with a concurrent change, such as a delete that removes a
+// PUT's parent directory. The handler reports the state it found, even when a
+// retry would succeed. Everything else is 500 INTERNAL, which clients retry,
+// so keep errors a retry can clear, such as EMFILE or EIO, there.
 func (s *RESTServer) writeFSError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, os.ErrNotExist):
+	case errors.Is(err, os.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+		// ENOTDIR: a parent component is a regular file, so the path cannot exist.
 		s.writeError(w, http.StatusNotFound, "NOT_FOUND", "path does not exist within the sandbox")
 	case errors.Is(err, os.ErrPermission):
 		s.writeError(w, http.StatusForbidden, "PERMISSION_DENIED", "permission denied")
 	case errors.Is(err, syscall.ENOTEMPTY), errors.Is(err, syscall.EEXIST):
 		s.writeError(w, http.StatusConflict, "CONFLICT", "path conflicts with an existing file or directory")
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		s.writeError(w, http.StatusInsufficientStorage, "RESOURCE_EXHAUSTED", "no space left in the sandbox filesystem")
+	case errors.Is(err, syscall.EFBIG):
+		s.writeError(w, http.StatusInsufficientStorage, "RESOURCE_EXHAUSTED", "file exceeds the maximum file size")
+	case errors.Is(err, syscall.ENAMETOOLONG):
+		s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "path or path component is too long for the sandbox filesystem")
+	case errors.Is(err, syscall.ELOOP):
+		s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "path has too many levels of symbolic links")
+	case errors.Is(err, syscall.EROFS):
+		s.writeError(w, http.StatusForbidden, "PERMISSION_DENIED", "path is on a read-only filesystem")
+	case errors.Is(err, syscall.EBUSY), errors.Is(err, syscall.ETXTBSY):
+		s.writeError(w, http.StatusConflict, "CONFLICT", "path is in use, such as a mount point or a running executable")
 	default:
-		s.writeUnexpectedFSError(w, err)
+		s.writeError(w, http.StatusInternalServerError, "INTERNAL", err.Error())
 	}
 }
 
@@ -190,14 +194,15 @@ func (s *RESTServer) resolvePath(w http.ResponseWriter, r *http.Request) (string
 // pathutil.SanitizeEntryPath to leave a final symlink unresolved.
 func (s *RESTServer) resolveUserPath(w http.ResponseWriter, userPath string,
 	sanitize func(rootDir, userPath string) (string, error)) (string, bool) {
+	if strings.ContainsRune(userPath, 0) {
+		s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "path contains a NUL byte")
+		return "", false
+	}
 	target, err := sanitize(s.rootDir, userPath)
 	if err != nil {
 		if errors.Is(err, pathutil.ErrPathEscapes) {
 			s.writeError(w, http.StatusForbidden, "PERMISSION_DENIED",
 				"path traversal outside sandbox root is forbidden")
-		} else if errors.Is(err, syscall.ENOTDIR) {
-			// A parent component is a regular file, so the path cannot exist.
-			s.writeError(w, http.StatusNotFound, "NOT_FOUND", "path does not exist within the sandbox")
 		} else {
 			s.writeFSError(w, err)
 		}
@@ -291,13 +296,7 @@ func (s *RESTServer) handleGetFile(w http.ResponseWriter, r *http.Request) {
 
 	info, err := os.Stat(target)
 	if err != nil {
-		if os.IsNotExist(err) {
-			s.writeError(w, http.StatusNotFound, "NOT_FOUND", "path does not exist within the sandbox")
-		} else if os.IsPermission(err) {
-			s.writeError(w, http.StatusForbidden, "PERMISSION_DENIED", "permission denied")
-		} else {
-			s.writeUnexpectedFSError(w, err)
-		}
+		s.writeFSError(w, err)
 		return
 	}
 
@@ -324,10 +323,8 @@ func (s *RESTServer) handleGetFile(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if errors.Is(err, errUnsupportedFileType) {
 			s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
-		} else if os.IsPermission(err) {
-			s.writeError(w, http.StatusForbidden, "PERMISSION_DENIED", "permission denied")
 		} else {
-			s.writeUnexpectedFSError(w, err)
+			s.writeFSError(w, err)
 		}
 		return
 	}
@@ -417,7 +414,7 @@ func (s *RESTServer) serveDirectoryListing(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err != nil {
-		s.writeUnexpectedFSError(w, err)
+		s.writeFSError(w, err)
 		return
 	}
 
@@ -562,10 +559,8 @@ func (s *RESTServer) handlePutFile(w http.ResponseWriter, r *http.Request) {
 			s.writePathExists(w)
 		case errors.Is(err, errUnsupportedFileType):
 			s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
-		case errors.Is(err, os.ErrPermission):
-			s.writeError(w, http.StatusForbidden, "PERMISSION_DENIED", "permission denied")
 		default:
-			s.writeUnexpectedFSError(w, err)
+			s.writeFSError(w, err)
 		}
 		return
 	}
@@ -972,11 +967,7 @@ func (s *RESTServer) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if _, err := os.Lstat(target); err != nil {
-		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
-			s.writeError(w, http.StatusNotFound, "NOT_FOUND", "path does not exist within the sandbox")
-		} else {
-			s.writeUnexpectedFSError(w, err)
-		}
+		s.writeFSError(w, err)
 		return
 	}
 
@@ -1003,12 +994,12 @@ func (s *RESTServer) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 		// than deleting the volume mount entity.
 		dirEntries, err := os.ReadDir(target)
 		if err != nil {
-			s.writeUnexpectedFSError(w, err)
+			s.writeFSError(w, err)
 			return
 		}
 		for _, entry := range dirEntries {
 			if err := os.RemoveAll(filepath.Join(target, entry.Name())); err != nil {
-				s.writeUnexpectedFSError(w, err)
+				s.writeFSError(w, err)
 				return
 			}
 		}
@@ -1027,10 +1018,8 @@ func (s *RESTServer) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(removeErr, syscall.ENOTEMPTY) || errors.Is(removeErr, syscall.EEXIST):
 			s.writeError(w, http.StatusConflict, "CONFLICT",
 				"directory is not empty; pass recursive=true to remove it")
-		case os.IsPermission(removeErr):
-			s.writeError(w, http.StatusForbidden, "PERMISSION_DENIED", "permission denied")
 		default:
-			s.writeUnexpectedFSError(w, removeErr)
+			s.writeFSError(w, removeErr)
 		}
 		return
 	}

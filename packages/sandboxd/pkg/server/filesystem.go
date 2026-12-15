@@ -32,6 +32,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -1206,13 +1207,41 @@ func copyEntry(root *os.Root, src, dst string) error {
 	if err != nil {
 		return fmt.Errorf("failed to create temp directory: %w", err)
 	}
-	if err := copyTree(root, rel, tmp, info.Mode().Perm()); err != nil {
+	// macOS requires write access to the directory being renamed, even
+	// within the same parent. Keep only the staged root private and writable
+	// until publication. Nested directories already have their final names.
+	mode := info.Mode().Perm()
+	deferMode := runtime.GOOS == "darwin" && mode&0o200 == 0
+	if deferMode {
+		mode = 0o700
+	}
+	if err := copyTree(root, rel, tmp, mode); err != nil {
 		_ = removeTree(tmp)
 		return err
+	}
+	var dir *os.File
+	if deferMode {
+		// Pin the directory so a replacement at dst cannot redirect chmod.
+		dir, err = os.OpenFile(tmp, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		if err != nil {
+			_ = removeTree(tmp)
+			return fmt.Errorf("failed to open staged directory: %w", err)
+		}
+		defer func() { _ = dir.Close() }()
 	}
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = removeTree(tmp)
 		return fmt.Errorf("failed to move directory into place: %w", err)
+	}
+	if dir != nil {
+		if err := dir.Chmod(info.Mode().Perm()); err != nil {
+			staged, statErr := dir.Stat()
+			current, lookupErr := os.Lstat(dst)
+			if statErr == nil && lookupErr == nil && os.SameFile(staged, current) {
+				_ = removeTree(dst)
+			}
+			return fmt.Errorf("failed to restore directory permissions: %w", err)
+		}
 	}
 	return nil
 }

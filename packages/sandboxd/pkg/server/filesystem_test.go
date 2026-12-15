@@ -1352,6 +1352,34 @@ func TestCopyDirectoryKeepsModesAndSymlinks(t *testing.T) {
 	require.Equal(t, outside, target)
 }
 
+func TestCopyReadOnlyDirectoryWithoutSymlinks(t *testing.T) {
+	_, handler, root := newRESTFixture(t)
+	writeFiles(t, root, map[string]string{"src/sub/file": "contents"})
+	src := filepath.Join(root, "src")
+	require.NoError(t, os.Chmod(filepath.Join(src, "sub"), 0o555))
+	require.NoError(t, os.Chmod(src, 0o500))
+	t.Cleanup(func() {
+		for _, name := range []string{"src", "dst"} {
+			dir := filepath.Join(root, name)
+			_ = os.Chmod(dir, 0o700)
+			_ = os.Chmod(filepath.Join(dir, "sub"), 0o700)
+		}
+	})
+
+	rec := doAction(handler, actionCopy, "src", url.Values{"destination": {"dst"}})
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+	for _, name := range []string{"src", "dst"} {
+		dir := filepath.Join(root, name)
+		require.Equal(t, "contents", readFile(t, filepath.Join(dir, "sub", "file")))
+		info, err := os.Stat(dir)
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o500), info.Mode().Perm())
+		sub, err := os.Stat(filepath.Join(dir, "sub"))
+		require.NoError(t, err)
+		require.Equal(t, os.FileMode(0o555), sub.Mode().Perm())
+	}
+}
+
 func TestMoveAndCopyDestinationConflicts(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -1662,7 +1690,11 @@ func TestCopyEntryFailureRemovesReadOnlyDirectories(t *testing.T) {
 	writeFiles(t, dir, map[string]string{"src/sub/f.txt": "f", "dst/keep": "k"})
 	sub := filepath.Join(dir, "src", "sub")
 	require.NoError(t, os.Chmod(sub, 0o555))
-	t.Cleanup(func() { _ = os.Chmod(sub, 0o755) })
+	require.NoError(t, os.Chmod(filepath.Join(dir, "src"), 0o555))
+	t.Cleanup(func() {
+		_ = os.Chmod(filepath.Join(dir, "src"), 0o755)
+		_ = os.Chmod(sub, 0o755)
+	})
 	want := readTree(t, dir)
 
 	// The copy cannot replace the non-empty dst, so its temporary tree goes.

@@ -328,7 +328,7 @@ func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string)
 	if sb != nil {
 		return sb.close(ctx, claimName)
 	}
-	return c.k8s.deleteClaim(ctx, claimName, namespace)
+	return c.k8s.deleteClaim(ctx, claimName, namespace, "", false)
 }
 
 // DeleteAll closes every tracked handle, which deletes its claim. Best-effort:

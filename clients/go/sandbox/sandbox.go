@@ -569,10 +569,7 @@ type claimRef struct {
 
 // deleteClaim deletes the claim, in the foreground when WaitForTermination is set.
 func (s *Sandbox) deleteClaim(ctx context.Context, name string, uid k8stypes.UID) error {
-	if s.opts.WaitForTermination {
-		return s.k8s.deleteClaimForeground(ctx, name, s.opts.Namespace, uid)
-	}
-	return s.k8s.deleteClaim(ctx, name, s.opts.Namespace)
+	return s.k8s.deleteClaim(ctx, name, s.opts.Namespace, uid, s.opts.WaitForTermination)
 }
 
 // Close deletes the SandboxClaim and cleans up resources.

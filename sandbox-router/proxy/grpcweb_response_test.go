@@ -299,3 +299,35 @@ func TestPrepareGRPCWebResponse_StreamingClearsContentLength(t *testing.T) {
 		t.Fatalf("ContentLength = %d, want -1 (unknown, stream-framed)", resp.ContentLength)
 	}
 }
+
+type closeTrackingBody struct {
+	io.Reader
+	closed bool
+}
+
+func (c *closeTrackingBody) Close() error {
+	c.closed = true
+	return nil
+}
+
+func TestPrepareGRPCWebResponse_TrailersOnlyClosesOriginalBody(t *testing.T) {
+	orig := &closeTrackingBody{Reader: bytes.NewReader(nil)}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header: http.Header{
+			"Content-Type": []string{"application/grpc"},
+			"Grpc-Status":  []string{"7"},
+			"Grpc-Message": []string{"denied"},
+		},
+		Body: orig,
+	}
+	if err := prepareGRPCWebResponse(resp, func(string) {}); err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	if !orig.closed {
+		t.Fatal("original resp.Body was not closed when replaced with synthesized trailer frame")
+	}
+	if err := resp.Body.Close(); err != nil {
+		t.Fatalf("close synthesized body: %v", err)
+	}
+}

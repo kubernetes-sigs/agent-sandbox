@@ -20,10 +20,12 @@ import (
 	"encoding/binary"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"google.golang.org/grpc/codes"
 
+	"sigs.k8s.io/agent-sandbox/sandbox-router/config"
 	"sigs.k8s.io/agent-sandbox/sandbox-router/observability"
 )
 
@@ -100,5 +102,54 @@ func TestWriteGRPCWebError(t *testing.T) {
 	}
 	if labels.GRPCStatusCode != "7" {
 		t.Fatalf("recorded status = %q, want 7", labels.GRPCStatusCode)
+	}
+}
+
+func TestServeHTTP_GRPCWebInvalidTimeoutReturnsGRPCWebFrame(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.GRPCWebAllowedOrigins = []string{"https://app.example.com"}
+	h := NewHandler(Options{Config: &cfg})
+	defer h.Close()
+
+	for _, tc := range []struct {
+		name    string
+		headers []string
+	}{
+		{name: "malformed value", headers: []string{"bad"}},
+		{name: "multiple headers", headers: []string{"1S", "2S"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/grpc.testing.TestService/UnaryCall", nil)
+			req.Header.Set("Content-Type", contentTypeGRPCWeb)
+			req.Header.Set("Origin", "https://app.example.com")
+			req.Header["Grpc-Timeout"] = tc.headers
+			labels := &observability.Labels{}
+			ctx := observability.WithLabels(req.Context(), labels)
+			req = req.WithContext(ctx)
+
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200", w.Code)
+			}
+			if ct := w.Header().Get("Content-Type"); ct != contentTypeGRPCWeb {
+				t.Fatalf("content-type = %q, want %q", ct, contentTypeGRPCWeb)
+			}
+			if acao := w.Header().Get("Access-Control-Allow-Origin"); acao != "https://app.example.com" {
+				t.Fatalf("ACAO = %q, want origin echoed", acao)
+			}
+			body := w.Body.Bytes()
+			if len(body) < 5 || body[0] != grpcWebTrailerFlag {
+				t.Fatalf("body = %x, want grpc-web trailer frame", body)
+			}
+			payload := string(body[5:])
+			if !strings.Contains(payload, "grpc-status:3\r\n") {
+				t.Fatalf("trailer payload = %q, want grpc-status:3", payload)
+			}
+			if labels.GRPCStatusCode != "3" {
+				t.Fatalf("recorded status = %q, want 3", labels.GRPCStatusCode)
+			}
+		})
 	}
 }

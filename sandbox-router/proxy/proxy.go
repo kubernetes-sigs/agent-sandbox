@@ -174,7 +174,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		ctx, cancel, err := grpcRequestContext(r, h.cfg.GRPCProxyTimeout)
 		if err != nil {
-			writeGRPCError(w, codes.InvalidArgument, err.Error())
+			if kind == protoGRPCWeb {
+				writeGRPCWebError(w, r, codes.InvalidArgument, err.Error())
+			} else {
+				writeGRPCError(w, codes.InvalidArgument, err.Error())
+			}
 			return
 		}
 		defer cancel()

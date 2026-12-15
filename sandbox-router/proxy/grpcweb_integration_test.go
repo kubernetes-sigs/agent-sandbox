@@ -308,6 +308,18 @@ func TestGRPCWebRouterErrors(t *testing.T) {
 			contentType: "application/grpc-web-text",
 			wantStatus:  "grpc-status:3\r\n", // InvalidArgument
 		},
+		{
+			name: "invalid grpc-timeout",
+			path: "/grpc.testing.TestService/UnaryCall",
+			headers: map[string]string{
+				HeaderSandboxID:    "sb-test",
+				HeaderSandboxPort:  port,
+				HeaderSandboxPodIP: host,
+				"Grpc-Timeout":     "not-a-timeout",
+			},
+			contentType: contentTypeGRPCWeb,
+			wantStatus:  "grpc-status:3\r\n", // InvalidArgument
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := grpcWebRequest(t, router.URL+tc.path, tc.contentType, &grpc_testing.SimpleRequest{}, tc.headers)

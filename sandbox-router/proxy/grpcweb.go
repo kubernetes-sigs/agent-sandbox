@@ -278,6 +278,9 @@ func prepareGRPCWebResponse(resp *http.Response, record func(string)) error {
 			resp.Header.Del(key)
 		}
 		frame := trailerFrameFromHeaders(metadata)
+		if resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		resp.Body = io.NopCloser(bytes.NewReader(frame))
 		resp.ContentLength = int64(len(frame))
 		// The backend's Content-Length header (when it sent one) describes

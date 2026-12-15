@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -105,7 +106,7 @@ func TestLeaderElectionTimingValidate(t *testing.T) {
 		wantErr string
 		// stricterThanClientGo marks inputs that client-go accepts but
 		// validate() rejects, because the lease duration stored in the Lease
-		// in whole seconds would not exceed the renew deadline.
+		// in whole int32 seconds would not exceed the renew deadline.
 		stricterThanClientGo bool
 	}{
 		{name: "defaults", timing: defaultTiming},
@@ -118,6 +119,9 @@ func TestLeaderElectionTimingValidate(t *testing.T) {
 		{name: "lease duration not above renew deadline in whole seconds", timing: leaderElectionTiming{LeaseDuration: 1500 * time.Millisecond, RenewDeadline: 1400 * time.Millisecond, RetryPeriod: 100 * time.Millisecond}, wantErr: "rounded down to whole seconds", stricterThanClientGo: true},
 		{name: "lease duration rounds down to whole renew deadline", timing: leaderElectionTiming{LeaseDuration: 10900 * time.Millisecond, RenewDeadline: 10 * time.Second, RetryPeriod: 2 * time.Second}, wantErr: "rounded down to whole seconds", stricterThanClientGo: true},
 		{name: "sub-second lease duration", timing: leaderElectionTiming{LeaseDuration: 900 * time.Millisecond, RenewDeadline: 500 * time.Millisecond, RetryPeriod: 100 * time.Millisecond}, wantErr: "rounded down to whole seconds", stricterThanClientGo: true},
+		{name: "largest lease duration the Lease can store", timing: leaderElectionTiming{LeaseDuration: math.MaxInt32*time.Second + 999*time.Millisecond, RenewDeadline: 10 * time.Second, RetryPeriod: 2 * time.Second}},
+		{name: "lease duration overflows the Lease's int32 seconds", timing: leaderElectionTiming{LeaseDuration: (math.MaxInt32 + 1) * time.Second, RenewDeadline: 10 * time.Second, RetryPeriod: 2 * time.Second}, wantErr: "the largest value the Lease can store", stricterThanClientGo: true},
+		{name: "lease duration wraps to a value below the renew deadline", timing: leaderElectionTiming{LeaseDuration: (1<<32 + 1) * time.Second, RenewDeadline: 10 * time.Second, RetryPeriod: 2 * time.Second}, wantErr: "the largest value the Lease can store", stricterThanClientGo: true},
 		{name: "renew deadline equal to jittered retry period", timing: leaderElectionTiming{LeaseDuration: 15 * time.Second, RenewDeadline: 12 * time.Second, RetryPeriod: 10 * time.Second}, wantErr: "x --leader-elect-retry-period"},
 		{name: "renew deadline just above jittered retry period", timing: leaderElectionTiming{LeaseDuration: 15 * time.Second, RenewDeadline: 12*time.Second + time.Nanosecond, RetryPeriod: 10 * time.Second}},
 	}

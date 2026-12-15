@@ -16,6 +16,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -48,7 +49,9 @@ type leaderElectionTiming struct {
 // use that stored value to decide when the Lease has expired, so the lease
 // duration rounded down to whole seconds must exceed the renew deadline.
 // Otherwise a candidate could take over while the old leader is still
-// retrying its renewal, and both would reconcile for a short time.
+// retrying its renewal, and both would reconcile for a short time. For the
+// same reason the whole seconds must fit in the Lease's int32 field, which
+// client-go converts to without a range check.
 func (t leaderElectionTiming) validate() error {
 	if t.LeaseDuration <= 0 {
 		return fmt.Errorf("--leader-elect-lease-duration must be greater than zero, got %s", t.LeaseDuration)
@@ -58,6 +61,10 @@ func (t leaderElectionTiming) validate() error {
 	}
 	if t.RetryPeriod <= 0 {
 		return fmt.Errorf("--leader-elect-retry-period must be greater than zero, got %s", t.RetryPeriod)
+	}
+	if t.LeaseDuration/time.Second > math.MaxInt32 {
+		return fmt.Errorf("--leader-elect-lease-duration (%s) must be at most %d seconds, the largest value the Lease can store",
+			t.LeaseDuration, math.MaxInt32)
 	}
 	if t.LeaseDuration.Truncate(time.Second) <= t.RenewDeadline {
 		return fmt.Errorf("--leader-elect-lease-duration (%s), rounded down to whole seconds as stored in the Lease, must be greater than --leader-elect-renew-deadline (%s)",

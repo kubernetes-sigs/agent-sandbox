@@ -19,6 +19,10 @@ class SandboxError(RuntimeError):
     """Base class for all sandbox-related errors."""
 
 
+class SandboxClosedError(SandboxError):
+    """Raised when using a process handle after it was closed."""
+
+
 class SandboxResponseTooLargeError(SandboxError):
     """Raised when a file download exceeds its configured byte limit."""
 

@@ -250,7 +250,8 @@ class AsyncCommandExecutor:
         stream_call = stub.Start(request)
         try:
             return await asyncio.wait_for(
-                AsyncProcessHandle.from_stream(stub, process_pb2, stream_call),
+                AsyncProcessHandle.from_stream(
+                    stub, process_pb2, stream_call, pty is not None),
                 timeout,
             )
         except asyncio.TimeoutError as e:

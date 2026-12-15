@@ -19,6 +19,7 @@ from .models import SandboxdInClusterConnectionConfig, SandboxdRouterTunnelConne
 from .metrics_utils import get_metrics, print_metrics
 from .exceptions import (
     SandboxError,
+    SandboxClosedError,
     SandboxNotFoundError,
     SandboxTemplateNotFoundError,
     SandboxWarmPoolNotFoundError,

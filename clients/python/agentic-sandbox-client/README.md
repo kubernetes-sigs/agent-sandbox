@@ -869,9 +869,11 @@ or `bytes` to stdin, `close_stdin()` sends EOF, `resize(PtySize(...))` resizes
 the pseudo-terminal, and `wait()` discards the remaining output and returns the
 `ProcessExitEvent`. `write()` takes a `timeout` of 60 seconds for the whole call
 and is not retried, so part of the data may already have arrived if it fails.
-sandboxd rejects `close_stdin()` for a PTY process and `resize()` for a process
-without one. On a PTY, `write("\x04")` (Ctrl-D) ends input. The async handle has
-the same methods with `await`.
+`close_stdin()` raises `ValueError` for a PTY process, and sandboxd rejects
+`resize()` for a process without one. On a PTY, `write("\x04")` (Ctrl-D) ends
+input. A `timeout` also bounds the wait behind a concurrent `write()` or
+`close_stdin()`. After `close()`, every handle call raises
+`SandboxClosedError`. The async handle has the same methods with `await`.
 
 `start()` is only available on the sandboxd runtime and raises
 `NotImplementedError` on the legacy python-runtime connector, which does not

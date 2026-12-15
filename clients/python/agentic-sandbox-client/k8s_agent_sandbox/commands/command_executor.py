@@ -262,7 +262,8 @@ class CommandExecutor:
         # A sync streaming call reports failures on the first read, not on the
         # call itself, so both are covered by one handler.
         try:
-            return ProcessHandle.from_stream(stub, process_pb2, stream_call)
+            return ProcessHandle.from_stream(
+                stub, process_pb2, stream_call, pty is not None)
         except grpc.RpcError as e:
             if start_timed_out.is_set():
                 raise TimeoutError(

@@ -25,6 +25,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from k8s_agent_sandbox.commands.command_executor import CommandExecutor, _extract_executable
 from k8s_agent_sandbox.commands.async_command_executor import AsyncCommandExecutor
+from k8s_agent_sandbox.exceptions import SandboxClosedError, SandboxError
 from k8s_agent_sandbox.models import (
     ExecutionResult,
     ProcessExitEvent,
@@ -829,7 +830,7 @@ class TestProcessHandleSync(unittest.TestCase):
 
         request = stub.WriteStdin.call_args.args[0]
         self.assertEqual(request.WhichOneof("payload"), "eof")
-        self.assertEqual(stub.WriteStdin.call_args.kwargs, {"timeout": 5.0})
+        self.assertLessEqual(stub.WriteStdin.call_args.kwargs["timeout"], 5.0)
 
     def test_resize_sends_the_new_size(self):
         stream = _FakeStream([_make_start_response(self.pb2, init=5)])
@@ -877,11 +878,82 @@ class TestProcessHandleSync(unittest.TestCase):
         with executor.start("cat") as handle:
             pass
         for call in (lambda: handle.write("x"), handle.close_stdin,
-                     lambda: handle.resize(PtySize(cols=1, rows=1))):
-            with self.assertRaisesRegex(RuntimeError, "closed"):
+                     lambda: handle.resize(PtySize(cols=1, rows=1)),
+                     handle.wait, lambda: handle.signal("SIGTERM")):
+            with self.assertRaises(SandboxClosedError):
                 call()
+        self.assertTrue(issubclass(SandboxClosedError, SandboxError))
         stub.WriteStdin.assert_not_called()
         stub.ResizeTTY.assert_not_called()
+        stub.SendSignal.assert_not_called()
+
+    def test_close_stdin_rejects_pty_without_an_rpc(self):
+        stream = _FakeStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+
+        with executor.start("sh", pty=PtySize(cols=80, rows=24)) as handle:
+            with self.assertRaisesRegex(ValueError, "PTY"):
+                handle.close_stdin()
+        stub.WriteStdin.assert_not_called()
+
+    def test_write_waiter_times_out_behind_a_slow_write_without_an_rpc(self):
+        stream = _FakeStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_write(request, timeout):
+            entered.set()
+            release.wait(5)
+
+        stub.WriteStdin.side_effect = slow_write
+        with executor.start("cat") as handle:
+            writer = threading.Thread(target=handle.write, args=("a",))
+            writer.start()
+            self.assertTrue(entered.wait(5))
+            try:
+                with self.assertRaises(TimeoutError):
+                    handle.write("b", timeout=0.05)
+                with self.assertRaises(TimeoutError):
+                    handle.close_stdin(timeout=0.05)
+            finally:
+                release.set()
+                writer.join()
+        self.assertEqual(stub.WriteStdin.call_count, 1)
+
+    def test_write_closed_while_waiting_for_the_lock_sends_nothing(self):
+        stream = _FakeStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+
+        with executor.start("cat") as handle:
+            handle._stdin_lock.acquire()
+            errors = []
+
+            def waiter():
+                try:
+                    handle.write("x")
+                except Exception as e:
+                    errors.append(e)
+
+            thread = threading.Thread(target=waiter)
+            thread.start()
+            handle.close()
+            handle._stdin_lock.release()
+            thread.join(5)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], SandboxClosedError)
+        stub.WriteStdin.assert_not_called()
+
+    def test_wait_and_signal_after_close_before_exit_raise(self):
+        stream = _FakeStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+
+        handle = executor.start("sleep 5")
+        handle.close()
+        with self.assertRaises(SandboxClosedError):
+            handle.wait()
+        with self.assertRaises(SandboxClosedError):
+            handle.signal("SIGTERM")
+        stub.SendSignal.assert_not_called()
 
     def test_wait_discards_output_and_returns_the_exit_event(self):
         stream = _FakeStream([
@@ -1186,7 +1258,7 @@ class TestAsyncProcessHandle(unittest.IsolatedAsyncioTestCase):
         stub.WriteStdin = AsyncMock(return_value=None)
         stub.ResizeTTY = AsyncMock(return_value=None)
 
-        async with await executor.start("sh", pty=PtySize(cols=80, rows=24)) as handle:
+        async with await executor.start("cat") as handle:
             await handle.close_stdin()
             await handle.resize(PtySize(cols=200, rows=50))
 
@@ -1230,11 +1302,81 @@ class TestAsyncProcessHandle(unittest.IsolatedAsyncioTestCase):
         executor, _, stub = self._executor_with_stream(stream)
         stub.WriteStdin = AsyncMock(return_value=None)
 
+        stub.ResizeTTY = AsyncMock(return_value=None)
+        stub.SendSignal = AsyncMock(return_value=None)
+
         async with await executor.start("cat") as handle:
             pass
-        with self.assertRaisesRegex(RuntimeError, "closed"):
-            await handle.write("x")
+        for call in (lambda: handle.write("x"), handle.close_stdin,
+                     lambda: handle.resize(PtySize(cols=1, rows=1)),
+                     handle.wait, lambda: handle.signal("SIGTERM")):
+            with self.assertRaises(SandboxClosedError):
+                await call()
         stub.WriteStdin.assert_not_called()
+        stub.ResizeTTY.assert_not_called()
+        stub.SendSignal.assert_not_called()
+
+    async def test_close_stdin_rejects_pty_without_an_rpc(self):
+        stream = _FakeAsyncStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+        stub.WriteStdin = AsyncMock(return_value=None)
+
+        async with await executor.start(
+                "sh", pty=PtySize(cols=80, rows=24)) as handle:
+            with self.assertRaisesRegex(ValueError, "PTY"):
+                await handle.close_stdin()
+        stub.WriteStdin.assert_not_called()
+
+    async def test_write_waiter_times_out_behind_a_slow_write_without_an_rpc(self):
+        stream = _FakeAsyncStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_write(request, timeout):
+            entered.set()
+            await release.wait()
+
+        stub.WriteStdin = AsyncMock(side_effect=slow_write)
+        async with await executor.start("cat") as handle:
+            writer = asyncio.create_task(handle.write("a"))
+            await entered.wait()
+            try:
+                with self.assertRaises(TimeoutError):
+                    await handle.write("b", timeout=0.05)
+                with self.assertRaises(TimeoutError):
+                    await handle.close_stdin(timeout=0.05)
+            finally:
+                release.set()
+                await writer
+        self.assertEqual(stub.WriteStdin.call_count, 1)
+
+    async def test_write_closed_while_waiting_for_the_lock_sends_nothing(self):
+        stream = _FakeAsyncStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+        stub.WriteStdin = AsyncMock(return_value=None)
+
+        async with await executor.start("cat") as handle:
+            await handle._stdin_lock.acquire()
+            waiter = asyncio.create_task(handle.write("x"))
+            await asyncio.sleep(0)
+            await handle.close()
+            handle._stdin_lock.release()
+            with self.assertRaises(SandboxClosedError):
+                await waiter
+        stub.WriteStdin.assert_not_called()
+
+    async def test_wait_and_signal_after_close_before_exit_raise(self):
+        stream = _FakeAsyncStream([_make_start_response(self.pb2, init=5)])
+        executor, _, stub = self._executor_with_stream(stream)
+        stub.SendSignal = AsyncMock(return_value=None)
+
+        handle = await executor.start("sleep 5")
+        await handle.close()
+        with self.assertRaises(SandboxClosedError):
+            await handle.wait()
+        with self.assertRaises(SandboxClosedError):
+            await handle.signal("SIGTERM")
+        stub.SendSignal.assert_not_called()
 
     async def test_wait_discards_output_and_returns_the_exit_event(self):
         stream = _FakeAsyncStream([

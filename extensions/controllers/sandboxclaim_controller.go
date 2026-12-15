@@ -1238,14 +1238,17 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 	var expectedTemplate *extensionsv1beta1.SandboxTemplate
 	var isRecreate bool
 	var recreateResolveErr error
+	var resolvedPoolUID types.UID
 	var recreateResolved bool
-	resolveRecreate := func() (bool, string, *extensionsv1beta1.SandboxTemplate, error) {
-		if !recreateResolved {
+	resolveRecreate := func(warmPool *extensionsv1beta1.SandboxWarmPool) (bool, string, *extensionsv1beta1.SandboxTemplate, error) {
+		if !recreateResolved || resolvedPoolUID != warmPool.UID {
 			recreateResolved = true
-			warmPool, err := r.getWarmPool(ctx, claim)
-			if err != nil {
-				recreateResolveErr = err
-			} else if resolveUpdateStrategy(warmPool) == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType {
+			resolvedPoolUID = warmPool.UID
+			isRecreate = false
+			expectedTemplate = nil
+			expectedBlueprintHash = ""
+			recreateResolveErr = nil
+			if resolveUpdateStrategy(warmPool) == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType {
 				isRecreate = true
 				template, err := r.getTemplateForWarmPool(ctx, claim.Namespace, warmPool)
 				if err != nil {
@@ -1357,8 +1360,22 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 			continue
 		}
 
+		warmPool, err := r.getWarmPool(ctx, claim)
+		if err != nil {
+			logger.V(1).Info("Requeuing candidate: unable to resolve warm pool state", "sandbox", adopted.Name, "warmPool", claim.Spec.WarmPoolRef.Name, "error", err.Error())
+			if len(adopted.Status.PodIPs) == 0 {
+				pendingNetworkCandidates++
+			}
+			skipped = append(skipped, adoptedKey)
+			continue
+		}
+		if ownerErr := verifySandboxWarmPoolOwner(adopted, warmPool); ownerErr != nil {
+			logger.V(1).Info("Dropping sandbox candidate with mismatched warm pool UID", "sandbox", adopted.Name, "warmPool", claim.Spec.WarmPoolRef.Name, "reason", ownerErr.Error())
+			continue
+		}
+
 		// Enforce blueprint version consistency only under the Recreate strategy (issue #764).
-		recreate, expectedHash, expectedTemplate, err := resolveRecreate()
+		recreate, expectedHash, expectedTemplate, err := resolveRecreate(warmPool)
 		if err != nil {
 			// We cannot determine the pool's strategy or compute the expected hash. This is likely
 			// a transient lookup error and the candidate may well be fresh, so requeue it rather
@@ -1367,7 +1384,7 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 			// retries or cold starts instead. A candidate whose backing Pod has not been observed
 			// yet (no cached PodIPs) is also a pending-network candidate, so count it the same way
 			// the observation check below does to keep the caller's retry accounting consistent.
-			logger.V(1).Info("Requeuing candidate: unable to resolve warm pool update strategy", "sandbox", adopted.Name, "warmPool", claim.Spec.WarmPoolRef.Name, "error", err.Error())
+			logger.V(1).Info("Requeuing candidate: unable to resolve warm pool state", "sandbox", adopted.Name, "warmPool", claim.Spec.WarmPoolRef.Name, "error", err.Error())
 			if len(adopted.Status.PodIPs) == 0 {
 				pendingNetworkCandidates++
 			}
@@ -1478,8 +1495,18 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 				}
 			}
 
-			// Call helper to complete adoption (patch sandbox)
-			if err := r.completeAdoption(ctx, claim, adopted); err != nil {
+			// Re-verify warm pool UID after persisting the assignment annotation and before patching the sandbox.
+			warmPool, wpErr := r.getWarmPool(ctx, claim)
+			if wpErr != nil {
+				return false, wpErr
+			}
+			if ownerErr := verifySandboxWarmPoolOwner(adopted, warmPool); ownerErr != nil {
+				resolved, resolveErr := r.resolveAdoptionCompletion(ctx, claim, adopted.Name)
+				if resolveErr != nil {
+					return false, resolveErr
+				}
+				resolved.DeepCopyInto(adopted)
+			} else if err := r.completeAdoption(ctx, claim, adopted); err != nil {
 				if !k8errors.IsNotFound(err) && !k8errors.IsConflict(err) {
 					r.WarmSandboxQueue.Add(namespacedWarmPoolNameForQueue, adoptedKey)
 					logger.Error(err, "Failed to complete adoption for candidate sandbox", "sandbox candidate", adopted.Name, "claim", claim.Name)
@@ -1756,6 +1783,13 @@ func (r *SandboxClaimReconciler) retryAdoptionAnnotation(ctx context.Context, cl
 		if err := r.validateAdoptionMetadata(ctx, fresh, candidate); err != nil {
 			return false, err
 		}
+		warmPool, err := r.getWarmPoolFrom(ctx, r.authoritativeReader(), fresh)
+		if err != nil {
+			return false, err
+		}
+		if err := verifySandboxWarmPoolOwner(candidate, warmPool); err != nil {
+			return false, fmt.Errorf("%w: %w", errAdoptionConflict, err)
+		}
 		if fresh.Annotations == nil {
 			fresh.Annotations = make(map[string]string)
 		}
@@ -1789,6 +1823,13 @@ func (r *SandboxClaimReconciler) resolveAdoptionCompletion(ctx context.Context, 
 			return fmt.Errorf("%w: sandbox %s is no longer pool-owned and not controlled by claim %s", errAdoptionConflict, sandboxName, claim.Name)
 		}
 		if err := verifySandboxCandidate(fresh, claim); err != nil {
+			return fmt.Errorf("%w: sandbox %s is no longer adoptable by claim %s: %s", errAdoptionConflict, sandboxName, claim.Name, err.Error())
+		}
+		warmPool, err := r.getWarmPoolFrom(ctx, reader, claim)
+		if err != nil {
+			return err
+		}
+		if err := verifySandboxWarmPoolOwner(fresh, warmPool); err != nil {
 			return fmt.Errorf("%w: sandbox %s is no longer adoptable by claim %s: %s", errAdoptionConflict, sandboxName, claim.Name, err.Error())
 		}
 		// Still pool-owned and adoptable: re-patch on the fresh base; a
@@ -2422,8 +2463,16 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 			if utils.MatchesGroupKind(controllerRef, extensionsv1beta1.GroupVersion.Group, extensionsv1beta1.SandboxWarmPoolKind) {
 				// Still in warm pool. Try to complete adoption!
 				logger.Info("Sandbox found in claim metadata still in warm pool, trying to complete adoption", "sandbox", sbName, "claim", claim.Name)
-				if err := verifySandboxCandidate(sandbox, claim); err != nil {
-					logger.Info("Sandbox recorded in claim metadata cannot be adopted, removing stale reference", "sandboxName", sbName, "fromLabel", fromLabel, "claim", claim.Name, "reason", err.Error())
+				candidateErr := verifySandboxCandidate(sandbox, claim)
+				if candidateErr == nil {
+					warmPool, wpErr := r.getWarmPool(ctx, claim)
+					if wpErr != nil {
+						return nil, wpErr
+					}
+					candidateErr = verifySandboxWarmPoolOwner(sandbox, warmPool)
+				}
+				if candidateErr != nil {
+					logger.Info("Sandbox recorded in claim metadata cannot be adopted, removing stale reference", "sandboxName", sbName, "fromLabel", fromLabel, "claim", claim.Name, "reason", candidateErr.Error())
 					patch := client.MergeFrom(claim.DeepCopy())
 					if fromLabel {
 						delete(claim.Labels, extensionsv1beta1.DeprecatedAssignedSandboxNameLabel)
@@ -2585,8 +2634,12 @@ func (r *SandboxClaimReconciler) initializeSandboxLaunchTypeLabel(ctx context.Co
 }
 
 func (r *SandboxClaimReconciler) getWarmPool(ctx context.Context, claim *extensionsv1beta1.SandboxClaim) (*extensionsv1beta1.SandboxWarmPool, error) {
+	return r.getWarmPoolFrom(ctx, r.Client, claim)
+}
+
+func (r *SandboxClaimReconciler) getWarmPoolFrom(ctx context.Context, reader client.Reader, claim *extensionsv1beta1.SandboxClaim) (*extensionsv1beta1.SandboxWarmPool, error) {
 	warmPool := &extensionsv1beta1.SandboxWarmPool{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: claim.Namespace, Name: claim.Spec.WarmPoolRef.Name}, warmPool); err != nil {
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: claim.Namespace, Name: claim.Spec.WarmPoolRef.Name}, warmPool); err != nil {
 		if k8errors.IsNotFound(err) {
 			return nil, fmt.Errorf("SandboxWarmPool %q not found: %w", claim.Spec.WarmPoolRef.Name, ErrWarmPoolNotFound)
 		}
@@ -3194,6 +3247,23 @@ func verifySandboxCandidate(candidate *v1beta1.Sandbox, claim *extensionsv1beta1
 	warmPoolName := getWarmPoolName(candidate)
 	if warmPoolName == "" || warmPoolName != claim.Spec.WarmPoolRef.Name {
 		return fmt.Errorf("incorrect warm pool, expected %v", claim.Spec.WarmPoolRef.Name)
+	}
+	return nil
+}
+
+// verifySandboxWarmPoolOwner checks that candidate's controller owner reference
+// UID matches warmPool.UID. Empty warmPool.UID is treated as unset for unit
+// test fixtures that omit UID; API server objects always have a UID.
+func verifySandboxWarmPoolOwner(candidate *v1beta1.Sandbox, warmPool *extensionsv1beta1.SandboxWarmPool) error {
+	if warmPool == nil || warmPool.UID == "" {
+		return nil
+	}
+	controllerRef := metav1.GetControllerOf(candidate)
+	if controllerRef == nil {
+		return fmt.Errorf("sandbox %s/%s is unowned and cannot be safely adopted", candidate.Namespace, candidate.Name)
+	}
+	if controllerRef.UID != warmPool.UID {
+		return fmt.Errorf("sandbox %s/%s is owned by warm pool UID %q, expected %q", candidate.Namespace, candidate.Name, controllerRef.UID, warmPool.UID)
 	}
 	return nil
 }

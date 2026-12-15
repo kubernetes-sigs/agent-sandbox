@@ -1219,28 +1219,30 @@ func copyEntry(root *os.Root, src, dst string) error {
 		_ = removeTree(tmp)
 		return err
 	}
-	var dir *os.File
+	var restoreMode func() error
 	if deferMode {
 		// Pin the directory so a replacement at dst cannot redirect chmod.
-		dir, err = os.OpenFile(tmp, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+		dir, err := os.OpenFile(tmp, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 		if err != nil {
 			_ = removeTree(tmp)
 			return fmt.Errorf("failed to open staged directory: %w", err)
 		}
 		defer func() { _ = dir.Close() }()
+		restoreMode = func() error { return dir.Chmod(info.Mode().Perm()) }
 	}
+	return publishDirectory(tmp, dst, restoreMode)
+}
+
+// After rename, another request can replace dst or add files to it. Even an
+// identity check cannot make recursive removal by name safe at that point.
+func publishDirectory(tmp, dst string, restoreMode func() error) error {
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = removeTree(tmp)
 		return fmt.Errorf("failed to move directory into place: %w", err)
 	}
-	if dir != nil {
-		if err := dir.Chmod(info.Mode().Perm()); err != nil {
-			staged, statErr := dir.Stat()
-			current, lookupErr := os.Lstat(dst)
-			if statErr == nil && lookupErr == nil && os.SameFile(staged, current) {
-				_ = removeTree(dst)
-			}
-			return fmt.Errorf("failed to restore directory permissions: %w", err)
+	if restoreMode != nil {
+		if err := restoreMode(); err != nil {
+			return fmt.Errorf("directory published but failed to restore permissions: %w", err)
 		}
 	}
 	return nil

@@ -1682,6 +1682,37 @@ func TestMoveEntryFallsBackToCopyAcrossFilesystems(t *testing.T) {
 	})
 }
 
+func TestPublishDirectoryModeFailurePreservesLaterWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replace bool
+	}{
+		{name: "added file"},
+		{name: "replacement directory", replace: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			tmp, dst := filepath.Join(root, "staged"), filepath.Join(root, "dst")
+			writeFiles(t, root, map[string]string{"staged/original": "copied"})
+			original := dst
+			// Reproduce a competing write after publication but before chmod fails.
+			err := publishDirectory(tmp, dst, func() error {
+				if tc.replace {
+					original = filepath.Join(root, "moved")
+					require.NoError(t, os.Rename(dst, original))
+					require.NoError(t, os.Mkdir(dst, 0o700))
+				}
+				require.NoError(t, os.WriteFile(filepath.Join(dst, "later"), []byte("new"), 0o600))
+				return os.ErrPermission
+			})
+			require.ErrorIs(t, err, os.ErrPermission)
+			require.NoDirExists(t, tmp)
+			require.Equal(t, "new", readFile(t, filepath.Join(dst, "later")))
+			require.Equal(t, "copied", readFile(t, filepath.Join(original, "original")))
+		})
+	}
+}
+
 func TestCopyEntryFailureRemovesReadOnlyDirectories(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root bypasses directory permissions")

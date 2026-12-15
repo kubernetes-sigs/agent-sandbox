@@ -10092,6 +10092,19 @@ func disruptionProtectionSandbox() *sandboxv1beta1.Sandbox {
 	}
 }
 
+// disruptionBudgetEnding returns the budget the controller leaves behind when its
+// first status write fails: owned by sb, with the end only in the annotation.
+func disruptionBudgetEnding(t *testing.T, sb *sandboxv1beta1.Sandbox, end time.Time, minAvailable int32) *policyv1.PodDisruptionBudget {
+	t.Helper()
+	available := intstr.FromInt32(minAvailable)
+	pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{
+		Name: "protected", Namespace: "default",
+		Annotations: map[string]string{disruptionProtectionEndAnnotation: end.UTC().Format(time.RFC3339Nano)},
+	}, Spec: policyv1.PodDisruptionBudgetSpec{MinAvailable: &available}}
+	require.NoError(t, ctrl.SetControllerReference(sb, pdb, Scheme))
+	return pdb
+}
+
 func TestReconcileDisruptionProtection(t *testing.T) {
 	ctx := t.Context()
 	key := types.NamespacedName{Name: "protected", Namespace: "default"}
@@ -10110,6 +10123,14 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 	}
 	getPDB := func(r *SandboxReconciler) error {
 		return r.Get(ctx, key, &policyv1.PodDisruptionBudget{})
+	}
+	requireReleased := func(t *testing.T, r *SandboxReconciler) {
+		t.Helper()
+		pdb := &policyv1.PodDisruptionBudget{}
+		require.NoError(t, r.Get(ctx, key, pdb), "the end is not persisted, so the budget must stay")
+		require.Equal(t, int32(0), pdb.Spec.MinAvailable.IntVal, "a retained budget must not block evictions")
+		require.NotNil(t, pdb.Spec.UnhealthyPodEvictionPolicy)
+		require.Equal(t, policyv1.AlwaysAllow, *pdb.Spec.UnhealthyPodEvictionPolicy, "a retained budget must not block evicting an unready Pod")
 	}
 
 	t.Run("creates a PodDisruptionBudget for the Pod and records the end", func(t *testing.T) {
@@ -10236,21 +10257,13 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 
 	t.Run("recovers the period from an owned PodDisruptionBudget when the status was lost", func(t *testing.T) {
 		sb := disruptionProtectionSandbox()
-		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{
-			Name: "protected", Namespace: "default",
-			Annotations: map[string]string{disruptionProtectionEndAnnotation: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)},
-		}, Spec: policyv1.PodDisruptionBudgetSpec{MinAvailable: &intstr.IntOrString{IntVal: 1}}}
-		require.NoError(t, ctrl.SetControllerReference(sb, pdb, Scheme))
-		r := newReconciler(sb, pdb)
+		r := newReconciler(sb, disruptionBudgetEnding(t, sb, time.Now().Add(-time.Hour), 1))
 		_, err := reconcile(t, r)
 		require.NoError(t, err)
 		after, cond := condition(t, r)
 		require.Equal(t, sandboxv1beta1.SandboxReasonDisruptionProtectionExpired, cond.Reason)
 		require.WithinDuration(t, time.Now().Add(-time.Hour), after.Status.DisruptionProtection.EndTime.Time, time.Minute)
-		require.NoError(t, getPDB(r), "the budget stays until the end is persisted")
-		kept := &policyv1.PodDisruptionBudget{}
-		require.NoError(t, r.Get(ctx, key, kept))
-		require.Equal(t, int32(0), kept.Spec.MinAvailable.IntVal, "a retained budget must not block evictions")
+		requireReleased(t, r)
 		_, err = reconcile(t, r)
 		require.NoError(t, err)
 		require.True(t, k8serrors.IsNotFound(getPDB(r)), "the original period already ended")
@@ -10259,12 +10272,7 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 	t.Run("a failed status write at expiry keeps the budget and its end", func(t *testing.T) {
 		sb := disruptionProtectionSandbox()
 		end := time.Now().Add(-time.Minute).UTC()
-		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{
-			Name: "protected", Namespace: "default",
-			Annotations: map[string]string{disruptionProtectionEndAnnotation: end.Format(time.RFC3339Nano)},
-		}, Spec: policyv1.PodDisruptionBudgetSpec{MinAvailable: &intstr.IntOrString{IntVal: 1}}}
-		require.NoError(t, ctrl.SetControllerReference(sb, pdb, Scheme))
-		r := newReconciler(sb, pdb)
+		r := newReconciler(sb, disruptionBudgetEnding(t, sb, end, 1))
 		// Reconcile in memory only, as if the status write failed.
 		for range 2 {
 			stored := &sandboxv1beta1.Sandbox{}
@@ -10272,9 +10280,7 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 			requeue, err := r.reconcileDisruptionProtection(ctx, stored, NameHash("protected"), nil)
 			require.NoError(t, err)
 			require.NotZero(t, requeue)
-			pdb := &policyv1.PodDisruptionBudget{}
-			require.NoError(t, r.Get(ctx, key, pdb), "the end is not persisted, so the budget must stay")
-			require.Equal(t, int32(0), pdb.Spec.MinAvailable.IntVal, "a retained budget must not block evictions")
+			requireReleased(t, r)
 		}
 		_, err := reconcile(t, r)
 		require.NoError(t, err)
@@ -10286,20 +10292,56 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		sb := disruptionProtectionSandbox()
 		sb.Spec.DisruptionProtection = nil
 		end := time.Now().Add(10 * time.Minute).UTC()
-		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{
-			Name: "protected", Namespace: "default",
-			Annotations: map[string]string{disruptionProtectionEndAnnotation: end.Format(time.RFC3339Nano)},
-		}}
-		require.NoError(t, ctrl.SetControllerReference(sb, pdb, Scheme))
-		r := newReconciler(sb, pdb)
+		r := newReconciler(sb, disruptionBudgetEnding(t, sb, end, 1))
 		_, err := reconcile(t, r)
 		require.NoError(t, err)
-		require.NoError(t, getPDB(r), "the end is not persisted, so the budget must stay")
+		requireReleased(t, r)
 		after, _ := condition(t, r)
 		require.WithinDuration(t, end, after.Status.DisruptionProtection.EndTime.Time, time.Second)
 		_, err = reconcile(t, r)
 		require.NoError(t, err)
 		require.True(t, k8serrors.IsNotFound(getPDB(r)))
+	})
+
+	t.Run("a retained budget already at zero still gets the unhealthy Pod policy", func(t *testing.T) {
+		sb := disruptionProtectionSandbox()
+		sb.Spec.DisruptionProtection = nil
+		r := newReconciler(sb, disruptionBudgetEnding(t, sb, time.Now().Add(10*time.Minute), 0))
+		_, err := reconcile(t, r)
+		require.NoError(t, err)
+		requireReleased(t, r)
+	})
+
+	t.Run("expiry after a failed status write keeps the budget until the end is persisted", func(t *testing.T) {
+		sb := disruptionProtectionSandbox()
+		sb.Spec.ShutdownTime = ptr.To(metav1.NewTime(time.Now().Add(-time.Minute))) // nolint:modernize
+		sb.Spec.ShutdownPolicy = ptr.To(sandboxv1beta1.ShutdownPolicyRetain)        // nolint:modernize
+		end := time.Now().Add(10 * time.Minute).UTC()
+		r := newReconciler(sb, disruptionBudgetEnding(t, sb, end, 1))
+		// Expire in memory only, as if the status write failed.
+		for range 2 {
+			stored := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, r.Get(ctx, key, stored))
+			deleted, err := r.handleSandboxExpiry(ctx, stored)
+			require.NoError(t, err)
+			require.False(t, deleted)
+			requireReleased(t, r)
+		}
+
+		// The first pass marks the Sandbox expired, the second persists the end and the third tears down.
+		for range 2 {
+			_, err := reconcile(t, r)
+			require.NoError(t, err)
+		}
+		after, _ := condition(t, r)
+		require.WithinDuration(t, end, after.Status.DisruptionProtection.EndTime.Time, time.Second)
+		requireReleased(t, r)
+
+		_, err := reconcile(t, r)
+		require.NoError(t, err)
+		require.True(t, k8serrors.IsNotFound(getPDB(r)), "the end is persisted, so the budget goes")
+		again, _ := condition(t, r)
+		require.WithinDuration(t, end, again.Status.DisruptionProtection.EndTime.Time, time.Second)
 	})
 
 	t.Run("keeps the deadline wake-up when the Pod reconcile fails", func(t *testing.T) {
@@ -10317,12 +10359,7 @@ func TestReconcileDisruptionProtection(t *testing.T) {
 		sb := disruptionProtectionSandbox()
 		sb.Spec.DisruptionProtection.DurationSeconds = 86400
 		end := time.Now().Add(10 * time.Minute).UTC()
-		pdb := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{
-			Name: "protected", Namespace: "default",
-			Annotations: map[string]string{disruptionProtectionEndAnnotation: end.Format(time.RFC3339Nano)},
-		}}
-		require.NoError(t, ctrl.SetControllerReference(sb, pdb, Scheme))
-		r := newReconciler(sb, pdb)
+		r := newReconciler(sb, disruptionBudgetEnding(t, sb, end, 1))
 		_, err := reconcile(t, r)
 		require.NoError(t, err)
 		after, _ := condition(t, r)

@@ -2733,10 +2733,14 @@ func (r *SandboxReconciler) retireDisruptionBudget(ctx context.Context, sandbox 
 
 func (r *SandboxReconciler) releaseDisruptionBudget(ctx context.Context, pdb *policyv1.PodDisruptionBudget) error {
 	zero := intstr.FromInt32(0)
-	if pdb.Spec.MinAvailable != nil && *pdb.Spec.MinAvailable == zero {
+	alwaysAllow := policyv1.AlwaysAllow
+	if pdb.Spec.MinAvailable != nil && *pdb.Spec.MinAvailable == zero &&
+		pdb.Spec.UnhealthyPodEvictionPolicy != nil && *pdb.Spec.UnhealthyPodEvictionPolicy == alwaysAllow {
 		return nil
 	}
+	// The default policy still blocks evicting an unready Pod once minAvailable is 0.
 	pdb.Spec.MinAvailable = &zero
+	pdb.Spec.UnhealthyPodEvictionPolicy = &alwaysAllow
 	if err := r.Update(ctx, pdb); err != nil {
 		return fmt.Errorf("failed to release PodDisruptionBudget: %w", err)
 	}

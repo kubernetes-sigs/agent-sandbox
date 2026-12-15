@@ -45,6 +45,16 @@ replacements:
     replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/warmpool-quickstart)'
     description: "Warmpool quickstart examples to GitHub"
 
+  # Python runtime sandbox example - redirect to /docs/runtime-templates/python/
+  - pattern: '\]\(\.\./python-runtime-sandbox\)'
+    replacement: '](/docs/runtime-templates/python/)'
+    description: "Python runtime sandbox example to docs page"
+
+  # Code interpreter agent on ADK example - redirect to /docs/use-cases/examples/code-interpreter-agent-on-adk/
+  - pattern: '\]\(\.\./code-interpreter-agent-on-adk/\)'
+    replacement: '](/docs/use-cases/examples/code-interpreter-agent-on-adk/)'
+    description: "Code interpreter agent on ADK example to docs page"
+
   # Agentic-sandbox-client Python SDK (relative paths) - redirect to GitHub
   - pattern: '\]\(\.\./\.\./clients/python/agentic-sandbox-client/\)'
     replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/)'

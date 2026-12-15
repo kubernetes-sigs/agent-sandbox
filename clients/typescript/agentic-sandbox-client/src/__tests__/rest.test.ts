@@ -579,6 +579,8 @@ describe("SandboxdRestClient.readStream", () => {
     );
     const result = await drain(stream);
     expect(new TextDecoder().decode(result)).toBe("hello world");
+    expect(activeServer.requests[0].method).toBe("GET");
+    expect(activeServer.requests[0].url).toBe("/v1/files/big.bin?type=file");
   });
 
   it("resolves an already-closed stream for an empty file", async () => {

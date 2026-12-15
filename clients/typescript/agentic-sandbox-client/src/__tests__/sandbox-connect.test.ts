@@ -198,13 +198,14 @@ async function startRestBackend(
       res.end(JSON.stringify({ env: { SANDBOX_ID: "sb-1" } }));
       return;
     }
-    if (req.url?.split("?")[0].endsWith("kill-me.txt")) {
+    const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+    if (pathname.endsWith("kill-me.txt")) {
       // Simulates a transport-level failure mid-request (e.g. ECONNRESET):
       // destroy the raw socket without ever sending a response.
       req.socket.destroy();
       return;
     }
-    if (req.url?.split("?")[0].endsWith("stream-slow.txt")) {
+    if (pathname.endsWith("stream-slow.txt")) {
       // Sends one chunk of a streaming download, then hangs — left open so
       // a test can exercise timeout/cancel/in-flight behavior mid-stream,
       // whether or not the consumer keeps reading.
@@ -212,12 +213,12 @@ async function startRestBackend(
       res.write(Buffer.from("first-chunk"));
       return;
     }
-    if (req.url?.split("?")[0].endsWith("slow.txt")) {
+    if (pathname.endsWith("slow.txt")) {
       // Never responds — left open so a test can abort the caller-side
       // signal while the request is still in flight.
       return;
     }
-    if (req.url?.split("?")[0].endsWith("reset-mid-stream.txt")) {
+    if (pathname.endsWith("reset-mid-stream.txt")) {
       // Sends headers plus a first chunk, then resets the connection —
       // simulates a transport-level failure partway through a download.
       res.writeHead(200, { "Content-Type": "application/octet-stream" });
@@ -242,11 +243,7 @@ async function startRestBackend(
       );
       return;
     }
-    if (
-      req.method === "GET" &&
-      new URL(req.url ?? "/", "http://localhost").pathname ===
-        "/v1/files/list-dir"
-    ) {
+    if (req.method === "GET" && pathname === "/v1/files/list-dir") {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ path: "/list-dir", entries: [] }));
       return;

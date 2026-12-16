@@ -1495,8 +1495,8 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 				}
 			}
 
-			// Re-verify warm pool UID after persisting the assignment annotation and before patching the sandbox.
-			warmPool, wpErr := r.getWarmPool(ctx, claim)
+			// Re-verify warm pool UID authoritatively after persisting the assignment annotation and before patching the sandbox.
+			warmPool, wpErr := r.getWarmPoolFrom(ctx, r.authoritativeReader(), claim)
 			if wpErr != nil {
 				return false, wpErr
 			}
@@ -2463,16 +2463,8 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 			if utils.MatchesGroupKind(controllerRef, extensionsv1beta1.GroupVersion.Group, extensionsv1beta1.SandboxWarmPoolKind) {
 				// Still in warm pool. Try to complete adoption!
 				logger.Info("Sandbox found in claim metadata still in warm pool, trying to complete adoption", "sandbox", sbName, "claim", claim.Name)
-				candidateErr := verifySandboxCandidate(sandbox, claim)
-				if candidateErr == nil {
-					warmPool, wpErr := r.getWarmPool(ctx, claim)
-					if wpErr != nil {
-						return nil, wpErr
-					}
-					candidateErr = verifySandboxWarmPoolOwner(sandbox, warmPool)
-				}
-				if candidateErr != nil {
-					logger.Info("Sandbox recorded in claim metadata cannot be adopted, removing stale reference", "sandboxName", sbName, "fromLabel", fromLabel, "claim", claim.Name, "reason", candidateErr.Error())
+				if err := verifySandboxCandidate(sandbox, claim); err != nil {
+					logger.Info("Sandbox recorded in claim metadata cannot be adopted, removing stale reference", "sandboxName", sbName, "fromLabel", fromLabel, "claim", claim.Name, "reason", err.Error())
 					patch := client.MergeFrom(claim.DeepCopy())
 					if fromLabel {
 						delete(claim.Labels, extensionsv1beta1.DeprecatedAssignedSandboxNameLabel)
@@ -2483,7 +2475,17 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 						return nil, fmt.Errorf("failed to remove invalid sandbox reference: %w", err)
 					}
 				} else {
-					if err := r.completeAdoption(ctx, claim, sandbox); err != nil {
+					warmPool, wpErr := r.getWarmPoolFrom(ctx, r.authoritativeReader(), claim)
+					if wpErr != nil {
+						return nil, wpErr
+					}
+					if ownerErr := verifySandboxWarmPoolOwner(sandbox, warmPool); ownerErr != nil {
+						resolved, resolveErr := r.resolveAdoptionCompletion(ctx, claim, sbName)
+						if resolveErr != nil {
+							return nil, resolveErr
+						}
+						sandbox = resolved
+					} else if err := r.completeAdoption(ctx, claim, sandbox); err != nil {
 						if !k8errors.IsNotFound(err) && !k8errors.IsConflict(err) {
 							return nil, fmt.Errorf("failed to complete adoption of %q: %w", sbName, err)
 						}

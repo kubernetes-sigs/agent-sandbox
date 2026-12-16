@@ -10573,7 +10573,7 @@ func TestSandboxClaimWarmPoolUIDRecoveryAndErrors(t *testing.T) {
 			r := &SandboxClaimReconciler{Client: c, Scheme: scheme, WarmSandboxQueue: queue.NewSimpleSandboxQueue(), Tracer: asmetrics.NewNoOp()}
 
 			sb, err := r.getOrCreateSandbox(ctx, claim, nil)
-			require.NoError(t, err)
+			require.ErrorIs(t, err, errAdoptionConflict)
 			require.Nil(t, sb)
 
 			var gotClaim extensionsv1beta1.SandboxClaim
@@ -10674,5 +10674,66 @@ func TestSandboxClaimWarmPoolUIDRecoveryAndErrors(t *testing.T) {
 		var gotStale sandboxv1beta1.Sandbox
 		require.NoError(t, apiReader.Get(ctx, client.ObjectKeyFromObject(stale), &gotStale))
 		require.Equal(t, types.UID("pool-uid-old"), metav1.GetControllerOf(&gotStale).UID)
+	})
+
+	t.Run("rejects stale cached pool without patch conflict via authoritative read", func(t *testing.T) {
+		scheme := newScheme(t)
+		ctx := context.Background()
+		cachedPool := &extensionsv1beta1.SandboxWarmPool{
+			ObjectMeta: metav1.ObjectMeta{Name: poolName, Namespace: "default", UID: "pool-uid-old"},
+			Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: templateName}},
+		}
+		freshPool := cachedPool.DeepCopy()
+		freshPool.UID = "pool-uid-new"
+		claim := newBaseClaim(false)
+		stale := makeWarmPoolUIDSandbox("stale-sb", "pool-uid-old")
+
+		cachedClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cachedPool, claim, stale).Build()
+		apiReader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(freshPool, claim.DeepCopy(), stale.DeepCopy()).Build()
+		r := &SandboxClaimReconciler{Client: cachedClient, APIReader: apiReader, Scheme: scheme, WarmSandboxQueue: queue.NewSimpleSandboxQueue(), Tracer: asmetrics.NewNoOp()}
+
+		sb, err := r.getOrCreateSandbox(ctx, claim, nil)
+		require.Nil(t, sb)
+		require.ErrorIs(t, err, errAdoptionConflict)
+
+		var gotClaim extensionsv1beta1.SandboxClaim
+		require.NoError(t, cachedClient.Get(ctx, client.ObjectKeyFromObject(claim), &gotClaim))
+		require.NotContains(t, gotClaim.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
+
+		var gotStale sandboxv1beta1.Sandbox
+		require.NoError(t, cachedClient.Get(ctx, client.ObjectKeyFromObject(stale), &gotStale))
+		require.Equal(t, types.UID("pool-uid-old"), metav1.GetControllerOf(&gotStale).UID)
+	})
+
+	t.Run("preserves committed sandbox when cache lags behind claim adoption", func(t *testing.T) {
+		scheme := newScheme(t)
+		ctx := context.Background()
+		freshPool := &extensionsv1beta1.SandboxWarmPool{
+			ObjectMeta: metav1.ObjectMeta{Name: poolName, Namespace: "default", UID: "pool-uid-new"},
+			Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: templateName}},
+		}
+		claim := newBaseClaim(false)
+		cachedStale := makeWarmPoolUIDSandbox("stale-sb", "pool-uid-old")
+		adoptedOnServer := cachedStale.DeepCopy()
+		adoptedOnServer.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: extensionsv1beta1.GroupVersion.String(),
+			Kind:       extensionsv1beta1.SandboxClaimKind,
+			Name:       claim.Name,
+			UID:        claim.UID,
+			Controller: new(true),
+		}}
+
+		cachedClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(freshPool, claim, cachedStale).Build()
+		apiReader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(freshPool.DeepCopy(), claim.DeepCopy(), adoptedOnServer).Build()
+		r := &SandboxClaimReconciler{Client: cachedClient, APIReader: apiReader, Scheme: scheme, WarmSandboxQueue: queue.NewSimpleSandboxQueue(), Tracer: asmetrics.NewNoOp()}
+
+		sb, err := r.getOrCreateSandbox(ctx, claim, nil)
+		require.NoError(t, err)
+		require.NotNil(t, sb)
+		require.True(t, metav1.IsControlledBy(sb, claim))
+
+		var gotClaim extensionsv1beta1.SandboxClaim
+		require.NoError(t, cachedClient.Get(ctx, client.ObjectKeyFromObject(claim), &gotClaim))
+		require.Equal(t, "stale-sb", gotClaim.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation])
 	})
 }

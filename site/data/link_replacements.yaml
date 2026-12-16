@@ -1,35 +1,9 @@
 # Link replacement rules for include-file shortcode
 # Each rule consists of a pattern (regex) and a replacement URL
 # Rules are applied in the order they appear
+# Use rules for intentional redirects; include-file resolves other relative links.
 
 replacements:
-  # sandboxd user guide - redirect repository-relative links to canonical sources
-  - pattern: '\]\(\.\./\.\./docs/keps/539\.2-runtime-standardization/README\.md\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/docs/keps/539.2-runtime-standardization/README.md)'
-    description: "sandboxd KEP to GitHub"
-
-  - pattern: '\]\(spec/\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/packages/sandboxd/spec/)'
-    description: "sandboxd spec directory to GitHub"
-
-  - pattern: '\]\(spec/([^)]+)\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/packages/sandboxd/spec/$1)'
-    description: "sandboxd spec files to GitHub"
-
-  - pattern: '\]\(\.\./\.\./examples/sandboxd-sandbox/\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/sandboxd-sandbox/)'
-    description: "sandboxd example to GitHub"
-
-  # Python SDK README - redirect to GitHub
-  - pattern: '\]\(clients/python/agentic-sandbox-client/README\.md(#[^)]+)?\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/README.md$1)'
-    description: "Python SDK README to GitHub"
-
-  # Python SDK README from examples/* (relative paths) - redirect to GitHub
-  - pattern: '\]\(\.\./\.\./clients/python/agentic-sandbox-client/README\.md(#[^)]+)?\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/README.md$1)'
-    description: "Relative Python SDK README to GitHub"
-
   # Scope and layering doc - redirect to /docs/getting_started/scope-and-layering/
   - pattern: '\]\(docs/scope-and-layering\.md(#[^)]+)?\)'
     replacement: '](/docs/getting_started/scope-and-layering/$1)'
@@ -39,11 +13,6 @@ replacements:
   - pattern: '\]\(examples/\)'
     replacement: '](/docs/use-cases/examples/)'
     description: "Examples directory to docs/examples"
-
-  # Warmpool quickstart examples - redirect to GitHub
-  - pattern: '\]\(\.\./warmpool-quickstart/\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/warmpool-quickstart)'
-    description: "Warmpool quickstart examples to GitHub"
 
   # Python runtime sandbox example - redirect to /docs/runtime-templates/python/
   - pattern: '\]\(\.\./python-runtime-sandbox\)'
@@ -60,29 +29,9 @@ replacements:
     replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/)'
     description: "Agentic-sandbox-client relative path to GitHub"
 
-  # deer-flow-sandbox README - sandboxd package to GitHub
-  - pattern: '\]\(\.\./\.\./packages/sandboxd/\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/packages/sandboxd/)'
-    description: "DeerFlow example sandboxd package to GitHub"
-
-  # deer-flow-sandbox README - sibling examples
-  - pattern: '\]\(\.\./sandboxd-sandbox/\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/sandboxd-sandbox/)'
-    description: "DeerFlow example link to sandboxd-sandbox to GitHub"
-
   - pattern: '\]\(\.\./composing-sandbox-nw-policies/\)'
     replacement: '](/docs/use-cases/examples/composing-sandbox-nw-policies/)'
     description: "DeerFlow example link to composing-sandbox-nw-policies docs page"
-
-  # deer-flow-sandbox README - in-directory file links to GitHub
-  - pattern: '\]\(\./(agent_sandbox_provider/provider\.py|agent_sandbox_provider/parsing\.py|test_parsing\.py|sandbox-template\.yaml|warmpool\.yaml|main\.py)\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/deer-flow-sandbox/$1)'
-    description: "DeerFlow example file links to GitHub"
-
-  # agents-net-dra README - in-directory file links to GitHub
-  - pattern: '\]\((demo\.sh|manifests/0[0-4]-[a-z-]+\.yaml)\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agents-net-dra/$1)'
-    description: "agents-net-dra example file links to GitHub"
 
   # deepagents README - integration package to GitHub
   - pattern: '\]\(\.\./\.\./clients/integrations/deepagents\)'
@@ -129,16 +78,6 @@ replacements:
     replacement: '](/docs/python-client/)'
     description: "Python SDK README absolute path (no anchor) to docs page"
 
-  # Tracing with GCP - redirect to GitHub
-  - pattern: '\]\(GCP\.md(#[^)]+)\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/GCP.md$1)'
-    description: "GCP.md to GitHub"
-
-  # Go client source links - redirect to GitHub
-  - pattern: '\]\(sandbox/options\.go\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/options.go)'
-    description: "Go client options.go to GitHub"
-
   # TypeScript client links
   - pattern: '\]\(\.\./\.\./go/README\.md\)'
     replacement: '](/docs/go-client/)'
@@ -147,14 +86,6 @@ replacements:
   - pattern: '\]\(\.\./\.\./python/agentic-sandbox-client/README\.md\)'
     replacement: '](/docs/python-client/)'
     description: "TypeScript client link to Python client docs page"
-
-  - pattern: '\]\(package\.json\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/typescript/agentic-sandbox-client/package.json)'
-    description: "TypeScript client package.json to GitHub"
-
-  - pattern: '\]\(src/index\.ts\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/typescript/agentic-sandbox-client/src/index.ts)'
-    description: "TypeScript client src/index.ts to GitHub"
 
   - pattern: '\]\(src/gke-extensions/snapshots/\)'
     replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/typescript/agentic-sandbox-client/src/gke-extensions/snapshots/)'

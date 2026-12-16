@@ -25,11 +25,36 @@
 {{/* Fix image paths that reference site/assets/ to use the static mount */}}
 {{- $content = replaceRE `src="site/assets/` `src="/assets/` $content -}}
 
-{{/* Rewrite remaining relative links to point to the GitHub repo */}}
-{{- $ghBase := "https://github.com/kubernetes-sigs/agent-sandbox/blob/main/" -}}
-{{- $ghTree := "https://github.com/kubernetes-sigs/agent-sandbox/tree/main/" -}}
-{{- $content = replaceRE `\]\(([a-zA-Z][a-zA-Z0-9_/.+-]*)/\)` (printf "](%s$1/)" $ghTree) $content -}}
-{{- $content = replaceRE `\]\(([a-zA-Z][a-zA-Z0-9_/.+-]*\.[a-zA-Z0-9]+)\)` (printf "](%s$1)" $ghBase) $content -}}
+{{/* Resolve mount aliases before using the included file's repository directory. */}}
+{{- $sourcePath := strings.TrimPrefix "additional/" $file -}}
+{{- $assetPath := path.Join "assets" $file -}}
+{{- $mountPrefixLength := 0 -}}
+{{- $config := transform.Unmarshal (os.ReadFile "hugo.yaml") -}}
+{{- range $config.module.mounts -}}
+  {{- $prefix := printf "%s/" (strings.TrimSuffix "/" .target) -}}
+  {{- if and (strings.HasPrefix $assetPath $prefix) (gt (len $prefix) $mountPrefixLength) -}}
+    {{- $sourcePath = strings.TrimPrefix "../" (path.Join .source (strings.TrimPrefix $prefix $assetPath)) -}}
+    {{- $mountPrefixLength = len $prefix -}}
+  {{- end -}}
+{{- end -}}
+{{- $sourceDir := path.Dir $sourcePath -}}
+
+{{/* Explicit rules above take precedence over source-relative GitHub links. */}}
+{{- range findRESubmatch `\]\((<[^>\n]+>|[^[:space:]<>)]+)([^)\n]*)\)` $content -}}
+  {{- $rawTarget := index . 1 -}}
+  {{- $target := strings.TrimSuffix ">" (strings.TrimPrefix "<" $rawTarget) -}}
+  {{- if not (findRE `^([a-zA-Z][a-zA-Z0-9+.-]*:|/|#)` $target) -}}
+    {{- $linkPath := replaceRE `[?#].*$` "" $target -}}
+    {{- $suffix := strings.TrimPrefix $linkPath $target -}}
+    {{- $repoPath := path.Join $sourceDir $linkPath -}}
+    {{- $kind := "blob" -}}
+    {{- if strings.HasSuffix $linkPath "/" -}}
+      {{- $kind = "tree" -}}
+    {{- end -}}
+    {{- $url := printf "https://github.com/kubernetes-sigs/agent-sandbox/%s/main/%s%s" $kind $repoPath $suffix -}}
+    {{- $content = replace $content (index . 0) (printf "](%s%s)" (replace $rawTarget $target $url) (index . 2)) -}}
+  {{- end -}}
+{{- end -}}
 
 {{/* Emit Markdown, not HTML: callers use {{% %}}, so Hugo renders the output.
      Rendering here too would run Goldmark twice and mangle code blocks.

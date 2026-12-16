@@ -159,7 +159,17 @@ topologySpreadConstraints:
         app.kubernetes.io/instance: agent-sandbox  # your Helm release name
 ```
 
-For an existing release, add `-f ha-values.yaml` to the [upgrade command](#upgrading). Use the original release namespace and keep `--reuse-values` to preserve `namespace.create`. If you change it from `true` to `false`, Helm can delete the namespace and everything in it.
+For an existing release, use the release namespace shown by `helm list -A`. If you change `namespace.create` from `true` to `false`, Helm deletes the namespace and everything in it.
+
+```bash
+helm upgrade agent-sandbox ./helm/ \
+  --namespace <release namespace> \
+  --reset-then-reuse-values \
+  --set image.tag=<version> \
+  -f ha-values.yaml
+```
+
+`--reset-then-reuse-values` needs Helm 3.14 or later. It applies the new chart defaults and then reuses the release's custom values.
 
 For a new release, run the following command.
 

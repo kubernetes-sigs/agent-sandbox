@@ -9994,93 +9994,140 @@ func TestExpiredSandboxAppliesPVCRetention(t *testing.T) {
 	}
 }
 
+// terminatingPVCSandboxOwner says which controller, if any, owns the Sandbox
+// in the terminating-PVC tests.
+type terminatingPVCSandboxOwner int
+
+const (
+	ownedByNothing terminatingPVCSandboxOwner = iota
+	ownedByWarmPool
+	ownedByClaim
+)
+
+// terminatingPVCFixture builds the objects for the terminating-PVC tests: a
+// Sandbox with two volumeClaimTemplates, its data PVC and its Pod.
+type terminatingPVCFixture struct {
+	sandboxName, sandboxNs, dataPVC, scratchPVC string
+	pvcSpec                                     corev1.PersistentVolumeClaimSpec
+}
+
+func newTerminatingPVCFixture() terminatingPVCFixture {
+	return terminatingPVCFixture{
+		sandboxName: "pvc-terminating",
+		sandboxNs:   "pvc-terminating-ns",
+		dataPVC:     "data-pvc-terminating",
+		scratchPVC:  "scratch-pvc-terminating",
+		pvcSpec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+				corev1.ResourceStorage: resource.MustParse("1Gi"),
+			}},
+		},
+	}
+}
+
+func (f terminatingPVCFixture) sandbox(owner terminatingPVCSandboxOwner, mode sandboxv1beta1.SandboxOperatingMode, retain bool) *sandboxv1beta1.Sandbox {
+	sb := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: f.sandboxName, Namespace: f.sandboxNs, UID: sandboxUID, Generation: 1},
+		Spec: sandboxv1beta1.SandboxSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+				PodTemplate: sandboxv1beta1.PodTemplate{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container"}}},
+				},
+				VolumeClaimTemplates: []sandboxv1beta1.PersistentVolumeClaimTemplate{
+					{EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "data"}, Spec: f.pvcSpec},
+					{EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "scratch"}, Spec: f.pvcSpec},
+				},
+			},
+			OperatingMode: mode,
+		},
+	}
+	switch owner {
+	case ownedByWarmPool:
+		sb.Labels = map[string]string{sandboxv1beta1.SandboxWarmPoolLabel: NameHash("pool")}
+		sb.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: extensionsv1beta1.GroupVersion.String(),
+			Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+			Name:       "pool",
+			UID:        "pool-uid",
+			Controller: new(true),
+		}}
+	case ownedByClaim:
+		sb.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: extensionsv1beta1.GroupVersion.String(),
+			Kind:       extensionsv1beta1.SandboxClaimKind,
+			Name:       "claim",
+			UID:        "claim-uid",
+			Controller: new(true),
+		}}
+	}
+	if retain {
+		sb.Spec.PersistentVolumeClaimRetentionPolicy = &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
+			WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
+		}
+	}
+	return sb
+}
+
+func (f terminatingPVCFixture) pvc(owned, terminating bool) *corev1.PersistentVolumeClaim {
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       f.dataPVC,
+			Namespace:  f.sandboxNs,
+			Labels:     map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(f.sandboxName)},
+			Finalizers: []string{"kubernetes.io/pvc-protection"},
+		},
+		Spec: f.pvcSpec,
+	}
+	if owned {
+		pvc.OwnerReferences = []metav1.OwnerReference{sandboxControllerRef(f.sandboxName)}
+	}
+	if terminating {
+		pvc.DeletionTimestamp = new(metav1.Now())
+	}
+	return pvc
+}
+
+func (f terminatingPVCFixture) pod(terminating bool) *corev1.Pod {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            f.sandboxName,
+			Namespace:       f.sandboxNs,
+			Labels:          map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(f.sandboxName)},
+			OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(f.sandboxName)},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-a", Containers: []corev1.Container{{Name: "test-container"}}},
+		Status: corev1.PodStatus{
+			Phase:  corev1.PodRunning,
+			PodIPs: []corev1.PodIP{{IP: "10.244.0.5"}},
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+	if terminating {
+		pod.Finalizers = []string{"test/hold"}
+		pod.DeletionTimestamp = new(metav1.Now())
+	}
+	return pod
+}
+
 // A PVC from volumeClaimTemplates that is being deleted stays in place while
 // the Pod uses it, because the kubernetes.io/pvc-protection finalizer holds it.
 // The Pod keeps running and Ready, but the PVC and its data go away once the
-// Pod ends. The Sandbox must report that as Ready=False, must not adopt or
-// recreate the terminating PVC, and must still reconcile its other PVCs.
+// Pod ends. An unclaimed warm-pool member must report that as Ready=False, so
+// that a SandboxClaim skips it. A claimed or standalone Sandbox keeps reporting
+// its Pod's readiness, because its Pod still serves. No Sandbox adopts or
+// recreates the terminating PVC, and every Sandbox still reconciles its other
+// PVCs.
 func TestReconcileChildResourcesReportsTerminatingPVC(t *testing.T) {
-	const (
-		sandboxName = "pvc-terminating"
-		sandboxNs   = "pvc-terminating-ns"
-		dataPVC     = "data-pvc-terminating"
-		scratchPVC  = "scratch-pvc-terminating"
-	)
-	nameHash := NameHash(sandboxName)
-	pvcSpec := corev1.PersistentVolumeClaimSpec{
-		AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-		Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
-			corev1.ResourceStorage: resource.MustParse("1Gi"),
-		}},
-	}
-	newSandbox := func(mode sandboxv1beta1.SandboxOperatingMode, retain bool) *sandboxv1beta1.Sandbox {
-		sb := &sandboxv1beta1.Sandbox{
-			ObjectMeta: metav1.ObjectMeta{Name: sandboxName, Namespace: sandboxNs, UID: sandboxUID, Generation: 1},
-			Spec: sandboxv1beta1.SandboxSpec{
-				SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
-					PodTemplate: sandboxv1beta1.PodTemplate{
-						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container"}}},
-					},
-					VolumeClaimTemplates: []sandboxv1beta1.PersistentVolumeClaimTemplate{
-						{EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "data"}, Spec: pvcSpec},
-						{EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "scratch"}, Spec: pvcSpec},
-					},
-				},
-				OperatingMode: mode,
-			},
-		}
-		if retain {
-			sb.Spec.PersistentVolumeClaimRetentionPolicy = &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
-				WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
-			}
-		}
-		return sb
-	}
-	newPVC := func(owned, terminating bool) *corev1.PersistentVolumeClaim {
-		pvc := &corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:       dataPVC,
-				Namespace:  sandboxNs,
-				Labels:     map[string]string{sandboxv1beta1.SandboxNameHashLabel: nameHash},
-				Finalizers: []string{"kubernetes.io/pvc-protection"},
-			},
-			Spec: pvcSpec,
-		}
-		if owned {
-			pvc.OwnerReferences = []metav1.OwnerReference{sandboxControllerRef(sandboxName)}
-		}
-		if terminating {
-			pvc.DeletionTimestamp = new(metav1.Now())
-		}
-		return pvc
-	}
-	newPod := func(terminating bool) *corev1.Pod {
-		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:            sandboxName,
-				Namespace:       sandboxNs,
-				Labels:          map[string]string{sandboxv1beta1.SandboxNameHashLabel: nameHash},
-				OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
-			},
-			Spec: corev1.PodSpec{NodeName: "node-a", Containers: []corev1.Container{{Name: "test-container"}}},
-			Status: corev1.PodStatus{
-				Phase:  corev1.PodRunning,
-				PodIPs: []corev1.PodIP{{IP: "10.244.0.5"}},
-				Conditions: []corev1.PodCondition{
-					{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
-					{Type: corev1.PodReady, Status: corev1.ConditionTrue},
-				},
-			},
-		}
-		if terminating {
-			pod.Finalizers = []string{"test/hold"}
-			pod.DeletionTimestamp = new(metav1.Now())
-		}
-		return pod
-	}
+	f := newTerminatingPVCFixture()
+	running := sandboxv1beta1.SandboxOperatingModeRunning
 
 	for _, tc := range []struct {
 		name           string
+		owner          terminatingPVCSandboxOwner
 		mode           sandboxv1beta1.SandboxOperatingMode
 		retain         bool
 		pvc            *corev1.PersistentVolumeClaim
@@ -10091,19 +10138,21 @@ func TestReconcileChildResourcesReportsTerminatingPVC(t *testing.T) {
 	}{
 		{
 			// Control: the same objects without a deletion timestamp are Ready.
-			name:           "an owned PVC that is not terminating leaves the Sandbox Ready",
-			mode:           sandboxv1beta1.SandboxOperatingModeRunning,
-			pvc:            newPVC(true, false),
-			pod:            newPod(false),
+			name:           "a pool member whose PVC is not terminating is Ready",
+			owner:          ownedByWarmPool,
+			mode:           running,
+			pvc:            f.pvc(true, false),
+			pod:            f.pod(false),
 			wantStatus:     metav1.ConditionTrue,
 			wantReason:     sandboxv1beta1.SandboxReasonDependenciesReady,
 			wantPVCOwnedBy: true,
 		},
 		{
-			name:           "an owned terminating PVC makes a Ready Pod's Sandbox not Ready",
-			mode:           sandboxv1beta1.SandboxOperatingModeRunning,
-			pvc:            newPVC(true, true),
-			pod:            newPod(false),
+			name:           "a pool member with an owned terminating PVC is not Ready",
+			owner:          ownedByWarmPool,
+			mode:           running,
+			pvc:            f.pvc(true, true),
+			pod:            f.pod(false),
 			wantStatus:     metav1.ConditionFalse,
 			wantReason:     sandboxv1beta1.SandboxReasonPVCTerminating,
 			wantPVCOwnedBy: true,
@@ -10111,54 +10160,98 @@ func TestReconcileChildResourcesReportsTerminatingPVC(t *testing.T) {
 		{
 			// An unowned PVC with the tracking label is adopted under the
 			// default Delete policy, but not while it is terminating.
-			name:       "an unowned terminating PVC is reported and not adopted",
-			mode:       sandboxv1beta1.SandboxOperatingModeRunning,
-			pvc:        newPVC(false, true),
-			pod:        newPod(false),
+			name:       "a pool member with an unowned terminating PVC is not Ready and does not adopt it",
+			owner:      ownedByWarmPool,
+			mode:       running,
+			pvc:        f.pvc(false, true),
+			pod:        f.pod(false),
 			wantStatus: metav1.ConditionFalse,
 			wantReason: sandboxv1beta1.SandboxReasonPVCTerminating,
 		},
 		{
-			name:           "a terminating PVC takes precedence over a terminating Pod",
-			mode:           sandboxv1beta1.SandboxOperatingModeRunning,
-			pvc:            newPVC(true, true),
-			pod:            newPod(true),
+			name:           "for a pool member, a terminating PVC takes precedence over a terminating Pod",
+			owner:          ownedByWarmPool,
+			mode:           running,
+			pvc:            f.pvc(true, true),
+			pod:            f.pod(true),
 			wantStatus:     metav1.ConditionFalse,
 			wantReason:     sandboxv1beta1.SandboxReasonPVCTerminating,
+			wantPVCOwnedBy: true,
+		},
+		{
+			name:           "a claimed Sandbox whose Pod serves stays Ready while its PVC is terminating",
+			owner:          ownedByClaim,
+			mode:           running,
+			pvc:            f.pvc(true, true),
+			pod:            f.pod(false),
+			wantStatus:     metav1.ConditionTrue,
+			wantReason:     sandboxv1beta1.SandboxReasonDependenciesReady,
+			wantPVCOwnedBy: true,
+		},
+		{
+			name:           "a standalone Sandbox whose Pod serves stays Ready while its PVC is terminating",
+			owner:          ownedByNothing,
+			mode:           running,
+			pvc:            f.pvc(true, true),
+			pod:            f.pod(false),
+			wantStatus:     metav1.ConditionTrue,
+			wantReason:     sandboxv1beta1.SandboxReasonDependenciesReady,
+			wantPVCOwnedBy: true,
+		},
+		{
+			name:       "a claimed Sandbox does not adopt an unowned terminating PVC",
+			owner:      ownedByClaim,
+			mode:       running,
+			pvc:        f.pvc(false, true),
+			pod:        f.pod(false),
+			wantStatus: metav1.ConditionTrue,
+			wantReason: sandboxv1beta1.SandboxReasonDependenciesReady,
+		},
+		{
+			name:           "a claimed Sandbox with a terminating Pod reports PodTerminating",
+			owner:          ownedByClaim,
+			mode:           running,
+			pvc:            f.pvc(true, true),
+			pod:            f.pod(true),
+			wantStatus:     metav1.ConditionFalse,
+			wantReason:     sandboxv1beta1.SandboxReasonPodTerminating,
 			wantPVCOwnedBy: true,
 		},
 		{
 			// The PVC's deletion has already started, so releasing it for
 			// retention would not keep it. The controller leaves it as is.
-			name:           "under Retain, an owned terminating PVC is reported and left as is",
-			mode:           sandboxv1beta1.SandboxOperatingModeRunning,
+			name:           "under Retain, an owned terminating PVC is left as is",
+			owner:          ownedByClaim,
+			mode:           running,
 			retain:         true,
-			pvc:            newPVC(true, true),
-			pod:            newPod(false),
-			wantStatus:     metav1.ConditionFalse,
-			wantReason:     sandboxv1beta1.SandboxReasonPVCTerminating,
+			pvc:            f.pvc(true, true),
+			pod:            f.pod(false),
+			wantStatus:     metav1.ConditionTrue,
+			wantReason:     sandboxv1beta1.SandboxReasonDependenciesReady,
 			wantPVCOwnedBy: true,
 		},
 		{
-			name:       "under Retain, an unowned terminating PVC is reported",
-			mode:       sandboxv1beta1.SandboxOperatingModeRunning,
+			name:       "under Retain, an unowned terminating PVC is left as is",
+			owner:      ownedByClaim,
+			mode:       running,
 			retain:     true,
-			pvc:        newPVC(false, true),
-			pod:        newPod(false),
-			wantStatus: metav1.ConditionFalse,
-			wantReason: sandboxv1beta1.SandboxReasonPVCTerminating,
+			pvc:        f.pvc(false, true),
+			pod:        f.pod(false),
+			wantStatus: metav1.ConditionTrue,
+			wantReason: sandboxv1beta1.SandboxReasonDependenciesReady,
 		},
 		{
-			name:           "a suspended Sandbox keeps reporting SandboxSuspended",
+			name:           "a suspended pool member keeps reporting SandboxSuspended",
+			owner:          ownedByWarmPool,
 			mode:           sandboxv1beta1.SandboxOperatingModeSuspended,
-			pvc:            newPVC(true, true),
+			pvc:            f.pvc(true, true),
 			wantStatus:     metav1.ConditionFalse,
 			wantReason:     sandboxv1beta1.SandboxReasonSuspended,
 			wantPVCOwnedBy: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sandbox := newSandbox(tc.mode, tc.retain)
+			sandbox := f.sandbox(tc.owner, tc.mode, tc.retain)
 			objs := []runtime.Object{sandbox, tc.pvc}
 			if tc.pod != nil {
 				objs = append(objs, tc.pod)
@@ -10179,11 +10272,11 @@ func TestReconcileChildResourcesReportsTerminatingPVC(t *testing.T) {
 			assert.Equal(t, tc.wantStatus, ready.Status)
 			assert.Equal(t, tc.wantReason, ready.Reason)
 			if tc.wantReason == sandboxv1beta1.SandboxReasonPVCTerminating {
-				assert.Contains(t, ready.Message, dataPVC)
+				assert.Contains(t, ready.Message, f.dataPVC)
 			}
 
 			live := &corev1.PersistentVolumeClaim{}
-			require.NoError(t, c.Get(t.Context(), types.NamespacedName{Name: dataPVC, Namespace: sandboxNs}, live))
+			require.NoError(t, c.Get(t.Context(), types.NamespacedName{Name: f.dataPVC, Namespace: f.sandboxNs}, live))
 			assert.Equal(t, tc.pvc.DeletionTimestamp.IsZero(), live.DeletionTimestamp.IsZero(), "the controller must not replace the PVC")
 			if tc.wantPVCOwnedBy {
 				assert.True(t, metav1.IsControlledBy(live, sandbox), "the PVC must keep its owner reference")
@@ -10192,7 +10285,7 @@ func TestReconcileChildResourcesReportsTerminatingPVC(t *testing.T) {
 			}
 
 			// The other template's PVC is still created.
-			require.NoError(t, c.Get(t.Context(), types.NamespacedName{Name: scratchPVC, Namespace: sandboxNs}, &corev1.PersistentVolumeClaim{}))
+			require.NoError(t, c.Get(t.Context(), types.NamespacedName{Name: f.scratchPVC, Namespace: f.sandboxNs}, &corev1.PersistentVolumeClaim{}))
 		})
 	}
 }

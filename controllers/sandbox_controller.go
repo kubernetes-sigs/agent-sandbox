@@ -793,8 +793,11 @@ func (r *SandboxReconciler) computeReadyCondition(sandbox *sandboxv1beta1.Sandbo
 	// The kubernetes.io/pvc-protection finalizer keeps a deleted PVC while the
 	// Pod uses it, so the Pod can stay Running and Ready on a disk that is
 	// removed once the Pod ends. A replacement Pod would get a new, empty PVC,
-	// so this outranks PodTerminating.
-	if len(terminatingPVCs) > 0 {
+	// so this outranks PodTerminating. Only an unclaimed warm-pool member
+	// reports it, so that a SandboxClaim skips the member and the pool replaces
+	// it. A claimed or standalone Sandbox keeps reporting its Pod's readiness,
+	// because its Pod still serves.
+	if len(terminatingPVCs) > 0 && isUnclaimedWarmPoolMember(sandbox) {
 		readyCondition.Reason = sandboxv1beta1.SandboxReasonPVCTerminating
 		readyCondition.Message = "PVC is terminating: " + strings.Join(terminatingPVCs, ", ")
 		return readyCondition
@@ -1373,6 +1376,14 @@ var extensionPodLabelKeys = []string{
 // reconcile removes stale extension annotations when they are no longer expected on the Pod.
 var extensionPodAnnotationKeys = []string{
 	extensionsv1beta1.SandboxClaimNameAnnotation,
+}
+
+// isUnclaimedWarmPoolMember reports whether a SandboxWarmPool controls the
+// Sandbox. A SandboxClaim replaces that controller reference when it adopts
+// the Sandbox, so this is false for a claimed Sandbox.
+func isUnclaimedWarmPoolMember(sandbox *sandboxv1beta1.Sandbox) bool {
+	_, kind := extensionOwner(sandbox)
+	return kind == extensionsv1beta1.SandboxWarmPoolKind
 }
 
 // extensionOwner returns the controller owner reference of the Sandbox and its kind

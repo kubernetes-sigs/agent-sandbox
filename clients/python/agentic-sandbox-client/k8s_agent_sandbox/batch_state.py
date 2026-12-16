@@ -785,7 +785,11 @@ class BatchState:
         if claim_name in self._released:
             return True
         ordinal = parse_ordinal(self.batch_id, claim_name)
-        return ordinal is not None and ordinal in self._released_settled
+        return (
+            ordinal is not None
+            and ordinal in self._released_settled
+            and claim_name == f"{self.batch_id}-{ordinal}"
+        )
 
     def _settle_released(self, claim_name: str) -> None:
         """Keeps only the ordinal of a released claim that nothing needs by name any more.

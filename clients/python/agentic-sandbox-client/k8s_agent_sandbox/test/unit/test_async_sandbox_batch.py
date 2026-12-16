@@ -6619,6 +6619,7 @@ class TestAsyncReleaseAllMembers(BaseClaimBatchTest):
             [BatchGroup(warmpool="pool-a", size=0), BatchGroup(warmpool="pool-b", size=0)],
             max_in_flight=4,
         )
+        await batch._stop_background_tasks()
         real_helper = AsyncK8sHelper(api_client=MagicMock())
         batch._client.k8s_helper = real_helper
         while batch._warm_credit.take("pool-a"):
@@ -6628,21 +6629,42 @@ class TestAsyncReleaseAllMembers(BaseClaimBatchTest):
         batch._warm_credit._read_at["pool-a"] = -100.0
         batch._warm_credit._read_at["pool-b"] = -100.0
 
+        list_entered = asyncio.Event()
+        release_list = asyncio.Event()
+
+        async def _gated_list(*args, **kwargs):
+            list_entered.set()
+            await asyncio.wait_for(release_list.wait(), 5.0)
+            return {"pool-a": 6, "pool-b": 5}
+
         with patch.object(
             AsyncK8sHelper,
             "list_sandbox_warmpools_ready",
-            new=AsyncMock(return_value={"pool-a": 6, "pool-b": 5}),
+            new=AsyncMock(side_effect=_gated_list),
         ) as m_list, patch.object(
-            AsyncK8sHelper, "get_sandbox_warmpool", new=AsyncMock()
+            AsyncK8sHelper,
+            "get_sandbox_warmpool",
+            new=AsyncMock(return_value={"status": {"readyReplicas": 2}}),
         ) as m_get:
-            await asyncio.gather(
-                batch._refresh_warm_credit("pool-a", time.monotonic() + 10.0, 0),
-                batch._refresh_warm_credit("pool-b", time.monotonic() + 10.0, 0),
-            )
+            t1 = asyncio.create_task(batch._refresh_warm_credit("pool-a", time.monotonic() + 10.0, 0))
+            await asyncio.wait_for(list_entered.wait(), 5.0)
+            t2 = asyncio.create_task(batch._refresh_warm_credit("pool-b", time.monotonic() + 10.0, 0))
+            await asyncio.sleep(0)
+            release_list.set()
+            await asyncio.gather(t1, t2)
             self.assertEqual(m_list.await_count, 1)
             m_get.assert_not_awaited()
             self.assertTrue(batch._warm_credit.take("pool-a"))
             self.assertTrue(batch._warm_credit.take("pool-b"))
+
+            # When only one checked pool is due, refresh uses a named GET instead of a namespace LIST.
+            while batch._warm_credit.take("pool-a"):
+                pass
+            batch._warm_credit._read_at["pool-a"] = -100.0
+            await batch._refresh_warm_credit("pool-a", time.monotonic() + 10.0, 0)
+            self.assertEqual(m_list.await_count, 1)
+            m_get.assert_awaited_once()
+            self.assertTrue(batch._warm_credit.take("pool-a"))
 
     async def test_precheck_pools_fences_against_concurrent_release_group(self):
         helper = self.cluster.helper
@@ -6736,7 +6758,9 @@ class TestAsyncReleaseAllMembers(BaseClaimBatchTest):
             new=AsyncMock(return_value={"metadata": {"name": "tmpl-a"}}),
         ):
             await batch.precheck_pools([f"pool-rbac-{i}" for i in range(4)], 5.0)
-        self.assertTrue(real_helper._bulk_ext_list_forbidden)
+        self.assertIn(("default", "sandboxwarmpools"), real_helper._bulk_ext_list_forbidden)
+        self.assertNotIn(("default", "sandboxtemplates"), real_helper._bulk_ext_list_forbidden)
+        self.assertNotIn(("other-ns", "sandboxwarmpools"), real_helper._bulk_ext_list_forbidden)
         self.assertEqual(m_get_wp.await_count, 4)
         self.assertTrue(batch._warm_credit.take("pool-rbac-0"))
 
@@ -6746,7 +6770,7 @@ class TestAsyncReleaseAllMembers(BaseClaimBatchTest):
         self.assertNotIn("pool-good", batch._checked_pools)
 
         # CancelledError / non-403 error in concurrent bulk LIST propagates even if sibling returned 403.
-        real_helper._bulk_ext_list_forbidden = False
+        real_helper._bulk_ext_list_forbidden.clear()
         real_helper.custom_objects_api = k8s_client.CustomObjectsApi(MagicMock())
         batch._in_flight = asyncio.Semaphore(4)
         batch._max_in_flight = 4
@@ -6761,6 +6785,59 @@ class TestAsyncReleaseAllMembers(BaseClaimBatchTest):
         ):
             with self.assertRaises(asyncio.CancelledError):
                 await batch.precheck_pools([f"pool-cancel-{i}" for i in range(4)], 5.0)
+
+        # Single-pool precheck_pools reserves only 1 permit, leaving other max_in_flight permits free.
+        free_permits_during_get: list[int] = []
+
+        async def _get_one_pool(name, namespace, _request_timeout=None):
+            acquired = 0
+            while not batch._in_flight.locked():
+                await batch._in_flight.acquire()
+                acquired += 1
+            free_permits_during_get.append(acquired)
+            for _ in range(acquired):
+                batch._in_flight.release()
+            return {"spec": {"sandboxTemplateRef": {"name": "tmpl-a"}}, "status": {"readyReplicas": 1}}
+
+        with patch.object(AsyncK8sHelper, "get_sandbox_warmpool", side_effect=_get_one_pool), \
+             patch.object(AsyncK8sHelper, "get_sandbox_template", new=AsyncMock(return_value={"metadata": {"name": "tmpl-a"}})):
+            await batch.precheck_pools(["pool-single-permit"], 5.0)
+        self.assertEqual(free_permits_during_get, [3])
+
+        # Multi-pool failure cancels sibling shared futures instead of failing another valid pool's waiter.
+        entered = asyncio.Event()
+        release_get = asyncio.Event()
+
+        async def _get_mixed_pool(name, namespace, _request_timeout=None):
+            if name == "pool-ok":
+                entered.set()
+                await release_get.wait()
+                return {"spec": {"sandboxTemplateRef": {"name": "tmpl-a"}}, "status": {"readyReplicas": 1}}
+            return None
+
+        with patch.object(AsyncK8sHelper, "get_sandbox_warmpool", side_effect=_get_mixed_pool), \
+             patch.object(AsyncK8sHelper, "get_sandbox_template", new=AsyncMock(return_value={"metadata": {"name": "tmpl-a"}})):
+            task = asyncio.create_task(batch.precheck_pools(["pool-ok", "pool-missing"], 5.0))
+            entered_task = asyncio.create_task(entered.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {entered_task, task},
+                    timeout=5.0,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                self.assertIn(entered_task, done)
+                sibling_fut = batch._prechecks["pool-ok"]
+                release_get.set()
+                with self.assertRaises(SandboxWarmPoolNotFoundError):
+                    await asyncio.wait_for(task, 5.0)
+            finally:
+                release_get.set()
+                for pending_task in (entered_task, task):
+                    if not pending_task.done():
+                        pending_task.cancel()
+                        with contextlib.suppress(BaseException):
+                            await pending_task
+        self.assertTrue(sibling_fut.cancelled())
 
 
 if __name__ == "__main__":

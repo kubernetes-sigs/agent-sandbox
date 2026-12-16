@@ -42,6 +42,8 @@ from .constants import (
     BATCH_LEASE_NAME_PREFIX,
     BATCH_LEASE_UID_LABEL,
     BATCH_NEXT_ORDINAL_ANNOTATION,
+    TEMPLATE_PLURAL_NAME,
+    WARMPOOL_PLURAL_NAME,
 )
 from .exceptions import (
     BatchError,
@@ -1284,7 +1286,10 @@ class SandboxBatch:
 
         Shares ``self._prechecks`` with concurrent ``acquire()`` calls so each pool is checked at
         most once, and bounds concurrent API requests strictly to the number of ``max_in_flight``
-        permits acquired so the watch and Lease renewal connections keep their headroom.
+        permits acquired so the watch and Lease renewal connections keep their headroom. Pools
+        undergoing an active ``release_group()`` or ``release_members()`` sweep are skipped and
+        verified by the next ``acquire()``. Transport errors occurring before ``timeout`` propagate
+        unchanged when the batch is healthy.
 
         Args:
             warmpools: Names of ``SandboxWarmPool`` resources to verify in ``self.namespace``.
@@ -1296,6 +1301,8 @@ class SandboxBatch:
             BatchTimeoutError: If the pools are not checked within ``timeout``.
             SandboxWarmPoolNotFoundError: If a warm pool does not exist.
             SandboxTemplateNotFoundError: If a warm pool's template does not exist or it names none.
+            ApiException: If the Kubernetes API rejects a warm-pool or template read (for example
+                403 Forbidden).
         """
         wait = batch_utils.positive_number("timeout", timeout, self._quorum_timeout)
         deadline = time.monotonic() + wait
@@ -1354,7 +1361,7 @@ class SandboxBatch:
                         while permits_held == 0:
                             if self._in_flight.acquire(timeout=next_timeout()):
                                 permits_held = 1
-                        want_extra = min(16, self._max_in_flight) - 1
+                        want_extra = min(len(owned_checks), 16, self._max_in_flight) - 1
                         for _ in range(want_extra):
                             if self._in_flight.acquire(blocking=False):
                                 permits_held += 1
@@ -1411,6 +1418,7 @@ class SandboxBatch:
                             continue
                         if (
                             permits_held > 0
+                            and len(owned_checks) == 1
                             and isinstance(e, Exception)
                             and not isinstance(e, BatchError)
                             and same_rels[p]
@@ -1444,14 +1452,17 @@ class SandboxBatch:
     def seed_checked_pools(self, ready_by_pool: Mapping[str, int]) -> None:
         """Marks caller-verified warm pools as checked and records their Ready replica credit.
 
-        Replenishes credit on pools that were already checked in an earlier step or epoch so long
-        as no ``acquire()`` or ``release_group()`` sweep is currently in flight on that pool.
+        Skips any pool undergoing an active ``release_group()`` / ``release_members()`` sweep or
+        an in-flight ``acquire()`` precheck (neither marking it checked nor recording credit). For
+        a pool with an ``acquire()`` claim create already in flight, marks it checked without
+        overwriting its credit.
 
         Args:
             ready_by_pool: Mapping from verified ``SandboxWarmPool`` name to observed
                 ``status.readyReplicas`` count.
 
         Raises:
+            ValueError: If a pool name is not a ``str`` or a ready count is not an ``int`` (or is a ``bool``).
             BatchError: If this handle has been detached or released, or once its Lease expires.
         """
         if not ready_by_pool:
@@ -1494,10 +1505,18 @@ class SandboxBatch:
         with self._lock:
             if (remaining := remaining_if_due()) <= 0:
                 return
+            wp_list_key = (self.namespace, WARMPOOL_PLURAL_NAME)
+            forbidden = getattr(helper, "_bulk_ext_list_forbidden", ())
+            due_count = 0
+            for p in self._checked_pools:
+                if self._warm_credit.refresh_due(p) and not self._state.release_sweeping(p):
+                    due_count += 1
+                    if due_count > 1:
+                        break
             use_bulk = (
-                len(self._checked_pools) > 1
+                due_count > 1
                 and type(helper) is K8sHelper
-                and not getattr(helper, "_bulk_ext_list_forbidden", False)
+                and wp_list_key not in forbidden
                 and "get_sandbox_warmpool" not in helper.__dict__
                 and type(api) is client.CustomObjectsApi
                 and "list_namespaced_custom_object" not in api.__dict__
@@ -1517,7 +1536,7 @@ class SandboxBatch:
             if remaining <= 0 or not self._in_flight.acquire(timeout=remaining):
                 return
             try:
-                if use_bulk and not getattr(helper, "_bulk_ext_list_forbidden", False):
+                if use_bulk and wp_list_key not in getattr(helper, "_bulk_ext_list_forbidden", ()):
                     with self._lock:
                         remaining = remaining_if_due()
                         due_seqs = {
@@ -1541,7 +1560,7 @@ class SandboxBatch:
                         )
                     except ApiException as e:
                         if e.status == 403:
-                            helper._bulk_ext_list_forbidden = True
+                            helper._bulk_ext_list_forbidden.add(wp_list_key)
                             fell_back_403 = True
                         else:
                             now = time.monotonic()
@@ -2846,10 +2865,14 @@ def _precheck_pools(
     pools = list(dict.fromkeys(warmpools))
     checked_templates: set[str] = set()
 
+    wp_list_key = (namespace, WARMPOOL_PLURAL_NAME)
+    tp_list_key = (namespace, TEMPLATE_PLURAL_NAME)
+    forbidden = getattr(helper, "_bulk_ext_list_forbidden", ())
     if (
         len(pools) >= 4
         and type(helper) is K8sHelper
-        and not getattr(helper, "_bulk_ext_list_forbidden", False)
+        and wp_list_key not in forbidden
+        and tp_list_key not in forbidden
         and "get_sandbox_warmpool" not in helper.__dict__
         and "get_sandbox_template" not in helper.__dict__
     ):
@@ -2861,51 +2884,71 @@ def _precheck_pools(
         ):
             eff_deadline = deadline() if callable(deadline) else deadline
             list_403 = False
-            try:
-                if max_concurrency >= 2:
-                    t_wp = timeout() if callable(timeout) else timeout
-                    t_tp = timeout() if callable(timeout) else timeout
-                    with ThreadPoolExecutor(max_workers=2) as list_exec:
-                        f_wp = list_exec.submit(
-                            helper.list_sandbox_warmpool_summaries,
-                            namespace,
-                            _request_timeout=t_wp,
-                            deadline=eff_deadline,
-                        )
-                        f_tp = list_exec.submit(
-                            helper.list_sandbox_template_names,
-                            namespace,
-                            _request_timeout=t_tp,
-                            deadline=eff_deadline,
-                        )
-                    try:
-                        wp_summaries = f_wp.result()
-                    finally:
-                        try:
-                            tpl_names = f_tp.result()
-                        except ApiException as e_tp:
-                            if e_tp.status == 403:
-                                helper._bulk_ext_list_forbidden = True
-                                list_403 = True
-                                tpl_names = set()
-                            else:
-                                raise
-                else:
+            wp_summaries: dict[str, tuple[int, str | None]] = {}
+            tpl_names: set[str] = set()
+            if max_concurrency >= 2:
+                t_wp = timeout() if callable(timeout) else timeout
+                t_tp = timeout() if callable(timeout) else timeout
+                with ThreadPoolExecutor(max_workers=2) as list_exec:
+                    f_wp = list_exec.submit(
+                        helper.list_sandbox_warmpool_summaries,
+                        namespace,
+                        _request_timeout=t_wp,
+                        deadline=eff_deadline,
+                    )
+                    f_tp = list_exec.submit(
+                        helper.list_sandbox_template_names,
+                        namespace,
+                        _request_timeout=t_tp,
+                        deadline=eff_deadline,
+                    )
+                wp_exc: BaseException | None = None
+                tp_exc: BaseException | None = None
+                try:
+                    wp_summaries = f_wp.result()
+                except BaseException as exc:
+                    wp_exc = exc
+                try:
+                    tpl_names = f_tp.result()
+                except BaseException as exc:
+                    tp_exc = exc
+                if isinstance(wp_exc, ApiException) and wp_exc.status == 403:
+                    helper._bulk_ext_list_forbidden.add(wp_list_key)
+                    list_403 = True
+                    wp_exc = None
+                if isinstance(tp_exc, ApiException) and tp_exc.status == 403:
+                    helper._bulk_ext_list_forbidden.add(tp_list_key)
+                    list_403 = True
+                    tp_exc = None
+                if wp_exc is not None:
+                    raise wp_exc
+                if tp_exc is not None:
+                    raise tp_exc
+            else:
+                try:
                     t_wp = timeout() if callable(timeout) else timeout
                     wp_summaries = helper.list_sandbox_warmpool_summaries(
                         namespace, _request_timeout=t_wp, deadline=eff_deadline
                     )
-                    eff_deadline = deadline() if callable(deadline) else deadline
-                    t_tp = timeout() if callable(timeout) else timeout
-                    tpl_names = helper.list_sandbox_template_names(
-                        namespace, _request_timeout=t_tp, deadline=eff_deadline
-                    )
-            except ApiException as e:
-                if e.status == 403:
-                    helper._bulk_ext_list_forbidden = True
-                    list_403 = True
-                else:
-                    raise
+                except ApiException as e:
+                    if e.status == 403:
+                        helper._bulk_ext_list_forbidden.add(wp_list_key)
+                        list_403 = True
+                    else:
+                        raise
+                if not list_403:
+                    try:
+                        eff_deadline = deadline() if callable(deadline) else deadline
+                        t_tp = timeout() if callable(timeout) else timeout
+                        tpl_names = helper.list_sandbox_template_names(
+                            namespace, _request_timeout=t_tp, deadline=eff_deadline
+                        )
+                    except ApiException as e:
+                        if e.status == 403:
+                            helper._bulk_ext_list_forbidden.add(tp_list_key)
+                            list_403 = True
+                        else:
+                            raise
             if not list_403:
                 checked_templates.update(tpl_names)
                 bulk_ready: dict[str, int] = {}

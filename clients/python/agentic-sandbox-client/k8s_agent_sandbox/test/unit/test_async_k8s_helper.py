@@ -1741,7 +1741,10 @@ class TestAsyncK8sHelperBatchMethods(unittest.IsolatedAsyncioTestCase):
             side_effect=[
                 {
                     "metadata": {"continue": "tok-1"},
-                    "items": [{"metadata": {"name": "pool-a"}, "status": {"readyReplicas": 3}}],
+                    "items": [
+                        {"metadata": {"name": "pool-a"}, "status": {"readyReplicas": 3}},
+                        {"metadata": {"name": "pool-stale"}, "status": {"readyReplicas": 9}},
+                    ],
                 },
                 client.ApiException(status=410),
                 {
@@ -1759,7 +1762,11 @@ class TestAsyncK8sHelperBatchMethods(unittest.IsolatedAsyncioTestCase):
         )
         ready = await self.helper.list_sandbox_warmpools_ready("default", _request_timeout=15)
         self.assertEqual(ready, {"pool-a": 7, "pool-b": 4, "pool-c": 0})
-        self.assertEqual(api.list_namespaced_custom_object.await_count, 4)
+        self.assertNotIn("pool-stale", ready)
+        self.assertEqual(
+            [c.kwargs.get("_continue") for c in api.list_namespaced_custom_object.await_args_list],
+            [None, "tok-1", None, "tok-2"],
+        )
 
 
 class TestAsyncK8sHelperBatchRawDrain(unittest.IsolatedAsyncioTestCase):
@@ -1812,6 +1819,48 @@ class TestAsyncK8sHelperBatchRawDrain(unittest.IsolatedAsyncioTestCase):
             await helper.delete_sandbox_claim("b1-2", "default", batch=True)
         broken_resp.close.assert_called_once()
         broken_resp.release.assert_called_once()
+
+    async def test_stock_watch_skips_deserialization_and_preserves_bookmark_and_410(self):
+        api_client = MagicMock()
+        helper = AsyncK8sHelper(api_client=api_client)
+        await helper._ensure_initialized()
+
+        lines = [
+            b'{"type":"ADDED","object":{"metadata":{"name":"b1-0","resourceVersion":"10"}}}\n',
+            b'{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"11"}}}\n',
+            b'{"type":"ERROR","object":{"kind":"Status","code":410,"reason":"Expired","message":"too old"}}\n',
+        ]
+
+        class _LineContent:
+            def __init__(self, chunks):
+                self._it = iter(chunks)
+
+            async def readline(self):
+                return next(self._it, b"")
+
+        resp = MagicMock(spec=aiohttp.ClientResponse, status=200, headers={})
+        resp.content = _LineContent(lines)
+        api_client.call_api = AsyncMock(return_value=resp)
+
+        seen: list[tuple[str, dict[str, Any]]] = []
+        with patch.object(
+            client.ApiClient,
+            "deserialize",
+            side_effect=AssertionError("stock async watch must not call ApiClient.deserialize"),
+        ):
+            with self.assertRaises(client.ApiException) as ctx:
+                async for event in helper.watch_sandbox_claims(
+                    "default", "agents.x-k8s.io/batch-id=b1", "9", 30
+                ):
+                    seen.append((event["type"], event["object"]))
+        self.assertEqual(ctx.exception.status, 410)
+        self.assertEqual(
+            seen,
+            [
+                ("ADDED", {"metadata": {"name": "b1-0", "resourceVersion": "10"}}),
+                ("BOOKMARK", {"metadata": {"resourceVersion": "11"}}),
+            ],
+        )
 
 
 if __name__ == "__main__":

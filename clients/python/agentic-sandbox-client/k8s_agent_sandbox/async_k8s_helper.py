@@ -168,7 +168,7 @@ class AsyncK8sHelper:
         self._api_client: client.ApiClient | None = api_client
         # An injected client is caller-owned; only close clients we create.
         self._owns_api_client = api_client is None
-        self._bulk_ext_list_forbidden: bool = False
+        self._bulk_ext_list_forbidden: set[tuple[str, str]] = set()
 
     @property
     def injected_api_client(self) -> client.ApiClient | None:
@@ -238,7 +238,10 @@ class AsyncK8sHelper:
             log_level: Log level for the logger during this function call.
             _request_timeout: Optional total timeout in seconds, forwarded to kubernetes_asyncio.
             batch: Accepted for parity with ``K8sHelper.create_sandbox_claim``;
-                ``aiohttp`` does not retry requests.
+                ``aiohttp`` does not retry requests. When ``True`` on the stock
+                client, drains the response body without JSON decoding and
+                returns the submitted ``manifest`` dict (without server-assigned
+                metadata such as ``uid`` or ``resourceVersion``).
         """
         await self._ensure_initialized()
 

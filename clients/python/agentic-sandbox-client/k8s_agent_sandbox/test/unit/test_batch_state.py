@@ -1382,6 +1382,15 @@ class TestReleasedClaimsAreNotKeptByName(unittest.TestCase):
         self.assertIn("b1-007", state._released)
         self.assertIsNotNone(state.upsert_claim(_ready("b1-7", fill=False)))
 
+        # Reverse order: settling canonical b1-7 must not mark zero-padded b1-007 as released.
+        state2 = _state(BatchGroup(warmpool="pool-a", size=0))
+        state2.upsert_claim(_ready("b1-7", fill=False))
+        self.assertTrue(state2.release_member("b1-7"))
+        state2.note_deleted("b1-7", state2.delete_seq("b1-7"))
+        self.assertNotIn("b1-7", state2._released)
+        self.assertIsNone(state2.upsert_claim(_ready("b1-7", fill=False)))
+        self.assertIsNotNone(state2.upsert_claim(_ready("b1-007", fill=False)))
+
     def test_ordinal_ranges_merge_neighbours(self):
         ranges = batch_state._OrdinalRanges()
         for ordinal in (5, 3, 9, 4, 4, 8, 0):

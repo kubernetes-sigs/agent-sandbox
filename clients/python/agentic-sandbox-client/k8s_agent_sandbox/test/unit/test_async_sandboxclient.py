@@ -45,7 +45,7 @@ from kubernetes_asyncio import client as async_client
 
 from k8s_agent_sandbox._async_http import load_http_backend
 from k8s_agent_sandbox.models import AdditionalPodMetadata
-from k8s_agent_sandbox.async_connector import AsyncSandboxConnector
+from k8s_agent_sandbox.async_connector import AsyncSandboxConnector, _DefaultSSLContext
 from k8s_agent_sandbox.async_sandbox import AsyncSandbox
 from k8s_agent_sandbox.async_sandbox_client import (
     AsyncSandboxClient,
@@ -1373,12 +1373,10 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
             api_url="https://router", client_cert=("/c.crt", "/c.key")
         )
         context = MagicMock(spec=ssl.SSLContext)
-        with patch(
-            "k8s_agent_sandbox.async_connector.httpx.create_ssl_context",
-            return_value=context,
-        ) as create_context, patch(
-            "k8s_agent_sandbox.async_connector.ssl.create_default_context"
-        ) as stdlib_context:
+        with (
+            patch.dict(os.environ, {"SSL_CERT_FILE": "/env-ca.pem"}),
+            patch("ssl.create_default_context", return_value=context) as create_context,
+        ):
             connector = AsyncSandboxConnector(
                 sandbox_id="my-sandbox",
                 namespace="dev",
@@ -1387,8 +1385,7 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
             )
             connector._ensure_client()
         try:
-            create_context.assert_called_once_with()
-            stdlib_context.assert_not_called()
+            create_context.assert_called_once_with(cafile="/env-ca.pem", capath=None)
             context.load_cert_chain.assert_called_once_with("/c.crt", "/c.key")
         finally:
             await connector.close()
@@ -1472,14 +1469,14 @@ class TestAsyncTLSContextReuse(unittest.IsolatedAsyncioTestCase):
 
     async def test_close_releases_default_trust(self):
         contexts = []
-        create_context = httpx.create_ssl_context
+        create_context = ssl.create_default_context
 
-        def create():
-            context = create_context()
+        def create(**kwargs):
+            context = create_context(**kwargs)
             contexts.append(weakref.ref(context))
             return context
 
-        with patch("httpx.create_ssl_context", side_effect=create):
+        with patch("ssl.create_default_context", side_effect=create):
             handle = await self.client.create_sandbox("pool")
             handle.connector._ensure_client()
             await self.client.close()
@@ -1533,32 +1530,28 @@ class TestAsyncTLSContextReuse(unittest.IsolatedAsyncioTestCase):
                 second.connector._ensure_client()
             self.assertEqual(create.call_count, 2)
 
-    def test_httpx_default_trust_selection_contract(self):
-        """Fail if HTTPX's trust selection no longer matches the cache's assumptions."""
+    def test_default_trust_selection(self):
         with tempfile.TemporaryDirectory() as directory:
             ca = Path(directory) / "ca.pem"
             ca.write_bytes(Path(certifi.where()).read_bytes())
             cases = [
                 ({}, {"cafile": certifi.where()}),
                 ({"SSL_CERT_FILE": str(ca)}, {"cafile": str(ca)}),
-                ({"SSL_CERT_DIR": directory}, {"capath": directory}),
+                ({"SSL_CERT_DIR": directory}, {"cafile": None, "capath": directory}),
                 ({"SSL_CERT_FILE": str(ca), "SSL_CERT_DIR": directory}, {"cafile": str(ca)}),
             ]
             for environment, expected in cases:
                 with self.subTest(environment=environment), patch.dict(os.environ, environment):
+                    provider = _DefaultSSLContext()
                     with patch("ssl.create_default_context", wraps=ssl.create_default_context) as create:
-                        httpx.create_ssl_context()
+                        provider()
                     create.assert_called_once_with(**expected)
 
-    def test_missing_ca_uses_httpx_error_path(self):
+    def test_missing_ca_raises_file_not_found(self):
         with tempfile.TemporaryDirectory() as directory:
             os.environ["SSL_CERT_FILE"] = str(Path(directory) / "missing.pem")
-            with self.assertRaises(FileNotFoundError) as expected:
-                httpx.create_ssl_context()
-            with self.assertRaises(FileNotFoundError) as actual:
+            with self.assertRaises(FileNotFoundError):
                 self.client._default_ssl_context()
-            self.assertEqual(actual.exception.args, expected.exception.args)
-            self.assertEqual(actual.exception.filename, expected.exception.filename)
 
     async def test_key_logging_contexts_are_loaded_for_each_handle(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1579,7 +1572,7 @@ class TestAsyncTLSContextReuse(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_context_creation_can_be_retried(self):
         handle = await self.client.create_sandbox("pool")
-        with patch("httpx.create_ssl_context", side_effect=OSError("cannot load CA")):
+        with patch("ssl.create_default_context", side_effect=OSError("cannot load CA")):
             with self.assertRaisesRegex(OSError, "cannot load CA"):
                 handle.connector._ensure_client()
         self.assertIsInstance(handle.connector.client, httpx.AsyncClient)

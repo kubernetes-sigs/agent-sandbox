@@ -105,13 +105,26 @@ def _router_timeout_header_value(timeout: Any) -> str | None:
     return str(value)
 
 
+def _default_verify_locations() -> tuple[str | None, str | None]:
+    if cafile := os.getenv("SSL_CERT_FILE"):
+        return cafile, None
+    if capath := os.getenv("SSL_CERT_DIR"):
+        return None, capath
+    return certifi.where(), None
+
+
+def _create_default_ssl_context() -> ssl.SSLContext:
+    cafile, capath = _default_verify_locations()
+    return ssl.create_default_context(cafile=cafile, capath=capath)
+
+
 def _build_ssl_context(config: SandboxDirectConnectionConfig) -> ssl.SSLContext:
     """Build the TLS context (httpx deprecates verify/cert paths)."""
     if config.ca_cert:
         context = ssl.create_default_context(cafile=config.ca_cert)
     else:
         # Same trust store as the default client.
-        context = httpx.create_ssl_context()
+        context = _create_default_ssl_context()
     if config.client_cert:
         context.load_cert_chain(*config.client_cert)
     return context
@@ -132,18 +145,17 @@ class _DefaultSSLContext:
         # test_httpx_default_trust_selection_contract fails if that selection
         # changes. Directory trust stores can change below the directory itself. Leave
         # those, and contexts with key logging, to HTTPX's normal loading path.
-        cafile = os.environ.get("SSL_CERT_FILE")
-        if (not cafile and os.environ.get("SSL_CERT_DIR")) or os.environ.get("SSLKEYLOGFILE"):
-            return httpx.create_ssl_context()
-        cafile = cafile or certifi.where()
+        cafile, capath = _default_verify_locations()
+        if cafile is None or os.getenv("SSLKEYLOGFILE"):
+            return ssl.create_default_context(cafile=cafile, capath=capath)
         try:
             info = os.stat(cafile)
         except OSError:
             # Let HTTPX report inaccessible trust stores through its normal path.
-            return httpx.create_ssl_context()
+            return ssl.create_default_context(cafile=cafile)
         key = (cafile, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         if self._context is None or key != self._key:
-            context = httpx.create_ssl_context()
+            context = ssl.create_default_context(cafile=cafile)
             self._context = context
             self._key = key
         return self._context
@@ -246,7 +258,7 @@ class AsyncSandboxConnector:
 
         self._extra_headers: dict[str, str] = {}
         self._ssl_context: ssl.SSLContext | None = None
-        self._default_ssl_context: Callable[[], ssl.SSLContext] = httpx.create_ssl_context
+        self._default_ssl_context: Callable[[], ssl.SSLContext] = _create_default_ssl_context
         self._client: httpx.AsyncClient | None = None
         if isinstance(connection_config, SandboxDirectConnectionConfig):
             self._extra_headers = connection_config.extra_headers

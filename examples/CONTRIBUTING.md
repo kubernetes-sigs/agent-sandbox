@@ -10,18 +10,25 @@ existing one. For the general contribution process, see the repository
 An example is a walkthrough that a reader can follow from start to finish. It
 shows one Agent Sandbox feature or one integration.
 
+The project does not support anything in `examples/`. An example has no
+compatibility guarantee. Its reviewers keep the walkthrough working, as
+[Ownership](#ownership) describes.
+
 - **Show something new.** Add a directory only when no existing example shows
   the feature or integration. Search the [index](README.md) first.
 - **Add a variant when the pattern already exists.** A new runtime, agent, or
   vendor product that follows the pattern of an existing example goes into
   that example as a variant section and, if needed, a subdirectory. It does
   not get a new top-level directory.
-- **Don't host projects here.** An installable package, a controller, or a
-  service with its own tests and release cycle is not an example. SDK adapters
+- **Don't host standalone products here.** A package, a controller, or a
+  service that has its own release cycle is not an example. SDK adapters
   live in [`clients/integrations/`](../clients/integrations/). Developer and
   benchmark tooling lives under [`dev/`](../dev/) or [`test/`](../test/). An
   example can still use a released external tool. It installs the release and
   does not carry the tool's source.
+- **Code the project does not support yet can live here.** The reference
+  implementation of a KEP is one case. Such code follows the requirements on
+  this page like any other example.
 - **Stay vendor-neutral.** When a feature works on any cluster, write the
   example so that it runs on any cluster. Put a vendor-specific setup in a
   variant, unless the Agent Sandbox feature needs that vendor's product. Keep

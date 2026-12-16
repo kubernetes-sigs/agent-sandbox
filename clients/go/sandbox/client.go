@@ -26,6 +26,7 @@ import (
 	"github.com/go-logr/logr"
 	"go.opentelemetry.io/otel/trace"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Key identifies a tracked sandbox in the registry.
@@ -132,10 +133,12 @@ func (c *Client) CreateSandbox(ctx context.Context, warmPoolName, namespace stri
 	return c.trackOrAdoptRace(key, sb), nil
 }
 
-// GetSandbox retrieves an existing sandbox by claim name. Returns the
-// cached handle if connected, otherwise re-attaches. Re-attaching returns
-// ErrSandboxDeleted if the claim is being deleted or was replaced. A suspended
-// sandbox returns a handle that is not ready; call Resume on it. If
+// GetSandbox retrieves an existing sandbox by claim name. It reads the claim
+// and returns the cached handle if that handle holds the same claim object,
+// the claim is not being deleted, and the handle is connected or suspended.
+// Otherwise it re-attaches. Re-attaching returns ErrSandboxDeleted if the
+// claim is being deleted or was replaced. A suspended sandbox returns a
+// handle that is not ready; call Resume on it. If reading the claim or
 // re-attaching fails, the Client keeps tracking the previous handle so that
 // DeleteAll still deletes its claim. It stops tracking that handle if the
 // claim is gone or was replaced.
@@ -147,11 +150,11 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 
 	c.mu.Lock()
 	existing := c.registry[key]
-	if existing != nil && (existing.IsReady() || existing.suspendedLocally()) {
-		c.mu.Unlock()
-		return existing, nil
-	}
 	c.mu.Unlock()
+	var heldUID types.UID
+	if existing != nil {
+		heldUID = existing.heldClaimUID()
+	}
 
 	sandboxOpts := c.opts
 	sandboxOpts.Namespace = namespace
@@ -160,13 +163,12 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 	// Verify claim exists and resolve sandbox name before constructing handle.
 	claim, err := c.k8s.verifyClaimExists(ctx, claimName, namespace, c.tracer, c.svcName)
 	if existing != nil {
-		existing.mu.Lock()
-		heldUID := existing.claimUID
-		existing.mu.Unlock()
-		// Stop tracking a handle whose claim is gone or was replaced, or
-		// DeleteAll would delete a same-name claim through it. Keep it on
-		// other errors, which say nothing about the claim.
-		if errors.Is(err, ErrSandboxDeleted) || err == nil && claim.UID != heldUID {
+		switch {
+		case err == nil && claimIdentityFailure(claim, heldUID) == nil && (existing.IsReady() || existing.suspendedLocally()):
+			return existing, nil
+		// Stop tracking a handle whose claim is gone or was replaced. Keep it
+		// on other errors, which say nothing about the claim.
+		case errors.Is(err, ErrSandboxDeleted) || err == nil && claim.UID != heldUID:
 			c.mu.Lock()
 			if c.registry[key] == existing {
 				delete(c.registry, key)
@@ -206,8 +208,8 @@ func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*
 // trackOrAdoptRace resolves the registry race that both CreateSandbox and
 // GetSandbox can hit: another goroutine may have installed a handle for key
 // while sb was being opened/attached. Under the lock it re-checks for a tracked
-// handle that is ready, or suspended while sb is not ready; if one exists it
-// adopts that handle and tears down only
+// handle that holds the same claim and is ready, or suspended while sb is not
+// ready; if one exists it adopts that handle and tears down only
 // sb's redundant transport (Disconnect), returning the tracked handle.
 // Otherwise it returns sb, and registers it if sb still holds the key's claim.
 //
@@ -235,9 +237,12 @@ func (c *Client) trackOrAdoptRace(key Key, sb *Sandbox) *Sandbox {
 }
 
 // keepTracked reports whether tracked, the handle under a registry key, keeps
-// the key instead of sb.
+// the key instead of sb. Callers pass an sb that has just created, adopted or
+// verified its claim, so a tracked handle that holds another claim object
+// holds a stale one.
 func keepTracked(tracked, sb *Sandbox) bool {
-	return tracked != nil && tracked != sb && (tracked.IsReady() || (tracked.suspendedLocally() && !sb.IsReady()))
+	return tracked != nil && tracked != sb && tracked.heldClaimUID() == sb.heldClaimUID() &&
+		(tracked.IsReady() || (tracked.suspendedLocally() && !sb.IsReady()))
 }
 
 // claimChanged is called by a handle this Client owns when the claim it holds
@@ -309,11 +314,11 @@ func (c *Client) ListAllSandboxes(ctx context.Context, namespace string, opts ..
 	return names, nil
 }
 
-// DeleteSandbox closes the handle tracked for the claim, which deletes the
-// claim. If Close fails, the Client keeps tracking the handle, so calling
-// DeleteSandbox again retries it. A claim the Client does not track is
-// deleted by name. If the tracked handle holds another claim by the time
-// DeleteSandbox gets to it, DeleteSandbox leaves the handle alone.
+// DeleteSandbox deletes whichever claim currently has the name claimName. If
+// the Client tracks a handle that holds the claim, DeleteSandbox closes the
+// handle. If Close fails, the Client keeps tracking the handle, so calling
+// DeleteSandbox again retries it. A tracked handle that has moved to a claim
+// with another name is left alone.
 func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string) error {
 	if namespace == "" {
 		namespace = c.opts.Namespace
@@ -326,7 +331,9 @@ func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string)
 	c.mu.Unlock()
 
 	if sb != nil {
-		return sb.close(ctx, claimName)
+		if replaced, err := sb.close(ctx, claimName); err != nil || !replaced {
+			return err
+		}
 	}
 	return c.k8s.deleteClaim(ctx, claimName, namespace)
 }

@@ -162,7 +162,8 @@ func RegisterFlags(fs *flag.FlagSet, c *Config, lookup LookupEnvFunc) {
 			"to override.")
 	stringEnumVar(fs, (*string)(&c.AuthzMode), "authz-mode", string(c.AuthzMode),
 		"Per-request authorization strategy: allow-all (default, no auth), "+
-			"tokenreview (validate Bearer tokens via the K8s TokenReview API), "+
+			"tokenreview (validate Bearer tokens via the K8s TokenReview API "+
+			"and authorize the caller against the target Sandbox), "+
 			"or scoped-token (validate a per-sandbox signed token minted "+
 			"out-of-band; see --authz-scoped-token-secret-file). "+
 			"tokenreview requires either in-cluster config or --kubeconfig.")
@@ -179,6 +180,11 @@ func RegisterFlags(fs *flag.FlagSet, c *Config, lookup LookupEnvFunc) {
 		"Comma-separated audience values to verify against the token's aud claim. "+
 			"Empty disables the audience check. Required when authenticating "+
 			"projected ServiceAccount tokens minted with --audience.")
+	fs.BoolVar(&c.AuthzTokenReviewAuthorizeTarget, "authz-tokenreview-authorize-target", c.AuthzTokenReviewAuthorizeTarget,
+		"When true (default), tokenreview mode also checks that the authenticated "+
+			"caller may get the target Sandbox via a SubjectAccessReview. "+
+			"Disable only for migration; any authenticated caller can then reach "+
+			"any sandbox.")
 	fs.StringVar(&c.AuthzScopedTokenSecretFile, "authz-scoped-token-secret-file", c.AuthzScopedTokenSecretFile,
 		"Path to a file holding the shared HMAC-SHA256 secret used to verify "+
 			"legacy v1 scoped tokens (see authz.MintScopedToken). Required when "+

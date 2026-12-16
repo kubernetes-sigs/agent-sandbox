@@ -4,6 +4,11 @@
 # it gives `create` on tokenreviews.authentication.k8s.io and `create`
 # on subjectaccessreviews.authorization.k8s.io.
 #
+# The SAR grant is used by target authorization, which is on by default:
+# after authenticating the caller, the router checks that the caller may
+# get the target Sandbox. Disabling --authz-tokenreview-authorize-target
+# removes the SAR call but also restores the authenticate-only behavior.
+#
 # Apply this file alongside rbac.yaml ONLY when running the router
 # with --authz-mode=tokenreview. The default (--authz-mode=allow-all)
 # does not need it, and shipping it by default would unnecessarily

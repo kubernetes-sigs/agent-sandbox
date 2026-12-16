@@ -297,7 +297,7 @@ Run `sandbox-router --help` for the full list. The most relevant:
 | `--path-routing-rewrite-responses` | `true` | Rewrite upstream `Location` and `Set-Cookie` Path for path-routed responses so they stay under the prefix. Set-Cookie Path is rewritten in both modes; Location only without `--path-routing-preserve-prefix`. Set `false` to forward responses unmodified. |
 | `--grpc-web-allowed-origins` | `""` (same-origin only) | Comma-separated `scheme://host[:port]` allowlist of browser origins permitted to call the router with gRPC-Web. Gates only gRPC-Web CORS — see [gRPC-Web](#grpc-web-browser-clients). Transcoding itself is always on. |
 | `--cache-enabled` | `false` | Enable the Pod-IP cache (KEP-NNNN fast path). Requires the RBAC in `deploy/rbac.yaml`. With `false`, a Sandbox without `spec.service: true` returns 502, even when the SDK sends its Pod IP. |
-| `--cache-namespace` | `""` (cluster-wide) | Restrict the Pod informer to a single namespace. Sandboxes in other namespaces resolve only through DNS, so a Sandbox without a Service returns 502, and scoped-token v2 rejects the request. |
+| `--cache-namespace` | `""` (cluster-wide) | Restrict the Pod informer to a single namespace. Sandboxes in other namespaces resolve only through DNS, so a Sandbox without a Service returns 502, and scoped-token v2 and tokenreview target authorization reject the request. |
 | `--kubeconfig` | `""` (in-cluster) | Kubeconfig for the cache's informer client. Honors `KUBECONFIG`. |
 | `--enable-tracing` | auto | OTel traces via OTLP gRPC. Auto-enabled when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is set; pass `--enable-tracing=false` to override. |
 | `--enable-otel-metrics` | auto | Additionally push metrics via OTLP gRPC. Auto-enabled when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set; Prometheus `/metrics` stays active either way. |
@@ -319,11 +319,11 @@ For every inbound request, the proxy resolves the upstream in this order: loopba
 
 **Readiness gating.** The router's `/readyz` does not flip to ready until the initial Pod LIST has completed. A misconfigured RBAC therefore fails fast at startup rather than silently degrading the router to DNS-only service.
 
-**When to leave it off.** The DNS-only mode (default) is appropriate for small deployments, for clusters where you don't want to grant Pod read permissions to the router, or for testing. Everything else continues to work — the cache is purely additive.
+**When to leave it off.** The DNS-only mode (default) is appropriate for small deployments, for clusters where you don't want to grant Pod read permissions to the router, or for testing. Everything else continues to work — the cache is purely additive. The exception is `tokenreview` target authorization, which requires the cache: it must dial the authorized Sandbox's resolved Pod IP rather than a DNS name a caller could influence, and the router refuses to start if that mode is enabled without the cache.
 
 ## Authorization
 
-The router resolves the upstream after header parsing, then runs every request through an `authz.Authorizer` before proxying it, so authorization sees the Sandbox UID the cache selected. The default is `authz.AllowAll`, which does not authenticate requests: anything that reaches the router with a valid `X-Sandbox-ID` is forwarded. Two other built-in authorizers — TokenReview and scoped-token, both described below — are selectable via `--authz-mode`.
+The router resolves the upstream after header parsing, then runs every request through an `authz.Authorizer` before proxying it, so authorization sees the Sandbox UID the cache selected. The default is `authz.AllowAll`, which does not authenticate requests: anything that reaches the router with a valid `X-Sandbox-ID` is forwarded. Two other built-in authorizers — TokenReview and scoped-token, both described below — are selectable via `--authz-mode`. `allow-all` is for development and single-trust-domain clusters only; the router logs a warning whenever it starts in that mode. Multi-tenant deployments should run `tokenreview` with target authorization (the default for that mode) or `scoped-token`.
 
 The `Authorizer` interface is intentionally simple:
 
@@ -339,7 +339,7 @@ The `sandbox_router_authz_decisions_total{decision="allow|deny",sandbox_namespac
 
 ### TokenReview authorizer
 
-Set `--authz-mode=tokenreview` to enable the built-in authorizer that authenticates every request by submitting its `Authorization: Bearer <token>` header to the cluster's `authentication.k8s.io/v1.TokenReview` API. The decision (positive or negative) is cached in an LRU by SHA-256 hash of the token — raw tokens are never stored — for `--authz-tokenreview-ttl` (default `30s`). Apiserver-error responses are cached briefly (1/3 of the TTL, minimum 1s) so a flapping apiserver doesn't get pummeled but transient failures self-heal quickly.
+Set `--authz-mode=tokenreview` to enable the built-in authorizer that authenticates every request by submitting its `Authorization: Bearer <token>` header to the cluster's `authentication.k8s.io/v1.TokenReview` API. The decision (positive or negative) is cached in an LRU by SHA-256 hash of the token — raw tokens are never stored — for `--authz-tokenreview-ttl` (default `30s`). Apiserver-error responses are cached briefly (1/3 of the TTL, minimum 1s) so a flapping apiserver doesn't get pummeled but transient failures self-heal quickly. Unless `--authz-tokenreview-authorize-target=false`, the router then issues a `SubjectAccessReview` for `get` on the Sandbox named by `X-Sandbox-ID` in `X-Sandbox-Namespace`; a caller that cannot read that Sandbox gets 403. The target decision is cached by token hash and target for the same TTL.
 
 Flags:
 
@@ -348,12 +348,17 @@ Flags:
 | `--authz-mode` | `allow-all` | `allow-all`, `tokenreview`, or `scoped-token`. |
 | `--authz-tokenreview-ttl` | `30s` | Cache TTL for both positive and negative decisions. |
 | `--authz-tokenreview-cache-size` | `2048` | LRU bound. |
-| `--authz-tokenreview-require-token` | `false` | When false, tokenless requests pass (transitional). When true, missing token → 401. |
+| `--authz-tokenreview-require-token` | `false` | When false, tokenless requests pass (transitional). When true, missing token → 401. Target authorization always rejects tokenless requests. |
 | `--authz-tokenreview-audiences` | `""` | Comma-separated audience filter — required for projected ServiceAccount tokens minted with `--audience`. |
+| `--authz-tokenreview-authorize-target` | `true` | After authentication, require `get` on the target Sandbox via SubjectAccessReview. Requires `--cache-enabled`. Disable only for migration. |
 
-RBAC: the router's ServiceAccount needs `create` on `tokenreviews.authentication.k8s.io`. The `system:auth-delegator` ClusterRole grants this, plus `create` on `subjectaccessreviews.authorization.k8s.io`, and is the standard pattern (kubelet, metrics-server, kube-state-metrics all use it). The `deploy/rbac-tokenreview.yaml` example wires it. The core kustomization leaves that binding out, so apply it alongside the core install: `kubectl apply -f sandbox-router/deploy/rbac-tokenreview.yaml`.
+RBAC: the router's ServiceAccount needs `create` on `tokenreviews.authentication.k8s.io`, and — for target authorization, which is on by default — `create` on `subjectaccessreviews.authorization.k8s.io`. The `system:auth-delegator` ClusterRole grants both, and is the standard pattern (kubelet, metrics-server, kube-state-metrics all use it). The `deploy/rbac-tokenreview.yaml` example wires it. The core kustomization leaves that binding out, so apply it alongside the core install: `kubectl apply -f sandbox-router/deploy/rbac-tokenreview.yaml`. Callers also need `get` on `sandboxes.agents.x-k8s.io` in the target namespace; grant it explicitly if OLMv0 role aggregation is disabled.
 
-**Scope of v1.** TokenReview only **authenticates** the caller — it verifies the token belongs to a known principal in the cluster. It does **not** check whether that principal is allowed to access the specific sandbox they named in `X-Sandbox-ID`. Tightening to per-sandbox authorization needs an agreed identity contract on the Sandbox CR (owner label, annotation, or a SubjectAccessReview-style policy) and is tracked as follow-up after KEP-NNNN lands.
+**Target authorization.** When `--authz-tokenreview-authorize-target=true` (the default), TokenReview only establishes who the caller is. The router then uses the TokenReview `UserInfo` to issue a `SubjectAccessReview` for `get` on `sandboxes.agents.x-k8s.io` in the target namespace and name. This is the tenancy boundary: a caller that cannot read the Sandbox cannot proxy to it, even with a valid token. Target authorization implies a token, so tokenless requests are rejected even when `--authz-tokenreview-require-token=false`. It also rejects `X-Sandbox-Pod-IP`, because a raw address is outside the named Sandbox, and it requires `--cache-enabled`: the proxy must resolve the Sandbox to a live Pod and put that Pod's Sandbox UID in the authorization target, or the request fails with 500. Without the cache the proxy would fall back to `<name>.<namespace>.svc`, and a caller who can write Services in that namespace could point that name at an unrelated destination. Set `--authz-tokenreview-authorize-target=false` only for migration; it restores the old authenticate-only behavior, where any authenticated caller can reach any sandbox they name, and is not recommended.
+
+Target authorization is namespace-scoped, not per-user by default. A Role that grants `get` on `sandboxes` without `resourceNames` authorizes every Sandbox in that namespace. To isolate users inside a shared namespace, grant `get` on specific Sandbox names with `resourceNames`. The router caches the `SubjectAccessReview` verdict by token and target for `--authz-tokenreview-ttl`, so a newly granted Role takes effect within that window.
+
+Callers present a Kubernetes Bearer token: their own user token, or a projected ServiceAccount token whose ServiceAccount has the required Role. The Go, Python, and TypeScript SDKs send it as `Authorization: Bearer <token>` when `RouterAuthToken` / `router_auth_token` / `routerAuthToken` is set. The router strips the header before forwarding, so a sandbox never receives the caller's credential.
 
 ### Scoped-token authorizer
 

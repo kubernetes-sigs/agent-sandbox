@@ -28,8 +28,11 @@ func testAuthorizationTarget(namespace, sandboxName string) AuthorizationTarget 
 	return AuthorizationTarget{
 		Namespace:   namespace,
 		SandboxName: sandboxName,
-		Port:        8888,
-		Method:      "GET",
-		Path:        "/",
+		// Target authorization requires the cache-resolved UID; tests
+		// that exercise an unresolved target clear it explicitly.
+		SandboxUID: "uid-" + namespace + "-" + sandboxName,
+		Port:       8888,
+		Method:     "GET",
+		Path:       "/",
 	}
 }

@@ -255,14 +255,15 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 	var authorizer authz.Authorizer = authz.AllowAll{}
 	if cfg.AuthzMode == config.AuthzTokenReview {
 		tr, err := authz.NewTokenReviewAuthorizer(authz.TokenReviewOptions{
-			Client:         k8sClient,
-			Log:            log.WithName("authz"),
-			TTL:            cfg.AuthzTokenReviewTTL,
-			CacheSize:      cfg.AuthzTokenReviewCacheSize,
-			RequireToken:   cfg.AuthzTokenReviewRequireToken,
-			Audiences:      cfg.AuthzTokenReviewAudiences,
-			RequestTimeout: 0,
-			TokenLocations: tokenLocations,
+			Client:          k8sClient,
+			Log:             log.WithName("authz"),
+			TTL:             cfg.AuthzTokenReviewTTL,
+			CacheSize:       cfg.AuthzTokenReviewCacheSize,
+			RequireToken:    cfg.AuthzTokenReviewRequireToken,
+			Audiences:       cfg.AuthzTokenReviewAudiences,
+			AuthorizeTarget: cfg.AuthzTokenReviewAuthorizeTarget,
+			RequestTimeout:  0,
+			TokenLocations:  tokenLocations,
 		})
 		if err != nil {
 			return fmt.Errorf("build tokenreview authorizer: %w", err)
@@ -309,6 +310,36 @@ func run(ctx context.Context, cfg *config.Config, log logr.Logger) (err error) {
 			return fmt.Errorf("build scoped-token authorizer: %w", err)
 		}
 		authorizer = st
+	}
+
+	// Log the effective authorization posture at startup. allow-all and
+	// authenticate-only tokenreview are legitimate choices, but both let
+	// any client that reaches the router reach any Sandbox it names, so
+	// they must not pass silently. V(0) is deliberate: this is a
+	// security-relevant state change, not routine chatter.
+	switch cfg.AuthzMode {
+	case config.AuthzAllowAll:
+		log.Info("WARNING: request authorization is disabled; every client that can reach the router can reach any Sandbox it names",
+			"authz_mode", cfg.AuthzMode)
+	case config.AuthzTokenReview:
+		log.Info("request authorization enabled",
+			"authz_mode", cfg.AuthzMode,
+			"authorize_target", cfg.AuthzTokenReviewAuthorizeTarget,
+			"require_token", cfg.AuthzTokenReviewRequireToken || cfg.AuthzTokenReviewAuthorizeTarget,
+		)
+		if !cfg.AuthzTokenReviewAuthorizeTarget {
+			log.Info("WARNING: target authorization is disabled; authenticated callers can reach any Sandbox they name",
+				"authz_mode", cfg.AuthzMode)
+		}
+	case config.AuthzScopedToken:
+		log.Info("request authorization enabled",
+			"authz_mode", cfg.AuthzMode,
+			"v2_keys_configured", cfg.AuthzScopedTokenVerificationKeysFile != "",
+			"v1_accept_until", cfg.AuthzScopedTokenV1AcceptUntil,
+		)
+		if cfg.AuthzScopedTokenSecretFile != "" && cfg.AuthzScopedTokenVerificationKeysFile == "" {
+			log.Info("WARNING: only scoped-token v1 is enabled; v1 binds the Sandbox namespace and name but not its UID, so a token stays valid if the Sandbox is recreated under the same name")
+		}
 	}
 
 	// --- Proxy handler -----------------------------------------------------

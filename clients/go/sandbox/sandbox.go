@@ -533,7 +533,7 @@ func (s *Sandbox) rollbackOpen(originalErr error) error {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), s.opts.CleanupTimeout)
 		defer cancel()
 
-		cleanupErr = s.deleteClaim(cleanupCtx, name, uid)
+		_, cleanupErr = s.deleteClaim(cleanupCtx, name, uid)
 	}
 
 	s.mu.Lock()
@@ -567,23 +567,26 @@ type claimRef struct {
 	uid  k8stypes.UID
 }
 
-// deleteClaim deletes the claim, in the foreground when WaitForTermination is set.
-func (s *Sandbox) deleteClaim(ctx context.Context, name string, uid k8stypes.UID) error {
-	if s.opts.WaitForTermination {
-		return s.k8s.deleteClaimForeground(ctx, name, s.opts.Namespace, uid)
-	}
-	return s.k8s.deleteClaim(ctx, name, s.opts.Namespace)
+// deleteClaim deletes the claim with the given UID, in the foreground when
+// WaitForTermination is set.
+func (s *Sandbox) deleteClaim(ctx context.Context, name string, uid k8stypes.UID) (replaced bool, err error) {
+	return s.k8s.deleteHeldClaim(ctx, name, s.opts.Namespace, uid, s.opts.WaitForTermination)
 }
 
-// Close deletes the SandboxClaim and cleans up resources.
+// Close deletes the SandboxClaim the handle holds and cleans up resources. If
+// another claim has replaced it under the same name, Close leaves the
+// replacement alone.
 func (s *Sandbox) Close(ctx context.Context) error {
-	return s.close(ctx, "")
+	_, err := s.close(ctx, "")
+	return err
 }
 
 // close implements Close. With a non-empty claimName, close does nothing if
 // the handle holds another claim once close has the lifecycle lock. An Open
 // queued on the lock ahead of close can move the handle to a new claim.
-func (s *Sandbox) close(ctx context.Context, claimName string) error {
+// replaced reports that close did not delete the claim, if any, that now has
+// claimName.
+func (s *Sandbox) close(ctx context.Context, claimName string) (replaced bool, retErr error) {
 	s.interruptLifecycle()
 
 	// Allow up to 2x CleanupTimeout for semaphore acquisition so Close can
@@ -599,14 +602,17 @@ func (s *Sandbox) close(ctx context.Context, claimName string) error {
 		case s.lifecycleSem <- struct{}{}:
 			defer func() { <-s.lifecycleSem }()
 		case <-ctx.Done():
-			return fmt.Errorf("sandbox[%s/%s]: close cancelled waiting for lifecycle lock: %w", s.opts.Namespace, s.ClaimName(), ctx.Err())
+			return false, fmt.Errorf("sandbox[%s/%s]: close cancelled waiting for lifecycle lock: %w", s.opts.Namespace, s.ClaimName(), ctx.Err())
 		case <-semCtx.Done():
-			return fmt.Errorf("sandbox[%s/%s]: close timed out waiting for lifecycle lock", s.opts.Namespace, s.ClaimName())
+			return false, fmt.Errorf("sandbox[%s/%s]: close timed out waiting for lifecycle lock", s.opts.Namespace, s.ClaimName())
 		}
 	}
 
-	if held := s.ClaimName(); claimName != "" && held != "" && held != claimName {
-		return nil
+	if held := s.ClaimName(); claimName != "" && held != claimName {
+		if held != "" {
+			return true, nil
+		}
+		replaced = true
 	}
 
 	// If the delete fails, the managed Client must keep tracking the handle.
@@ -653,7 +659,8 @@ func (s *Sandbox) close(ctx context.Context, claimName string) error {
 
 	cleanupCtx, cancel := context.WithDeadline(context.Background(), closeDeadline)
 	defer cancel()
-	err := s.deleteClaim(cleanupCtx, name, uid)
+	nameReused, err := s.deleteClaim(cleanupCtx, name, uid)
+	replaced = replaced || nameReused
 	deleteSent := err == nil
 	if err == nil && s.opts.WaitForTermination {
 		// The delete above ignores ctx so a cancelled caller still cleans
@@ -715,9 +722,9 @@ func (s *Sandbox) close(ctx context.Context, claimName string) error {
 	s.mu.Unlock()
 
 	if err != nil {
-		return fmt.Errorf("sandbox[%s/%s]: close: %w", s.opts.Namespace, name, err)
+		return false, fmt.Errorf("sandbox[%s/%s]: close: %w", s.opts.Namespace, name, err)
 	}
-	return nil
+	return replaced, nil
 }
 
 // Disconnect closes the transport connection without deleting the
@@ -1035,6 +1042,12 @@ func (s *Sandbox) notifyOwner(oldName string) {
 	if newName := s.ClaimName(); s.owner != nil && newName != oldName {
 		s.owner.claimChanged(s, oldName, newName)
 	}
+}
+
+func (s *Sandbox) heldClaimUID() k8stypes.UID {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.claimUID
 }
 
 func (s *Sandbox) setState(state *sandboxState) {

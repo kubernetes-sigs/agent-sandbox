@@ -65,6 +65,11 @@ const (
 	// patches always flush within min(window, 1s).
 	podMetadataFlushBound = time.Second
 
+	// unownedPVCTerminatingRequeue is how often the controller checks whether
+	// a terminating PVC it does not own is gone, so that it can create the
+	// Pod. Owns(PersistentVolumeClaim) does not fire for such a PVC.
+	unownedPVCTerminatingRequeue = 5 * time.Second
+
 	// recreateBackoffBase / recreateBackoffMax are Job-style intervals used by
 	// Deployment-pattern in-memory backoff for failedPodPolicy=Recreate.
 	recreateBackoffBase = 5 * time.Second
@@ -569,10 +574,10 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	}
 
 	// Reconcile PVCs from volumeClaimTemplates
-	terminatingPVCs, pvcErr := r.reconcilePVCs(ctx, sandbox, nameHash)
+	terminating, pvcErr := r.reconcilePVCs(ctx, sandbox, nameHash)
 	recordChildErr(pvcErr)
 
-	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, wd)
+	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, wd, terminating)
 	if isMultipleSandboxPodsError(podErr) {
 		conditionErrors = errors.Join(conditionErrors, podErr)
 		r.recordMultiplePodsEvent(sandbox, podErr)
@@ -609,7 +614,7 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	}
 
 	// compute and set overall conditions
-	for _, condition := range r.computeConditions(sandbox, conditionErrors, svc, pod, podErr, terminatingPVCs) {
+	for _, condition := range r.computeConditions(sandbox, conditionErrors, svc, pod, podErr, terminating.names) {
 		meta.SetStatusCondition(&sandbox.Status.Conditions, condition)
 	}
 
@@ -848,6 +853,9 @@ func (r *SandboxReconciler) computeReadyCondition(sandbox *sandboxv1beta1.Sandbo
 		}
 	} else {
 		message = "Pod does not exist"
+		if len(terminatingPVCs) > 0 {
+			message += "; waiting for terminating PVC to be removed: " + strings.Join(terminatingPVCs, ", ")
+		}
 	}
 	if pod != nil && !podReady && isOwnedBySandbox(pod, sandbox) {
 		if issue := podContainerIssue(pod); issue != "" {
@@ -1820,7 +1828,9 @@ func (r *SandboxReconciler) recordRecreateBackoffEvent(sandbox *sandboxv1beta1.S
 		"Backing Pod %q failed; delaying replacement creation by %s", pod.Name, delay)
 }
 
-func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, wd *writeDeferral) (*corev1.Pod, time.Duration, error) {
+// reconcilePod reconciles the Sandbox's Pod. It does not create a new Pod
+// while a PVC from the Sandbox's volumeClaimTemplates is terminating.
+func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, wd *writeDeferral, terminating terminatingPVCs) (*corev1.Pod, time.Duration, error) {
 	logger := log.FromContext(ctx)
 
 	// Start a child span of ReconcileSandbox
@@ -2114,6 +2124,20 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 		}
 	}
 
+	// A new Pod would mount the terminating PVC. A Pod that sets nodeName skips
+	// the scheduler, which would otherwise hold it, and once it runs on a node
+	// the kubernetes.io/pvc-protection finalizer keeps the PVC for it. The
+	// Sandbox would then run on a disk that is removed when that Pod ends.
+	// Wait until the PVC is gone, then reconcilePVCs creates a new one.
+	if len(terminating.names) > 0 {
+		logger.V(4).Info("Deferring Pod create until terminating PVCs are removed",
+			"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name, "PVCs", terminating.names)
+		if terminating.unowned {
+			return nil, unownedPVCTerminatingRequeue, nil
+		}
+		return nil, 0, nil
+	}
+
 	// Create new Pod
 	logger.Info("Creating a new Pod", "Pod.Namespace", sandbox.Namespace, "Pod.Name", sandbox.Name)
 	podLabels := make(map[string]string, len(sandbox.Spec.PodTemplate.ObjectMeta.Labels)+1)
@@ -2368,10 +2392,19 @@ func (r *SandboxReconciler) updatePodMetadata(ctx context.Context, pod *corev1.P
 	return updated
 }
 
+// terminatingPVCs lists the PVCs from a Sandbox's volumeClaimTemplates that
+// have a deletion timestamp.
+type terminatingPVCs struct {
+	names []string
+	// unowned is true when the Sandbox does not own one of them. The
+	// controller does not watch such a PVC, so it polls for its removal.
+	unowned bool
+}
+
 // reconcilePVCs creates, adopts or releases the PVCs from the Sandbox's
-// volumeClaimTemplates. It returns the names of the PVCs that have a deletion
-// timestamp, and leaves those PVCs alone: it neither adopts nor recreates them.
-func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) ([]string, error) {
+// volumeClaimTemplates. It returns the PVCs that have a deletion timestamp,
+// and leaves those PVCs alone: it neither adopts nor recreates them.
+func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) (terminatingPVCs, error) {
 	logger := log.FromContext(ctx)
 
 	// Start a child span of ReconcileSandbox
@@ -2379,7 +2412,7 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 	defer end()
 
 	retentionWhenDeleted := sandbox.Spec.PersistentVolumeClaimRetentionPolicy.EffectiveWhenDeleted()
-	var terminating []string
+	var terminating terminatingPVCs
 
 	for _, pvcTemplate := range sandbox.Spec.VolumeClaimTemplates {
 		pvc := &corev1.PersistentVolumeClaim{}
@@ -2408,7 +2441,8 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 
 				if !pvc.DeletionTimestamp.IsZero() {
 					logger.V(4).Info("Not using unowned PVC: PVC is terminating", "PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
-					terminating = append(terminating, pvcName)
+					terminating.names = append(terminating.names, pvcName)
+					terminating.unowned = true
 					continue
 				}
 
@@ -2445,7 +2479,7 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 			case resourceOwnedBySandbox:
 				if !pvc.DeletionTimestamp.IsZero() {
 					logger.V(4).Info("PVC is terminating", "PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
-					terminating = append(terminating, pvcName)
+					terminating.names = append(terminating.names, pvcName)
 					continue
 				}
 				if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {

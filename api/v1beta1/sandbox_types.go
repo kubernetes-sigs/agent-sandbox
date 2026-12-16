@@ -76,7 +76,7 @@ const (
 	// In all other states Status is False with a reason describing why: the Sandbox is
 	// still provisioning (DependenciesNotReady), suspended (SandboxSuspended), its Pod
 	// is terminating (PodTerminating) or terminal (PodSucceeded/PodFailed), a PVC
-	// from its volumeClaimTemplates is terminating (PVCTerminating), it has
+	// of an unclaimed warm-pool Sandbox is terminating (PVCTerminating), it has
 	// expired (SandboxExpired), or the controller hit an error (ReconcilerError).
 	SandboxConditionReady ConditionType = "Ready"
 	// SandboxReasonDependenciesReady is the Ready=True reason: the Pod (and Service, if
@@ -106,17 +106,16 @@ const (
 	// SandboxReasonSuspended is a Ready=False reason: the Sandbox has been administratively
 	// suspended (i.e., intentional action by the user to suspend the Sandbox).
 	SandboxReasonSuspended = "SandboxSuspended"
-	// SandboxReasonPVCTerminating is a Ready=False reason: a PersistentVolumeClaim
-	// that the Sandbox mounts from its volumeClaimTemplates has a deletion
-	// timestamp. The kubernetes.io/pvc-protection finalizer keeps the PVC while
-	// the Pod uses it, so the Pod can keep running, but the PVC is removed once
-	// the Pod ends, and the controller then creates a new, empty one. The
-	// controller does not recreate a PVC while it is terminating, and it does
-	// not delete the Pod, so a Sandbox in use keeps this reason until its Pod
-	// ends. A SandboxClaim does not adopt a warm-pool Sandbox with this reason,
-	// and the warm pool replaces it after its readiness grace period. This reason
-	// takes precedence over PodTerminating, because a replacement Pod would not
-	// get the same data back.
+	// SandboxReasonPVCTerminating is a Ready=False reason reported only by a
+	// Sandbox that a SandboxWarmPool still controls, that is, a pool member no
+	// SandboxClaim has adopted yet. A PersistentVolumeClaim that the Sandbox
+	// mounts from its volumeClaimTemplates has a deletion timestamp. The
+	// kubernetes.io/pvc-protection finalizer keeps the PVC while the Pod uses it,
+	// so the Pod can keep running, but the PVC is removed once the Pod ends. A
+	// SandboxClaim does not adopt a member with this reason, and the warm pool
+	// replaces it after its readiness grace period. For any other Sandbox, Ready
+	// keeps following the Pod. This reason takes precedence over PodTerminating,
+	// because a replacement Pod would not get the same data back.
 	SandboxReasonPVCTerminating = "PVCTerminating"
 
 	// SandboxConditionPodScheduled mirrors the backing Pod's PodScheduled

@@ -91,10 +91,11 @@ const (
 	// so the pool only holds fresh sandboxes matching the current template. Already-claimed
 	// sandboxes are never touched.
 	// Note: This applies to changes in the template's SandboxBlueprint only. Changes to annotations, labels, or template-level policies do not trigger recreate.
-	// When the SandboxBlueprint changes, the pool resets the podTemplate labels and annotations of
-	// its unclaimed sandboxes to match, dropping any set directly on those sandboxes. The Sandbox
-	// controller applies them to the existing Pods without restarting them. Edits that only matter
-	// at Pod creation, such as an annotation an admission webhook reads, take effect only on new Pods.
+	// Edits to podTemplate labels and annotations reach unclaimed sandboxes in place instead. The
+	// pool resets their podTemplate labels and annotations to match the template, dropping any
+	// set directly on those sandboxes. The Sandbox controller applies them to the existing Pods
+	// without restarting them. Edits that only matter at Pod creation, such as an annotation an
+	// admission webhook reads, take effect only on new Pods.
 	RecreateSandboxWarmPoolUpdateStrategyType SandboxWarmPoolUpdateStrategyType = "Recreate"
 	// OnReplenishSandboxWarmPoolUpdateStrategyType leaves stale unclaimed sandboxes in place.
 	// A stale sandbox is only replaced with a fresh one when it is manually deleted, or when it

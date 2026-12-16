@@ -1,0 +1,15 @@
+# TokenReview grant for --authz-mode=tokenreview. This is a copy of
+# sandbox-router/deploy/rbac-tokenreview.yaml, which the base kustomization
+# leaves out. The copy lets the overlay label the binding as part of this demo.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: sandbox-router-auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+- kind: ServiceAccount
+  name: sandbox-router
+  namespace: agent-sandbox-system

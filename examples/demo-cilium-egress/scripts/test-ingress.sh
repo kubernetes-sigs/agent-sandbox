@@ -23,14 +23,17 @@ source "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
 M="$(dirname "${BASH_SOURCE[0]}")/../manifests"
 NS="$NAMESPACE"
 
-GW="$(kubectl -n "$NS" get gateway external-http-gateway -o jsonpath='{.status.addresses[0].value}' 2>/dev/null || true)"
+# The Gateway lives next to the router in agent-sandbox-system.
+GW="$(kubectl -n agent-sandbox-system get gateway external-http-gateway -o jsonpath='{.status.addresses[0].value}' 2>/dev/null || true)"
 [ -n "$GW" ] || { echo "ERROR: gateway has no external address yet."; exit 1; }
 echo "Gateway address: $GW"
 
-# Auth: optional-gateway-routing.sh mints a Bearer token Secret by default. Read
-# it (empty in the opt-in unauthenticated mode) and send it on /execute calls.
-TOKEN="$(kubectl -n "$NS" get secret sandbox-router-auth -o jsonpath='{.data.auth-token}' 2>/dev/null | base64 -d 2>/dev/null || true)"
-AUTH=(); [ -n "$TOKEN" ] && AUTH=(-H "Authorization: Bearer $TOKEN")
+# The router validates Bearer tokens through the TokenReview API and accepts
+# only the sandbox-router audience. Mint a short-lived token for the
+# sandbox-router-client ServiceAccount and send it on /execute calls.
+TOKEN="$(kubectl -n "$NS" create token sandbox-router-client --audience=sandbox-router --duration=30m)" \
+  || { echo "ERROR: could not mint a router token for sandbox-router-client."; exit 1; }
+AUTH=(-H "Authorization: Bearer $TOKEN")
 
 echo "Waiting for the gateway backend to pass health checks..."
 code=""
@@ -48,7 +51,7 @@ podip() { kubectl -n "$NS" get pod "$1" -o jsonpath='{.status.podIP}'; }
 gw_clone() {
   local sb="$1" ip; ip="$(podip "$sb")"
   curl -s --max-time 90 -X POST "http://$GW/execute" \
-    ${AUTH[@]+"${AUTH[@]}"} \
+    "${AUTH[@]}" \
     -H "X-Sandbox-ID: $sb" -H "X-Sandbox-Namespace: $NS" -H "X-Sandbox-Pod-IP: $ip" \
     -H 'Content-Type: application/json' \
     -d "{\"command\":\"timeout 25 git clone --depth 1 $TEST_REPO_URL /tmp/r-$$-$RANDOM\"}" \
@@ -85,6 +88,33 @@ check() { # desc actual op(eq0|ne0)
     echo "PASS: $d (exit=$a)"; pass=$((pass+1))
   else echo "FAIL: $d (exit=$a)"; fail=$((fail+1)); fi
 }
+
+# The Gateway is public, so a request without a token must not reach a sandbox.
+code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "http://$GW/execute" \
+  -H "X-Sandbox-ID: sandbox-team-a" -H "X-Sandbox-Namespace: $NS" \
+  -H 'Content-Type: application/json' -d '{"command":"true"}' || true)"
+if [ "$code" = "401" ]; then
+  echo "PASS: request without a token REJECTED by the router (http=$code)"; pass=$((pass+1))
+else
+  echo "FAIL: request without a token was not rejected (http=$code)"; fail=$((fail+1))
+fi
+
+# The router must accept only tokens minted for the sandbox-router audience.
+# This token names an audience that nothing accepts, so it is safe to send over
+# the plain-HTTP Gateway.
+if OTHER_AUDIENCE_TOKEN="$(kubectl -n "$NS" create token sandbox-router-client --audience=not-sandbox-router --duration=10m)"; then
+  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 -X POST "http://$GW/execute" \
+    -H "Authorization: Bearer $OTHER_AUDIENCE_TOKEN" \
+    -H "X-Sandbox-ID: sandbox-team-a" -H "X-Sandbox-Namespace: $NS" \
+    -H 'Content-Type: application/json' -d '{"command":"true"}' || true)"
+  if [ "$code" = "401" ]; then
+    echo "PASS: token for another audience REJECTED by the router (http=$code)"; pass=$((pass+1))
+  else
+    echo "FAIL: token for another audience was not rejected (http=$code)"; fail=$((fail+1))
+  fi
+else
+  echo "FAIL: could not mint a token for another audience"; fail=$((fail+1))
+fi
 
 # Reset to phase 1 so this is re-runnable.
 kubectl delete -f "$M/40-cilium-team-b-allow-github.yaml" --ignore-not-found >/dev/null 2>&1 || true

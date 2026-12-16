@@ -30,6 +30,11 @@ replacements:
     replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/README.md$1)'
     description: "Relative Python SDK README to GitHub"
 
+  # Scope and layering doc - redirect to /docs/getting_started/scope-and-layering/
+  - pattern: '\]\(docs/scope-and-layering\.md(#[^)]+)?\)'
+    replacement: '](/docs/getting_started/scope-and-layering/$1)'
+    description: "Scope and layering guide to docs page"
+
   # Examples link - redirect to /docs/use-cases/examples/
   - pattern: '\]\(examples/\)'
     replacement: '](/docs/use-cases/examples/)'
@@ -39,6 +44,16 @@ replacements:
   - pattern: '\]\(\.\./warmpool-quickstart/\)'
     replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/examples/warmpool-quickstart)'
     description: "Warmpool quickstart examples to GitHub"
+
+  # Python runtime sandbox example - redirect to /docs/runtime-templates/python/
+  - pattern: '\]\(\.\./python-runtime-sandbox\)'
+    replacement: '](/docs/runtime-templates/python/)'
+    description: "Python runtime sandbox example to docs page"
+
+  # Code interpreter agent on ADK example - redirect to /docs/use-cases/examples/code-interpreter-agent-on-adk/
+  - pattern: '\]\(\.\./code-interpreter-agent-on-adk/\)'
+    replacement: '](/docs/use-cases/examples/code-interpreter-agent-on-adk/)'
+    description: "Code interpreter agent on ADK example to docs page"
 
   # Agentic-sandbox-client Python SDK (relative paths) - redirect to GitHub
   - pattern: '\]\(\.\./\.\./clients/python/agentic-sandbox-client/\)'
@@ -63,6 +78,11 @@ replacements:
   - pattern: '\]\(\./(agent_sandbox_provider/provider\.py|agent_sandbox_provider/parsing\.py|test_parsing\.py|sandbox-template\.yaml|warmpool\.yaml|main\.py)\)'
     replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/deer-flow-sandbox/$1)'
     description: "DeerFlow example file links to GitHub"
+
+  # agents-net-dra README - in-directory file links to GitHub
+  - pattern: '\]\((demo\.sh|manifests/0[0-4]-[a-z-]+\.yaml)\)'
+    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agents-net-dra/$1)'
+    description: "agents-net-dra example file links to GitHub"
 
   # deepagents README - integration package to GitHub
   - pattern: '\]\(\.\./\.\./clients/integrations/deepagents\)'
@@ -135,6 +155,10 @@ replacements:
   - pattern: '\]\(src/index\.ts\)'
     replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/typescript/agentic-sandbox-client/src/index.ts)'
     description: "TypeScript client src/index.ts to GitHub"
+
+  - pattern: '\]\(src/gke-extensions/snapshots/\)'
+    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/typescript/agentic-sandbox-client/src/gke-extensions/snapshots/)'
+    description: "TypeScript client GKE snapshots module to GitHub"
 
   # managed-agents collection: the child README links to its parent
   # collection README via a path-specific form (../../managed-agents/README.md

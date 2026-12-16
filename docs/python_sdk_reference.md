@@ -135,7 +135,9 @@ the underlying infrastructure.
 - `env` - Optional environment variables to inject into the SandboxClaim.
   Setting this populates ``spec.env`` and forces a cold start
   from the warm pool template instead of adopting a pre-warmed
-  pod, which may increase startup latency.
+  pod, which may increase startup latency. SandboxTemplate
+  must set ``envVarsInjectionPolicy: Allowed``, or ``Overrides``
+  to also replace variables the template sets.
   
 
 **Example**:
@@ -766,7 +768,7 @@ Seconds to wait for the router tunnel. Must be positive.
 
 #### pod\_ip\_routing
 
-Send X-Sandbox-Pod-IP on REST and gRPC. Set true only when the router cache is disabled and the Sandbox has no Service.
+Send X-Sandbox-Pod-IP on REST and gRPC. Current routers ignore it. Set true only for an older router with the cache disabled and a Sandbox without a Service.
 
 <a id="k8s_agent_sandbox.models.SandboxdInClusterConnectionConfig"></a>
 

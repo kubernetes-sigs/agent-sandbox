@@ -14,9 +14,15 @@
 
 """Unit tests for dev/tools/generate-release-notes."""
 
+import contextlib
 import importlib.util
+import io
+import json
 import os
+import sys
+import tempfile
 import unittest
+import urllib.error
 from importlib.machinery import SourceFileLoader
 from unittest import mock
 
@@ -419,6 +425,468 @@ class FooterAndAssemblyTest(unittest.TestCase):
         mock_diff.assert_called_once_with(
             "ccc33333", max_chars=generate_release_notes.MAX_DIFF_CHARS_PER_COMMIT
         )
+
+
+class GeminiPrerequisitesTest(unittest.TestCase):
+    """Tests the checks that generate_release_notes makes before it calls Gemini."""
+
+    def setUp(self):
+        patches = contextlib.ExitStack()
+        self.addCleanup(patches.close)
+        # Restores the environment after each test.
+        patches.enter_context(mock.patch.dict(os.environ))
+        # A None entry makes the import fail, also where google-genai is installed.
+        patches.enter_context(
+            mock.patch.dict(sys.modules, {"google": None, "google.genai": None})
+        )
+        self.stdout = patches.enter_context(contextlib.redirect_stdout(io.StringIO()))
+
+    def _generate(self):
+        return generate_release_notes.generate_release_notes(
+            commits=[],
+            breaking_changes="",
+            contributors=[],
+            tag="v0.1.0",
+            installation_notes="",
+        )
+
+    def test_skips_gemini_without_gcp_project_even_if_genai_is_not_installed(self):
+        os.environ.pop("GCP_PROJECT", None)
+
+        notes = self._generate()
+
+        self.assertIsNone(notes)
+        self.assertIn("GCP_PROJECT environment variable not set", self.stdout.getvalue())
+        self.assertNotIn("google-genai", self.stdout.getvalue())
+
+    def test_reports_missing_genai_when_gcp_project_is_set(self):
+        os.environ["GCP_PROJECT"] = "example-project"
+
+        notes = self._generate()
+
+        self.assertIsNone(notes)
+        self.assertIn("'google-genai' library not installed", self.stdout.getvalue())
+
+
+class MainSkipVsFailureTest(unittest.TestCase):
+    """Tests that main() separates an intentional skip from a Gemini failure."""
+
+    def _run_main(self, env):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_path = os.path.join(tmpdir, "notes.md")
+            commits = [{"sha": "aaa11111", "title": "feat: one (#1)", "body": "", "pr_number": 1}]
+            prs_data = {1: {"author": {"is_bot": False, "login": "alice"}, "labels": [], "body": ""}}
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+                sys, "argv", ["generate-release-notes", "--tag", "v1.0.12", "--prev-tag", "v1.0.11", "--output", output_path]
+            ), mock.patch.object(
+                generate_release_notes, "get_commits", return_value=commits
+            ), mock.patch.object(
+                generate_release_notes, "fetch_prs_data", return_value=prs_data
+            ), mock.patch.object(
+                generate_release_notes, "fetch_github_generated_notes", return_value="## What's Changed\n* feat: one (#1)\n"
+            ), mock.patch.object(
+                generate_release_notes, "get_breaking_changes", return_value=[]
+            ) as mock_breaking, mock.patch.object(
+                generate_release_notes, "enrich_commits", return_value=commits
+            ) as mock_enrich, mock.patch.object(
+                generate_release_notes, "collect_release_signals", return_value={}
+            ) as mock_signals, mock.patch.object(
+                generate_release_notes, "generate_release_notes", return_value=None
+            ) as mock_generate, contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                generate_release_notes.main()
+            with open(output_path, "r") as f:
+                content = f.read()
+        return content, stdout.getvalue(), stderr.getvalue(), mock_breaking, mock_enrich, mock_signals, mock_generate
+
+    def test_skips_enrichment_and_failure_warning_when_gcp_project_is_unset(self):
+        content, stdout, stderr, mock_breaking, mock_enrich, mock_signals, mock_generate = self._run_main({})
+
+        mock_breaking.assert_not_called()
+        mock_enrich.assert_not_called()
+        mock_signals.assert_not_called()
+        mock_generate.assert_not_called()
+        self.assertIn(
+            "INFO: GCP_PROJECT environment variable not set. Skipping Gemini release notes.",
+            stdout,
+        )
+        self.assertNotIn("Failed to generate release notes using Gemini", stderr)
+        self.assertIn("## What's Changed\n* feat: one (#1)", content)
+        self.assertIn("@alice", content)
+
+    def test_warns_when_gcp_project_is_set_and_gemini_returns_none(self):
+        _, _, stderr, mock_breaking, mock_enrich, mock_signals, mock_generate = self._run_main(
+            {"GCP_PROJECT": "example-project"}
+        )
+
+        mock_breaking.assert_called_once()
+        mock_enrich.assert_called_once()
+        mock_signals.assert_called_once()
+        mock_generate.assert_called_once()
+        self.assertIn("Failed to generate release notes using Gemini", stderr)
+
+
+class DumpPromptTest(unittest.TestCase):
+    """Tests --dump-prompt output and Vertex AI bypass."""
+
+    def test_format_prompt_dump_includes_title_and_footer(self):
+        footer = (
+            "### New Contributors\n"
+            "* @alice made their first contribution in https://github.com/kubernetes-sigs/agent-sandbox/pull/1\n\n"
+            "**Full Changelog**: https://github.com/kubernetes-sigs/agent-sandbox/compare/v1.0.13...v1.0.14"
+        )
+        dumped = generate_release_notes.format_prompt_dump(
+            "Prompt body", "v1.0.14", footer
+        )
+        self.assertIn("Prompt body", dumped)
+        self.assertIn("# 🚀 Announcing Agent Sandbox v1.0.14!", dumped)
+        self.assertIn("### New Contributors\n* @alice", dumped)
+        self.assertIn("compare/v1.0.13...v1.0.14", dumped)
+
+    def test_dump_prompt_writes_file_without_calling_vertex(self):
+        commits = [
+            {
+                "sha": "aaa11111",
+                "title": "feat: add foo (#10)",
+                "body": "",
+                "pr_number": 10,
+            }
+        ]
+        prs_data = {
+            10: {
+                "author": {"is_bot": False, "login": "alice"},
+                "labels": [],
+                "body": "Adds foo.",
+            }
+        }
+        enriched = [
+            {
+                **commits[0],
+                "files": ["controllers/foo.go"],
+                "stat": "controllers/foo.go | 5 +++++",
+                "diff": "+func Foo() {}",
+                "scope": "code-or-manifests",
+                "labels": [],
+                "pr_body": "Adds foo.",
+            }
+        ]
+        gh_notes = (
+            "## What's Changed\n* feat: add foo (#10)\n\n"
+            "## New Contributors\n* @alice made their first contribution\n\n"
+            "**Full Changelog**: https://github.com/kubernetes-sigs/agent-sandbox/compare/v1.0.13...v1.0.14\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_path = os.path.join(tmpdir, "prompt.md")
+            stdout = io.StringIO()
+            with mock.patch.dict(os.environ, {}, clear=True), mock.patch.dict(
+                sys.modules, {"google": None, "google.genai": None}
+            ), mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "generate-release-notes",
+                    "--tag",
+                    "v1.0.14",
+                    "--prev-tag",
+                    "v1.0.13",
+                    "--dump-prompt",
+                    "--output",
+                    output_path,
+                ],
+            ), mock.patch.object(
+                generate_release_notes, "get_commits", return_value=commits
+            ), mock.patch.object(
+                generate_release_notes, "fetch_prs_data", return_value=prs_data
+            ), mock.patch.object(
+                generate_release_notes, "enrich_commits", return_value=enriched
+            ), mock.patch.object(
+                generate_release_notes, "collect_release_signals", return_value=[]
+            ), mock.patch.object(
+                generate_release_notes,
+                "fetch_github_generated_notes",
+                return_value=gh_notes,
+            ), mock.patch.object(
+                generate_release_notes, "generate_release_notes"
+            ) as mock_generate, contextlib.redirect_stdout(stdout):
+                generate_release_notes.main()
+
+            mock_generate.assert_not_called()
+            with open(output_path, "r", encoding="utf-8") as f:
+                content = f.read()
+
+        self.assertIn("feat: add foo (#10)", content)
+        self.assertIn("@alice", content)
+        self.assertIn("# 🚀 Announcing Agent Sandbox v1.0.14!", content)
+        self.assertIn("### New Contributors\n* @alice", content)
+        self.assertIn("Saving release notes prompt", stdout.getvalue())
+
+    def test_dump_prompt_skips_when_no_commits(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            output_path = os.path.join(tmpdir, "prompt.md")
+            stdout = io.StringIO()
+            with mock.patch.object(
+                sys,
+                "argv",
+                [
+                    "generate-release-notes",
+                    "--tag",
+                    "v1.0.14",
+                    "--prev-tag",
+                    "v1.0.13",
+                    "--dump-prompt",
+                    "--output",
+                    output_path,
+                ],
+            ), mock.patch.object(
+                generate_release_notes, "get_commits", return_value=[]
+            ), mock.patch.object(
+                generate_release_notes, "fetch_prs_data", return_value={}
+            ), mock.patch.object(
+                generate_release_notes, "enrich_commits", return_value=[]
+            ), mock.patch.object(
+                generate_release_notes, "collect_release_signals", return_value=[]
+            ), mock.patch.object(
+                generate_release_notes,
+                "fetch_github_generated_notes",
+                return_value="",
+            ), contextlib.redirect_stdout(stdout):
+                generate_release_notes.main()
+
+            self.assertFalse(os.path.exists(output_path))
+            self.assertIn("No commits found between tags", stdout.getvalue())
+
+
+class DraftCheckAndUpdateTest(unittest.TestCase):
+    """Tests --check-draft and --update-draft guards and reporting."""
+
+    def test_inspect_draft_release_reports_assets_curation_and_pypi(self):
+        detail = {
+            "isDraft": True,
+            "url": "https://github.com/kubernetes-sigs/agent-sandbox/releases/tag/v1.0.15",
+            "body": "# 🚀 Announcing Agent Sandbox v1.0.15!\n\n## What's Changed\n* feat: x",
+            "assets": [
+                {"name": "sandbox.yaml"},
+                {"name": "extensions.yaml"},
+            ],
+        }
+        with mock.patch.object(
+            generate_release_notes, "get_release_details", return_value=detail
+        ), mock.patch.object(
+            generate_release_notes,
+            "check_pypi_status",
+            return_value=(404, "not live yet (HTTP 404)"),
+        ):
+            report = generate_release_notes.inspect_draft_release("v1.0.15")
+
+        self.assertTrue(report["is_draft"])
+        self.assertFalse(report["already_curated"])
+        self.assertEqual(report["missing_assets"], ["sandbox-with-extensions.yaml"])
+        self.assertEqual(report["pypi_version"], "1.0.15")
+        self.assertFalse(report["pypi_live"])
+        self.assertEqual(report["pypi_http_status"], 404)
+
+    def test_inspect_draft_release_detects_existing_highlights_heading(self):
+        detail = {
+            "isDraft": True,
+            "url": "https://github.com/kubernetes-sigs/agent-sandbox/releases/tag/v1.0.15",
+            "body": "# 🚀 Announcing Agent Sandbox v1.0.15!\n\n### Highlights\n* Item",
+            "assets": [
+                {"name": "sandbox.yaml"},
+                {"name": "extensions.yaml"},
+                {"name": "sandbox-with-extensions.yaml"},
+            ],
+        }
+        with mock.patch.object(
+            generate_release_notes, "get_release_details", return_value=detail
+        ), mock.patch.object(
+            generate_release_notes,
+            "check_pypi_status",
+            return_value=(200, "live on PyPI (HTTP 200)"),
+        ):
+            report = generate_release_notes.inspect_draft_release("v1.0.15")
+
+        self.assertTrue(report["already_curated"])
+        self.assertEqual(report["missing_assets"], [])
+        self.assertTrue(report["pypi_live"])
+
+    def test_check_pypi_status_handles_404_and_network_errors(self):
+        err_404 = urllib.error.HTTPError(
+            url="https://pypi.org/pypi/k8s-agent-sandbox/1.0.15/json",
+            code=404,
+            msg="Not Found",
+            hdrs=None,
+            fp=None,
+        )
+        with mock.patch.object(
+            generate_release_notes.urllib.request, "urlopen", side_effect=err_404
+        ):
+            code, status = generate_release_notes.check_pypi_status("v1.0.15")
+        self.assertEqual(code, 404)
+        self.assertIn("not live yet", status)
+
+        with mock.patch.object(
+            generate_release_notes.urllib.request,
+            "urlopen",
+            side_effect=urllib.error.URLError("offline"),
+        ):
+            code, status = generate_release_notes.check_pypi_status("v1.0.15")
+        self.assertIsNone(code)
+        self.assertIn("check failed", status)
+
+    def test_update_draft_release_refuses_published_release(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            notes_path = os.path.join(tmpdir, "notes.md")
+            with open(notes_path, "w", encoding="utf-8") as f:
+                f.write("# 🚀 Announcing Agent Sandbox v1.0.14!\n")
+
+            stderr = io.StringIO()
+            with mock.patch.object(
+                generate_release_notes,
+                "get_release_details",
+                return_value={"isDraft": False, "url": "https://example.com"},
+            ), mock.patch.object(
+                generate_release_notes.subprocess, "run"
+            ) as mock_run, contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as cm:
+                    generate_release_notes.update_draft_release("v1.0.14", notes_path)
+
+            self.assertEqual(cm.exception.code, 1)
+            mock_run.assert_not_called()
+            self.assertIn("not a draft", stderr.getvalue())
+
+    def test_update_draft_release_refuses_empty_notes_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            notes_path = os.path.join(tmpdir, "empty.md")
+            with open(notes_path, "w", encoding="utf-8") as f:
+                f.write("   \n")
+
+            stderr = io.StringIO()
+            with mock.patch.object(
+                generate_release_notes, "get_release_details"
+            ) as mock_details, contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as cm:
+                    generate_release_notes.update_draft_release("v1.0.15", notes_path)
+
+            self.assertEqual(cm.exception.code, 1)
+            mock_details.assert_not_called()
+            self.assertIn("is empty", stderr.getvalue())
+
+    def test_update_draft_release_refuses_already_curated_without_force(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            notes_path = os.path.join(tmpdir, "notes.md")
+            with open(notes_path, "w", encoding="utf-8") as f:
+                f.write("# 🚀 Announcing Agent Sandbox v1.0.15!\n")
+
+            stderr = io.StringIO()
+            with mock.patch.object(
+                generate_release_notes,
+                "get_release_details",
+                return_value={
+                    "isDraft": True,
+                    "body": "# 🚀 Announcing Agent Sandbox v1.0.15!\n\n### Highlights\n* Existing",
+                    "url": "https://example.com",
+                },
+            ), mock.patch.object(
+                generate_release_notes.subprocess, "run"
+            ) as mock_run, contextlib.redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as cm:
+                    generate_release_notes.update_draft_release("v1.0.15", notes_path)
+
+            self.assertEqual(cm.exception.code, 1)
+            mock_run.assert_not_called()
+            self.assertIn("already has curated notes", stderr.getvalue())
+
+    def test_update_draft_release_passes_validated_content_via_stdin(self):
+        expected_content = "# 🚀 Announcing Agent Sandbox v1.0.15!\n"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            notes_path = os.path.join(tmpdir, "notes.md")
+            with open(notes_path, "w", encoding="utf-8") as f:
+                f.write(expected_content)
+
+            stdout = io.StringIO()
+            with mock.patch.object(
+                generate_release_notes,
+                "get_release_details",
+                return_value={
+                    "isDraft": True,
+                    "body": "## What's Changed\n* feat: a",
+                    "url": "https://github.com/kubernetes-sigs/agent-sandbox/releases/tag/v1.0.15",
+                },
+            ), mock.patch.object(
+                generate_release_notes.subprocess, "run"
+            ) as mock_run, contextlib.redirect_stdout(stdout):
+                generate_release_notes.update_draft_release("v1.0.15", notes_path)
+
+            mock_run.assert_called_once_with(
+                [
+                    "gh",
+                    "release",
+                    "edit",
+                    "v1.0.15",
+                    "--repo",
+                    generate_release_notes.REPO,
+                    "--draft",
+                    "--notes-file",
+                    "-",
+                ],
+                input=expected_content,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            self.assertIn("Updated draft release v1.0.15", stdout.getvalue())
+
+    def test_update_draft_release_allows_curated_overwrite_with_force(self):
+        expected_content = "# 🚀 Announcing Agent Sandbox v1.0.15!\n"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            notes_path = os.path.join(tmpdir, "notes.md")
+            with open(notes_path, "w", encoding="utf-8") as f:
+                f.write(expected_content)
+
+            stdout = io.StringIO()
+            with mock.patch.object(
+                generate_release_notes,
+                "get_release_details",
+                return_value={
+                    "isDraft": True,
+                    "body": "### Highlights\n* Old",
+                    "url": "https://example.com",
+                },
+            ), mock.patch.object(
+                generate_release_notes.subprocess, "run"
+            ) as mock_run, contextlib.redirect_stdout(stdout):
+                generate_release_notes.update_draft_release(
+                    "v1.0.15", notes_path, force=True
+                )
+
+            mock_run.assert_called_once()
+
+    def test_main_check_draft_prints_json_without_running_git(self):
+        report = {
+            "tag": "v1.0.15",
+            "url": "https://example.com",
+            "is_draft": True,
+            "already_curated": False,
+            "present_assets": ["sandbox.yaml"],
+            "missing_assets": ["extensions.yaml", "sandbox-with-extensions.yaml"],
+            "pypi_version": "1.0.15",
+            "pypi_http_status": 404,
+            "pypi_live": False,
+            "pypi_status": "not live yet (HTTP 404)",
+        }
+        stdout = io.StringIO()
+        with mock.patch.object(
+            sys, "argv", ["generate-release-notes", "--tag", "v1.0.15", "--check-draft"]
+        ), mock.patch.object(
+            generate_release_notes, "inspect_draft_release", return_value=report
+        ), mock.patch.object(
+            generate_release_notes, "get_commits"
+        ) as mock_commits, contextlib.redirect_stdout(stdout):
+            generate_release_notes.main()
+
+        mock_commits.assert_not_called()
+        self.assertEqual(json.loads(stdout.getvalue()), report)
 
 
 if __name__ == "__main__":

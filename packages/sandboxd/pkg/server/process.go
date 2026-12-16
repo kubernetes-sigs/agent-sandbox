@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -52,6 +53,19 @@ func mapCommandError(err error, msg string) error {
 		return status.Errorf(codes.PermissionDenied, "%s: permission denied: %v", msg, err)
 	}
 	return status.Errorf(codes.Internal, "%s: %v", msg, err)
+}
+
+// pathCode returns the gRPC code for an error from a filesystem call on a
+// caller-supplied path, matching what the filesystem API returns for the same error.
+func pathCode(err error) codes.Code {
+	switch {
+	case errors.Is(err, fs.ErrPermission):
+		return codes.PermissionDenied
+	case errors.Is(err, syscall.ELOOP), errors.Is(err, syscall.ENAMETOOLONG):
+		return codes.InvalidArgument
+	default:
+		return codes.Internal
+	}
 }
 
 // defaultStreamChunkSize is the default read buffer size for stdout/stderr
@@ -121,6 +135,9 @@ func (s *ProcessServer) buildCommand(_ context.Context, config *processv1.Proces
 	}
 
 	if config.GetCwd() != "" {
+		if strings.ContainsRune(config.GetCwd(), 0) {
+			return nil, status.Error(codes.InvalidArgument, "cwd contains a NUL byte")
+		}
 		// Security check: confine the requested working directory to the
 		// sandbox root with the same symlink-aware sanitization the
 		// filesystem API uses; escaping paths get PERMISSION_DENIED.
@@ -132,7 +149,7 @@ func (s *ProcessServer) buildCommand(_ context.Context, config *processv1.Proces
 			if errors.Is(err, syscall.ENOTDIR) {
 				return nil, status.Errorf(codes.NotFound, "cwd: path does not exist: %v", err)
 			}
-			return nil, status.Errorf(codes.Internal, "cwd: %v", err)
+			return nil, status.Errorf(pathCode(err), "cwd: %v", err)
 		}
 		// Match WatchDir: a path that exists but is not a directory is an
 		// invalid argument. A missing leaf is NOT_FOUND. ENOTDIR from
@@ -143,7 +160,7 @@ func (s *ProcessServer) buildCommand(_ context.Context, config *processv1.Proces
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, status.Errorf(codes.NotFound, "cwd: path does not exist: %s", config.GetCwd())
 			}
-			return nil, status.Errorf(codes.Internal, "cwd: %v", err)
+			return nil, status.Errorf(pathCode(err), "cwd: %v", err)
 		}
 		if !info.IsDir() {
 			return nil, status.Errorf(codes.InvalidArgument, "cwd is not a directory: %s", config.GetCwd())

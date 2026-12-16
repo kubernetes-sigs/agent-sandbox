@@ -253,6 +253,8 @@ def delete_all() -> None
 Cleanup all tracked sandboxes managed by this client.
 
 A failed delete is logged, and that sandbox stays tracked for a later retry.
+It also deletes a generated claim that ``create_sandbox()`` is still waiting
+for or failed to roll back. A ``create_sandbox()`` call still waiting then fails.
 
 **Example**:
 

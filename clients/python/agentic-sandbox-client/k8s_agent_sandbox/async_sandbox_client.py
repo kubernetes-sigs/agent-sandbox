@@ -194,9 +194,11 @@ class AsyncSandboxClient(Generic[T]):
 
         self.k8s_helper = AsyncK8sHelper(api_client=api_client)
 
-        # The exit hook holds these two containers, so the client changes them in place and never rebinds them.
+        # The exit hook holds these containers, so the client changes them in place and never rebinds them.
         self._active_connection_sandboxes: dict[tuple[str, str], T] = {}
         self._explicit_claims: set[tuple[str, str]] = set()
+        # Generated claims that create_sandbox() has no tracked handle for yet, mapped to their UIDs.
+        self._pending_claims: dict[tuple[str, str], str | None] = {}
         self._lock = asyncio.Lock()
         self._default_ssl_context = _DefaultSSLContext()
 
@@ -204,7 +206,8 @@ class AsyncSandboxClient(Generic[T]):
         # the client alive. A bound method of the client would keep it alive until exit.
         # Pass the api_client itself, not a copy, so exit cleanup reads its settings as they are at exit.
         self._exit_cleanup = functools.partial(
-            AsyncSandboxClient._atexit_cleanup, self._active_connection_sandboxes, self._explicit_claims, api_client
+            AsyncSandboxClient._atexit_cleanup, self._active_connection_sandboxes, self._explicit_claims,
+            self._pending_claims, api_client,
         )
         if cleanup:
             atexit.register(self._exit_cleanup)
@@ -350,6 +353,8 @@ class AsyncSandboxClient(Generic[T]):
 
         cleanup_generated = generated_name
         claim_uid = None
+        if generated_name:
+            self._pending_claims[(namespace, claim_name)] = None
 
         try:
             try:
@@ -366,6 +371,7 @@ class AsyncSandboxClient(Generic[T]):
             except ApiException as error:
                 if error.status == 409:
                     cleanup_generated = False
+                    self._pending_claims.pop((namespace, claim_name), None)
                 if not (adopt_existing and is_already_exists(error)):
                     raise
                 created_claim = await self.k8s_helper.get_sandbox_claim(claim_name, namespace)
@@ -383,6 +389,8 @@ class AsyncSandboxClient(Generic[T]):
                 metadata = created_claim.get("metadata") or {}
                 claim_rv = metadata.get("resourceVersion")
                 claim_uid = metadata.get("uid")
+            if generated_name:
+                self._pending_claims[(namespace, claim_name)] = claim_uid
             wait_kwargs = {} if generated_name else {
                 "expected_uid": claim_uid, "initial_claim": created_claim,
             }
@@ -415,12 +423,16 @@ class AsyncSandboxClient(Generic[T]):
                     await asyncio.shield(self._delete_claim(claim_name, namespace, **delete_kwargs))
                 except Exception as cleanup_error:
                     logger.error(f"Failed to roll back SandboxClaim '{claim_name}': {cleanup_error}")
+                    self._pending_claims[(namespace, claim_name)] = claim_uid
+                else:
+                    self._pending_claims.pop((namespace, claim_name), None)
             raise
 
         sandbox._generated_claim = generated_name
         async with self._lock:
             previous = self._active_connection_sandboxes.get((namespace, claim_name))
             self._active_connection_sandboxes[(namespace, claim_name)] = sandbox
+            self._pending_claims.pop((namespace, claim_name), None)
         if previous is not None:
             await previous.close_connection()
         return sandbox
@@ -600,6 +612,8 @@ class AsyncSandboxClient(Generic[T]):
         """Cleanup all tracked sandboxes managed by this client.
 
         A failed delete is logged, and that sandbox stays tracked for a later retry.
+        It also deletes a generated claim that ``create_sandbox()`` is still waiting
+        for or failed to roll back. A ``create_sandbox()`` call still waiting then fails.
         """
         async with self._lock:
             items = list(self._active_connection_sandboxes.items())
@@ -609,6 +623,18 @@ class AsyncSandboxClient(Generic[T]):
                 await self.delete_sandbox(claim_name, namespace=ns)
             except Exception as e:
                 logger.error(f"Cleanup failed for {claim_name} in namespace {ns}: {e}")
+        await self._delete_pending_claims()
+
+    async def _delete_pending_claims(self) -> None:
+        for key in list(self._pending_claims):
+            if key not in self._pending_claims:
+                continue
+            namespace, claim_name = key
+            try:
+                await self._delete_claim(claim_name, namespace, expected_uid=self._pending_claims[key])
+                self._pending_claims.pop(key, None)
+            except Exception as e:
+                logger.error(f"Cleanup failed for {claim_name} in namespace {namespace}: {e}")
 
     async def _delete_automatic_sandboxes(self) -> None:
         async with self._lock:
@@ -619,11 +645,13 @@ class AsyncSandboxClient(Generic[T]):
                     await self.delete_sandbox(claim_name, namespace)
                 except Exception as e:
                     logger.error(f"Cleanup failed for {claim_name} in namespace {namespace}: {e}")
+        await self._delete_pending_claims()
 
     @staticmethod
     def _atexit_cleanup(
         registry: dict[tuple[str, str], T],
         explicit_claims: set[tuple[str, str]],
+        pending_claims: dict[tuple[str, str], str | None],
         injected_api_client: async_client.ApiClient | None,
     ) -> None:
         """Best-effort atexit cleanup for claims and local sandbox resources.
@@ -642,7 +670,8 @@ class AsyncSandboxClient(Generic[T]):
             tracked = [
                 (key, registry[key]) for key in claims
             ]
-            if not tracked:
+            pending = list(pending_claims.items())
+            if not tracked and not pending:
                 return
 
             for _, sandbox in tracked:
@@ -673,7 +702,7 @@ class AsyncSandboxClient(Generic[T]):
             )
             with kube_config_dir_cm as kube_config_dir:
                 helper = K8sHelper(api_client=atexit_api_client, kube_config_temp_dir=kube_config_dir)
-                for ns, claim_name in (key for key, _ in tracked):
+                for (ns, claim_name), uid in [(key, None) for key, _ in tracked] + pending:
                     if (ns, claim_name) in explicit_claims:
                         continue
                     try:
@@ -681,6 +710,7 @@ class AsyncSandboxClient(Generic[T]):
                             claim_name,
                             ns,
                             _request_timeout=_ATEXIT_DELETE_REQUEST_TIMEOUT_SECONDS,
+                            expected_uid=uid,
                         )
                     except Exception as e:
                         if sys.stderr is not None:

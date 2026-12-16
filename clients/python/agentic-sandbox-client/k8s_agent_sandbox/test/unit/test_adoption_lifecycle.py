@@ -614,6 +614,42 @@ async def test_failed_readiness_preserves_explicit_claim(sdk_client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('cleanup_path', ['delete_all', 'atexit'])
+@pytest.mark.parametrize('replaced', [False, True])
+async def test_failed_rollback_leaves_generated_claim_for_cleanup(sdk_client, cleanup_path, replaced):
+    api, client, register = sdk_client
+    api.claim_ready = False
+    with patch.object(api, 'list_namespaced_custom_object', side_effect=TimeoutError('readiness timeout')), \
+            patch.object(api, 'delete_namespaced_custom_object', side_effect=ApiException(status=500)), \
+            pytest.raises(TimeoutError):
+        await invoke(client.create_sandbox, 'pool-a')
+    [key] = api.remaining(C.CLAIM_PLURAL_NAME)
+    if replaced:
+        api.objects[key]['metadata']['uid'] = 'replacement-uid'
+    if cleanup_path == 'delete_all':
+        await invoke(client.delete_all)
+    else:
+        register.call_args.args[0]()
+    assert api.remaining(C.CLAIM_PLURAL_NAME) == ([key] if replaced else [])
+
+
+@pytest.mark.asyncio
+async def test_exit_cleanup_during_readiness_wait_deletes_generated_claim(sdk_client):
+    api, client, register = sdk_client
+    remaining = []
+
+    def terminated_during_wait(**_):
+        register.call_args.args[0]()
+        remaining.extend(api.remaining(C.CLAIM_PLURAL_NAME))
+        raise TimeoutError('terminated')
+
+    with patch.object(api, 'list_namespaced_custom_object', side_effect=terminated_during_wait), \
+            pytest.raises(TimeoutError):
+        await invoke(client.create_sandbox, 'pool-a')
+    assert remaining == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('claim_name', [None, 'workflow-a'])
 @pytest.mark.parametrize('failure', ['WarmPoolNotFound', 'apiserver-429'])
 async def test_failed_lookup_never_deletes_claim(sdk_client, claim_name, failure):

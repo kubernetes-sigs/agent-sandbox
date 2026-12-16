@@ -1118,6 +1118,19 @@ def test_dropped_client_is_freed_and_its_exit_hook_still_cleans_up(tracked):
     assert not explicit.is_active
 
 
+def test_exit_hook_does_not_keep_a_dropped_clients_k8s_helper():
+    with patch('k8s_agent_sandbox.sandbox_client.K8sHelper'), \
+            patch('k8s_agent_sandbox.sandbox_client.atexit') as mock_atexit:
+        client = SandboxClient(
+            connection_config=SandboxDirectConnectionConfig(api_url="http://sandbox.invalid"), cleanup=True
+        )
+    mock_atexit.register.assert_called_once()
+    helper_ref = weakref.ref(client.k8s_helper)
+    del client
+    gc.collect()
+    assert helper_ref() is None
+
+
 def test_enable_auto_cleanup_deletes_tracked_sandboxes_on_sigterm():
     script = """
 import os, signal, time

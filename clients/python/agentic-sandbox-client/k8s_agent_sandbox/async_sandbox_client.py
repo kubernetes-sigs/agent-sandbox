@@ -235,10 +235,10 @@ class AsyncSandboxClient(Generic[T]):
             await self.close()
 
     async def close(self) -> None:
-        """Shuts down tracked sandbox connections and the K8s API client.
+        """Closes tracked sandbox connections and the K8s API client.
 
-        A connection that fails to close remains tracked so a later call can
-        retry its cleanup.
+        Sandboxes this client created with a generated name stay tracked, so
+        atexit cleanup deletes them. Other sandboxes stop being tracked.
         """
         async with self._lock:
             for key, sandbox in list(self._active_connection_sandboxes.items()):
@@ -247,7 +247,8 @@ class AsyncSandboxClient(Generic[T]):
                 except Exception as e:
                     logger.error(f"Failed to close sandbox connection: {e}")
                 else:
-                    self._active_connection_sandboxes.pop(key, None)
+                    if not sandbox._generated_claim:
+                        self._active_connection_sandboxes.pop(key, None)
         await self.k8s_helper.close()
         self._default_ssl_context = _DefaultSSLContext()
 
@@ -416,6 +417,7 @@ class AsyncSandboxClient(Generic[T]):
                     logger.error(f"Failed to roll back SandboxClaim '{claim_name}': {cleanup_error}")
             raise
 
+        sandbox._generated_claim = generated_name
         async with self._lock:
             previous = self._active_connection_sandboxes.get((namespace, claim_name))
             self._active_connection_sandboxes[(namespace, claim_name)] = sandbox
@@ -530,6 +532,8 @@ class AsyncSandboxClient(Generic[T]):
             if tracked and tracked.is_active and tracked.sandbox_id == sandbox_id:
                 handle = tracked
             else:
+                if tracked:
+                    new_handle._generated_claim = tracked._generated_claim
                 self._active_connection_sandboxes[key] = new_handle
                 handle = new_handle
         if handle is not new_handle:
@@ -547,12 +551,9 @@ class AsyncSandboxClient(Generic[T]):
             return False
 
     async def list_active_sandboxes(self) -> list[tuple[str, str]]:
-        """Returns a list of ``(namespace, claim_name)`` tuples currently managed."""
+        """Returns a list of ``(namespace, claim_name)`` tuples for the open handles this client tracks."""
         async with self._lock:
-            for key, obj in list(self._active_connection_sandboxes.items()):
-                if not obj.is_active:
-                    self._active_connection_sandboxes.pop(key, None)
-            return list(self._active_connection_sandboxes.keys())
+            return [key for key, obj in self._active_connection_sandboxes.items() if obj.is_active]
 
     @staticmethod
     def _untrack(registry: dict[tuple[str, str], T], sandbox: AsyncSandbox) -> None:
@@ -579,24 +580,27 @@ class AsyncSandboxClient(Generic[T]):
         return await self.k8s_helper.list_sandbox_claims(namespace, label_selector=label_selector)
 
     async def delete_sandbox(self, claim_name: str, namespace: str = "default") -> None:
-        """Stops the client side connection and deletes the Kubernetes resources."""
+        """Stops the client side connection and deletes the Kubernetes resources.
+
+        Raises the Kubernetes API error if the delete fails, unless the claim is
+        already gone. A tracked sandbox stays tracked, so a later call or
+        ``delete_all()`` can retry it, and automatic cleanup retries a generated claim.
+        """
         key = (namespace, claim_name)
         async with self._lock:
             sandbox = self._active_connection_sandboxes.get(key)
-        try:
-            if sandbox:
-                await sandbox.terminate()
-                async with self._lock:
-                    self._active_connection_sandboxes.pop(key, None)
-            else:
-                await self._delete_claim(claim_name, namespace)
-        except Exception as e:
-            logger.error(
-                f"Failed to delete sandbox '{claim_name}' in namespace '{namespace}': {e}"
-            )
+        if sandbox:
+            await sandbox.terminate()
+            async with self._lock:
+                self._active_connection_sandboxes.pop(key, None)
+        else:
+            await self._delete_claim(claim_name, namespace)
 
     async def delete_all(self) -> None:
-        """Cleanup all tracked sandboxes managed by this client."""
+        """Cleanup all tracked sandboxes managed by this client.
+
+        A failed delete is logged, and that sandbox stays tracked for a later retry.
+        """
         async with self._lock:
             items = list(self._active_connection_sandboxes.items())
 
@@ -611,7 +615,10 @@ class AsyncSandboxClient(Generic[T]):
             claims = list(self._active_connection_sandboxes)
         for namespace, claim_name in claims:
             if (namespace, claim_name) not in self._explicit_claims:
-                await self.delete_sandbox(claim_name, namespace)
+                try:
+                    await self.delete_sandbox(claim_name, namespace)
+                except Exception as e:
+                    logger.error(f"Cleanup failed for {claim_name} in namespace {namespace}: {e}")
 
     @staticmethod
     def _atexit_cleanup(

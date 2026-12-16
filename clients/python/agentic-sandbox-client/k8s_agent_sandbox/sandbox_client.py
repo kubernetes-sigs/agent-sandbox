@@ -380,8 +380,8 @@ class SandboxClient(Generic[T]):
             return False
 
     def list_active_sandboxes(self) -> List[Tuple[str, str]]:
-        """Returns a list of tuples containing (namespace, claim_name) currently managed by this client.
-        
+        """Returns a list of (namespace, claim_name) tuples for the open handles this client tracks.
+
         Example:
         
             >>> client = SandboxClient()
@@ -389,11 +389,7 @@ class SandboxClient(Generic[T]):
             >>> print(client.list_active_sandboxes())
             [('default', 'sandbox-claim-1234abcd')]
         """
-        # We only return IDs that are still active/initialized, and clean up inactive ones.
-        for key, obj in list(self._active_connection_sandboxes.items()):
-            if not obj.is_active:
-                self._active_connection_sandboxes.pop(key, None)
-        return list(self._active_connection_sandboxes.keys())
+        return [key for key, obj in self._active_connection_sandboxes.items() if obj.is_active]
       
     @staticmethod
     def _untrack(registry: Dict[Tuple[str, str], T], sandbox: Sandbox) -> None:
@@ -429,7 +425,11 @@ class SandboxClient(Generic[T]):
 
     def delete_sandbox(self, claim_name: str, namespace: str = "default") -> None:
         """Stops the client side connection and deletes the Kubernetes resources.
-        
+
+        Raises the Kubernetes API error if the delete fails, unless the claim is
+        already gone. A tracked sandbox stays tracked, so a later call or
+        ``delete_all()`` can retry it, and automatic cleanup retries a generated claim.
+
         Example:
         
             >>> client = SandboxClient()
@@ -441,15 +441,14 @@ class SandboxClient(Generic[T]):
         if sandbox:
             self._delete_tracked_sandbox(self._active_connection_sandboxes, key, sandbox)
             return
-        try:
-            self._delete_claim(claim_name, namespace)
-        except Exception as e:
-            logger.error(f"Failed to delete sandbox '{claim_name}' in namespace '{namespace}': {e}")
+        self._delete_claim(claim_name, namespace)
             
     def delete_all(self) -> None:
         """
         Cleanup all tracked sandboxes managed by this client.
-        
+
+        A failed delete is logged, and that sandbox stays tracked for a later retry.
+
         Example:
         
             >>> client = SandboxClient()
@@ -468,12 +467,8 @@ class SandboxClient(Generic[T]):
     @staticmethod
     def _delete_tracked_sandbox(registry: Dict[Tuple[str, str], T], key: Tuple[str, str], sandbox: Sandbox) -> None:
         # delete_sandbox and exit cleanup both call this, so they delete a tracked sandbox the same way.
-        namespace, claim_name = key
-        try:
-            sandbox.terminate()
-            registry.pop(key, None)
-        except Exception as e:
-            logger.error(f"Failed to delete sandbox '{claim_name}' in namespace '{namespace}': {e}")
+        sandbox.terminate()
+        registry.pop(key, None)
 
     @staticmethod
     def _delete_automatic_sandboxes(

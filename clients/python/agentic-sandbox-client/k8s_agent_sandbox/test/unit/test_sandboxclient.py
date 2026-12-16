@@ -238,7 +238,7 @@ class TestSandboxClient(unittest.TestCase):
         active_list = self.client.list_active_sandboxes()
         
         self.assertEqual(active_list, [("ns1", "active-claim")])
-        self.assertNotIn(("ns2", "inactive-claim"), self.client._active_connection_sandboxes)
+        self.assertIn(("ns2", "inactive-claim"), self.client._active_connection_sandboxes)
 
     def test_list_all_sandboxes(self):
         self.mock_k8s_helper.list_sandbox_claims.return_value = ["sandbox-1", "sandbox-2"]

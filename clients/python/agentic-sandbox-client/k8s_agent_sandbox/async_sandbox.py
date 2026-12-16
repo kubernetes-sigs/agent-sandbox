@@ -57,6 +57,9 @@ class AsyncSandbox:
     # The client that tracks this handle sets this hook, so terminate() can drop the
     # client's entry once the claim is gone.
     _on_terminated: Callable[["AsyncSandbox"], None] | None = None
+    # The client sets this when create_sandbox() tracks a claim it named itself, so close()
+    # keeps that claim tracked for atexit cleanup.
+    _generated_claim = False
 
     def __init__(
         self,
@@ -319,6 +322,8 @@ class AsyncSandbox:
         but leaves the remote Kubernetes Sandbox infrastructure running.
 
         Use this to free up local resources (like port-forwards or HTTP sessions).
+        The client keeps tracking the sandbox, so ``delete_all()`` still deletes it,
+        and so does automatic cleanup unless ``create_sandbox()`` got a ``claim_name``.
         """
         if self._is_closed:
             return

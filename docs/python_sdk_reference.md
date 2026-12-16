@@ -184,7 +184,7 @@ If the handle is closed or missing, it re-attaches to the infrastructure.
 def list_active_sandboxes() -> List[Tuple[str, str]]
 ```
 
-Returns a list of tuples containing (namespace, claim_name) currently managed by this client.
+Returns a list of (namespace, claim_name) tuples for the open handles this client tracks.
 
 **Example**:
 
@@ -231,6 +231,10 @@ def delete_sandbox(claim_name: str, namespace: str = "default") -> None
 
 Stops the client side connection and deletes the Kubernetes resources.
 
+Raises the Kubernetes API error if the delete fails, unless the claim is
+already gone. A tracked sandbox stays tracked, so a later call or
+``delete_all()`` can retry it, and automatic cleanup retries a generated claim.
+
 **Example**:
 
   
@@ -247,6 +251,8 @@ def delete_all() -> None
 ```
 
 Cleanup all tracked sandboxes managed by this client.
+
+A failed delete is logged, and that sandbox stays tracked for a later retry.
 
 **Example**:
 

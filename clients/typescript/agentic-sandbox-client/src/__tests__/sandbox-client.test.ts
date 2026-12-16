@@ -486,6 +486,21 @@ describe("SandboxClient (registry)", () => {
       expect(mockWatchFn).toHaveBeenCalledTimes(2);
     });
 
+    it("stamps the client request time annotation on the claim", async () => {
+      mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
+      mockSandboxReadyFlow("my-sandbox", "my-pod-0");
+
+      const before = Date.now();
+      const client = new SandboxClient();
+      await client.createSandbox("test-template", "default");
+
+      const body = mockCreateNamespacedCustomObject.mock.calls[0][0].body;
+      const stamped =
+        body.metadata.annotations["agents.x-k8s.io/client-first-requested-at"];
+      expect(stamped).toBeDefined();
+      expect(Date.parse(stamped)).toBeGreaterThanOrEqual(before);
+    });
+
     it("uses default namespace from client options", async () => {
       mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
       mockSandboxReadyFlow("sandbox-ns");

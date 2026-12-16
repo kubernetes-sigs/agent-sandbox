@@ -20,6 +20,7 @@ import {
   CLAIM_API_VERSION,
   CLAIM_PLURAL_NAME,
   CLEANUP_TIMEOUT_MS,
+  CLIENT_REQUEST_TIME_ANNOTATION,
   POD_NAME_ANNOTATION,
   SANDBOX_API_GROUP,
   SANDBOX_API_VERSION,
@@ -1521,7 +1522,9 @@ export class SandboxClient {
         span.setAttribute("sandbox.claim.name", claimName);
       }
 
-      const annotations: Record<string, string> = {};
+      const annotations: Record<string, string> = {
+        [CLIENT_REQUEST_TIME_ANNOTATION]: new Date().toISOString(),
+      };
       if (traceContextStr) {
         annotations["opentelemetry.io/trace-context"] = traceContextStr;
       }

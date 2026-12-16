@@ -8,6 +8,7 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 - [**aider-sandbox**](./aider-sandbox): An example of running the Aider coding agent in a sandbox using the template/claim pattern.
 - [**aio-sandbox**](./aio-sandbox): An example of running All-in-One (AIO) Sandbox using agent-sandbox.
 - [**apf-insulation**](./apf-insulation): An opt-in API Priority and Fairness overlay giving the controller dedicated apiserver concurrency for high-rate claim workloads (claim path > bulk refill > events).
+- [**azure-files-aks-sandbox**](./azure-files-aks-sandbox): Persistent ReadWriteMany agent workspaces on AKS backed by Azure Files SSD Provisioned v2 (NFS 4.1), supporting standard containerd and Kata VM isolation plus pre-mounted warm pools.
 - [**chrome-sandbox**](./chrome-sandbox): An example of running a Chrome browser in a sandbox.
 - [**ci-runner-sandbox**](./ci-runner-sandbox): Run each CI job in its own sandbox — a Python driver claims a warm sandbox per job, runs build/test commands, echoes logs back to the CI system, and destroys the sandbox even if the job crashes.
 - [**claimed-sandbox-service**](./claimed-sandbox-service): Route application traffic through one Kubernetes Service to multiple claimed, ready Sandboxes while excluding the unclaimed warm reserve.

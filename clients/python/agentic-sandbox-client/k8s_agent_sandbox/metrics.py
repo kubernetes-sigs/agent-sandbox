@@ -44,7 +44,7 @@ class _LatencyMetric:
     def __init__(self, name: str, documentation: str, labelnames: list[str]) -> None:
         self._ms = Histogram(
             f'{name}_ms',
-            f'{documentation} in milliseconds. Deprecated: use {name}_seconds.',
+            f'{documentation} in milliseconds. Deprecated: use {name}_seconds; this metric will be removed in v1.0.18.',
             labelnames,
             buckets=_LATENCY_BUCKETS_MS,
         )
@@ -87,7 +87,8 @@ sandbox_client_restore_latency = _LatencyMetric(
     ['status'],
 )
 
-# Deprecated aliases: observing these records milliseconds only.
+# Deprecated aliases for the _ms histograms; observing these records milliseconds only.
+# TODO(#2340): remove with the _ms histograms in v1.0.18.
 sandbox_client_discovery_latency_ms = sandbox_client_discovery_latency.ms
 sandbox_client_suspend_latency_ms = sandbox_client_suspend_latency.ms
 sandbox_client_resume_latency_ms = sandbox_client_resume_latency.ms

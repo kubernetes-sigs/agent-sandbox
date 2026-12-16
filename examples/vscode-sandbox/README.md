@@ -242,6 +242,34 @@ kubectl -n agent-sandbox-system rollout status deployment/sandbox-router --timeo
 
 ##### Via Router Port-Forward Tunnel
 
+A browser cannot add the Router's `X-Sandbox-*` headers when it opens a page,
+so turn on the Router's path routing. It is off by default.
+
+Add this flag to the container `args` in
+`../../sandbox-router/deploy/deployment.yaml`:
+
+```yaml
+- --path-routing-prefix=/sandboxes
+```
+
+Do not add `--path-routing-preserve-prefix`. `code-server` does not work with
+it.
+
+Re-apply the Deployment and wait for the rollout:
+
+```shell
+kubectl set image --local -f ../../sandbox-router/deploy/deployment.yaml \
+  sandbox-router=registry.k8s.io/agent-sandbox/sandbox-router-go:v1.0.12 \
+  -o yaml | kubectl apply -f -
+kubectl -n agent-sandbox-system rollout status deployment/sandbox-router --timeout=180s
+```
+
+If you deployed with `scripts/apply.sh`, edit the file as above, then re-run
+the script with the same arguments instead of the first command. If you
+installed the Router with its
+[Helm chart](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/helm/README.md),
+skip the edit and set `router.pathRoutingPrefix=/sandboxes`.
+
 Port-forward to the Router Service:
 
 ```shell
@@ -251,14 +279,10 @@ kubectl -n agent-sandbox-system port-forward svc/sandbox-router-svc 8080:8080
 Check that the Router redirects you to the login page:
 
 ```bash
-curl -v -H "X-Sandbox-ID: sandbox-example" \
-        -H "X-Sandbox-Port: 13337" \
-        http://localhost:8080
+curl -v http://localhost:8080/sandboxes/default/sandbox-example/13337/
 ```
 
-For browser access, use a browser extension you trust to set the same routing
-headers on HTTP and WebSocket upgrade requests to `http://localhost:8080`. Open
-that address and sign in.
+Open the same URL in your browser and sign in. Keep the trailing slash.
 
 ##### Via an HTTPS Gateway
 
@@ -266,8 +290,14 @@ For external access, configure an [HTTPS Gateway listener](https://gateway-api.s
 with a certificate for your hostname. Before routing external traffic to
 `sandbox-router-svc` on port `8080`, configure
 [Router authorization](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/README.md#authorization)
-to limit access to the intended Sandbox and port. Scope the browser extension's
-routing headers to the HTTPS address, then open that address and sign in.
+to limit access to the intended Sandbox and port. A browser cannot send a
+bearer token header when it opens a page, so also set up
+[browser-session credentials](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/README.md#browser-session-credentials).
+That section also names the flag a Gateway that terminates TLS needs.
+
+With path routing on as above, open
+`https://<your-hostname>/sandboxes/default/sandbox-example/13337/?<query-param>=<token>`
+and sign in.
 
 #### Option C: Desktop VS Code (Optional)
 

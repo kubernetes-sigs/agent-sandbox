@@ -15,7 +15,6 @@
 <text text-anchor="middle" x="148" y="-212.7" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">Deployment.agent&#45;sandbox&#45;</text>
 <text text-anchor="middle" x="148" y="-199.5" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">controller</text>
 <text text-anchor="middle" x="148" y="-186.3" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000"> &#160;agent&#45;sandbox/cmd/agent&#45;sandbox&#45;controller &#160;</text>
-<text text-anchor="middle" x="148" y="-173.1" font-family="Helvetica Neue,Helvetica,Arial,Arimo,Liberation Sans,sans-serif" font-size="11.00" fill="#000000">1rps</text>
 </a>
 </g>
 </g>
@@ -59,6 +58,6 @@
 <line x1="11.00" y1="280.80" x2="352.00" y2="280.80" stroke="#0B2545" stroke-width="0.79"/>
 <text x="11.00" y="299.50" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="7.92" fill="#4a5068">Use case</text>
 <text x="61.60" y="299.50" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="11.00" fill="#1a1a2e">“Stopping a sandbox at its scheduled time (shutdownTime)”</text>
-<text x="352.00" y="316.00" text-anchor="end" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="9.46" fill="#4a5068">kubernetes-sigs/agent-sandbox@8e2f984 · 2026-12-03</text>
+<text x="352.00" y="316.00" text-anchor="end" font-family="Helvetica,Arial,Arimo,Hiragino Sans,Hiragino Kaku Gothic ProN,Noto Sans JP,Noto Sans CJK JP,Yu Gothic,Meiryo,sans-serif" font-size="9.46" fill="#4a5068">kubernetes-sigs/agent-sandbox@a0fbc55 · 2026-12-15</text>
 </g>
 </svg>

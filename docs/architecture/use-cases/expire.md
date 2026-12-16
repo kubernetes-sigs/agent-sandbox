@@ -7,7 +7,8 @@ After a Sandbox's shutdownTime, the controller has the API server delete its Pod
 Deletion is requested in a later pass, so it comes after the deadline with no fixed upper bound.
 shutdownPolicy Delete also deletes the Sandbox; the default, Retain, keeps it, marked expired.
 For a SandboxClaim, Retain deletes only its Sandbox and Delete deletes the claim.
-PVCs made from volumeClaimTemplates go with the Sandbox; an existing PVC the template mounts stays.
+By default, PVCs made from volumeClaimTemplates are deleted with the Sandbox; with persistentVolumeClaimRetentionPolicy.whenDeleted set to Retain they stay.
+An existing PVC the template mounts also stays.
 
 **T** (Trigger) marks the call that starts this use case. The numbers 1, 2, … label the other calls; they are not necessarily the order in which the calls happen. The table below lists the same calls.
 

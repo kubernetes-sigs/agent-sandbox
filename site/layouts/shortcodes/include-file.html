@@ -25,11 +25,28 @@
 {{/* Fix image paths that reference site/assets/ to use the static mount */}}
 {{- $content = replaceRE `src="site/assets/` `src="/assets/` $content -}}
 
-{{/* Rewrite remaining relative links to point to the GitHub repo */}}
+{{/* Rewrite remaining relative links to point to the GitHub repo. Links in an
+     example or benchmark README resolve against its own directory. Other files keep
+     resolving against the repository root. */}}
 {{- $ghBase := "https://github.com/kubernetes-sigs/agent-sandbox/blob/main/" -}}
 {{- $ghTree := "https://github.com/kubernetes-sigs/agent-sandbox/tree/main/" -}}
-{{- $content = replaceRE `\]\(([a-zA-Z][a-zA-Z0-9_/.+-]*)/\)` (printf "](%s$1/)" $ghTree) $content -}}
-{{- $content = replaceRE `\]\(([a-zA-Z][a-zA-Z0-9_/.+-]*\.[a-zA-Z0-9]+)\)` (printf "](%s$1)" $ghBase) $content -}}
+{{- $srcDir := "" -}}
+{{- if hasPrefix $file "additional/examples/" -}}
+  {{- $srcDir = path.Dir (strings.TrimPrefix "additional/" $file) -}}
+{{- else if eq $file "additional/benchmarks-gke-swap/README.md" -}}
+  {{- $srcDir = "test/benchmarks/gke-swap" -}}
+{{- end -}}
+{{- range findRESubmatch `\]\(((?:\.{1,2}/)*[a-zA-Z][a-zA-Z0-9_/.+-]*)(#[^)\s]*)?\)` $content -}}
+  {{- $target := index . 1 -}}
+  {{- $resolved := path.Join $srcDir $target -}}
+  {{- if not (hasPrefix $resolved "..") -}}
+    {{- if hasSuffix $target "/" -}}
+      {{- $content = replace $content (index . 0) (printf "](%s%s/%s)" $ghTree $resolved (index . 2)) -}}
+    {{- else if findRE `\.[a-zA-Z0-9]+$` $target -}}
+      {{- $content = replace $content (index . 0) (printf "](%s%s%s)" $ghBase $resolved (index . 2)) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 
 {{/* Emit Markdown, not HTML: callers use {{% %}}, so Hugo renders the output.
      Rendering here too would run Goldmark twice and mangle code blocks.

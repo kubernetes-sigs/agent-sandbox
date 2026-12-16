@@ -243,7 +243,11 @@ kubectl -n agent-sandbox-system rollout status deployment/sandbox-router --timeo
 ##### Via Router Port-Forward Tunnel
 
 A browser cannot add the Router's `X-Sandbox-*` headers when it opens a page,
-so turn on the Router's path routing. It is off by default.
+so turn on the Router's path routing. It is off by default. If you installed
+the Router with its
+[Helm chart](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/helm/README.md),
+keep your existing values, set `router.pathRoutingPrefix=/sandboxes`, and skip
+to the port-forward.
 
 Add this flag to the container `args` in
 `../../sandbox-router/deploy/deployment.yaml`:
@@ -265,10 +269,7 @@ kubectl -n agent-sandbox-system rollout status deployment/sandbox-router --timeo
 ```
 
 If you deployed with `scripts/apply.sh`, edit the file as above, then re-run
-the script with the same arguments instead of the first command. If you
-installed the Router with its
-[Helm chart](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/helm/README.md),
-skip the edit and set `router.pathRoutingPrefix=/sandboxes`.
+the script with the same arguments instead of the first command.
 
 Port-forward to the Router Service:
 

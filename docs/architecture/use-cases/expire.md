@@ -8,7 +8,8 @@ Deletion is requested in a later pass, so it comes after the deadline with no fi
 shutdownPolicy Delete also deletes the Sandbox; the default, Retain, keeps it, marked expired.
 For a SandboxClaim, Retain deletes only its Sandbox and Delete deletes the claim.
 By default, PVCs made from volumeClaimTemplates are deleted with the Sandbox; with persistentVolumeClaimRetentionPolicy.whenDeleted set to Retain they stay.
-An existing PVC the template mounts also stays.
+A PVC that already existed also stays unless the Sandbox has adopted it.
+Under Delete, the controller adopts an unowned PVC named &lt;template name&gt;-&lt;Sandbox name&gt; if it carries the label agents.x-k8s.io/adoptable: "true" or this Sandbox's sandbox-name-hash label, and that PVC is then deleted with the Sandbox.
 
 **T** (Trigger) marks the call that starts this use case. The numbers 1, 2, … label the other calls; they are not necessarily the order in which the calls happen. The table below lists the same calls.
 

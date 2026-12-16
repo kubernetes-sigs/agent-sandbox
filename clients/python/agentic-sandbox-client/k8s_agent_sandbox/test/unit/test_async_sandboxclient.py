@@ -43,6 +43,7 @@ pytest.importorskip("kubernetes_asyncio")
 from kubernetes import client as sync_client
 from kubernetes_asyncio import client as async_client
 
+from k8s_agent_sandbox._async_http import load_http_backend
 from k8s_agent_sandbox.models import AdditionalPodMetadata
 from k8s_agent_sandbox.async_connector import AsyncSandboxConnector
 from k8s_agent_sandbox.async_sandbox import AsyncSandbox
@@ -61,6 +62,43 @@ from k8s_agent_sandbox.models import (
     SandboxdInClusterConnectionConfig,
 )
 
+
+class TestLoadHTTPBackend(unittest.TestCase):
+    BACKEND_ENVVAR_NAME = "K8S_AGENT_SANDBOX_HTTP_BACKEND"
+    def setUp(self):
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop(self.BACKEND_ENVVAR_NAME, None)
+
+    def test_defaults_to_httpx(self):
+        self.assertEqual(load_http_backend().__name__, "httpx")
+
+    def test_uses_httpx2_when_httpx_is_missing(self):
+        with patch.dict(sys.modules, {"httpx": None}):
+            self.assertEqual(load_http_backend().__name__, "httpx2")
+
+        os.environ[self.BACKEND_ENVVAR_NAME] = "httpx2"
+        self.assertEqual(load_http_backend().__name__, "httpx2")
+
+    def test_missing_explicity_backend_does_not_fall_back(self):
+        os.environ[self.BACKEND_ENVVAR_NAME] = "httpx"
+        with (
+            patch.dict(sys.modules, {"httpx": None}),
+            self.assertRaisesRegex(ImportError, r"\[async\]")
+        ):
+            load_http_backend()
+
+    def test_propagates_broken_import(self):
+        error = ModuleNotFoundError("No module named 'httpcore'", name="httpcore")
+        with (
+            patch("k8s_agent_sandbox._async_http.import_module", side_effect=error) as load,
+            self.assertRaises(ModuleNotFoundError) as caught
+        ):
+            load_http_backend()
+
+        self.assertIs(caught.exception, error)
+        load.assert_called_once_with("httpx")
 
 class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
 

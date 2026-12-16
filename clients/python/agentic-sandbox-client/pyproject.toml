@@ -76,6 +76,7 @@ test = [
     "pytest-xdist",
     "pytest-asyncio",
     "httpx",
+    "httpx2",
     "certifi",
     "kubernetes_asyncio<37.0.0",
     "mypy~=1.14",

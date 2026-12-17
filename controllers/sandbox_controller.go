@@ -599,7 +599,14 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	// Reconcile PVCs from volumeClaimTemplates
 	recordChildErr(r.reconcilePVCs(ctx, sandbox, nameHash))
 
-	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, wd)
+	// Reconcile the ingress policy before the Pod. It is the L4 half of the
+	// router's tenancy boundary: authorization happens in the router, and this
+	// policy keeps callers from dialing the Sandbox directly. A new Pod must
+	// never run without it, so a policy failure blocks Pod creation below.
+	policyErr := r.reconcileNetworkPolicy(ctx, sandbox, nameHash)
+	recordChildErr(policyErr)
+
+	pod, recreateRequeue, podErr := r.reconcilePodWithCreate(ctx, sandbox, nameHash, wd, policyErr == nil)
 	if isMultipleSandboxPodsError(podErr) {
 		conditionErrors = errors.Join(conditionErrors, podErr)
 		r.recordMultiplePodsEvent(sandbox, podErr)
@@ -617,12 +624,6 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		svc, svcErr = r.reconcileService(ctx, sandbox, nameHash, podErr == nil)
 		recordChildErr(svcErr)
 	}
-
-	// The ingress policy is the L4 half of the router's tenancy boundary:
-	// authorization happens in the router, and this policy keeps callers
-	// from dialing the Sandbox directly. It is independent of Pod/Service
-	// reconciliation health.
-	recordChildErr(r.reconcileNetworkPolicy(ctx, sandbox, nameHash))
 
 	if k8serrors.IsConflict(podErr) || k8serrors.IsConflict(svcErr) {
 		// Include any independent errors in the retry, but defer all status
@@ -1803,7 +1804,9 @@ func servicePortsEqual(a, b []corev1.ServicePort) bool {
 //
 // Sandboxes created from a SandboxTemplate are skipped because the
 // SandboxTemplate controller owns their shared policy, or deliberately
-// opts out with networkPolicyManagement: Unmanaged.
+// opts out with networkPolicyManagement: Unmanaged. The exemption requires
+// the extension owner and the propagated template hash, so setting the
+// template-ref annotation on an ownerless Sandbox does not bypass the policy.
 func (r *SandboxReconciler) reconcileNetworkPolicy(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) error {
 	if sandbox.UID == "" {
 		return fmt.Errorf("cannot reconcile NetworkPolicy for Sandbox %q without a UID", sandbox.Name)
@@ -1817,7 +1820,7 @@ func (r *SandboxReconciler) reconcileNetworkPolicy(ctx context.Context, sandbox 
 		return fmt.Errorf("networkpolicy get failed: %w", err)
 	}
 
-	managed := r.RouterNamespace != "" && sandbox.Annotations[sandboxv1beta1.SandboxTemplateRefAnnotation] == ""
+	managed := r.RouterNamespace != "" && !templateBackedSandbox(sandbox)
 	if !managed {
 		if !found || !metav1.IsControlledBy(existing, sandbox) {
 			return nil
@@ -1863,6 +1866,22 @@ func (r *SandboxReconciler) reconcileNetworkPolicy(ctx context.Context, sandbox 
 	}
 	logger.Info("Created Sandbox NetworkPolicy", "NetworkPolicy.Name", key.Name, "Sandbox.Name", sandbox.Name)
 	return nil
+}
+
+// templateBackedSandbox reports whether an extensions controller created the
+// Sandbox from a SandboxTemplate and propagated the template identity. Only
+// those Sandboxes can rely on the SandboxTemplate controller's shared policy.
+// The template-ref annotation alone is not enough: an ownerless Sandbox with
+// that annotation gets no template policy, so it must keep the standalone one.
+func templateBackedSandbox(sandbox *sandboxv1beta1.Sandbox) bool {
+	if sandbox.Annotations[sandboxv1beta1.SandboxTemplateRefAnnotation] == "" {
+		return false
+	}
+	ref, kind := extensionOwner(sandbox)
+	if ref == nil || (kind != extensionsv1beta1.SandboxClaimKind && kind != extensionsv1beta1.SandboxWarmPoolKind) {
+		return false
+	}
+	return sandbox.Labels[sandboxv1beta1.SandboxTemplateRefHashLabel] != ""
 }
 
 // sandboxNetworkPolicySpec selects this Sandbox's Pods and allows ingress
@@ -1936,7 +1955,10 @@ func (r *SandboxReconciler) recordRecreateBackoffEvent(sandbox *sandboxv1beta1.S
 		"Backing Pod %q failed; delaying replacement creation by %s", pod.Name, delay)
 }
 
-func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, wd *writeDeferral) (*corev1.Pod, time.Duration, error) {
+// reconcilePodWithCreate reconciles the Sandbox Pod. allowCreate is false when
+// the ingress NetworkPolicy could not be reconciled, so a new Pod does not run
+// without the policy that blocks direct access.
+func (r *SandboxReconciler) reconcilePodWithCreate(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, wd *writeDeferral, allowCreate bool) (*corev1.Pod, time.Duration, error) {
 	logger := log.FromContext(ctx)
 
 	// Start a child span of ReconcileSandbox
@@ -2228,6 +2250,12 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 				"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name, "wait", wait)
 			return nil, wait, nil
 		}
+	}
+
+	if !allowCreate {
+		logger.V(4).Info("Deferring Pod create until the ingress NetworkPolicy is ready",
+			"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name)
+		return nil, 0, nil
 	}
 
 	// Create new Pod

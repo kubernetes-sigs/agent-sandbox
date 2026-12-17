@@ -114,8 +114,8 @@ const (
 	// The Sandbox controller's per-Sandbox NetworkPolicy admits ingress only
 	// from the sandbox-router Pods. A client that dials this Service from
 	// another Pod needs an additional NetworkPolicy that allows its own
-	// namespace or Pods. Without one, use ConnectivityRouterPortForward and
-	// let the router enforce authorization.
+	// namespace or Pods. Without one, use ConnectivityRouterPortForward with
+	// RuntimeSandboxd so the router enforces authorization.
 	ConnectivityInClusterService Connectivity = "in-cluster-service"
 
 	// ConnectivityInClusterPodIP dials Status.PodIP. It needs no Service, so

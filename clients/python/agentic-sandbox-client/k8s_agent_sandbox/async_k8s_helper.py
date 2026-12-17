@@ -52,12 +52,20 @@ logger = logging.getLogger(__name__)
 class AsyncK8sHelper:
     """Async helper class for Kubernetes API interactions using kubernetes_asyncio."""
 
-    def __init__(self, api_client: client.ApiClient | None = None) -> None:
+    def __init__(
+        self, api_client: client.ApiClient | None = None, *, watch_api_client: client.ApiClient | None = None,
+    ) -> None:
+        if watch_api_client is not None:
+            if api_client is None:
+                raise ValueError("watch_api_client requires api_client")
+            if watch_api_client.configuration.host != api_client.configuration.host:
+                raise ValueError("watch_api_client and api_client must target the same Kubernetes API server")
         self._initialized = False
         self._init_lock = asyncio.Lock()
         self._api_client: client.ApiClient | None = api_client
         # An injected client is caller-owned; only close clients we create.
         self._owns_api_client = api_client is None
+        self._watch_api_client = watch_api_client
 
     @property
     def injected_api_client(self) -> client.ApiClient | None:
@@ -83,6 +91,16 @@ class AsyncK8sHelper:
             self.custom_objects_api = client.CustomObjectsApi(self._api_client)
             self.core_v1_api = client.CoreV1Api(self._api_client)
             self._initialized = True
+
+    def _watch_objects(self) -> client.CustomObjectsApi:
+        # A pending watch occupies a connector slot for its entire lifetime.
+        # Reuse one separate pool so ordinary requests can still make progress.
+        if self._watch_api_client is None:
+            if not self._owns_api_client or self._api_client is None:
+                # An injected client can have a custom transport we cannot reproduce.
+                return self.custom_objects_api
+            self._watch_api_client = client.ApiClient(configuration=self._api_client.configuration)
+        return client.CustomObjectsApi(self._watch_api_client)
 
     async def create_sandbox_claim(
         self,
@@ -251,7 +269,7 @@ class AsyncK8sHelper:
                     if initial_claim is not None:
                         yield {"type": "ADDED", "object": initial_claim}
                     async for event in w.stream(
-                        func=self.custom_objects_api.list_namespaced_custom_object,
+                        func=self._watch_objects().list_namespaced_custom_object,
                         namespace=namespace,
                         group=CLAIM_API_GROUP,
                         version=CLAIM_API_VERSION,
@@ -375,7 +393,7 @@ class AsyncK8sHelper:
             w = watch.Watch()
             try:
                 async for event in w.stream(
-                    func=self.custom_objects_api.list_namespaced_custom_object,
+                    func=self._watch_objects().list_namespaced_custom_object,
                     namespace=namespace,
                     group=SANDBOX_API_GROUP,
                     version=SANDBOX_API_VERSION,
@@ -553,7 +571,7 @@ class AsyncK8sHelper:
             w = watch.Watch()
             try:
                 async for event in w.stream(
-                    func=self.custom_objects_api.list_namespaced_custom_object,
+                    func=self._watch_objects().list_namespaced_custom_object,
                     namespace=namespace,
                     group=GATEWAY_API_GROUP,
                     version=GATEWAY_API_VERSION,
@@ -589,12 +607,15 @@ class AsyncK8sHelper:
                 await w.close()
 
     async def close(self) -> None:
-        """Closes the shared Kubernetes API client session.
-
-        A caller-injected ``api_client`` is left open and remains attached to
-        this helper. Only a client created internally is closed and cleared.
-        """
-        if self._api_client and self._owns_api_client:
-            await self._api_client.close()
-            self._api_client = None
-            self._initialized = False
+        """Close SDK-owned pools and leave caller-supplied clients attached."""
+        if not self._owns_api_client:
+            return
+        try:
+            if self._watch_api_client is not None:
+                await self._watch_api_client.close()
+                self._watch_api_client = None
+        finally:
+            if self._api_client is not None:
+                await self._api_client.close()
+                self._api_client = None
+                self._initialized = False

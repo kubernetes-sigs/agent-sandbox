@@ -793,7 +793,9 @@ client_b = build_client("cluster-b")
 
 The async client takes the same parameter with a `kubernetes_asyncio.client.ApiClient`. If its credentials can expire, use `async with AsyncSandboxClient(...)` or call `delete_all()` before the event loop stops, since `atexit` cleanup can't run an async token-refresh hook and may delete with a stale token.
 
-An injected `api_client` is caller-owned: the SDK never closes it, so closing it is up to you.
+By default, `AsyncSandboxClient` opens a separate Kubernetes connection pool on the first watch. This leaves capacity for ordinary requests such as `list_all_sandboxes()` while Claims wait for readiness. If you supply an `api_client`, the SDK uses it for both kinds of requests. To isolate watches, also pass a separate `watch_api_client` configured for the same API server and identity.
+
+Close any clients you supply. The SDK closes only the clients it creates.
 
 ### 15. Logging
 

@@ -24,6 +24,8 @@ import pytest
 pytest.importorskip("kubernetes_asyncio")
 
 import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 import certifi
 from kubernetes_asyncio import client
 from kubernetes_asyncio.config import incluster_config
@@ -1043,6 +1045,86 @@ class TestAsyncK8sHelperApiClientInjection(unittest.IsolatedAsyncioTestCase):
 
 
 class TestAsyncK8sHelperClientCompatibility(unittest.IsolatedAsyncioTestCase):
+    async def test_claim_watch_leaves_capacity_for_list(self):
+        """A one-slot Kubernetes pool must still serve a LIST while a Claim is pending."""
+        watching = asyncio.Event()
+        release = asyncio.Event()
+
+        async def handle(request):
+            if "watch" not in request.query:
+                return web.json_response({"items": [{"metadata": {"name": "claim"}}]})
+            stream = web.StreamResponse(headers={"Content-Type": "application/json"})
+            await stream.prepare(request)
+            watching.set()
+            await release.wait()
+            event = {"type": "MODIFIED", "object": {"status": {
+                "sandbox": {"name": "sandbox"},
+                "conditions": [{"type": "Ready", "status": "True"}],
+            }}}
+            await stream.write((json.dumps(event) + "\n").encode())
+            return stream
+
+        app = web.Application()
+        app.router.add_get("/{path:.*}", handle)
+        async with TestServer(app) as server:
+            cfg = client.Configuration(host=str(server.make_url("/")).rstrip("/"))
+            cfg.connection_pool_maxsize = 1
+            helper = AsyncK8sHelper()
+            self.addAsyncCleanup(helper.close)
+            with patch("k8s_agent_sandbox.async_k8s_helper.config.load_incluster_config"), \
+                    patch.object(client.Configuration, "get_default_copy", return_value=cfg):
+                await helper._ensure_initialized()
+            waiter = asyncio.create_task(helper.wait_for_claim_ready("claim", "default", timeout=30))
+            try:
+                await asyncio.wait_for(watching.wait(), 5)
+                names = await asyncio.wait_for(helper.list_sandbox_claims("default"), 2)
+                self.assertEqual(names, ["claim"])
+                self.assertFalse(waiter.done())
+            finally:
+                release.set()
+                await asyncio.wait_for(waiter, 5)
+            self.assertEqual(waiter.result(), "sandbox")
+
+    async def test_watch_pool_is_lazy_reused_and_closed_with_helper(self):
+        helper = AsyncK8sHelper()
+        self.addAsyncCleanup(helper.close)
+        with patch("k8s_agent_sandbox.async_k8s_helper.config.load_incluster_config"):
+            await helper._ensure_initialized()
+        primary = helper.custom_objects_api.api_client
+        self.assertIsNone(helper._watch_api_client)
+        watches = helper._watch_objects().api_client
+        self.assertIsNot(watches, primary)
+        self.assertIs(watches.configuration, primary.configuration)
+        self.assertIs(helper._watch_objects().api_client, watches)
+        await helper.close()
+        self.assertTrue(watches.rest_client.pool_manager.closed)
+        self.assertTrue(primary.rest_client.pool_manager.closed)
+        self.assertIsNone(helper._watch_api_client)
+
+    async def test_injected_watch_client_handles_only_watches_and_remains_open(self):
+        async with client.ApiClient() as primary, client.ApiClient() as watches:
+            helper = AsyncK8sHelper(api_client=primary, watch_api_client=watches)
+            response = MagicMock()
+            event = {"type": "ADDED", "object": {"status": {"sandbox": {"name": "sandbox"}}}}
+            response.content.readline = AsyncMock(return_value=(json.dumps(event) + "\n").encode())
+            with patch.object(watches, "request", AsyncMock(return_value=response)) as watch_request, \
+                    patch.object(primary, "request", AsyncMock()) as ordinary_request:
+                self.assertEqual(await helper.resolve_sandbox_name("claim", "default", 5), "sandbox")
+                watch_request.assert_awaited_once()
+                ordinary_request.assert_not_awaited()
+            self.assertIs(helper.custom_objects_api.api_client, primary)
+            await helper.close()
+            self.assertFalse(primary.rest_client.pool_manager.closed)
+            self.assertFalse(watches.rest_client.pool_manager.closed)
+
+    async def test_watch_client_requires_matching_api_server(self):
+        other = client.Configuration(host="https://other.example.com")
+        async with client.ApiClient() as primary, client.ApiClient(other) as watches:
+            with self.assertRaisesRegex(ValueError, "requires api_client"):
+                AsyncK8sHelper(watch_api_client=watches)
+            with self.assertRaisesRegex(ValueError, "same Kubernetes API server"):
+                AsyncK8sHelper(api_client=primary, watch_api_client=watches)
+
     async def test_incluster_token_and_uid_reach_the_request(self):
         """Exercise real in-cluster auth and delete serialization without network I/O."""
         original = client.Configuration.get_default_copy()

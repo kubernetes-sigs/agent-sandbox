@@ -149,6 +149,7 @@ class AsyncSandboxClient(Generic[T]):
         cleanup: bool = True,
         api_client: async_client.ApiClient | None = None,
         *,
+        watch_api_client: async_client.ApiClient | None = None,
         file_config: SandboxFileConfig | None = None,
     ) -> None:
         """
@@ -172,6 +173,11 @@ class AsyncSandboxClient(Generic[T]):
             api_client: Optional pre-configured ``kubernetes_asyncio`` ``ApiClient``
                 forwarded to the underlying ``AsyncK8sHelper`` to target a specific
                 cluster/context.
+            watch_api_client: Optional caller-owned client for Kubernetes watches.
+                Supply it alongside ``api_client`` for the same cluster and identity
+                to keep watches from occupying the ordinary request pool. An
+                injected ``api_client`` alone continues to handle both. With neither
+                supplied the SDK creates separate pools on demand.
             file_config: File download limits for created and attached sandboxes.
                 Defaults to unlimited downloads.
         """
@@ -192,7 +198,7 @@ class AsyncSandboxClient(Generic[T]):
             initialize_tracer(self.tracer_config.trace_service_name)
         self.tracing_manager, self.tracer = create_tracer_manager(self.tracer_config)
 
-        self.k8s_helper = AsyncK8sHelper(api_client=api_client)
+        self.k8s_helper = AsyncK8sHelper(api_client=api_client, watch_api_client=watch_api_client)
 
         # The exit hook holds these two containers, so the client changes them in place and never rebinds them.
         self._active_connection_sandboxes: dict[tuple[str, str], T] = {}

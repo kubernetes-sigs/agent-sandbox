@@ -271,7 +271,7 @@ async def sdk_client(request, environment):
     with patch('kubernetes_asyncio.config.load_incluster_config'), \
             patch('kubernetes_asyncio.client.CustomObjectsApi', return_value=async_api), \
             patch('kubernetes_asyncio.client.CoreV1Api', return_value=core_api), \
-            patch('kubernetes_asyncio.client.ApiClient', return_value=SimpleNamespace(close=AsyncMock())), \
+            patch('kubernetes_asyncio.client.ApiClient', return_value=SimpleNamespace(configuration=object(), close=AsyncMock())), \
             patch('kubernetes_asyncio.watch.Watch', AsyncWatch):
         client = (SandboxClient(cleanup=True) if request.param == 'sync' else
                   AsyncSandboxClient(SandboxDirectConnectionConfig(api_url='http://unused.invalid')))

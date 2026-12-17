@@ -38,6 +38,7 @@ from .utils import (
     select_pod_ip,
     validate_pool_size,
 )
+from . import batch_utils
 from .constants import (
     CLAIM_API_GROUP,
     CLAIM_API_VERSION,
@@ -153,6 +154,19 @@ def _close_api_client(api_client: client.ApiClient) -> None:
         api_client.rest_client.pool_manager.clear()
 
 
+def _drain_urllib3_response(response: urllib3.HTTPResponse) -> None:
+    """Drains and releases a ``_preload_content=False`` urllib3 response without UTF-8/JSON decoding."""
+    try:
+        for _ in response.stream(decode_content=False):
+            pass
+    finally:
+        # urllib3's release_conn() returns an unfinished response's socket to the pool in
+        # 'Request-sent' state, so close the response first if draining stopped before EOF.
+        if not response.closed:
+            response.close()
+        response.release_conn()
+
+
 def _claim_list_pages(
     list_page: Callable[..., Any],
     namespace: str,
@@ -239,6 +253,7 @@ class K8sHelper:
         self.injected_api_client = api_client
         self._owned_api_client: client.ApiClient | None = None
         self._batch_api_client: client.ApiClient | None = None
+        self._bulk_ext_list_forbidden: set[tuple[str, str]] = set()
         try:
             if api_client is None:
                 try:
@@ -318,7 +333,10 @@ class K8sHelper:
                 pair) forwarded to the underlying urllib3 request.
             batch: If ``True``, route the request through the unretried batch
                 custom-object client so connection errors, read errors, and
-                ``Retry-After`` responses surface after one attempt.
+                ``Retry-After`` responses surface after one attempt. On the
+                stock client, the response body is drained without JSON decoding
+                and the submitted ``manifest`` dict (without server-assigned
+                metadata such as ``uid`` or ``resourceVersion``) is returned.
         """
         updated_annotations = dict(annotations) if annotations else {}
         if CLIENT_REQUEST_TIME_ANNOTATION not in updated_annotations:
@@ -362,9 +380,29 @@ class K8sHelper:
             "spec": spec,
         }
         # Route per-claim batch creates through _batch_custom_objects_api so urllib3 does not
-        # retry past SandboxBatch._create_one's deadline or Lease budget.
+        # retry past SandboxBatch._create_one's deadline or Lease budget. Batch callers also
+        # discard the returned dict (readiness arrives via the shared watch), so skip decoding
+        # and JSON-parsing the response body when talking to a real CustomObjectsApi.
         api = self._batch_custom_objects_api if batch else self.custom_objects_api
         logger.log(log_level, f"Creating SandboxClaim '{name}' in namespace '{namespace}' using warm pool '{warmpool}'...")
+        if (
+            batch
+            and type(api) is client.CustomObjectsApi
+            and "create_namespaced_custom_object" not in api.__dict__
+        ):
+            raw_resp = api.create_namespaced_custom_object(
+                group=CLAIM_API_GROUP,
+                version=CLAIM_API_VERSION,
+                namespace=namespace,
+                plural=CLAIM_PLURAL_NAME,
+                body=manifest,
+                _preload_content=False,
+                _request_timeout=_request_timeout,
+            )
+            if isinstance(raw_resp, urllib3.HTTPResponse):
+                _drain_urllib3_response(raw_resp)
+                return manifest
+            return cast(dict[str, Any], raw_resp)
         return cast(dict[str, Any], api.create_namespaced_custom_object(
             group=CLAIM_API_GROUP,
             version=CLAIM_API_VERSION,
@@ -626,15 +664,33 @@ class K8sHelper:
         # atexit cleanup) keep default urllib3 retries.
         api = self._batch_custom_objects_api if batch else self.custom_objects_api
         try:
-            api.delete_namespaced_custom_object(
-                group=CLAIM_API_GROUP,
-                version=CLAIM_API_VERSION,
-                namespace=namespace,
-                plural=CLAIM_PLURAL_NAME,
-                name=name,
-                _request_timeout=_request_timeout,
-                **delete_kwargs,
-            )
+            if (
+                batch
+                and type(api) is client.CustomObjectsApi
+                and "delete_namespaced_custom_object" not in api.__dict__
+            ):
+                raw_resp = api.delete_namespaced_custom_object(
+                    group=CLAIM_API_GROUP,
+                    version=CLAIM_API_VERSION,
+                    namespace=namespace,
+                    plural=CLAIM_PLURAL_NAME,
+                    name=name,
+                    _preload_content=False,
+                    _request_timeout=_request_timeout,
+                    **delete_kwargs,
+                )
+                if isinstance(raw_resp, urllib3.HTTPResponse):
+                    _drain_urllib3_response(raw_resp)
+            else:
+                api.delete_namespaced_custom_object(
+                    group=CLAIM_API_GROUP,
+                    version=CLAIM_API_VERSION,
+                    namespace=namespace,
+                    plural=CLAIM_PLURAL_NAME,
+                    name=name,
+                    _request_timeout=_request_timeout,
+                    **delete_kwargs,
+                )
             logger.log(log_level, f"Terminated SandboxClaim: {name}")
         except client.ApiException as e:
             if e.status != 404:
@@ -858,6 +914,11 @@ class K8sHelper:
         # Wrap only the stock Watch, whose stream() calls func and reads _stop the way this code
         # expects.
         if type(w) is watch.Watch:
+            # CustomObjectsApi declares ``:return: object``, which causes Watch.unmarshal_event
+            # to re-serialize ``json.dumps(js['raw_object'])`` and parse it a second time via
+            # ``ApiClient.deserialize``. Returning None skips that redundant round-trip while
+            # keeping ``raw_object`` populated for 410/ERROR handling.
+            w.get_return_type = lambda _func: None  # type: ignore[method-assign]
             stopped = threading.Event()
             w_ref = weakref.ref(w)
             # kubernetes releases before 37 make Watch.stop() only set a flag, so a quiet stream
@@ -1049,15 +1110,169 @@ class K8sHelper:
                 _request_timeout=_request_timeout,
             ),
         )
-        try:
-            for _ in response.stream(decode_content=False):
-                pass
-        finally:
-            # urllib3's release_conn() returns an unfinished response's socket to the pool in
-            # 'Request-sent' state, so close the response first if draining stopped before EOF.
-            if not response.closed:
-                response.close()
-            response.release_conn()
+        _drain_urllib3_response(response)
+
+    def _normalize_request_timeout(
+        self,
+        _request_timeout: float | tuple[float, float] | None,
+    ) -> float | tuple[float, float] | None:
+        """Converts scalar float timeouts into ``(connect, read)`` tuples so Kubernetes 35 enforces them."""
+        if isinstance(_request_timeout, float):
+            return (_request_timeout, _request_timeout)
+        return _request_timeout
+
+    def _bounded_page_timeout(
+        self,
+        _request_timeout: float | tuple[float, float] | None,
+        deadline: float | None,
+        kind: str,
+    ) -> float | tuple[float, float] | None:
+        if deadline is None:
+            return self._normalize_request_timeout(_request_timeout)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"{kind} list exceeded its deadline")
+        if _request_timeout is None:
+            return (remaining, remaining)
+        if isinstance(_request_timeout, tuple):
+            return (min(float(_request_timeout[0]), remaining), min(float(_request_timeout[1]), remaining))
+        bounded = min(float(_request_timeout), remaining)
+        return (bounded, bounded)
+
+    def list_sandbox_warmpools_ready(
+        self,
+        namespace: str,
+        _request_timeout: float | tuple[float, float] | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, int]:
+        """Lists SandboxWarmPool Ready replica counts across ``namespace`` in paginated chunks."""
+        ready_by_pool: dict[str, int] = {}
+        continue_token: str | None = None
+        restarted = False
+        while True:
+            page_timeout = self._bounded_page_timeout(_request_timeout, deadline, "SandboxWarmPool")
+            try:
+                page = cast(
+                    dict[str, Any],
+                    self._batch_custom_objects_api.list_namespaced_custom_object(
+                        group=CLAIM_API_GROUP,
+                        version=CLAIM_API_VERSION,
+                        namespace=namespace,
+                        plural=WARMPOOL_PLURAL_NAME,
+                        limit=CLAIM_LIST_PAGE_SIZE,
+                        _continue=continue_token,
+                        _request_timeout=page_timeout,
+                    ),
+                )
+            except client.ApiException as e:
+                if e.status != 410 or continue_token is None or restarted:
+                    raise
+                restarted = True
+                continue_token = None
+                ready_by_pool.clear()
+                continue
+            for item in page.get("items", []):
+                if not isinstance(item, dict):
+                    continue
+                meta = item.get("metadata")
+                name = meta.get("name") if isinstance(meta, dict) else None
+                if name:
+                    ready_by_pool[name] = batch_utils.warmpool_ready_replicas(item)
+            continue_token = (page.get("metadata") or {}).get("continue") or None
+            del page
+            if continue_token is None:
+                return ready_by_pool
+
+    def list_sandbox_warmpool_summaries(
+        self,
+        namespace: str,
+        _request_timeout: float | tuple[float, float] | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> dict[str, tuple[int, str | None]]:
+        """Lists ``(readyReplicas, sandboxTemplateRef.name)`` per SandboxWarmPool in ``namespace``."""
+        summaries: dict[str, tuple[int, str | None]] = {}
+        continue_token: str | None = None
+        restarted = False
+        while True:
+            page_timeout = self._bounded_page_timeout(_request_timeout, deadline, "SandboxWarmPool")
+            try:
+                page = cast(
+                    dict[str, Any],
+                    self._batch_custom_objects_api.list_namespaced_custom_object(
+                        group=CLAIM_API_GROUP,
+                        version=CLAIM_API_VERSION,
+                        namespace=namespace,
+                        plural=WARMPOOL_PLURAL_NAME,
+                        limit=CLAIM_LIST_PAGE_SIZE,
+                        _continue=continue_token,
+                        _request_timeout=page_timeout,
+                    ),
+                )
+            except client.ApiException as e:
+                if e.status != 410 or continue_token is None or restarted:
+                    raise
+                restarted = True
+                continue_token = None
+                summaries.clear()
+                continue
+            for item in page.get("items", []):
+                if not isinstance(item, dict):
+                    continue
+                meta = item.get("metadata")
+                name = meta.get("name") if isinstance(meta, dict) else None
+                if name:
+                    summaries[name] = (
+                        batch_utils.warmpool_ready_replicas(item),
+                        batch_utils.warmpool_template_name(item),
+                    )
+            continue_token = (page.get("metadata") or {}).get("continue") or None
+            del page
+            if continue_token is None:
+                return summaries
+
+    def list_sandbox_template_names(
+        self,
+        namespace: str,
+        _request_timeout: float | tuple[float, float] | None = None,
+        *,
+        deadline: float | None = None,
+    ) -> set[str]:
+        """Lists SandboxTemplate names across ``namespace`` in paginated chunks."""
+        names: set[str] = set()
+        continue_token: str | None = None
+        restarted = False
+        while True:
+            page_timeout = self._bounded_page_timeout(_request_timeout, deadline, "SandboxTemplate")
+            try:
+                page = cast(
+                    dict[str, Any],
+                    self._batch_custom_objects_api.list_namespaced_custom_object(
+                        group=CLAIM_API_GROUP,
+                        version=CLAIM_API_VERSION,
+                        namespace=namespace,
+                        plural=TEMPLATE_PLURAL_NAME,
+                        limit=CLAIM_LIST_PAGE_SIZE,
+                        _continue=continue_token,
+                        _request_timeout=page_timeout,
+                    ),
+                )
+            except client.ApiException as e:
+                if e.status != 410 or continue_token is None or restarted:
+                    raise
+                restarted = True
+                continue_token = None
+                names.clear()
+                continue
+            for item in page.get("items", []):
+                name = (item.get("metadata") or {}).get("name")
+                if name:
+                    names.add(name)
+            continue_token = (page.get("metadata") or {}).get("continue") or None
+            del page
+            if continue_token is None:
+                return names
 
     def get_sandbox_warmpool(
         self, name: str, namespace: str, _request_timeout: float | tuple[float, float] | None = None
@@ -1086,7 +1301,7 @@ class K8sHelper:
                 namespace=namespace,
                 plural=plural,
                 name=name,
-                _request_timeout=_request_timeout,
+                _request_timeout=self._normalize_request_timeout(_request_timeout),
             ))
         except client.ApiException as e:
             if e.status == 404:

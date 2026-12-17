@@ -2116,6 +2116,138 @@ class TestK8sHelperBatchMethods(unittest.TestCase):
         with self.assertRaises(client.ApiException):
             helper.delete_batch_lease("batch-b1", "default")
 
+    def test_list_sandbox_warmpools_ready_paginates_and_restarts_once_on_410(
+        self, mock_config, mock_api_cls, mock_coord_cls, mock_core_cls
+    ):
+        mock_api = MagicMock()
+        mock_api_cls.return_value = mock_api
+        helper = K8sHelper()
+        mock_api.list_namespaced_custom_object.side_effect = [
+            {
+                "metadata": {"continue": "tok-1"},
+                "items": [
+                    {"metadata": {"name": "pool-a"}, "status": {"readyReplicas": 3}},
+                    {"metadata": {"name": "pool-stale"}, "status": {"readyReplicas": 9}},
+                ],
+            },
+            client.ApiException(status=410),
+            {
+                "metadata": {"continue": "tok-2"},
+                "items": [{"metadata": {"name": "pool-a"}, "status": {"readyReplicas": 5}}],
+            },
+            {
+                "metadata": {},
+                "items": [
+                    {"metadata": {"name": "pool-b"}, "status": {"readyReplicas": 2}},
+                    {"metadata": {"name": "pool-c"}, "status": {}},
+                ],
+            },
+        ]
+        ready = helper.list_sandbox_warmpools_ready(
+            "default", _request_timeout=15, deadline=time.monotonic() + 30.0
+        )
+        self.assertEqual(ready, {"pool-a": 5, "pool-b": 2, "pool-c": 0})
+        self.assertNotIn("pool-stale", ready)
+        self.assertEqual(
+            [c.kwargs["_continue"] for c in mock_api.list_namespaced_custom_object.call_args_list],
+            [None, "tok-1", None, "tok-2"],
+        )
+        for c in mock_api.list_namespaced_custom_object.call_args_list:
+            timeout_arg = c.kwargs["_request_timeout"]
+            self.assertIsInstance(timeout_arg, tuple)
+            self.assertEqual(len(timeout_arg), 2)
+            self.assertTrue(0 < timeout_arg[0] <= 15.0)
+            self.assertTrue(0 < timeout_arg[1] <= 15.0)
+
+
+class TestK8sHelperBatchRawDrain(unittest.TestCase):
+    def test_batch_create_and_delete_drain_raw_response_on_real_custom_objects_api(self):
+        import urllib3
+
+        api_client = client.ApiClient()
+        self.addCleanup(api_client.close)
+        helper = K8sHelper(api_client=api_client)
+        self.addCleanup(helper.close)
+        http_resp = MagicMock(
+            spec=urllib3.HTTPResponse, status=201, reason="Created", headers={}, closed=True
+        )
+        http_resp.stream.return_value = iter([b"{}"])
+        with patch.object(
+            helper._batch_custom_objects_api.api_client.rest_client.pool_manager,
+            "request",
+            return_value=http_resp,
+        ):
+            out = helper.create_sandbox_claim("b1-0", "pool-a", "default", batch=True)
+            self.assertEqual(out["metadata"]["name"], "b1-0")
+            http_resp.stream.assert_called_once_with(decode_content=False)
+            http_resp.release_conn.assert_called_once()
+
+            http_resp.reset_mock()
+            http_resp.status = 200
+            http_resp.stream.return_value = iter([b"{}"])
+            helper.delete_sandbox_claim("b1-0", "default", batch=True)
+            http_resp.stream.assert_called_once_with(decode_content=False)
+            http_resp.release_conn.assert_called_once()
+
+    def test_fractional_float_timeouts_normalize_to_tuple_on_list_and_get(self):
+        api_client = client.ApiClient()
+        self.addCleanup(api_client.close)
+        helper = K8sHelper(api_client=api_client)
+        self.addCleanup(helper.close)
+        with patch.object(
+            helper._batch_custom_objects_api,
+            "list_namespaced_custom_object",
+            return_value={"metadata": {}, "items": []},
+        ) as m_list, patch.object(
+            helper._batch_custom_objects_api,
+            "get_namespaced_custom_object",
+            return_value={"metadata": {"name": "pool-a"}},
+        ) as m_get:
+            helper.list_sandbox_warmpools_ready("default", _request_timeout=0.05)
+            self.assertEqual(m_list.call_args.kwargs["_request_timeout"], (0.05, 0.05))
+            helper.get_sandbox_warmpool("pool-a", "default", _request_timeout=0.05)
+            self.assertEqual(m_get.call_args.kwargs["_request_timeout"], (0.05, 0.05))
+            helper.get_sandbox_template("tmpl-a", "default", _request_timeout=15)
+            self.assertEqual(m_get.call_args.kwargs["_request_timeout"], 15)
+
+    def test_stock_watch_skips_deserialization_and_preserves_bookmark_and_410(self):
+        import urllib3
+
+        api_client = client.ApiClient(configuration=client.Configuration(host="https://localhost:6443"))
+        self.addCleanup(api_client.close)
+        helper = K8sHelper(api_client=api_client)
+        self.addCleanup(helper.close)
+        lines = [
+            b'{"type":"ADDED","object":{"metadata":{"name":"b1-0","resourceVersion":"10"}}}\n',
+            b'{"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"11"}}}\n',
+            b'{"type":"ERROR","object":{"kind":"Status","code":410,"reason":"Expired","message":"too old"}}\n',
+        ]
+        stream_resp = MagicMock(spec=urllib3.HTTPResponse, status=200, reason="OK", headers={}, closed=True)
+        stream_resp.stream.return_value = iter(lines)
+        seen: list[tuple[str, dict[str, Any]]] = []
+        with patch.object(
+            urllib3.PoolManager,
+            "request",
+            return_value=stream_resp,
+        ), patch.object(
+            client.ApiClient,
+            "deserialize",
+            side_effect=AssertionError("stock watch must not call ApiClient.deserialize"),
+        ):
+            with self.assertRaises(client.ApiException) as ctx:
+                for event in helper.watch_sandbox_claims(
+                    "default", "agents.x-k8s.io/batch-id=b1", "9", 30
+                ):
+                    seen.append((event["type"], event["object"]))
+        self.assertEqual(ctx.exception.status, 410)
+        self.assertEqual(
+            seen,
+            [
+                ("ADDED", {"metadata": {"name": "b1-0", "resourceVersion": "10"}}),
+                ("BOOKMARK", {"metadata": {"resourceVersion": "11"}}),
+            ],
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

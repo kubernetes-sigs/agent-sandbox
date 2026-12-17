@@ -27,7 +27,7 @@ import ssl
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
 from functools import partial
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -37,6 +37,7 @@ from kubernetes_asyncio.client import V1Lease, V1LeaseSpec, V1ObjectMeta
 from kubernetes_asyncio.client.exceptions import ApiException
 
 from . import batch_state, batch_utils
+from .async_k8s_helper import AsyncK8sHelper
 from .constants import (
     BATCH_GROUP_LABEL,
     BATCH_GROUP_MIN_READY_ANNOTATION,
@@ -45,6 +46,8 @@ from .constants import (
     BATCH_LEASE_NAME_PREFIX,
     BATCH_LEASE_UID_LABEL,
     BATCH_NEXT_ORDINAL_ANNOTATION,
+    TEMPLATE_PLURAL_NAME,
+    WARMPOOL_PLURAL_NAME,
 )
 from .exceptions import (
     BatchError,
@@ -258,6 +261,7 @@ class AsyncSandboxBatch:
         # Bounds concurrent claim creates (fill and acquire()), acquire() pool reads, and member
         # deletes to max_in_flight, matching the HTTP connection pool budget that claim_batch checks.
         self._in_flight = asyncio.BoundedSemaphore(max_in_flight)
+        self._max_in_flight = max_in_flight
         # Counts in-flight member and group delete requests so detach(), release(), and cleanup
         # wait for them to finish before stopping renewal, giving up the Lease, or closing the
         # API session.
@@ -271,6 +275,7 @@ class AsyncSandboxBatch:
         self._no_active_creates.set()
         # One per pool, so concurrent acquires wait for one read of the pool's Ready count.
         self._credit_refresh_locks: dict[str, asyncio.Lock] = {}
+        self._bulk_refresh_lock = asyncio.Lock()
         # The caller's labels, batch id label, and Lease UID label, which every claim carries.
         self._labels: dict[str, str] = {
             BATCH_ID_LABEL: batch_id,
@@ -1249,6 +1254,221 @@ class AsyncSandboxBatch:
             raise
         check.set_result(None)
 
+    async def precheck_pools(
+        self,
+        warmpools: Iterable[str],
+        timeout: int | float | None = None,
+    ) -> None:
+        """Bulk-verifies unchecked warm pools and their templates, seeding their Ready credit.
+
+        Shares ``self._prechecks`` with concurrent ``acquire()`` calls so each pool is checked at
+        most once, and bounds concurrent API requests strictly to the number of ``max_in_flight``
+        permits acquired so the watch and Lease renewal connections keep their headroom. Pools
+        undergoing an active ``release_group()`` or ``release_members()`` sweep are skipped and
+        verified by the next ``acquire()``. Transport errors occurring before ``timeout`` propagate
+        unchanged when the batch is healthy.
+
+        Args:
+            warmpools: Names of ``SandboxWarmPool`` resources to verify in ``self.namespace``.
+            timeout: Seconds to wait across all pool checks. Defaults to ``quorum_timeout``.
+
+        Raises:
+            ValueError: If ``timeout`` is not a finite positive number.
+            BatchError: If this handle has been detached or released, or once its Lease expires.
+            BatchTimeoutError: If the pools are not checked within ``timeout``.
+            SandboxWarmPoolNotFoundError: If a warm pool does not exist.
+            SandboxTemplateNotFoundError: If a warm pool's template does not exist or it names none.
+            ApiException: If the Kubernetes API rejects a warm-pool or template read (for example
+                403 Forbidden).
+        """
+        wait = batch_utils.positive_number("timeout", timeout, self._quorum_timeout)
+        deadline = time.monotonic() + wait
+        pools = [p for p in dict.fromkeys(warmpools) if p]
+        if not pools:
+            async with self._lock:
+                self._check_healthy()
+            return
+
+        async def next_timeout() -> float:
+            async with self._lock:
+                now = time.monotonic()
+                self._check_healthy(now)
+                if now >= deadline:
+                    raise BatchTimeoutError(
+                        f"warm pools weren't checked within {wait:g}s"
+                    )
+                return min(
+                    float(batch_utils.BATCH_COLLECTION_REQUEST_TIMEOUT_SECONDS),
+                    deadline - now,
+                    self._lease_expires_at - now,
+                )
+
+        loop = asyncio.get_running_loop()
+        while True:
+            owned_checks: dict[str, asyncio.Future[None]] = {}
+            release_seqs: dict[str, int] = {}
+            inflight_check: asyncio.Future[None] | None = None
+            wait_timeout = 0.0
+            async with self._lock:
+                now = time.monotonic()
+                self._check_healthy(now)
+                pending = [
+                    p for p in pools
+                    if p not in self._checked_pools and not self._state.release_sweeping(p)
+                ]
+                if not pending:
+                    return
+                if now >= deadline:
+                    raise BatchTimeoutError(f"warm pools weren't checked within {wait:g}s")
+                wait_timeout = min(deadline, self._lease_expires_at) - now
+                for p in pending:
+                    existing = self._prechecks.get(p)
+                    if existing is not None:
+                        if inflight_check is None:
+                            inflight_check = existing
+                    else:
+                        fut: asyncio.Future[None] = loop.create_future()
+                        fut.add_done_callback(lambda done: done.cancelled() or done.exception())
+                        self._prechecks[p] = fut
+                        owned_checks[p] = fut
+                        release_seqs[p] = self._state.pool_release_seq(p)
+
+            if owned_checks:
+                permits_held = 0
+                try:
+                    try:
+                        while permits_held == 0:
+                            step_timeout = await next_timeout()
+                            with contextlib.suppress(TimeoutError):
+                                async with asyncio.timeout(step_timeout):
+                                    await self._in_flight.acquire()
+                                    permits_held = 1
+                        want_extra = min(len(owned_checks), 16, self._max_in_flight) - 1
+                        for _ in range(want_extra):
+                            if not self._in_flight.locked():
+                                await self._in_flight.acquire()
+                                permits_held += 1
+                            else:
+                                break
+                        try:
+                            ready = await _precheck_pools(
+                                self._client.k8s_helper,
+                                list(owned_checks),
+                                self.namespace,
+                                timeout=next_timeout,
+                                max_concurrency=permits_held,
+                                deadline=lambda: min(deadline, self._lease_expires_at),
+                            )
+                        except Exception as e:
+                            async with self._lock:
+                                now = time.monotonic()
+                                self._check_healthy(now)
+                            if not isinstance(e, BatchError) and now >= deadline and (
+                                isinstance(e, TimeoutError) or _is_transport_error(e)
+                            ):
+                                raise BatchTimeoutError(
+                                    f"warm pools weren't checked within {wait:g}s"
+                                ) from e
+                            raise
+                        async with self._lock:
+                            self._check_healthy()
+                            for p, fut in owned_checks.items():
+                                self._prechecks.pop(p, None)
+                                if (
+                                    p in ready
+                                    and self._state.pool_release_seq(p) == release_seqs[p]
+                                    and not self._state.release_sweeping(p)
+                                ):
+                                    if p not in self._checked_pools:
+                                        self._warm_credit.record(p, ready[p])
+                                        self._checked_pools.add(p)
+                                    fut.set_result(None)
+                                else:
+                                    fut.cancel()
+                    finally:
+                        for _ in range(permits_held):
+                            self._in_flight.release()
+                except BaseException as e:
+                    for p, fut in owned_checks.items():
+                        self._prechecks.pop(p, None)
+                        if fut.done():
+                            continue
+                        same_rel = self._state.pool_release_seq(p) == release_seqs[p]
+                        if (
+                            permits_held > 0
+                            and len(owned_checks) == 1
+                            and isinstance(e, Exception)
+                            and not isinstance(e, BatchError)
+                            and same_rel
+                        ):
+                            fut.set_exception(e)
+                        else:
+                            fut.cancel()
+                    raise
+
+            if inflight_check is not None:
+                async with self._lock:
+                    now = time.monotonic()
+                    self._check_healthy(now)
+                    if now >= deadline:
+                        raise BatchTimeoutError(f"warm pools weren't checked within {wait:g}s")
+                    wait_timeout = min(deadline, self._lease_expires_at) - now
+                try:
+                    await asyncio.wait_for(asyncio.shield(inflight_check), wait_timeout)
+                except TimeoutError:
+                    if (
+                        inflight_check.done()
+                        and not inflight_check.cancelled()
+                        and inflight_check.exception() is not None
+                    ):
+                        inflight_check.result()
+                except asyncio.CancelledError:
+                    task = asyncio.current_task()
+                    if inflight_check.cancelled() and task is not None and not task.cancelling():
+                        continue
+                    raise
+                continue
+            return
+
+    async def seed_checked_pools(self, ready_by_pool: Mapping[str, int]) -> None:
+        """Marks caller-verified warm pools as checked and records their Ready replica credit.
+
+        Skips any pool undergoing an active ``release_group()`` / ``release_members()`` sweep or
+        an in-flight ``acquire()`` precheck (neither marking it checked nor recording credit). For
+        a pool with an ``acquire()`` claim create already in flight, marks it checked without
+        overwriting its credit.
+
+        Args:
+            ready_by_pool: Mapping from verified ``SandboxWarmPool`` name to observed
+                ``status.readyReplicas`` count.
+
+        Raises:
+            ValueError: If a pool name is not a ``str`` or a ready count is not an ``int`` (or is a ``bool``).
+            BatchError: If this handle has been detached or released, or once its Lease expires.
+        """
+        if not ready_by_pool:
+            async with self._lock:
+                self._check_healthy()
+            return
+        validated: list[tuple[str, int]] = []
+        for p, rdy in ready_by_pool.items():
+            if not isinstance(p, str):
+                raise ValueError(f"warm pool name must be a str, got {type(p).__name__}")
+            if isinstance(rdy, bool) or not isinstance(rdy, int):
+                raise ValueError(f"ready count for '{p}' must be an int, got {type(rdy).__name__}")
+            if p:
+                validated.append((p, max(0, rdy)))
+        async with self._lock:
+            self._check_healthy()
+            for p, rdy in validated:
+                if self._state.release_sweeping(p):
+                    continue
+                if self._state._checking_acquires.get(p):
+                    continue
+                if not self._state._acquiring_by_pool.get(p):
+                    self._warm_credit.record(p, rdy)
+                self._checked_pools.add(p)
+
     async def _refresh_warm_credit(self, warmpool: str, deadline: float, acquire_seq: int) -> None:
         """Re-reads the pool's Ready count once callers spend its credit, at most once every
         ``BATCH_WARM_CREDIT_REFRESH_SECONDS``, while holding one of the ``max_in_flight`` slots, so
@@ -1261,10 +1481,35 @@ class AsyncSandboxBatch:
             remaining = min(deadline, self._lease_expires_at) - now
             return remaining if remaining > 0 and self._warm_credit.refresh_due(warmpool) else 0.0
 
+        helper = self._client.k8s_helper
+        if type(helper) is AsyncK8sHelper and not helper._initialized:
+            await helper._ensure_initialized()
+        api = getattr(helper, "custom_objects_api", None)
         async with self._lock:
             if (remaining := remaining_if_due()) <= 0:
                 return
-            refresh_lock = self._credit_refresh_locks.setdefault(warmpool, asyncio.Lock())
+            wp_list_key = (self.namespace, WARMPOOL_PLURAL_NAME)
+            forbidden = getattr(helper, "_bulk_ext_list_forbidden", ())
+            due_count = 0
+            for p in self._checked_pools:
+                if self._warm_credit.refresh_due(p) and not self._state.release_sweeping(p):
+                    due_count += 1
+                    if due_count > 1:
+                        break
+            use_bulk = (
+                due_count > 1
+                and type(helper) is AsyncK8sHelper
+                and wp_list_key not in forbidden
+                and "get_sandbox_warmpool" not in helper.__dict__
+                and type(api) is client.CustomObjectsApi
+                and "list_namespaced_custom_object" not in api.__dict__
+                and "get_namespaced_custom_object" not in api.__dict__
+            )
+            refresh_lock = (
+                self._bulk_refresh_lock
+                if use_bulk
+                else self._credit_refresh_locks.setdefault(warmpool, asyncio.Lock())
+            )
         acquired_refresh = False
         acquired_slot = False
         try:
@@ -1285,6 +1530,73 @@ class AsyncSandboxBatch:
                     acquired_slot = True
             if not acquired_slot:
                 return
+            if use_bulk and wp_list_key not in getattr(helper, "_bulk_ext_list_forbidden", ()):
+                async with self._lock:
+                    remaining = remaining_if_due()
+                    due_seqs = {
+                        p: (self._warm_credit.seq(p), self._state.pool_release_seq(p))
+                        for p in self._checked_pools
+                        if self._warm_credit.refresh_due(p) and not self._state.release_sweeping(p)
+                    }
+                    due_seqs.setdefault(
+                        warmpool, (self._warm_credit.seq(warmpool), acquire_seq)
+                    )
+                if remaining <= 0:
+                    return
+                request_timeout = min(float(batch_utils.BATCH_REQUEST_TIMEOUT_SECONDS), remaining)
+                list_deadline = min(deadline, self._lease_expires_at)
+                fell_back_403 = False
+                try:
+                    async with asyncio.timeout(request_timeout):
+                        ready_map = await helper.list_sandbox_warmpools_ready(
+                            self.namespace,
+                            _request_timeout=request_timeout,
+                            deadline=list_deadline,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except ApiException as e:
+                    if e.status == 403:
+                        helper._bulk_ext_list_forbidden.add(wp_list_key)
+                        fell_back_403 = True
+                    else:
+                        now = time.monotonic()
+                        if now >= deadline or now >= self._lease_expires_at:
+                            return
+                        logger.debug(
+                            f"Batch '{self.batch_id}' failed to list warm pools in '{self.namespace}': {e}"
+                        )
+                        async with self._lock:
+                            if (
+                                self._state.pool_release_seq(warmpool) == acquire_seq
+                                and not self._state.release_sweeping(warmpool)
+                            ):
+                                self._warm_credit.record(warmpool, 0, seq=due_seqs[warmpool][0])
+                        return
+                except Exception as e:
+                    now = time.monotonic()
+                    if now >= deadline or now >= self._lease_expires_at:
+                        return
+                    logger.debug(
+                        f"Batch '{self.batch_id}' failed to list warm pools in '{self.namespace}': {e}"
+                    )
+                    async with self._lock:
+                        if (
+                            self._state.pool_release_seq(warmpool) == acquire_seq
+                            and not self._state.release_sweeping(warmpool)
+                        ):
+                            self._warm_credit.record(warmpool, 0, seq=due_seqs[warmpool][0])
+                    return
+                if not fell_back_403:
+                    async with self._lock:
+                        for p, (w_seq, r_seq) in due_seqs.items():
+                            if (
+                                self._state.pool_release_seq(p) == r_seq
+                                and not self._state.release_sweeping(p)
+                            ):
+                                self._warm_credit.record(p, ready_map.get(p, 0), seq=w_seq)
+                    return
+
             # Snapshot the pool sequence before GET so a refresh finishing after exhaust() cannot overwrite 0.
             async with self._lock:
                 remaining = remaining_if_due()
@@ -1294,7 +1606,7 @@ class AsyncSandboxBatch:
             request_timeout = min(float(batch_utils.BATCH_REQUEST_TIMEOUT_SECONDS), remaining)
             try:
                 async with asyncio.timeout(request_timeout):
-                    obj = await self._client.k8s_helper.get_sandbox_warmpool(
+                    obj = await helper.get_sandbox_warmpool(
                         warmpool, self.namespace, _request_timeout=request_timeout
                     )
                 ready = 0 if obj is None else batch_utils.warmpool_ready_replicas(obj)
@@ -1952,7 +2264,8 @@ class AsyncSandboxBatch:
                                 stale = self._pop_stale_connections([claim_name])
                             if watch_deletes:
                                 self._start_watch_deletes(watch_deletes)
-                            await self._close_connections(stale, "a watch event")
+                            if stale:
+                                await self._close_connections(stale, "a watch event")
                     if not got_event and time.monotonic() - watch_started < _SHORT_WATCH_SECONDS:
                         failures += 1
                         await asyncio.sleep(batch_utils.retry_delay(failures, None))
@@ -2517,6 +2830,7 @@ async def _precheck_pools(
     timeout: int | float | Callable[[], Awaitable[float]] = batch_utils.BATCH_REQUEST_TIMEOUT_SECONDS,
     *,
     max_concurrency: int = 1,
+    deadline: float | Callable[[], float] | None = None,
 ) -> dict[str, int]:
     """Checks that each warm pool and the SandboxTemplate it references exist, and returns each
     pool's Ready replica count.
@@ -2527,6 +2841,111 @@ async def _precheck_pools(
     """
     pools = list(dict.fromkeys(warmpools))
     checked_templates: set[str] = set()
+
+    wp_list_key = (namespace, WARMPOOL_PLURAL_NAME)
+    tp_list_key = (namespace, TEMPLATE_PLURAL_NAME)
+    forbidden = getattr(helper, "_bulk_ext_list_forbidden", ())
+    if (
+        len(pools) >= 4
+        and type(helper) is AsyncK8sHelper
+        and wp_list_key not in forbidden
+        and tp_list_key not in forbidden
+        and "get_sandbox_warmpool" not in helper.__dict__
+        and "get_sandbox_template" not in helper.__dict__
+    ):
+        await helper._ensure_initialized()
+        api = getattr(helper, "custom_objects_api", None)
+        if (
+            type(api) is client.CustomObjectsApi
+            and "list_namespaced_custom_object" not in api.__dict__
+            and "get_namespaced_custom_object" not in api.__dict__
+        ):
+            eff_deadline = deadline() if callable(deadline) else deadline
+            list_403 = False
+            wp_summaries: dict[str, tuple[int, str | None]] = {}
+            tpl_names: set[str] = set()
+            if max_concurrency >= 2:
+                t_wp = await timeout() if callable(timeout) else timeout
+                t_tp = await timeout() if callable(timeout) else timeout
+                outcomes = await asyncio.gather(
+                    helper.list_sandbox_warmpool_summaries(
+                        namespace, _request_timeout=t_wp, deadline=eff_deadline
+                    ),
+                    helper.list_sandbox_template_names(
+                        namespace, _request_timeout=t_tp, deadline=eff_deadline
+                    ),
+                    return_exceptions=True,
+                )
+                for key, out_item in zip((wp_list_key, tp_list_key), outcomes, strict=True):
+                    if isinstance(out_item, ApiException) and out_item.status == 403:
+                        helper._bulk_ext_list_forbidden.add(key)
+                        list_403 = True
+                for out_item in outcomes:
+                    if isinstance(out_item, BaseException) and not (
+                        isinstance(out_item, ApiException) and out_item.status == 403
+                    ):
+                        raise out_item
+                if not list_403:
+                    wp_summaries = cast(dict[str, tuple[int, str | None]], outcomes[0])
+                    tpl_names = cast(set[str], outcomes[1])
+            else:
+                try:
+                    t_wp = await timeout() if callable(timeout) else timeout
+                    wp_summaries = await helper.list_sandbox_warmpool_summaries(
+                        namespace, _request_timeout=t_wp, deadline=eff_deadline
+                    )
+                except ApiException as e:
+                    if e.status == 403:
+                        helper._bulk_ext_list_forbidden.add(wp_list_key)
+                        list_403 = True
+                    else:
+                        raise
+                if not list_403:
+                    try:
+                        eff_deadline = deadline() if callable(deadline) else deadline
+                        t_tp = await timeout() if callable(timeout) else timeout
+                        tpl_names = await helper.list_sandbox_template_names(
+                            namespace, _request_timeout=t_tp, deadline=eff_deadline
+                        )
+                    except ApiException as e:
+                        if e.status == 403:
+                            helper._bulk_ext_list_forbidden.add(tp_list_key)
+                            list_403 = True
+                        else:
+                            raise
+            if not list_403:
+                checked_templates.update(tpl_names)
+                bulk_ready: dict[str, int] = {}
+                for name in pools:
+                    if name in wp_summaries:
+                        rdy, template = wp_summaries[name]
+                    else:
+                        step_timeout = await timeout() if callable(timeout) else timeout
+                        warmpool = await helper.get_sandbox_warmpool(
+                            name, namespace, _request_timeout=step_timeout
+                        )
+                        if warmpool is None:
+                            raise SandboxWarmPoolNotFoundError(
+                                f"SandboxWarmPool '{name}' not found in namespace '{namespace}'"
+                            )
+                        rdy = batch_utils.warmpool_ready_replicas(warmpool)
+                        template = batch_utils.warmpool_template_name(warmpool)
+                    bulk_ready[name] = rdy
+                    if template is None:
+                        raise SandboxTemplateNotFoundError(
+                            f"SandboxWarmPool '{name}' does not reference a SandboxTemplate"
+                        )
+                    if template in checked_templates:
+                        continue
+                    step_timeout = await timeout() if callable(timeout) else timeout
+                    if await helper.get_sandbox_template(
+                        template, namespace, _request_timeout=step_timeout
+                    ) is None:
+                        raise SandboxTemplateNotFoundError(
+                            f"SandboxTemplate '{template}' not found in namespace '{namespace}'"
+                        )
+                    checked_templates.add(template)
+                return bulk_ready
 
     async def check_pool(name: str) -> int:
         step_timeout = await timeout() if callable(timeout) else timeout

@@ -216,12 +216,17 @@ func writeCRDKustomization(basesDir string) error {
 
 // writeResourcesKustomization writes a kustomization that only lists resources,
 // matching config/crd/kustomization.yaml. Image remaps belong on a parent
-// overlay that copy-k8s-config does not regenerate (config/default).
-func writeResourcesKustomization(path string, resources []string) error {
+// overlay that copy-k8s-config does not regenerate (config/default). Trailer
+// lines are written verbatim after the resource list so callers can document
+// optional resources.
+func writeResourcesKustomization(path string, resources []string, trailer ...string) error {
 	var buf bytes.Buffer
 	buf.WriteString("resources:\n")
 	for _, r := range resources {
 		fmt.Fprintf(&buf, "- %s\n", r)
+	}
+	for _, line := range trailer {
+		fmt.Fprintf(&buf, "%s\n", line)
 	}
 	return os.WriteFile(path, buf.Bytes(), 0o644)
 }
@@ -231,15 +236,24 @@ func writeResourcesKustomization(path string, resources []string) error {
 // that would drop comments and reorder keys.
 var nsDefaultRe = regexp.MustCompile(`(?m)^(\s*namespace:\s+)default\s*$`)
 
+// tokenReviewArgRe matches an uncommented --authz-mode=tokenreview argument in
+// the copied router Deployment.
+var tokenReviewArgRe = regexp.MustCompile(`(?m)^\s*-\s+--authz-mode=tokenreview\s*$`)
+
 func rewriteRouterNamespace(dir, namespace string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("read router dir %s: %w", dir, err)
 	}
+	// rbac-tokenreview.yaml is copied for reference. The resource list
+	// includes it when deployment.yaml enables --authz-mode=tokenreview, and
+	// otherwise lists it as a commented resource. networkpolicy.yaml is
+	// included — the OLM default ships a working policy.
 	excludeFromResources := map[string]bool{
 		"kustomization.yaml":    true,
 		"rbac-tokenreview.yaml": true,
 	}
+	tokenReview := false
 	resources := make([]string, 0, len(entries))
 	for _, e := range entries {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".yaml" {
@@ -250,6 +264,9 @@ func rewriteRouterNamespace(dir, namespace string) error {
 		if err != nil {
 			return fmt.Errorf("read %s: %w", e.Name(), err)
 		}
+		if e.Name() == "deployment.yaml" && tokenReviewArgRe.Match(data) {
+			tokenReview = true
+		}
 		data = nsDefaultRe.ReplaceAll(data, []byte("${1}"+namespace))
 		if err := os.WriteFile(path, data, 0o644); err != nil {
 			return fmt.Errorf("write %s: %w", e.Name(), err)
@@ -258,7 +275,18 @@ func rewriteRouterNamespace(dir, namespace string) error {
 			resources = append(resources, e.Name())
 		}
 	}
-	return writeResourcesKustomization(filepath.Join(dir, "kustomization.yaml"), resources)
+	if tokenReview {
+		resources = append(resources, "rbac-tokenreview.yaml")
+		return writeResourcesKustomization(filepath.Join(dir, "kustomization.yaml"), resources)
+	}
+	return writeResourcesKustomization(
+		filepath.Join(dir, "kustomization.yaml"),
+		resources,
+		"# rbac-tokenreview.yaml grants the router create on TokenReview and",
+		"# SubjectAccessReview. The sync tool adds it when deployment.yaml",
+		"# enables --authz-mode=tokenreview.",
+		"# - rbac-tokenreview.yaml",
+	)
 }
 
 func writeMultiDoc(path string, docs []map[string]any) error {

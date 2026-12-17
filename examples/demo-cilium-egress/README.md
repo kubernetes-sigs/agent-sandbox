@@ -261,17 +261,16 @@ version of this add-on left in `sandbox-demo`.
 > `sandbox-router-client` ServiceAccount and sends it. The script also sends a
 > token for another audience and expects `401`.
 >
-> TokenReview only authenticates the caller. The router does not check which
-> ServiceAccount the token belongs to or which sandbox the caller names. A token
-> with the `sandbox-router` audience from any ServiceAccount in any namespace
-> therefore reaches any sandbox Pod that the router can reach, on any port. Anyone
-> who can create ServiceAccount tokens, or Pods that mount a projected token, can
-> mint such a token. The remaining limits are the router's header validation and
-> its NetworkPolicy. The router refuses loopback, link-local, and multicast
-> addresses in `X-Sandbox-Pod-IP`. The NetworkPolicy lets the router connect to
-> Pods that carry the `agents.x-k8s.io/sandbox-name-hash` label in any namespace
-> on any TCP port. It also lets the router connect to any destination on port 53
-> and on TCP ports 443 and 6443, and to any Pod on TCP port 4317.
+> TokenReview establishes who the caller is. Target authorization, which is on
+> by default in `tokenreview` mode, then issues a `SubjectAccessReview` for
+> `get` on the Sandbox named by `X-Sandbox-ID` in `X-Sandbox-Namespace`. The
+> `sandbox-router-client` Role grants that permission only on
+> `sandbox-team-a` and `sandbox-team-b`; a token for any other Sandbox gets
+> `403`. The router resolves the authorized Sandbox to its Pod IP from the
+> informer cache and rejects `X-Sandbox-Pod-IP`, so a caller cannot redirect
+> the upstream. The router's NetworkPolicy still lets it reach port 53 and
+> TCP 443/6443, and any Pod on 4317; the router uses those for its own API
+> access and never forwards a caller-selected destination.
 >
 > The Gateway listener is plain HTTP, so the token crosses the internet
 > unencrypted. Use a throwaway demo cluster and tear it down when finished

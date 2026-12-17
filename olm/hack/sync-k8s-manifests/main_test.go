@@ -67,12 +67,15 @@ func TestRewriteRouterNamespaceResourceList(t *testing.T) {
 		!strings.Contains(text, "- networkpolicy.yaml\n") {
 		t.Fatalf("kustomization.yaml missing included resources:\n%s", text)
 	}
-	// rbac-tokenreview.yaml is copied for reference but stays out of the
-	// generated resource list: it grants system:auth-delegator, which is
-	// only needed when --authz-mode=tokenreview. networkpolicy.yaml is
-	// included — the OLM default ships a working policy.
-	if strings.Contains(text, "rbac-tokenreview.yaml") {
-		t.Fatalf("kustomization.yaml included excluded resources:\n%s", text)
+	// rbac-tokenreview.yaml is copied for reference and listed as a
+	// commented resource: it grants system:auth-delegator, which is only
+	// needed when --authz-mode=tokenreview. networkpolicy.yaml is included
+	// — the OLM default ships a working policy.
+	if strings.Contains(text, "\n- rbac-tokenreview.yaml\n") {
+		t.Fatalf("rbac-tokenreview.yaml must stay commented out:\n%s", text)
+	}
+	if !strings.Contains(text, "# - rbac-tokenreview.yaml\n") {
+		t.Fatalf("rbac-tokenreview.yaml should be present as a commented resource:\n%s", text)
 	}
 	if strings.Contains(text, "images:") {
 		t.Fatalf("generated kustomization.yaml must not pin images:\n%s", text)
@@ -83,6 +86,33 @@ func TestRewriteRouterNamespaceResourceList(t *testing.T) {
 	}
 	if !strings.Contains(string(rewritten), "namespace: agent-sandbox-system") {
 		t.Fatalf("deployment.yaml namespace not rewritten:\n%s", rewritten)
+	}
+}
+
+func TestRewriteRouterNamespaceAddsTokenReviewRBAC(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"deployment.yaml":       "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  namespace: default\nspec:\n  template:\n    spec:\n      containers:\n      - args:\n        - --authz-mode=tokenreview\n",
+		"rbac-tokenreview.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  namespace: default\n",
+		"service.yaml":          "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  namespace: default\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	if err := rewriteRouterNamespace(dir, "agent-sandbox-system"); err != nil {
+		t.Fatalf("rewriteRouterNamespace: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "kustomization.yaml"))
+	if err != nil {
+		t.Fatalf("read kustomization.yaml: %v", err)
+	}
+	text := string(got)
+	if !strings.Contains(text, "\n- rbac-tokenreview.yaml\n") {
+		t.Fatalf("tokenreview mode must include the auth-delegator binding:\n%s", text)
+	}
+	if strings.Contains(text, "# - rbac-tokenreview.yaml\n") {
+		t.Fatalf("included binding must not also be listed as commented:\n%s", text)
 	}
 }
 

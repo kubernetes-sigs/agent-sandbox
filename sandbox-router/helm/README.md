@@ -26,6 +26,8 @@ helm install sandbox-router ./sandbox-router/helm/ \
 
 This also binds the stock `system:auth-delegator` ClusterRole to the router ServiceAccount. The binding is rendered only in this mode, so default installs carry no TokenReview grant.
 
+In `tokenreview` mode the chart passes `--authz-tokenreview-require-token` and `--authz-tokenreview-authorize-target`. The `authz.tokenreview.*` values are commented out in `values.yaml`; the chart defaults both to `true`. The defaults reject tokenless requests and require the caller to `get` the target Sandbox; a valid token for a different tenant receives 403. Target authorization requires the Pod-IP cache, which the chart enables by default (`router.cacheEnabled: true`); with the cache off, the router refuses to start. Callers need `get` on `sandboxes.agents.x-k8s.io` in the target namespace. Set `authz.tokenreview.authorizeTarget=false` only for migration.
+
 ### TLS
 
 Create a Secret with `tls.crt` and `tls.key` (cert-manager is the typical source), then:
@@ -91,6 +93,8 @@ helm uninstall sandbox-router --namespace agent-sandbox-system
 | `router.pathRoutingPrefix` | Path prefix for callers that cannot set `X-Sandbox-*` headers | unset (disabled) |
 | `router.extraArgs` | Additional flags not listed above | `[]` |
 | `authz.mode` | `allow-all`, `tokenreview` or `scoped-token` | `allow-all` |
+| `authz.tokenreview.requireToken` | Reject requests without a Bearer token (tokenreview mode) | `true` |
+| `authz.tokenreview.authorizeTarget` | Require `get` on the target Sandbox (tokenreview mode) | `true` |
 | `tls.enabled` | Enable the HTTPS listener and mount the TLS Secret | `false` |
 | `tls.secretName` | Secret holding `tls.crt` and `tls.key` | `sandbox-router-tls` |
 | `tls.metricsSecureServing` | Serve `/metrics` over TLS with the same certificate. Requires `tls.enabled`, and sets `prometheus.io/scheme: https` on the Pod unless `podAnnotations` already sets one | `false` |

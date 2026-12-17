@@ -13,6 +13,9 @@
 # --authz-mode=tokenreview. Default installs use --authz-mode=allow-all and do
 # not need it.
 #
+# The subject namespace must match the router's ServiceAccount. Change it if
+# the router runs outside agent-sandbox-system.
+#
 #   kubectl apply -f sandbox-router/deploy/rbac.yaml
 #   kubectl apply -f sandbox-router/deploy/rbac-tokenreview.yaml  # only when tokenreview is on
 apiVersion: rbac.authorization.k8s.io/v1

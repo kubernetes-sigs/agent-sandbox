@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	yamlutil "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
@@ -236,9 +237,53 @@ func writeResourcesKustomization(path string, resources []string, trailer ...str
 // that would drop comments and reorder keys.
 var nsDefaultRe = regexp.MustCompile(`(?m)^(\s*namespace:\s+)default\s*$`)
 
-// tokenReviewArgRe matches an uncommented --authz-mode=tokenreview argument in
-// the copied router Deployment.
-var tokenReviewArgRe = regexp.MustCompile(`(?m)^\s*-\s+--authz-mode=tokenreview\s*$`)
+// deploymentEnablesTokenReview reports whether the router Deployment starts
+// with --authz-mode=tokenreview. Parsing the arguments, rather than matching
+// their YAML spelling, accepts quoted values, trailing comments, and the
+// separate-argument form (-authz-mode tokenreview).
+func deploymentEnablesTokenReview(data []byte) (bool, error) {
+	var dep struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Containers []struct {
+						Args []string `json:"args"`
+					} `json:"containers"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal(data, &dep); err != nil {
+		return false, err
+	}
+	for _, c := range dep.Spec.Template.Spec.Containers {
+		if authzModeFromArgs(c.Args) == "tokenreview" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// authzModeFromArgs returns the effective --authz-mode value. The flag package
+// uses the last occurrence, so repeated flags resolve the same way here.
+func authzModeFromArgs(args []string) string {
+	mode := ""
+	for i := 0; i < len(args); i++ {
+		name, value, hasValue := strings.Cut(args[i], "=")
+		if name != "--authz-mode" && name != "-authz-mode" {
+			continue
+		}
+		if !hasValue {
+			if i+1 >= len(args) {
+				continue
+			}
+			i++
+			value = args[i]
+		}
+		mode = value
+	}
+	return mode
+}
 
 func rewriteRouterNamespace(dir, namespace string) error {
 	entries, err := os.ReadDir(dir)
@@ -264,8 +309,12 @@ func rewriteRouterNamespace(dir, namespace string) error {
 		if err != nil {
 			return fmt.Errorf("read %s: %w", e.Name(), err)
 		}
-		if e.Name() == "deployment.yaml" && tokenReviewArgRe.Match(data) {
-			tokenReview = true
+		if e.Name() == "deployment.yaml" {
+			enabled, err := deploymentEnablesTokenReview(data)
+			if err != nil {
+				return fmt.Errorf("parse %s: %w", e.Name(), err)
+			}
+			tokenReview = enabled
 		}
 		data = nsDefaultRe.ReplaceAll(data, []byte("${1}"+namespace))
 		if err := os.WriteFile(path, data, 0o644); err != nil {

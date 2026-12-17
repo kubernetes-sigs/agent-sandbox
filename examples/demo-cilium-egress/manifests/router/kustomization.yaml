@@ -31,6 +31,9 @@ patches:
       value: --authz-tokenreview-require-token=true
     - op: add
       path: /spec/template/spec/containers/0/args/-
+      value: --authz-tokenreview-authorize-target=true
+    - op: add
+      path: /spec/template/spec/containers/0/args/-
       value: --authz-tokenreview-audiences=sandbox-router
 - target:
     group: networking.k8s.io

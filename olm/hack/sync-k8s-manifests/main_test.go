@@ -90,29 +90,48 @@ func TestRewriteRouterNamespaceResourceList(t *testing.T) {
 }
 
 func TestRewriteRouterNamespaceAddsTokenReviewRBAC(t *testing.T) {
-	dir := t.TempDir()
-	for name, body := range map[string]string{
-		"deployment.yaml":       "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  namespace: default\nspec:\n  template:\n    spec:\n      containers:\n      - args:\n        - --authz-mode=tokenreview\n",
-		"rbac-tokenreview.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  namespace: default\n",
-		"service.yaml":          "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  namespace: default\n",
+	for _, tc := range []struct {
+		name string
+		args string
+		want bool
+	}{
+		{name: "plain", args: "        - --authz-mode=tokenreview\n", want: true},
+		{name: "quoted", args: "        - '--authz-mode=tokenreview'\n", want: true},
+		{name: "trailing comment", args: "        - --authz-mode=tokenreview # explicit\n", want: true},
+		{name: "separate argument", args: "        - --authz-mode\n        - tokenreview\n", want: true},
+		{name: "commented out", args: "        # - --authz-mode=tokenreview\n", want: false},
+		{name: "allow-all", args: "        - --authz-mode=allow-all\n", want: false},
+		{name: "last flag wins", args: "        - --authz-mode=tokenreview\n        - --authz-mode=allow-all\n", want: false},
 	} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
-			t.Fatalf("write %s: %v", name, err)
-		}
-	}
-	if err := rewriteRouterNamespace(dir, "agent-sandbox-system"); err != nil {
-		t.Fatalf("rewriteRouterNamespace: %v", err)
-	}
-	got, err := os.ReadFile(filepath.Join(dir, "kustomization.yaml"))
-	if err != nil {
-		t.Fatalf("read kustomization.yaml: %v", err)
-	}
-	text := string(got)
-	if !strings.Contains(text, "\n- rbac-tokenreview.yaml\n") {
-		t.Fatalf("tokenreview mode must include the auth-delegator binding:\n%s", text)
-	}
-	if strings.Contains(text, "# - rbac-tokenreview.yaml\n") {
-		t.Fatalf("included binding must not also be listed as commented:\n%s", text)
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			body := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  namespace: default\nspec:\n  template:\n    spec:\n      containers:\n      - args:\n" + tc.args
+			for name, content := range map[string]string{
+				"deployment.yaml":       body,
+				"rbac-tokenreview.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  namespace: default\n",
+				"service.yaml":          "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  namespace: default\n",
+			} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+					t.Fatalf("write %s: %v", name, err)
+				}
+			}
+			if err := rewriteRouterNamespace(dir, "agent-sandbox-system"); err != nil {
+				t.Fatalf("rewriteRouterNamespace: %v", err)
+			}
+			got, err := os.ReadFile(filepath.Join(dir, "kustomization.yaml"))
+			if err != nil {
+				t.Fatalf("read kustomization.yaml: %v", err)
+			}
+			text := string(got)
+			included := strings.Contains(text, "\n- rbac-tokenreview.yaml\n")
+			commented := strings.Contains(text, "# - rbac-tokenreview.yaml\n")
+			if included != tc.want {
+				t.Fatalf("binding included = %v, want %v:\n%s", included, tc.want, text)
+			}
+			if commented == tc.want {
+				t.Fatalf("binding commented = %v, want %v:\n%s", commented, !tc.want, text)
+			}
+		})
 	}
 }
 

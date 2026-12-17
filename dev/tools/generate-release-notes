@@ -435,9 +435,19 @@ def collect_release_signals(prev_tag, current_tag, commits):
         }
     )
     if crd_files:
+        # Helm never updates files under crds/, but most CRD changes are
+        # additive and don't block a Helm upgrade. Spell out when a change
+        # needs Action Required instead of implying that every change does.
         signals.append(
-            "CRD schema files changed (Helm users must apply updated CRDs manually): "
+            "CRD schema files changed: "
             + ", ".join(crd_files)
+            + ". Helm does not update CRDs on `helm upgrade`, so Helm users get "
+            "these changes only after running `kubectl apply -f helm/crds/` from "
+            "the release tag. This is an Action Required item only if the new "
+            "controller depends on the updated CRDs (for example, removed or "
+            "renamed fields, tightened validation, changed defaults, or a new "
+            "storage version). For new optional fields or printer columns, add a "
+            "short Helm note to the related Highlights bullet instead."
         )
 
     if prev_tag:
@@ -721,9 +731,11 @@ def build_prompt(
   - Distinguish documented snippets in `README.md` from actual manifest changes.
   - Distinguish `sandboxd` REST `/v1/files/...` changes from gRPC changes.
   - Do not claim isolation or security guarantees (such as "isolated") unless the diff actually enforces them (for example via a `NetworkPolicy` or authentication).
-  - Note minimum server/runtime versions (e.g., `sandboxd` `{tag}+`, `sandbox-router` `v1.0.9+`), upgrade ordering, or manual CRD apply requirements for Helm users whenever relevant.
+  - Note minimum server/runtime versions (e.g., `sandboxd` `{tag}+`, `sandbox-router` `v1.0.9+`) and upgrade ordering whenever relevant.
+  - For Helm users, the only CRD update command is `kubectl apply -f helm/crds/` from the release tag. Never tell Helm users to apply `sandbox.yaml`, `extensions.yaml`, or `sandbox-with-extensions.yaml`. Those release assets are the full kustomize install (Namespace, controller Deployment, RBAC) and conflict with a Helm release.
   - Do not inflate `docs-only`, `tests-only`, `ci-or-tooling-only`, or `bot-dependency-update` commits into runtime features. Omit routine test cleanups and bot dependency bumps from Highlights.
-- **Check for Action Required items beyond labels:** Inspect both the `Breaking Changes` list and all diffs for breaking changes, changed defaults affecting existing deployments, removed exported symbols, or incompatible wire/error behavior. Only include `### ⚠️ Action Required` if real user action is needed on upgrade.
+- **Describe only what the release changes:** A diff shows moved or refactored code as added lines. Before you call a behavior, error mapping, flag, or field new, added, or fixed, make sure the previous release did not already have it.
+- **Check for Action Required items beyond labels:** Inspect both the `Breaking Changes` list and all diffs for breaking changes, changed defaults affecting existing deployments, removed exported symbols, or incompatible wire/error behavior. Only include `### ⚠️ Action Required` if real user action is needed on upgrade. New optional CRD fields and new printer columns are not Action Required items on their own.
 - **Include real PR numbers** (`(#123)`) from the input records. Never invent PR numbers.
 
 **Style rules:**

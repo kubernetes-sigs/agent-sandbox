@@ -143,6 +143,26 @@ class CommitClassificationAndSignalsTest(unittest.TestCase):
             generate_release_notes.parse_helm_chart_version_change("no version change")
         )
 
+    def test_crd_signal_names_helm_command_and_does_not_require_action(self):
+        commits = [
+            {"files": ["helm/crds/agents.x-k8s.io_sandboxes.yaml", "api/v1beta1/x.go"]},
+            {"files": ["k8s/crds/agents.x-k8s.io_sandboxes.yaml"]},
+        ]
+        # prev_tag=None skips the helm/Chart.yaml diff, so no git call runs.
+        signals = generate_release_notes.collect_release_signals(None, "v1.2.3", commits)
+        self.assertEqual(len(signals), 1)
+        signal = signals[0]
+        self.assertIn("agents.x-k8s.io_sandboxes.yaml", signal)
+        self.assertIn("kubectl apply -f helm/crds/", signal)
+        self.assertNotIn("must apply", signal)
+        self.assertNotIn("sandbox-with-extensions.yaml", signal)
+
+    def test_no_crd_signal_without_crd_changes(self):
+        commits = [{"files": ["api/v1beta1/x.go", "docs/api.md"]}]
+        self.assertEqual(
+            generate_release_notes.collect_release_signals(None, "v1.2.3", commits), []
+        )
+
     def test_truncate_text_on_newline(self):
         text = "line1\nline2\nline3\nline4\n" + ("x" * 100)
         truncated = generate_release_notes.truncate_text(text, 60)

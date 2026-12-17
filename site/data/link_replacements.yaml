@@ -24,59 +24,14 @@ replacements:
     replacement: '](/docs/use-cases/examples/code-interpreter-agent-on-adk/)'
     description: "Code interpreter agent on ADK example to docs page"
 
-  # Agentic-sandbox-client Python SDK (relative paths) - redirect to GitHub
-  - pattern: '\]\(\.\./\.\./clients/python/agentic-sandbox-client/\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/)'
-    description: "Agentic-sandbox-client relative path to GitHub"
-
   - pattern: '\]\(\.\./composing-sandbox-nw-policies/\)'
     replacement: '](/docs/use-cases/examples/composing-sandbox-nw-policies/)'
     description: "DeerFlow example link to composing-sandbox-nw-policies docs page"
-
-  # deepagents README - integration package to GitHub
-  - pattern: '\]\(\.\./\.\./clients/integrations/deepagents\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/integrations/deepagents/)'
-    description: "DeepAgents example integration link to GitHub"
 
   # JupyterLab installation guide - specific to experiment.md
   - pattern: '\]\(\./README\.md\)'
     replacement: '](/docs/use-cases/examples/jupyterlab/)'
     description: "JupyterLab README to docs page"
-
-  # Installation section from getting started
-  - pattern: '\]\(/README\.md/#installation\)'
-    replacement: '](/docs/getting_started/overview/#installation)'
-    description: "Root README installation to docs/getting_started/overview"
-
-  # Agent sandbox router - redirect to GitHub
-  - pattern: '\]\(/clients/python/agentic-sandbox-client/README\.md(#[^)]+)\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/README.md$1)'
-    description: "Agent sandbox router README to GitHub"
-
-  # Sandbox-router README - redirect to GitHub
-  - pattern: '\]\(sandbox-router/README\.md(#[^)]+)?\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/README.md$1)'
-    description: "Sandbox-router README to GitHub"
-
-  # test_client.py - redirect to GitHub
-  - pattern: '\]\(test_client\.py\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/test_client.py)'
-    description: "test_client.py to GitHub"
-
-  # Python-runtime-sandbox README (absolute repo path) - redirect to /docs/runtime-templates/python/
-  - pattern: '\]\(/examples/python-runtime-sandbox/README\.md\)'
-    replacement: '](/docs/runtime-templates/python/)'
-    description: "Python runtime sandbox README absolute path to docs page"
-
-  # Python-runtime-sandbox (relative path 3 levels up) - redirect to /docs/runtime-templates/python/
-  - pattern: '\]\(\.\./\.\./\.\./examples/python-runtime-sandbox/\)'
-    replacement: '](/docs/runtime-templates/python/)'
-    description: "Python runtime sandbox to docs page"
-
-  # Python SDK README (absolute repo path, no anchor) - redirect to /docs/python-client/
-  - pattern: '\]\(/clients/python/agentic-sandbox-client/README\.md\)'
-    replacement: '](/docs/python-client/)'
-    description: "Python SDK README absolute path (no anchor) to docs page"
 
   # TypeScript client links
   - pattern: '\]\(\.\./\.\./go/README\.md\)'
@@ -87,24 +42,12 @@ replacements:
     replacement: '](/docs/python-client/)'
     description: "TypeScript client link to Python client docs page"
 
-  - pattern: '\]\(src/gke-extensions/snapshots/\)'
-    replacement: '](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/typescript/agentic-sandbox-client/src/gke-extensions/snapshots/)'
-    description: "TypeScript client GKE snapshots module to GitHub"
-
   # managed-agents collection: the child README links to its parent
   # collection README via a path-specific form (../../managed-agents/README.md
   # rather than ../README.md) so this rule cannot capture other READMEs.
   - pattern: '\]\(\.\./\.\./managed-agents/README\.md(#[^)]+)?\)'
     replacement: '](/docs/use-cases/examples/managed-agents/$1)'
     description: "managed-agents parent README to its docs page"
-
-  # Generic relative README.md links (must come after specific rules)
-
-  - pattern: '\]\(README\.md(#[^)]+)?\)'
-    replacement: null  # Will be dynamically replaced with current section path
-    description: "Generic README links to current section"
-    dynamic: true
-
 
   # Generic ../../README.md or ../../INSTALL.md links
   - pattern: '\]\(\.\.\/\.\./(README|INSTALL)\.md(#[^)]+)?\)'

@@ -39,20 +39,26 @@
 {{- end -}}
 {{- $sourceDir := path.Dir $sourcePath -}}
 
-{{/* Explicit rules above take precedence over source-relative GitHub links. */}}
-{{- range findRESubmatch `\]\((<[^>\n]+>|[^[:space:]<>)]+)([^)\n]*)\)` $content -}}
-  {{- $rawTarget := index . 1 -}}
-  {{- $target := strings.TrimSuffix ">" (strings.TrimPrefix "<" $rawTarget) -}}
-  {{- if not (findRE `^([a-zA-Z][a-zA-Z0-9+.-]*:|/|#)` $target) -}}
-    {{- $linkPath := replaceRE `[?#].*$` "" $target -}}
-    {{- $suffix := strings.TrimPrefix $linkPath $target -}}
-    {{- $repoPath := path.Join $sourceDir $linkPath -}}
-    {{- $kind := "blob" -}}
-    {{- if strings.HasSuffix $linkPath "/" -}}
-      {{- $kind = "tree" -}}
+{{/* Rewrite images first so a normal link to the same file cannot change its src. */}}
+{{- range slice true false -}}
+  {{- $images := . -}}
+  {{- range findRESubmatch `(!\[[^\]\n]*)?\]\((<[^>\n]+>|[^[:space:]<>)]+)([^)\n]*)\)` $content -}}
+    {{- $imageLabel := index . 1 -}}
+    {{- $rawTarget := index . 2 -}}
+    {{- $target := strings.TrimSuffix ">" (strings.TrimPrefix "<" $rawTarget) -}}
+    {{- if and (eq (ne $imageLabel "") $images) (not (findRE `^([a-zA-Z][a-zA-Z0-9+.-]*:|/|#)` $target)) -}}
+      {{- $linkPath := replaceRE `[?#].*$` "" $target -}}
+      {{- $suffix := strings.TrimPrefix $linkPath $target -}}
+      {{- $repoPath := path.Join $sourceDir $linkPath -}}
+      {{- $kind := "blob" -}}
+      {{- if $images -}}
+        {{- $kind = "raw" -}}
+      {{- else if strings.HasSuffix $linkPath "/" -}}
+        {{- $kind = "tree" -}}
+      {{- end -}}
+      {{- $url := printf "https://github.com/kubernetes-sigs/agent-sandbox/%s/main/%s%s" $kind $repoPath $suffix -}}
+      {{- $content = replace $content (index . 0) (printf "%s](%s%s)" $imageLabel (replace $rawTarget $target $url) (index . 3)) -}}
     {{- end -}}
-    {{- $url := printf "https://github.com/kubernetes-sigs/agent-sandbox/%s/main/%s%s" $kind $repoPath $suffix -}}
-    {{- $content = replace $content (index . 0) (printf "](%s%s)" (replace $rawTarget $target $url) (index . 2)) -}}
   {{- end -}}
 {{- end -}}
 

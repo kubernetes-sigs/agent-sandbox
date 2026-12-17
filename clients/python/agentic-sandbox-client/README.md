@@ -724,6 +724,37 @@ sandbox = client.create_sandbox(
 
 The volume claim templates are validated against the warmpool template's policy and rules (e.g., whether custom volume claims are allowed or if overrides are permitted).
 
+#### Expand an existing workspace volume
+
+Call `expand_volume()` on a handle returned by `create_sandbox()` or
+`get_sandbox()`. Pass the volume claim template name and an absolute
+Kubernetes storage quantity to expand the existing PVC created from that
+template.
+
+```python
+result = sandbox.expand_volume("my-volume", "2Gi")
+print(result.requested_capacity, result.observed_capacity, result.is_complete())
+```
+
+With `AsyncSandboxClient`, call `await sandbox.expand_volume("my-volume", "2Gi")`.
+The caller needs Kubernetes permission to get the Sandbox and get and patch its
+PVC. Kubernetes RBAC cannot scope `patch` on `persistentvolumeclaims` to PVCs
+owned by a Sandbox, so granting it lets the caller patch any PVC in the
+namespace unless the Role restricts `resourceNames`. Grant it narrowly. The
+StorageClass must allow volume expansion and the storage driver must support it.
+The driver and filesystem determine whether the volume can grow while the Pod is
+running.
+
+Kubernetes expands the volume asynchronously. Call the method again with the
+same target to read progress without another update. A smaller target also
+returns the current request without shrinking the volume. The result includes
+the observed capacity when available, the resize status, and PVC conditions.
+
+`expand_volume()` expands the existing PVC. A replacement Pod that mounts the
+same PVC keeps the expanded capacity. If the PVC itself is deleted and
+recreated, the controller uses the storage request in
+`Sandbox.spec.volumeClaimTemplates` for the new claim.
+
 ### 13. Startup Latency: How the SDK Waits for Readiness
 
 `create_sandbox()` is fully **watch-based** — it never polls the Kubernetes

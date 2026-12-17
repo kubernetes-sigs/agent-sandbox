@@ -21,6 +21,7 @@ import {
   CLAIM_PLURAL_NAME,
   CLEANUP_TIMEOUT_MS,
   CLIENT_REQUEST_TIME_ANNOTATION,
+  CREATED_BY_LABEL,
   POD_NAME_ANNOTATION,
   SANDBOX_API_GROUP,
   SANDBOX_API_VERSION,
@@ -1536,7 +1537,7 @@ export class SandboxClient {
           name: claimName,
           namespace,
           annotations,
-          ...(labels ? { labels } : {}),
+          labels: { ...labels, [CREATED_BY_LABEL]: "typescript-client" },
         },
         spec: {
           warmPoolRef: { name: warmpool },

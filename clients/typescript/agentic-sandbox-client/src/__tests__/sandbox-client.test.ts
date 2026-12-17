@@ -501,6 +501,35 @@ describe("SandboxClient (registry)", () => {
       expect(Date.parse(stamped)).toBeGreaterThanOrEqual(before);
     });
 
+    it("labels the claim as created by the TypeScript client", async () => {
+      mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
+      mockSandboxReadyFlow("my-sandbox", "my-pod-0");
+
+      const client = new SandboxClient();
+      await client.createSandbox("test-template", "default");
+
+      const body = mockCreateNamespacedCustomObject.mock.calls[0][0].body;
+      expect(body.metadata.labels).toEqual({
+        "agents.x-k8s.io/created-by": "typescript-client",
+      });
+    });
+
+    it("does not let caller labels override the created-by label", async () => {
+      mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
+      mockSandboxReadyFlow("my-sandbox", "my-pod-0");
+
+      const client = new SandboxClient();
+      await client.createSandbox("test-template", "default", {
+        labels: { team: "infra", "agents.x-k8s.io/created-by": "someone-else" },
+      });
+
+      const body = mockCreateNamespacedCustomObject.mock.calls[0][0].body;
+      expect(body.metadata.labels).toEqual({
+        team: "infra",
+        "agents.x-k8s.io/created-by": "typescript-client",
+      });
+    });
+
     it("uses default namespace from client options", async () => {
       mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
       mockSandboxReadyFlow("sandbox-ns");
@@ -540,6 +569,7 @@ describe("SandboxClient (registry)", () => {
       expect(createArgs.body.metadata.labels).toEqual({
         env: "test",
         team: "infra",
+        "agents.x-k8s.io/created-by": "typescript-client",
       });
     });
 
@@ -555,7 +585,10 @@ describe("SandboxClient (registry)", () => {
       });
 
       const createArgs = mockCreateNamespacedCustomObject.mock.calls[0][0];
-      expect(createArgs.body.metadata.labels).toEqual({ team: "infra" });
+      expect(createArgs.body.metadata.labels).toEqual({
+        team: "infra",
+        "agents.x-k8s.io/created-by": "typescript-client",
+      });
       expect(createArgs.body.spec).toEqual({
         warmPoolRef: { name: "tpl" },
         additionalPodMetadata: {
@@ -752,7 +785,10 @@ describe("SandboxClient (registry)", () => {
 
         const createArgs = mockCreateNamespacedCustomObject.mock.calls[0][0];
         expect(createArgs.namespace).toBe("prod");
-        expect(createArgs.body.metadata.labels).toEqual({ team: "infra" });
+        expect(createArgs.body.metadata.labels).toEqual({
+          team: "infra",
+          "agents.x-k8s.io/created-by": "typescript-client",
+        });
         expect(createArgs.body.spec).toEqual({
           warmPoolRef: { name: "tpl" },
           lifecycle: {

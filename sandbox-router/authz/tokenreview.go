@@ -347,6 +347,7 @@ func (a *TokenReviewAuthorizer) decideTargetAccess(ctx context.Context, token st
 	sar := &authorizationv1.SubjectAccessReview{
 		Spec: authorizationv1.SubjectAccessReviewSpec{
 			User:   d.user.Username,
+			UID:    d.user.UID,
 			Groups: d.user.Groups,
 			Extra:  subjectAccessReviewExtra(d.user.Extra),
 			ResourceAttributes: &authorizationv1.ResourceAttributes{

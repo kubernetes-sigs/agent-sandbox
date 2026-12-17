@@ -408,6 +408,9 @@ func TestTokenReview_AuthorizeTargetAllowed(t *testing.T) {
 	if seen.Spec.User != "alice@example.com" {
 		t.Fatalf("SAR user = %q", seen.Spec.User)
 	}
+	if seen.Spec.UID != "uid-1" {
+		t.Fatalf("SAR UID = %q", seen.Spec.UID)
+	}
 	if len(seen.Spec.Groups) != 2 || seen.Spec.Groups[0] != "team-a" {
 		t.Fatalf("SAR groups = %v", seen.Spec.Groups)
 	}

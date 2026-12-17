@@ -3,3 +3,5 @@ metrics:
     enabled: true
   prometheusRule:
     enabled: true
+service:
+  appProtocol: http

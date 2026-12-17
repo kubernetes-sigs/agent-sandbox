@@ -337,7 +337,9 @@ class TestSandbox(unittest.TestCase):
         }
         # Verify it returns correct parsed hash
         self.assertEqual(self.sandbox.get_sandbox_name_hash(), "abc12345")
-        self.mock_k8s_helper.get_sandbox.assert_called_once_with(self.sandbox_id, self.namespace)
+        self.mock_k8s_helper.get_sandbox.assert_called_once_with(
+            self.sandbox_id, self.namespace, _request_timeout=None
+        )
 
     def test_get_sandbox_name_hash_returns_none_when_selector_missing(self):
         """Tests that get_sandbox_name_hash returns None when status.selector is missing."""
@@ -345,7 +347,9 @@ class TestSandbox(unittest.TestCase):
             "status": {}
         }
         self.assertIsNone(self.sandbox.get_sandbox_name_hash())
-        self.mock_k8s_helper.get_sandbox.assert_called_once_with(self.sandbox_id, self.namespace)
+        self.mock_k8s_helper.get_sandbox.assert_called_once_with(
+            self.sandbox_id, self.namespace, _request_timeout=None
+        )
 
     def test_get_sandbox_name_hash_with_combined_selector(self):
         self.mock_k8s_helper.get_sandbox.return_value = {
@@ -354,7 +358,9 @@ class TestSandbox(unittest.TestCase):
         }
         self.assertEqual(self.sandbox.get_sandbox_name_hash(), "004575dd")
         self.assertEqual(self.sandbox.get_sandbox_name_hash(), "004575dd")
-        self.mock_k8s_helper.get_sandbox.assert_called_once_with(self.sandbox_id, self.namespace)
+        self.mock_k8s_helper.get_sandbox.assert_called_once_with(
+            self.sandbox_id, self.namespace, _request_timeout=None
+        )
 
 
     def test_get_sandbox_name_hash_caching(self):
@@ -371,6 +377,16 @@ class TestSandbox(unittest.TestCase):
         self.mock_k8s_helper.get_sandbox.reset_mock()
         self.assertEqual(self.sandbox.get_sandbox_name_hash(), "mycachedhash")
         self.mock_k8s_helper.get_sandbox.assert_not_called()
+
+    def test_get_sandbox_name_hash_forwards_request_timeout(self):
+        self.sandbox._sandbox_name_hash = None
+        self.mock_k8s_helper.get_sandbox.return_value = {
+            "status": {"selector": "agents.x-k8s.io/sandbox-name-hash=abc12345"}
+        }
+        self.assertEqual(self.sandbox.get_sandbox_name_hash(request_timeout=7), "abc12345")
+        self.mock_k8s_helper.get_sandbox.assert_called_once_with(
+            self.sandbox_id, self.namespace, _request_timeout=7
+        )
 
     def test_get_pod_ip(self):
         """Tests that get_pod_ip returns the pod IP when present."""

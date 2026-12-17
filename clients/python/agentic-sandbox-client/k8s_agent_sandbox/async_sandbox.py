@@ -187,13 +187,15 @@ class AsyncSandbox:
             get_service_fqdn=self.get_service_fqdn,
         )
 
-    async def get_pod_name(self) -> str:
+    async def get_pod_name(self, request_timeout: int | None = None) -> str:
         """Fetches the Sandbox object from Kubernetes and retrieves its current pod name."""
         if self._pod_name is not None:
             return self._pod_name
 
         sandbox_object = (
-            await self.k8s_helper.get_sandbox(self.sandbox_id, self.namespace) or {}
+            await self.k8s_helper.get_sandbox(
+                self.sandbox_id, self.namespace, _request_timeout=request_timeout
+            ) or {}
         )
         metadata = sandbox_object.get("metadata") or {}
         annotations = metadata.get("annotations") or {}
@@ -201,14 +203,18 @@ class AsyncSandbox:
         self._pod_name = pod_name if pod_name else self.sandbox_id
         return self._pod_name
 
-    async def get_sandbox_name_hash(self) -> str | None:
+    async def get_sandbox_name_hash(self, request_timeout: int | None = None) -> str | None:
         """Fetches the Sandbox object from Kubernetes and retrieves its name hash from selector.
         Caches the result to avoid repeated API calls.
         """
         if self._sandbox_name_hash is not None:
             return self._sandbox_name_hash
 
-        sandbox_object = await self.k8s_helper.get_sandbox(self.sandbox_id, self.namespace) or {}
+        sandbox_object = (
+            await self.k8s_helper.get_sandbox(
+                self.sandbox_id, self.namespace, _request_timeout=request_timeout
+            ) or {}
+        )
         sandbox_name_hash = extract_sandbox_name_hash(sandbox_object)
         if sandbox_name_hash:
             self._sandbox_name_hash = sandbox_name_hash

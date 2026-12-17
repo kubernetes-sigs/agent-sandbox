@@ -71,7 +71,9 @@ whose failure output you have not read.
 
 - Branch `flake-fix/issue-<n>`, one issue per branch/PR.
 - Commit style matches recent history (e.g. `fix(e2e): wait for sandbox ready
-  in TestFoo (#<n>)`).
+  in TestFoo`). Omit `(#<n>)`, closing keywords, and `@mentions` from commit
+  messages so Prow does not apply `do-not-merge/invalid-commit-message`; keep
+  `Fixes #<n>` in the PR body.
 - PR body: `Fixes #<n>`, the diagnosis in two or three sentences, and the
   before/after stress-run evidence (command + result).
 - If the fix is a revert-worthy product bug rather than a test bug, say so on

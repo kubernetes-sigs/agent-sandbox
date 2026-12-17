@@ -24,9 +24,9 @@ replacements:
     replacement: '](/docs/use-cases/examples/code-interpreter-agent-on-adk/)'
     description: "Code interpreter agent on ADK example to docs page"
 
-  - pattern: '\]\(\.\./composing-sandbox-nw-policies/\)'
+  - pattern: '\]\(\.\./\.\./\.\./examples/composing-sandbox-nw-policies/\)'
     replacement: '](/docs/use-cases/examples/composing-sandbox-nw-policies/)'
-    description: "DeerFlow example link to composing-sandbox-nw-policies docs page"
+    description: "DeerFlow integration link to composing-sandbox-nw-policies docs page"
 
   # JupyterLab installation guide - specific to experiment.md
   - pattern: '\]\(\./README\.md\)'

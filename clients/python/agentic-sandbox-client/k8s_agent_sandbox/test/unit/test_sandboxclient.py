@@ -254,9 +254,20 @@ class TestSandboxClient(unittest.TestCase):
         
         self.client.delete_sandbox("test-claim", "test-namespace")
         
-        mock_sandbox.terminate.assert_called_once()
+        mock_sandbox.terminate.assert_called_once_with()
         self.assertNotIn(("test-namespace", "test-claim"), self.client._active_connection_sandboxes)
         self.mock_k8s_helper.delete_sandbox_claim.assert_not_called()
+
+    def test_delete_sandbox_keeps_replacement_handle(self):
+        key = ("test-namespace", "test-claim")
+        replacement = MagicMock()
+        mock_sandbox = MagicMock()
+        mock_sandbox.terminate.side_effect = lambda: self.client._active_connection_sandboxes.__setitem__(key, replacement)
+        self.client._active_connection_sandboxes[key] = mock_sandbox
+
+        self.client.delete_sandbox("test-claim", "test-namespace")
+
+        self.assertIs(self.client._active_connection_sandboxes[key], replacement)
 
     def test_delete_sandbox_not_in_registry_success(self):
         with patch.object(self.client, '_delete_claim') as mock_delete_claim:
@@ -298,6 +309,16 @@ class TestSandboxClient(unittest.TestCase):
         # Caller-owned claims keep their Claim and only lose the connection.
         explicit.terminate.assert_not_called()
         explicit.close_connection.assert_called_once()
+
+    def test_wait_for_termination_is_passed_to_new_handles(self):
+        self.client._wait_for_termination = True
+        self.client._termination_timeout = 30
+
+        self.assertEqual(
+            self.client._handle_options(), {"wait_for_termination": True, "termination_timeout": 30})
+
+    def test_handle_options_leave_out_defaults(self):
+        self.assertEqual(self.client._handle_options(), {})
 
     def test_context_manager_cleans_up_on_exception(self):
         automatic, _ = self._track_sandboxes()

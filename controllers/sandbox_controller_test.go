@@ -10013,6 +10013,13 @@ func newNetworkPolicyTestReconciler(t *testing.T, sandbox *sandboxv1beta1.Sandbo
 	}
 }
 
+func networkPolicyKey(sandbox *sandboxv1beta1.Sandbox) types.NamespacedName {
+	return types.NamespacedName{
+		Name:      sandboxNetworkPolicyName(sandbox.Name, NameHash(sandbox.Name)),
+		Namespace: sandbox.Namespace,
+	}
+}
+
 func TestReconcileNetworkPolicyAllowsOnlyRouter(t *testing.T) {
 	sandbox := newNetworkPolicyTestSandbox()
 	r := newNetworkPolicyTestReconciler(t, sandbox)
@@ -10021,7 +10028,7 @@ func TestReconcileNetworkPolicyAllowsOnlyRouter(t *testing.T) {
 	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
 
 	np := &networkingv1.NetworkPolicy{}
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), np))
+	require.NoError(t, r.Get(t.Context(), networkPolicyKey(sandbox), np))
 	require.True(t, metav1.IsControlledBy(np, sandbox), "the Sandbox must own the policy so it is garbage collected")
 	require.Equal(t, nameHash, np.Labels[sandboxv1beta1.SandboxNameHashLabel])
 	require.Equal(t, map[string]string{
@@ -10049,7 +10056,7 @@ func TestReconcileNetworkPolicySkipsTemplateBackedSandbox(t *testing.T) {
 
 	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, NameHash(sandbox.Name)))
 
-	err := r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), &networkingv1.NetworkPolicy{})
+	err := r.Get(t.Context(), networkPolicyKey(sandbox), &networkingv1.NetworkPolicy{})
 	require.True(t, k8serrors.IsNotFound(err), "template-backed Sandboxes use the template's shared policy, got %v", err)
 }
 
@@ -10061,7 +10068,7 @@ func TestReconcileNetworkPolicyIgnoresUserSetTemplateRef(t *testing.T) {
 	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, NameHash(sandbox.Name)))
 
 	np := &networkingv1.NetworkPolicy{}
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), np),
+	require.NoError(t, r.Get(t.Context(), networkPolicyKey(sandbox), np),
 		"an ownerless Sandbox must not skip the standalone policy by setting the template-ref annotation")
 }
 
@@ -10074,7 +10081,7 @@ func TestReconcileNetworkPolicyRequiresTemplateHash(t *testing.T) {
 	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, NameHash(sandbox.Name)))
 
 	np := &networkingv1.NetworkPolicy{}
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), np),
+	require.NoError(t, r.Get(t.Context(), networkPolicyKey(sandbox), np),
 		"the template policy does not select a Sandbox without the propagated template hash")
 }
 
@@ -10087,14 +10094,14 @@ func TestReconcileNetworkPolicyDisabledRemovesOwnedPolicy(t *testing.T) {
 	r.RouterNamespace = ""
 	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
 
-	err := r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), &networkingv1.NetworkPolicy{})
+	err := r.Get(t.Context(), networkPolicyKey(sandbox), &networkingv1.NetworkPolicy{})
 	require.True(t, k8serrors.IsNotFound(err), "disabled direct-path policy should be removed, got %v", err)
 }
 
 func TestReconcileNetworkPolicyRefusesUnownedPolicy(t *testing.T) {
 	sandbox := newNetworkPolicyTestSandbox()
 	foreign := &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: sandbox.Name, Namespace: sandbox.Namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: networkPolicyKey(sandbox).Name, Namespace: sandbox.Namespace},
 	}
 	r := newNetworkPolicyTestReconciler(t, sandbox)
 	require.NoError(t, r.Create(t.Context(), foreign))
@@ -10110,13 +10117,44 @@ func TestReconcileNetworkPolicyRepairsDrift(t *testing.T) {
 	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
 
 	np := &networkingv1.NetworkPolicy{}
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), np))
+	require.NoError(t, r.Get(t.Context(), networkPolicyKey(sandbox), np))
 	np.Spec.Ingress = nil
 	require.NoError(t, r.Update(t.Context(), np))
 
 	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sandbox), np))
+	require.NoError(t, r.Get(t.Context(), networkPolicyKey(sandbox), np))
 	require.Len(t, np.Spec.Ingress, 1)
+}
+
+func TestSandboxNetworkPolicyNameAvoidsTemplatePolicyName(t *testing.T) {
+	// The SandboxTemplate controller names its policy "<template>-network-policy".
+	// A standalone Sandbox named "<template>-network-policy" must not produce
+	// that name, or the template controller would refuse to reconcile it.
+	sandboxName := "team-network-policy"
+	name := sandboxNetworkPolicyName(sandboxName, NameHash(sandboxName))
+	require.NotEqual(t, sandboxName, name)
+	require.NotEqual(t, sandboxName+"-network-policy", name)
+	require.False(t, strings.HasSuffix(name, "-network-policy"))
+}
+
+func TestSandboxNetworkPolicyNameIncludesHash(t *testing.T) {
+	// A truncated long name must not collide with a shorter name that already
+	// ends in the truncated name's hash.
+	long := strings.Repeat("a", 63)
+	short := strings.Repeat("a", 39) + "-" + NameHash(long)
+	require.NotEqual(t,
+		sandboxNetworkPolicyName(long, NameHash(long)),
+		sandboxNetworkPolicyName(short, NameHash(short)))
+}
+
+func TestSandboxNetworkPolicyNameTrimsSeparators(t *testing.T) {
+	// Truncation can leave a trailing "." or "-", which is invalid in the
+	// generated name.
+	name := sandboxNetworkPolicyName(strings.Repeat("a", 38)+"."+strings.Repeat("b", 24), "f90c9bdf")
+	require.NotContains(t, name, ".-")
+	require.NotContains(t, name, "--")
+	require.LessOrEqual(t, len(name), 63)
+	require.True(t, strings.HasSuffix(name, "-f90c9bdf-router-ingress"))
 }
 
 func TestReconcileChildResourcesWaitsForNetworkPolicy(t *testing.T) {

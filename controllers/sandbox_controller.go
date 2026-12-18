@@ -1812,7 +1812,7 @@ func (r *SandboxReconciler) reconcileNetworkPolicy(ctx context.Context, sandbox 
 		return fmt.Errorf("cannot reconcile NetworkPolicy for Sandbox %q without a UID", sandbox.Name)
 	}
 	logger := log.FromContext(ctx)
-	key := types.NamespacedName{Name: sandbox.Name, Namespace: sandbox.Namespace}
+	key := types.NamespacedName{Name: sandboxNetworkPolicyName(sandbox.Name, nameHash), Namespace: sandbox.Namespace}
 	existing := &networkingv1.NetworkPolicy{}
 	err := r.Get(ctx, key, existing)
 	found := err == nil
@@ -1882,6 +1882,33 @@ func templateBackedSandbox(sandbox *sandboxv1beta1.Sandbox) bool {
 		return false
 	}
 	return sandbox.Labels[sandboxv1beta1.SandboxTemplateRefHashLabel] != ""
+}
+
+// sandboxNetworkPolicyName returns the name of the per-Sandbox ingress policy.
+// The hash is part of every name, not only truncated ones: without it, a long
+// Sandbox name truncated to fit could collide with a shorter name that already
+// ends in the same hash. The "-router-ingress" suffix keeps the name distinct
+// from the SandboxTemplate controller's "<template>-network-policy", so a
+// standalone Sandbox whose name ends in "-network-policy" cannot block the
+// template controller from owning its shared policy.
+func sandboxNetworkPolicyName(sandboxName, nameHash string) string {
+	const suffix = "-router-ingress"
+	const maxNameLength = 63
+	// Reserve room for "-<hash><suffix>", then trim any trailing separator
+	// from the truncated prefix so the result stays a valid DNS subdomain.
+	keep := maxNameLength - 1 - len(nameHash) - len(suffix)
+	if keep < 1 {
+		return nameHash + suffix
+	}
+	prefix := sandboxName
+	if len(prefix) > keep {
+		prefix = prefix[:keep]
+	}
+	prefix = strings.TrimRight(prefix, "-.")
+	if prefix == "" {
+		return nameHash + suffix
+	}
+	return prefix + "-" + nameHash + suffix
 }
 
 // sandboxNetworkPolicySpec selects this Sandbox's Pods and allows ingress

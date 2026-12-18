@@ -3473,13 +3473,33 @@ func newClaimHelper(claim *extv1beta1.SandboxClaim) (*K8sHelper, *fakeextensions
 	return &K8sHelper{ExtensionsClient: extensionsCS.ExtensionsV1beta1(), Log: logr.Discard()}, extensionsCS
 }
 
-func TestDeleteClaimForeground_ConflictIsNotAnError(t *testing.T) {
-	h, extensionsCS := newClaimHelper(nil)
-	extensionsCS.PrependReactor("delete", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
-		return true, nil, k8serrors.NewConflict(schema.GroupResource{Resource: "sandboxclaims"}, "x", errors.New("uid mismatch"))
-	})
-	if err := h.deleteClaimForeground(context.Background(), "x", "default", "old"); err != nil {
-		t.Fatalf("a replaced claim should not fail the delete: %v", err)
+// A UID-pinned delete that gets a conflict re-reads the claim. A missing or
+// replaced claim means the held claim is gone. A claim that still has the UID
+// means an admission webhook refused the delete, so its message is returned.
+func TestDeleteHeldClaim_Conflict(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		claim        *extv1beta1.SandboxClaim
+		wantReplaced bool
+		wantErr      string
+	}{
+		{"Gone", nil, false, ""},
+		{"Replaced", &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "default", UID: "new"}}, true, ""},
+		{"AdmissionDenied", &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "x", Namespace: "default", UID: "old"}}, false, "denied by webhook"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, extensionsCS := newClaimHelper(tc.claim)
+			extensionsCS.PrependReactor("delete", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
+				return true, nil, k8serrors.NewConflict(schema.GroupResource{Resource: "sandboxclaims"}, "x", errors.New("denied by webhook"))
+			})
+			replaced, err := h.deleteHeldClaim(context.Background(), "x", "default", "old", false)
+			if replaced != tc.wantReplaced {
+				t.Errorf("replaced = %v, want %v", replaced, tc.wantReplaced)
+			}
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Errorf("err = %v, want %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 

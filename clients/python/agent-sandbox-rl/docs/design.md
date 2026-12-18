@@ -29,9 +29,9 @@ Generalizes the cluster-verified code in this example (`warmpool.py`,
 
 ## Packaging
 
-All code lives under this example:
+All code lives under this package:
 `clients/python/agent-sandbox-rl/`.
-- `pyproject.toml`: `name = "agent-sandbox-rl"`, import package `agent_sandbox_rl`,
+- `pyproject.toml`: `name = "k8s-agent-sandbox-rl"`, import package `agent_sandbox_rl`,
   explicit dev version (`0.1.0.dev0`; switch to setuptools-scm on release). Deps:
   `k8s-agent-sandbox`, `kubernetes`, `pydantic>=2`. Extras: `swebench` →
   `datasets`; `metrics` → `prometheus-client` (lazy, no import side effects);

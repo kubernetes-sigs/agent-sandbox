@@ -15,10 +15,14 @@
 package processmanager
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 	"syscall"
 )
+
+// ErrShuttingDown means the registry has stopped accepting new children.
+var ErrShuttingDown = errors.New("sandboxd is shutting down")
 
 // ProcessRegistry provides thread-safe management of virtual process IDs
 // and process handles.
@@ -27,10 +31,11 @@ type ProcessRegistry struct {
 	processes  map[int32]*ManagedProcess
 	pidCounter atomic.Int32
 
-	// childMu guards children, which counts the OS PIDs that StartChild
-	// started and WaitChild has not yet collected.
-	childMu  sync.Mutex
-	children map[int]int
+	// childMu guards shutdown and the OS PIDs that StartChild started
+	// and WaitChild has not yet collected.
+	childMu      sync.Mutex
+	children     map[int]int
+	shuttingDown bool
 }
 
 // NewProcessRegistry returns an empty registry.
@@ -68,6 +73,15 @@ func (r *ProcessRegistry) Remove(pid int32) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.processes, pid)
+}
+
+// BeginShutdown stops new launches and reports whether any children remain.
+// Use the same lock as StartChild so a launch cannot race the idle check.
+func (r *ProcessRegistry) BeginShutdown() bool {
+	r.childMu.Lock()
+	defer r.childMu.Unlock()
+	r.shuttingDown = true
+	return len(r.children) != 0
 }
 
 // SignalAll sends sig to the process group of every child recorded by

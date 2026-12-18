@@ -16,7 +16,7 @@
 // KEP-539.2. It serves the hybrid runtime API from inside a sandbox pod:
 //
 //	gRPC  :9090  ProcessService    — streaming process execution
-//	gRPC  :9090  PortService       — TCP tunnel to loopback ports
+//	gRPC  :9090  PortService       - TCP tunnel to loopback ports
 //	HTTP  :8080  FilesystemService — stateless file operations & probes
 //
 // Both listeners bind to --listen-host (default 0.0.0.0), so the daemon is

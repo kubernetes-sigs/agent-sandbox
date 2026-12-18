@@ -83,6 +83,29 @@ class TestMetrics(unittest.TestCase):
         self.assertEqual(url, "http://127.0.0.1:12345")
         self.assertEqual(after_count, before_count + 1.0)
 
+    def test_latency_is_recorded_in_ms_and_seconds(self):
+        from k8s_agent_sandbox.metrics import sandbox_client_suspend_latency
+        labels = {'status': 'success'}
+
+        def sample(name):
+            return self.registry.get_sample_value(name, labels=labels) or 0.0
+
+        before_ms = sample('sandbox_client_suspend_latency_ms_sum')
+        before_s = sample('sandbox_client_suspend_latency_seconds_sum')
+        before_count = sample('sandbox_client_suspend_latency_seconds_count')
+
+        sandbox_client_suspend_latency.labels(status='success').observe(1500)
+
+        self.assertEqual(sample('sandbox_client_suspend_latency_ms_sum'), before_ms + 1500)
+        self.assertAlmostEqual(sample('sandbox_client_suspend_latency_seconds_sum'), before_s + 1.5)
+        self.assertEqual(sample('sandbox_client_suspend_latency_seconds_count'), before_count + 1)
+
+    def test_deprecated_ms_names_still_importable(self):
+        from k8s_agent_sandbox import metrics
+        for kind in ('discovery', 'suspend', 'resume', 'restore'):
+            old = getattr(metrics, f'sandbox_client_{kind}_latency_ms')
+            self.assertIs(old, getattr(metrics, f'sandbox_client_{kind}_latency').ms)
+
     def test_direct_connection_no_metric(self):
         config = SandboxDirectConnectionConfig(api_url="http://preconfigured.com")
         strategy = DirectConnectionStrategy(config)
@@ -107,6 +130,7 @@ class TestMetrics(unittest.TestCase):
         metrics_output = get_metrics()
         self.assertIsInstance(metrics_output, str)
         self.assertIn("sandbox_client_discovery_latency_ms", metrics_output)
+        self.assertIn("sandbox_client_discovery_latency_seconds", metrics_output)
         
         # Test print_metrics with a stable mocked string using localized context patch
         with patch('k8s_agent_sandbox.metrics_utils.get_metrics') as mock_get_metrics:

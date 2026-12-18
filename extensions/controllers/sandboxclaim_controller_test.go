@@ -2633,6 +2633,15 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 		return sb
 	}
 
+	// The pool switched templates before it could replace the old template's Ready member.
+	previousTemplateMember := func() *sandboxv1beta1.Sandbox {
+		sb := createWarmPoolSandbox("previous-template", metav1.Now(), true)
+		sb.Labels[sandboxTemplateRefHash] = SandboxTemplateRefHash("previous-template")
+		sb.Annotations = map[string]string{sandboxv1beta1.SandboxTemplateRefAnnotation: "previous-template"}
+		ApplySandboxSecureDefaults(template, &sb.Spec.PodTemplate.Spec)
+		return sb
+	}
+
 	recreateStrategy := &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{Type: extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType}
 	onReplenishStrategy := &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{Type: extensionsv1beta1.OnReplenishSandboxWarmPoolUpdateStrategyType}
 
@@ -2919,6 +2928,33 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 			},
 			expectSandboxAdoption:   false,
 			expectNewSandboxCreated: true,
+		},
+		{
+			name:             "Recreate skips a previous template with the same blueprint hash",
+			warmPoolStrategy: recreateStrategy,
+			existingObjects: []client.Object{
+				template, claim, withBlueprintHash(previousTemplateMember(), matchingBlueprintHash),
+			},
+			expectNewSandboxCreated: true,
+		},
+		{
+			name:             "Recreate skips a previous template with an equivalent blueprint and no hash",
+			warmPoolStrategy: recreateStrategy,
+			existingObjects: []client.Object{
+				template, claim, previousTemplateMember(),
+				withBlueprintHash(createWarmPoolSandbox("current-template", metav1.Now(), true), matchingBlueprintHash),
+			},
+			expectSandboxAdoption:  true,
+			expectedAdoptedSandbox: "current-template",
+		},
+		{
+			name:             "OnReplenish still adopts a previous template with the same blueprint hash",
+			warmPoolStrategy: onReplenishStrategy,
+			existingObjects: []client.Object{
+				template, claim, withBlueprintHash(previousTemplateMember(), matchingBlueprintHash),
+			},
+			expectSandboxAdoption:  true,
+			expectedAdoptedSandbox: "previous-template",
 		},
 		{
 			name:             "adopts fresh candidate under Recreate strategy",

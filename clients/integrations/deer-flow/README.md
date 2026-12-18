@@ -8,11 +8,11 @@ DeerFlow only changes its `sandbox.use` line; sandboxes become Kubernetes pods
 claimed through a `SandboxWarmPool` instead of containers on a host Docker
 daemon.
 
-| | OpenSandbox backend | agent-sandbox backend (this example) |
+| | OpenSandbox backend | agent-sandbox backend (this integration) |
 | --- | --- | --- |
 | Sandbox unit | Container on the host Docker daemon | `Sandbox` pod (via `SandboxClaim`) |
 | Lifecycle API | OpenSandbox server (`domain`/`protocol`/`api_key`) | Kubernetes API + `k8s-agent-sandbox` SDK (`KUBECONFIG`) |
-| Image | `sandbox.image` per config | `SandboxTemplate` (`sandbox-template.yaml`, stock `python:3.11` + injected [sandboxd](../../packages/sandboxd/)) |
+| Image | `sandbox.image` per config | `SandboxTemplate` (`sandbox-template.yaml`, stock `python:3.11` + injected [sandboxd](../../../packages/sandboxd/)) |
 | Warm pool | OpenSandbox warm pool | `SandboxWarmPool` (`warmpool.yaml`) |
 | Tool transport | OpenSandbox SDK | sandboxd: gRPC ProcessService (commands) + REST filesystem (files), reached by pod port-forward |
 | `ready_timeout` | server-side sandbox readiness | seconds to wait for the claim to bind |
@@ -25,13 +25,13 @@ daemon.
 - [agent_sandbox_provider/provider.py](./agent_sandbox_provider/provider.py) —
   `AgentSandboxProvider` (DeerFlow `SandboxProvider`) and `AgentSandbox`
   (DeerFlow `Sandbox` tool surface) built on the
-  [`k8s-agent-sandbox`](../../clients/python/agentic-sandbox-client/) SDK.
+  [`k8s-agent-sandbox`](../../python/agentic-sandbox-client/) SDK.
 - [agent_sandbox_provider/parsing.py](./agent_sandbox_provider/parsing.py) +
-  [test_parsing.py](./test_parsing.py) — cluster-free parsing helpers
+  [tests/unit/test_parsing.py](./tests/unit/test_parsing.py) — cluster-free parsing helpers
   (path translation, line windows, `find`/`grep` output) and their unit tests.
 - [sandbox-template.yaml](./sandbox-template.yaml) — `SandboxTemplate`:
   `python:3.11` with the sandboxd binary injected by an initContainer
-  (topology B from [examples/sandboxd-sandbox](../sandboxd-sandbox/)); no
+  (topology B from [examples/sandboxd-sandbox](../../../examples/sandboxd-sandbox/)); no
   custom image build required.
 - [warmpool.yaml](./warmpool.yaml) — `SandboxWarmPool` backing the SDK's
   claim-based acquire. Required: the SDK creates claims against a warm pool;
@@ -52,8 +52,8 @@ daemon.
 2. Apply the manifests:
 
    ```bash
-   kubectl apply -f examples/deer-flow-sandbox/sandbox-template.yaml
-   kubectl apply -f examples/deer-flow-sandbox/warmpool.yaml
+   kubectl apply -f clients/integrations/deer-flow/sandbox-template.yaml
+   kubectl apply -f clients/integrations/deer-flow/warmpool.yaml
    ```
 
    Both manifests pin `namespace: default` (the convention across
@@ -63,13 +63,13 @@ daemon.
    and will not find a template or warm pool living in another one.
 
 3. A [deer-flow](https://github.com/bytedance/deer-flow) checkout with the
-   harness installed (not published on PyPI), plus this project's Python SDK
-   with the gRPC extra:
+   harness installed (not published on PyPI), plus this provider (which pulls
+   in the Python SDK with the gRPC extra):
 
    ```bash
    git clone https://github.com/bytedance/deer-flow.git
    cd deer-flow/backend && uv sync --all-packages
-   uv pip install "k8s-agent-sandbox[grpc]"
+   uv pip install "git+https://github.com/kubernetes-sigs/agent-sandbox.git@<tag>#subdirectory=clients/integrations/deer-flow"
    ```
 
 ## Run the model-free demo
@@ -90,7 +90,7 @@ destroys the claim. Optional env: `AGENT_SANDBOX_NAMESPACE` (default
 Save the config below to a file (e.g. `deer-flow-sandbox.yaml` in this
 example's directory) and select it with `DEER_FLOW_CONFIG_PATH` — otherwise
 DeerFlow loads its own default config and never reaches
-`AgentSandboxProvider`. Put this example's directory on `PYTHONPATH` so
+`AgentSandboxProvider`. Put this directory on `PYTHONPATH` so
 `agent_sandbox_provider` is importable, and run the CLI through deer-flow's
 uv environment (`uv sync` does not put `deerflow` on the shell's `PATH`):
 
@@ -104,7 +104,7 @@ sandbox:
 ```
 
 ```bash
-cd /path/to/this/examples/deer-flow-sandbox
+cd /path/to/agent-sandbox/clients/integrations/deer-flow
 PYTHONPATH=$PWD DEER_FLOW_CONFIG_PATH=$PWD/deer-flow-sandbox.yaml \
   uv run --project /path/to/deer-flow/backend \
   deerflow --print "Run python3 -c 'print(2 ** 16)' and report the output"
@@ -114,7 +114,7 @@ PYTHONPATH=$PWD DEER_FLOW_CONFIG_PATH=$PWD/deer-flow-sandbox.yaml \
 
 - The sandboxd binary comes from the staging image
   `us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/sandboxd:latest-main`
-  (same dependency as [examples/sandboxd-sandbox](../sandboxd-sandbox/)).
+  (same dependency as [examples/sandboxd-sandbox](../../../examples/sandboxd-sandbox/)).
 - `release()` deletes the `SandboxClaim` via the SDK's idempotent
   `Sandbox.terminate()` (destroy semantics; a failed teardown still falls
   back to a server-side claim delete and raises if that too fails, so no
@@ -122,7 +122,7 @@ PYTHONPATH=$PWD DEER_FLOW_CONFIG_PATH=$PWD/deer-flow-sandbox.yaml \
   next `acquire()` is fast.
 - Sandboxes run untrusted agent code: non-root, all capabilities dropped, no
   service-account token. Add a `NetworkPolicy` (see
-  [examples/composing-sandbox-nw-policies](../composing-sandbox-nw-policies/))
+  [examples/composing-sandbox-nw-policies](../../../examples/composing-sandbox-nw-policies/))
   if you need egress control.
 - The workspace `emptyDir` is mounted at sandboxd's root itself
   (`/mnt/user-data`), so the root and its `workspace`/`uploads`/`outputs`

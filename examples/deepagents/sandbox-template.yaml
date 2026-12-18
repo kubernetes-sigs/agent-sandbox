@@ -13,7 +13,7 @@
 # limitations under the License.
 
 # DeepAgents sandbox runtime: stock python:3.11 with the sandboxd binary
-# injected by an initContainer (same topology as examples/deer-flow-sandbox).
+# injected by an initContainer (same topology as clients/integrations/deer-flow).
 # The Deep Agent's shell and file tools execute inside THIS container.
 # sandboxd's --root-dir=/app matches the K8sAgentSandbox backend's default
 # sandbox_api_cwd="/app", so the backend's relative-path resolution and

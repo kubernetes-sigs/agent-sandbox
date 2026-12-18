@@ -38,7 +38,8 @@ import (
 	sdk "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
 
 	"sigs.k8s.io/agent-sandbox/examples/managed-agents/claude-managed-agents/internal/controller"
-	"sigs.k8s.io/agent-sandbox/examples/managed-agents/claude-managed-agents/internal/ports"
+	"sigs.k8s.io/agent-sandbox/examples/managed-agents/common/podforward"
+	"sigs.k8s.io/agent-sandbox/examples/managed-agents/common/ports"
 )
 
 func main() {
@@ -121,7 +122,7 @@ func main() {
 
 	factory := &controller.HandleFactory{
 		Client:     sdkClient,
-		Forwarder:  controller.NewPodPortForwarder(restCfg),
+		Forwarder:  podforward.New(restCfg),
 		Namespace:  *namespace,
 		WarmPool:   *warmPool,
 		RunnerPort: *runnerPort,

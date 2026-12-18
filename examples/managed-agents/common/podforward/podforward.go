@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package controller
+// Package podforward opens apiserver-brokered port-forwards to sandbox pods.
+package podforward
 
 import (
 	"bytes"
@@ -31,23 +32,35 @@ import (
 // forwardReadyTimeout bounds how long a port-forward may take to establish.
 const forwardReadyTimeout = 30 * time.Second
 
-// PodPortForwarder establishes apiserver-brokered SPDY port-forwards to
+// ctxBoundTransport attaches ctx to every request it carries. The spdy
+// dialer builds its upgrade request without one; this is how an abandoned
+// port-forward setup cancels the in-flight request instead of leaking it.
+type ctxBoundTransport struct {
+	rt  http.RoundTripper
+	ctx context.Context
+}
+
+func (t *ctxBoundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return t.rt.RoundTrip(req.WithContext(t.ctx))
+}
+
+// Forwarder establishes apiserver-brokered SPDY port-forwards to
 // sandbox pods, like kubectl port-forward. The Go SDK's own tunnel only
 // carries the sandboxd data-plane ports, so the controller forwards the
 // runner's HTTP port itself.
-type PodPortForwarder struct {
+type Forwarder struct {
 	restCfg *rest.Config
 }
 
-// NewPodPortForwarder creates a forwarder from the controller's REST config.
-func NewPodPortForwarder(restCfg *rest.Config) *PodPortForwarder {
-	return &PodPortForwarder{restCfg: restCfg}
+// New creates a forwarder from the controller's REST config.
+func New(restCfg *rest.Config) *Forwarder {
+	return &Forwarder{restCfg: restCfg}
 }
 
 // Forward binds a free localhost port to namespace/podName:remotePort and
 // returns the base URL of the local endpoint. The caller must invoke stop
 // when done; stop is idempotent.
-func (f *PodPortForwarder) Forward(ctx context.Context, namespace, podName string, remotePort int) (string, func(), error) {
+func (f *Forwarder) Forward(ctx context.Context, namespace, podName string, remotePort int) (string, func(), error) {
 	u, err := url.Parse(f.restCfg.Host)
 	if err != nil {
 		return "", nil, fmt.Errorf("parsing API server host %q: %w", f.restCfg.Host, err)
@@ -60,8 +73,13 @@ func (f *PodPortForwarder) Forward(ctx context.Context, namespace, podName strin
 	if err != nil {
 		return "", nil, fmt.Errorf("building SPDY round tripper: %w", err)
 	}
+	// The dialer issues the upgrade request without a caller context, so an
+	// abandoned setup (timeout, ctx cancel, stop) would leave it blocked
+	// until the server gives up. Bind it to a context the stop func cancels;
+	// an established tunnel keeps running until stop.
+	tunnelCtx, cancelTunnel := context.WithCancel(ctx)
 	spdyClient := &http.Client{
-		Transport: transport,
+		Transport: &ctxBoundTransport{rt: transport, ctx: tunnelCtx},
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -80,12 +98,13 @@ func (f *PodPortForwarder) Forward(ctx context.Context, namespace, podName strin
 		stopCh, readyCh, &out, &errOut,
 	)
 	if err != nil {
+		cancelTunnel()
 		return "", nil, fmt.Errorf("creating port-forward to %s/%s: %w", namespace, podName, err)
 	}
 	go func() { errCh <- fw.ForwardPorts() }()
 
 	var stopOnce sync.Once
-	stop := func() { stopOnce.Do(func() { close(stopCh) }) }
+	stop := func() { stopOnce.Do(func() { close(stopCh); cancelTunnel() }) }
 
 	select {
 	case <-readyCh:

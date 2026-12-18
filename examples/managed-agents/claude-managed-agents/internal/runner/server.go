@@ -38,7 +38,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/tools/agenttoolset"
 
 	"sigs.k8s.io/agent-sandbox/examples/managed-agents/claude-managed-agents/internal/envworker"
-	"sigs.k8s.io/agent-sandbox/examples/managed-agents/claude-managed-agents/internal/ports"
+	"sigs.k8s.io/agent-sandbox/examples/managed-agents/common/ports"
 )
 
 // DefaultRunnerAddr matches containerPort in template.yaml and the

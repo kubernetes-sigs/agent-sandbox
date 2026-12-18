@@ -255,6 +255,26 @@ func TestParsePathRoute(t *testing.T) {
 	}
 }
 
+func TestSplitHostLooseBrackets(t *testing.T) {
+	cases := []struct {
+		in       string
+		wantName string
+		wantPort string
+	}{
+		{"[::1]:8080", "::1", "8080"},
+		{"[::1]", "::1", ""},
+		{"[::1", "[::1", ""},
+		{"::1]", "::1]", ""},
+		{"[[::1]]", "[::1]", ""},
+	}
+	for _, tc := range cases {
+		gotName, gotPort := splitHostLoose(tc.in)
+		if gotName != tc.wantName || gotPort != tc.wantPort {
+			t.Fatalf("splitHostLoose(%q) = (%q, %q), want (%q, %q)", tc.in, gotName, gotPort, tc.wantName, tc.wantPort)
+		}
+	}
+}
+
 func TestRewriteLocation(t *testing.T) {
 	const base = "/r/ns/id/8888"
 	const upstream = "10.0.0.1:8888"

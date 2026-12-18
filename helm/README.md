@@ -98,9 +98,11 @@ helm install agent-sandbox ./helm/ \
 ```bash
 helm upgrade agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
-  --reuse-values \
+  --reset-then-reuse-values \
   --set image.tag=<new-version>
 ```
+
+`--reset-then-reuse-values` needs Helm 3.14 or later. It applies the new chart's defaults and then the values you set on the release.
 
 > **Note**: Helm does not upgrade CRDs placed in `crds/` automatically. To update CRDs manually after a chart version bump, apply them directly:
 >

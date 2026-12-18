@@ -15,13 +15,13 @@ classifiers = [
 dynamic = ["version"]
 requires-python = ">=3.11"
 dependencies = [
-    "k8s-agent-sandbox[grpc]>=1.0.6,<2.0",
+    "k8s-agent-sandbox[grpc]>=1.0.7,<2.0",
 ]
 
 [project.urls]
-Homepage = "https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/integrations/deer-flow-sandbox"
+Homepage = "https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/integrations/deer-flow"
 Repository = "https://github.com/kubernetes-sigs/agent-sandbox"
-Documentation = "https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/integrations/deer-flow-sandbox"
+Documentation = "https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/integrations/deer-flow"
 
 [tool.setuptools.packages.find]
 include = ["agent_sandbox_provider*"]

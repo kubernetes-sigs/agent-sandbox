@@ -8,4 +8,4 @@ description: >
   example, with warm-pool claims, sandboxd gRPC/REST transport, and per
   user+thread sandbox scoping.
 ---
-{{% include-file file="additional/integrations-deer-flow-sandbox/README.md" %}}
+{{% include-file file="additional/integrations-deer-flow/README.md" %}}

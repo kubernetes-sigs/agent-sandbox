@@ -167,8 +167,8 @@ module:
     target: assets/additional/integrations-nemo-gym
     files: ["README.md"]
   - disableWatch: true
-    source: ../clients/integrations/deer-flow-sandbox
-    target: assets/additional/integrations-deer-flow-sandbox
+    source: ../clients/integrations/deer-flow
+    target: assets/additional/integrations-deer-flow
     files: ["README.md"]
   - disableWatch: true
     source: ../test/benchmarks/gke-swap

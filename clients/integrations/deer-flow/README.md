@@ -52,8 +52,8 @@ daemon.
 2. Apply the manifests:
 
    ```bash
-   kubectl apply -f clients/integrations/deer-flow-sandbox/sandbox-template.yaml
-   kubectl apply -f clients/integrations/deer-flow-sandbox/warmpool.yaml
+   kubectl apply -f clients/integrations/deer-flow/sandbox-template.yaml
+   kubectl apply -f clients/integrations/deer-flow/warmpool.yaml
    ```
 
    Both manifests pin `namespace: default` (the convention across
@@ -69,7 +69,7 @@ daemon.
    ```bash
    git clone https://github.com/bytedance/deer-flow.git
    cd deer-flow/backend && uv sync --all-packages
-   uv pip install "git+https://github.com/kubernetes-sigs/agent-sandbox.git@<tag>#subdirectory=clients/integrations/deer-flow-sandbox"
+   uv pip install "git+https://github.com/kubernetes-sigs/agent-sandbox.git@<tag>#subdirectory=clients/integrations/deer-flow"
    ```
 
 ## Run the model-free demo
@@ -104,7 +104,7 @@ sandbox:
 ```
 
 ```bash
-cd /path/to/agent-sandbox/clients/integrations/deer-flow-sandbox
+cd /path/to/agent-sandbox/clients/integrations/deer-flow
 PYTHONPATH=$PWD DEER_FLOW_CONFIG_PATH=$PWD/deer-flow-sandbox.yaml \
   uv run --project /path/to/deer-flow/backend \
   deerflow --print "Run python3 -c 'print(2 ** 16)' and report the output"

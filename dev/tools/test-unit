@@ -240,15 +240,15 @@ PYTHON_TEST_SUITES = [
         ],
     },
     {
-        "name": "integrations-deer-flow-sandbox",
-        "dir": os.path.join("clients", "integrations", "deer-flow-sandbox"),
+        "name": "integrations-deer-flow",
+        "dir": os.path.join("clients", "integrations", "deer-flow"),
         # The tests cover only the stdlib-only parsing helpers; the provider
         # module needs the deer-flow harness and a cluster, and is exercised
         # by main.py instead.
         "min_python": (3, 11),
         "editable_installs": [
             (PYTHON_SDK_DIR, "[grpc]"),
-            (os.path.join("clients", "integrations", "deer-flow-sandbox"), "[test]"),
+            (os.path.join("clients", "integrations", "deer-flow"), "[test]"),
         ],
     },
     {

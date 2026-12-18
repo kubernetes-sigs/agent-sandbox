@@ -44,6 +44,12 @@ const (
 	ResumeResultReady     = "ready"
 	ResumeResultError     = "error"
 
+	// Stage values for agent_sandbox_stage_latency_seconds.
+	StagePodCreated   = "pod_created"
+	StagePodScheduled = "pod_scheduled"
+	StagePodRunning   = "pod_running"
+	StagePodReady     = "pod_ready"
+
 	// OwnedByNone is the fallback owned_by label value when a Sandbox is not
 	// controlled by an extensions resource (SandboxClaim or SandboxWarmPool).
 	OwnedByNone = "None"
@@ -152,6 +158,21 @@ var (
 			Buckets: []float64{50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 240000, 300000, 600000},
 		},
 		[]string{"namespace", "launch_type", "sandbox_template"},
+	)
+
+	// SandboxStageLatency measures the time from Sandbox creation to each stage of its Pod on the way to Ready.
+	// Recorded together with SandboxCreationLatency, so the same Sandboxes are included and excluded.
+	// Labels:
+	// - launch_type: "warm", "cold"
+	// - sandbox_template: the SandboxTemplateRef, or "__unknown__" when the Sandbox carries no template annotation.
+	// - stage: "pod_created", "pod_scheduled", "pod_running", "pod_ready".
+	SandboxStageLatency = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "agent_sandbox_stage_latency_seconds",
+			Help:    "Latency from Sandbox creation to each stage of its Pod before the Sandbox first becomes Ready, in seconds; source timestamps have second-level Kubernetes precision. A stage whose time is unknown or earlier than the Sandbox creation, as for an adopted warm-pool Pod, records no sample.",
+			Buckets: []float64{0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 240, 300, 600},
+		},
+		[]string{"namespace", "launch_type", "sandbox_template", "stage"},
 	)
 
 	// SandboxSuspendTotal counts Sandbox suspend lifecycle transitions by result.
@@ -329,6 +350,7 @@ func init() {
 	metrics.Registry.MustRegister(ClaimControllerStartupLatency)
 	metrics.Registry.MustRegister(ClientClaimStartupLatency)
 	metrics.Registry.MustRegister(SandboxCreationLatency)
+	metrics.Registry.MustRegister(SandboxStageLatency)
 	metrics.Registry.MustRegister(SandboxSuspendTotal)
 	metrics.Registry.MustRegister(SandboxSuspendLatency)
 	metrics.Registry.MustRegister(SandboxResumeTotal)
@@ -363,6 +385,14 @@ func RecordClientClaimStartupLatency(ctx context.Context, startTime time.Time, l
 // RecordSandboxCreationLatency records the measured latency duration for a sandbox creation.
 func RecordSandboxCreationLatency(duration time.Duration, namespace, launchType, templateName string) {
 	recordLatencyDuration(SandboxCreationLatency, duration, namespace, launchType, templateName)
+}
+
+// RecordSandboxStageLatency records the time from Sandbox creation to a Pod stage.
+func RecordSandboxStageLatency(duration time.Duration, namespace, launchType, templateName, stage string) {
+	if duration < 0 {
+		return
+	}
+	SandboxStageLatency.WithLabelValues(namespace, launchType, templateName, stage).Observe(duration.Seconds())
 }
 
 func recordLatencyDuration(histogram *prometheus.HistogramVec, duration time.Duration, labelValues ...string) {

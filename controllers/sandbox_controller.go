@@ -1112,6 +1112,50 @@ func (r *SandboxReconciler) recordSandboxCreationMetrics(ctx context.Context, sa
 
 	logger.V(1).Info("Sandbox reached Ready state", "sandbox", sandbox.Name, "launchType", launchType)
 	asmetrics.RecordSandboxCreationLatency(latency, sandbox.Namespace, launchType, templateName)
+	r.recordSandboxStageLatencies(ctx, sandbox, launchType, templateName)
+}
+
+// recordSandboxStageLatencies breaks the Ready latency of a Sandbox into Pod stages.
+func (r *SandboxReconciler) recordSandboxStageLatencies(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, launchType, templateName string) {
+	pod := &corev1.Pod{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: sandbox.Namespace, Name: resolvePodName(sandbox)}, pod); err != nil {
+		return
+	}
+	if !metav1.IsControlledBy(pod, sandbox) {
+		return
+	}
+	for stage, at := range podStageTimes(pod) {
+		asmetrics.RecordSandboxStageLatency(at.Sub(sandbox.CreationTimestamp.Time), sandbox.Namespace, launchType, templateName, stage)
+	}
+}
+
+// podStageTimes returns when the Pod reached each stage, omitting stages it has not reached.
+func podStageTimes(pod *corev1.Pod) map[string]time.Time {
+	times := map[string]time.Time{asmetrics.StagePodCreated: pod.CreationTimestamp.Time}
+	for _, c := range pod.Status.Conditions {
+		if c.Status != corev1.ConditionTrue {
+			continue
+		}
+		switch c.Type {
+		case corev1.PodScheduled:
+			times[asmetrics.StagePodScheduled] = c.LastTransitionTime.Time
+		case corev1.PodReady:
+			times[asmetrics.StagePodReady] = c.LastTransitionTime.Time
+		}
+	}
+	var running time.Time
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.State.Running == nil {
+			return times
+		}
+		if t := cs.State.Running.StartedAt.Time; t.After(running) {
+			running = t
+		}
+	}
+	if len(pod.Status.ContainerStatuses) > 0 {
+		times[asmetrics.StagePodRunning] = running
+	}
+	return times
 }
 
 func (r *SandboxReconciler) recordReadyTransitionEvent(sandbox *sandboxv1beta1.Sandbox, oldStatus *sandboxv1beta1.SandboxStatus) {

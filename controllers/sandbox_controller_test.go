@@ -8524,6 +8524,68 @@ func TestRecordSandboxCreationMetrics(t *testing.T) {
 	}
 }
 
+func TestRecordSandboxStageLatencies(t *testing.T) {
+	asmetrics.SandboxStageLatency.Reset()
+	createdAt := metav1.NewTime(time.Now().UTC().Add(-time.Minute).Truncate(time.Second))
+	at := func(sec int) metav1.Time { return metav1.NewTime(createdAt.Add(time.Duration(sec) * time.Second)) }
+	sandbox := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "sb-stages", Namespace: "default", UID: "stages-uid",
+			CreationTimestamp: createdAt,
+		},
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "sb-stages", Namespace: "default", CreationTimestamp: at(1),
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sandbox, sandboxv1beta1.GroupVersion.WithKind("Sandbox"))},
+		},
+		Status: corev1.PodStatus{
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodScheduled, Status: corev1.ConditionTrue, LastTransitionTime: at(2)},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: at(9)},
+			},
+			ContainerStatuses: []corev1.ContainerStatus{
+				{State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: at(6)}}},
+				{State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: at(8)}}},
+			},
+		},
+	}
+	r := &SandboxReconciler{Client: newFakeClient(sandbox, pod)}
+	r.recordSandboxStageLatencies(t.Context(), sandbox, asmetrics.LaunchTypeCold, "tmpl")
+
+	want := map[string]float64{
+		asmetrics.StagePodCreated:   1,
+		asmetrics.StagePodScheduled: 2,
+		asmetrics.StagePodRunning:   8,
+		asmetrics.StagePodReady:     9,
+	}
+	for stage, seconds := range want {
+		h := &dto.Metric{}
+		require.NoError(t, asmetrics.SandboxStageLatency.WithLabelValues("default", asmetrics.LaunchTypeCold, "tmpl", stage).(prometheus.Metric).Write(h))
+		assert.Equal(t, uint64(1), h.GetHistogram().GetSampleCount(), stage)
+		assert.InDelta(t, seconds, h.GetHistogram().GetSampleSum(), 0.001, stage)
+	}
+
+	t.Run("pod not controlled by the sandbox", func(t *testing.T) {
+		asmetrics.SandboxStageLatency.Reset()
+		other := pod.DeepCopy()
+		other.OwnerReferences = nil
+		r := &SandboxReconciler{Client: newFakeClient(sandbox, other)}
+		r.recordSandboxStageLatencies(t.Context(), sandbox, asmetrics.LaunchTypeCold, "tmpl")
+		require.Equal(t, 0, testutil.CollectAndCount(asmetrics.SandboxStageLatency))
+	})
+
+	t.Run("stages before the sandbox was created are skipped", func(t *testing.T) {
+		asmetrics.SandboxStageLatency.Reset()
+		adopted := pod.DeepCopy()
+		adopted.CreationTimestamp = at(-30)
+		adopted.Status.Conditions[0].LastTransitionTime = at(-29)
+		r := &SandboxReconciler{Client: newFakeClient(sandbox, adopted)}
+		r.recordSandboxStageLatencies(t.Context(), sandbox, asmetrics.LaunchTypeWarm, "tmpl")
+		require.Equal(t, 2, testutil.CollectAndCount(asmetrics.SandboxStageLatency))
+	})
+}
+
 func TestSandboxCreationMetricsInitialInventory(t *testing.T) {
 	for _, initialState := range []metav1.ConditionStatus{metav1.ConditionTrue, metav1.ConditionFalse, metav1.ConditionUnknown} {
 		t.Run(string(initialState), func(t *testing.T) {

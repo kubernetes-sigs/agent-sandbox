@@ -143,7 +143,11 @@ func normalizeOrigin(o string) string {
 		return o
 	}
 	if (u.Scheme == "http" && u.Port() == "80") || (u.Scheme == "https" && u.Port() == "443") {
-		return u.Scheme + "://" + u.Hostname()
+		host := u.Hostname()
+		if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+		return u.Scheme + "://" + host
 	}
 	return o
 }

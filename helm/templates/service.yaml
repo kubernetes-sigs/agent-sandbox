@@ -13,3 +13,6 @@ spec:
     port: 8080   # Change to 8443 when --metrics-secure-serving is enabled.
     targetPort: metrics
     protocol: TCP
+    {{- with .Values.service.appProtocol }}
+    appProtocol: {{ . }}
+    {{- end }}

@@ -130,6 +130,11 @@ containerSecurityContext: null
 service:
   # name sets the name of the controller Service that exposes the metrics endpoint.
   name: agent-sandbox-controller
+  # appProtocol sets the application protocol of the metrics port. Omitted when
+  # empty. Service meshes use it to pick the listener protocol: Istio, for
+  # example, treats a port with neither appProtocol nor an `http-` name prefix
+  # as opaque TCP, so L7 policies cannot match scrapes. Set to `http` there.
+  appProtocol: ""
 
 metrics:
   # serviceMonitor creates a Prometheus Operator ServiceMonitor that scrapes the

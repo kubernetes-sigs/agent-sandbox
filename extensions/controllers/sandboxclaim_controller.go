@@ -602,7 +602,7 @@ func (r *SandboxClaimReconciler) reconcileActive(ctx context.Context, claim *ext
 	}
 	if sandbox != nil {
 		logger.V(4).Info("Fast path: sandbox found or adopted, propagating metadata", "claim", claim.Name)
-		template, templateErr := r.getTemplate(ctx, claim)
+		template, templateErr := r.getTemplateForSandbox(ctx, claim, sandbox)
 		if templateErr != nil {
 			// Without the template, the controller can't tell template keys from claim keys,
 			// so it can't check the No-Overrides rule or remove a key the claim dropped.
@@ -1527,14 +1527,15 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 }
 
 // validateAdoptionMetadata checks the merge before recording an assignment.
-// Use the current template, since a warm candidate may predate a template edit.
+// Use the current version of the candidate's template, since a warm candidate
+// may predate a template edit.
 func (r *SandboxClaimReconciler) validateAdoptionMetadata(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, candidate *v1beta1.Sandbox) error {
 	additional := &claim.Spec.AdditionalPodMetadata
 	if len(additional.Labels) == 0 && len(additional.Annotations) == 0 {
 		return nil
 	}
 
-	template, err := r.getTemplate(ctx, claim)
+	template, err := r.getTemplateForSandbox(ctx, claim, candidate)
 	if err != nil {
 		// completeAdoption handles the fallback when the template is unavailable.
 		return nil
@@ -1594,7 +1595,9 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 	adopted.Spec.PodTemplate.ObjectMeta.Labels = ensureClaimIdentityLabels(adopted.Spec.PodTemplate.ObjectMeta.Labels, claim)
 
 	// Resolve the template hash and metadata used by reconcileActive.
-	template, templateErr := r.getTemplate(ctx, claim)
+	// Prefer the template the Sandbox was created from so a pool templateRef
+	// switch cannot rewrite an adopted member onto the new template's labels.
+	template, templateErr := r.getTemplateForSandbox(ctx, claim, adopted)
 	if templateHash == "" && template != nil {
 		templateHash = SandboxTemplateRefHash(template.Name)
 	} else if templateHash == "" && templateErr != nil {
@@ -2601,6 +2604,33 @@ func (r *SandboxClaimReconciler) getTemplate(ctx context.Context, claim *extensi
 		return nil, err
 	}
 	return r.getTemplateForWarmPool(ctx, claim.Namespace, warmPool)
+}
+
+// getTemplateForSandbox returns the template a Sandbox was created from when the
+// Sandbox carries sandbox-template-ref. That keeps a claimed Sandbox on its
+// original template identity after the WarmPool's templateRef changes. If that
+// template has been deleted, return ErrTemplateNotFound so callers keep the
+// Sandbox's existing labels rather than rewriting them from the pool's current
+// template.
+func (r *SandboxClaimReconciler) getTemplateForSandbox(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, sandbox *v1beta1.Sandbox) (*extensionsv1beta1.SandboxTemplate, error) {
+	if sandbox != nil && sandbox.Annotations != nil {
+		if name := sandbox.Annotations[v1beta1.SandboxTemplateRefAnnotation]; name != "" {
+			template := &extensionsv1beta1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: claim.Namespace,
+					Name:      name,
+				},
+			}
+			if err := r.Get(ctx, client.ObjectKeyFromObject(template), template); err != nil {
+				if k8errors.IsNotFound(err) {
+					return nil, fmt.Errorf(`SandboxTemplate %q not found: %w`, name, ErrTemplateNotFound)
+				}
+				return nil, fmt.Errorf("failed to get sandbox template %q: %w", name, err)
+			}
+			return template, nil
+		}
+	}
+	return r.getTemplate(ctx, claim)
 }
 
 func (r *SandboxClaimReconciler) getTemplateForWarmPool(ctx context.Context, namespace string, warmPool *extensionsv1beta1.SandboxWarmPool) (*extensionsv1beta1.SandboxTemplate, error) {

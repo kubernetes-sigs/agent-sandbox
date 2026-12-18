@@ -2357,6 +2357,193 @@ func TestReconcileActiveKeepsClaimedSandboxPersistentVolumeClaimRetentionPolicy(
 	require.Equal(t, sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain, updated.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted)
 }
 
+const testTeamLabel = "sandbox.users.io/team"
+
+func newTemplateWithPodLabel(name, team string) *extensionsv1beta1.SandboxTemplate {
+	return &extensionsv1beta1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+		Spec: extensionsv1beta1.SandboxTemplateSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+			PodTemplate: sandboxv1beta1.PodTemplate{
+				ObjectMeta: sandboxv1beta1.PodMetadata{Labels: map[string]string{testTeamLabel: team}},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: "app", Image: name + "-image"}},
+				},
+			},
+		}},
+	}
+}
+
+func TestReconcileActiveKeepsClaimedSandboxTemplateAfterPoolTemplateSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		templateAExists bool
+	}{
+		{name: "original template exists", templateAExists: true},
+		{name: "original template deleted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newScheme(t)
+			templateA := newTemplateWithPodLabel("tmpl-a", "a")
+			templateB := newTemplateWithPodLabel("tmpl-b", "b")
+			claim := &extensionsv1beta1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "switch-claim", Namespace: "default", UID: "switch-claim-uid"},
+				Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "switch-pool"}},
+			}
+			warmPool := &extensionsv1beta1.SandboxWarmPool{
+				ObjectMeta: metav1.ObjectMeta{Name: "switch-pool", Namespace: "default"},
+				Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: templateB.Name}},
+			}
+			hashA := SandboxTemplateRefHash(templateA.Name)
+			existingSandbox := &sandboxv1beta1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        claim.Name,
+					Namespace:   claim.Namespace,
+					Labels:      map[string]string{sandboxTemplateRefHash: hashA},
+					Annotations: map[string]string{sandboxv1beta1.SandboxTemplateRefAnnotation: templateA.Name},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: extensionsv1beta1.GroupVersion.String(),
+						Kind:       "SandboxClaim",
+						Name:       claim.Name,
+						UID:        claim.UID,
+						Controller: new(true),
+					}},
+				},
+				Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+					PodTemplate: sandboxv1beta1.PodTemplate{
+						ObjectMeta: sandboxv1beta1.PodMetadata{Labels: map[string]string{
+							testTeamLabel:                    "a",
+							extensionsv1beta1.SandboxIDLabel: string(claim.UID),
+							sandboxTemplateRefHash:           hashA,
+						}},
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "app", Image: templateA.Name + "-image"}},
+						},
+					},
+				}},
+			}
+
+			objects := []client.Object{claim, warmPool, templateB, existingSandbox}
+			if tc.templateAExists {
+				objects = append(objects, templateA)
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(objects...).
+				WithStatusSubresource(claim).
+				Build()
+			reconciler := &SandboxClaimReconciler{
+				Client:           fakeClient,
+				Scheme:           scheme,
+				Recorder:         events.NewFakeRecorder(10),
+				Tracer:           asmetrics.NewNoOp(),
+				WarmSandboxQueue: queue.NewSimpleSandboxQueue(),
+			}
+
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+			_, err := reconciler.Reconcile(context.Background(), req)
+			require.NoError(t, err)
+
+			updated := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}, updated))
+			require.Equal(t, hashA, updated.Labels[sandboxTemplateRefHash])
+			require.Equal(t, hashA, updated.Spec.PodTemplate.ObjectMeta.Labels[sandboxTemplateRefHash])
+			require.Equal(t, "a", updated.Spec.PodTemplate.ObjectMeta.Labels[testTeamLabel])
+		})
+	}
+}
+
+func TestSandboxClaimAdoptionKeepsMemberTemplateAfterPoolTemplateSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		claimLabels map[string]string
+	}{
+		{name: "without claim metadata"},
+		// Conflicts with the pool's current template but not with the member's.
+		{name: "claim label set by the member's template", claimLabels: map[string]string{testTeamLabel: "a"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newScheme(t)
+			templateA := newTemplateWithPodLabel("tmpl-a", "a")
+			templateB := newTemplateWithPodLabel("tmpl-b", "b")
+			poolName := "switch-pool"
+			warmPoolUID := types.UID("switch-pool-uid")
+			warmPool := &extensionsv1beta1.SandboxWarmPool{
+				ObjectMeta: metav1.ObjectMeta{Name: poolName, Namespace: "default", UID: warmPoolUID},
+				Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: templateB.Name}},
+			}
+			claim := &extensionsv1beta1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "switch-claim", Namespace: "default", UID: "switch-claim-uid"},
+				Spec: extensionsv1beta1.SandboxClaimSpec{
+					WarmPoolRef:           extensionsv1beta1.SandboxWarmPoolRef{Name: poolName},
+					AdditionalPodMetadata: sandboxv1beta1.PodMetadata{Labels: tc.claimLabels},
+				},
+			}
+			hashA := SandboxTemplateRefHash(templateA.Name)
+			member := &sandboxv1beta1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "stale-member",
+					Namespace: "default",
+					Labels: map[string]string{
+						warmPoolSandboxLabel:   sandboxcontrollers.NameHash(poolName),
+						sandboxTemplateRefHash: hashA,
+					},
+					Annotations: map[string]string{sandboxv1beta1.SandboxTemplateRefAnnotation: templateA.Name},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: extensionsv1beta1.GroupVersion.String(),
+						Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+						Name:       poolName,
+						UID:        warmPoolUID,
+						Controller: new(true),
+					}},
+				},
+				Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+					PodTemplate: sandboxv1beta1.PodTemplate{
+						ObjectMeta: sandboxv1beta1.PodMetadata{Labels: map[string]string{
+							testTeamLabel:          "a",
+							sandboxTemplateRefHash: hashA,
+						}},
+						Spec: corev1.PodSpec{
+							Containers: []corev1.Container{{Name: "app", Image: templateA.Name + "-image"}},
+						},
+					},
+				}},
+				Status: sandboxv1beta1.SandboxStatus{
+					Conditions: []metav1.Condition{{
+						Type:   string(sandboxv1beta1.SandboxConditionReady),
+						Status: metav1.ConditionTrue,
+						Reason: "DependenciesReady",
+					}},
+					PodIPs: []string{testNetworkedPodIP},
+				},
+			}
+
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(claim, warmPool, templateA, templateB, member).
+				WithStatusSubresource(claim).
+				Build()
+			warmQueue := queue.NewSimpleSandboxQueue()
+			warmQueue.Add(queue.GetNamespacedWarmPoolName("default", poolName), queue.SandboxKey{Namespace: "default", Name: member.Name})
+			reconciler := &SandboxClaimReconciler{
+				Client:           fakeClient,
+				Scheme:           scheme,
+				Recorder:         events.NewFakeRecorder(10),
+				Tracer:           asmetrics.NewNoOp(),
+				WarmSandboxQueue: warmQueue,
+			}
+
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+			_, err := reconciler.Reconcile(context.Background(), req)
+			require.NoError(t, err)
+
+			adopted := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Name: member.Name, Namespace: "default"}, adopted))
+			require.True(t, metav1.IsControlledBy(adopted, claim), "the stale member should have been handed to the claim")
+			require.Equal(t, hashA, adopted.Labels[sandboxTemplateRefHash])
+			require.Equal(t, hashA, adopted.Spec.PodTemplate.ObjectMeta.Labels[sandboxTemplateRefHash])
+			require.Equal(t, "a", adopted.Spec.PodTemplate.ObjectMeta.Labels[testTeamLabel])
+		})
+	}
+}
+
 // TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy covers the
 // handover of a warm-pool member. The pool creates members without a policy;
 // the cases that set one cover a member that carries a policy all the same.

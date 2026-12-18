@@ -486,7 +486,7 @@ describe("SandboxClient (registry)", () => {
       expect(mockWatchFn).toHaveBeenCalledTimes(2);
     });
 
-    it("stamps the client request time annotation on the claim", async () => {
+    it("stamps the client request time and created-by label on the claim", async () => {
       mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
       mockSandboxReadyFlow("my-sandbox", "my-pod-0");
 
@@ -499,16 +499,6 @@ describe("SandboxClient (registry)", () => {
         body.metadata.annotations["agents.x-k8s.io/client-first-requested-at"];
       expect(stamped).toBeDefined();
       expect(Date.parse(stamped)).toBeGreaterThanOrEqual(before);
-    });
-
-    it("labels the claim as created by the TypeScript client", async () => {
-      mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
-      mockSandboxReadyFlow("my-sandbox", "my-pod-0");
-
-      const client = new SandboxClient();
-      await client.createSandbox("test-template", "default");
-
-      const body = mockCreateNamespacedCustomObject.mock.calls[0][0].body;
       expect(body.metadata.labels).toEqual({
         "agents.x-k8s.io/created-by": "typescript-client",
       });

@@ -66,6 +66,7 @@ type Sandbox struct {
 	lifecycleSem chan struct{}
 	mu           sync.Mutex
 	inflightOps  *sync.WaitGroup
+	idle         idleState
 	draining     bool // set by Close before drain; checked by trackOp
 	// lifecycleCancels holds the cancel functions of lifecycle operations:
 	// the one holding the semaphore and any parked waiting for it, so
@@ -237,6 +238,7 @@ func New(_ context.Context, opts Options) (*Sandbox, error) {
 		lifecycleCtx: getLifecycleCtx,
 	}
 	s.watchers = &Watchers{
+		trackStream:  func() func() { return s.trackActivity(false) },
 		connector:    conn,
 		runtime:      opts.Runtime,
 		tracer:       tracer,
@@ -275,6 +277,7 @@ func (s *Sandbox) Open(ctx context.Context) (retErr error) {
 		return fmt.Errorf("sandbox[%s/%s]: open cancelled waiting for lifecycle lock: %w", s.opts.Namespace, s.ClaimName(), ctx.Err())
 	}
 
+	s.interruptIdleMonitor()
 	openCtx, openCancel := context.WithCancel(ctx)
 	unregister := s.registerLifecycleCancel(openCancel)
 	defer func() {
@@ -343,6 +346,11 @@ func (s *Sandbox) Open(ctx context.Context) (retErr error) {
 	}
 	claimName := claim.Name
 	s.setClaim(claim)
+	if s.opts.ClaimName == "" && !s.opts.AdoptExisting {
+		s.mu.Lock()
+		s.idle.ownedUID = claim.UID
+		s.mu.Unlock()
+	}
 
 	// Resolve sandbox name (may differ from claim name with warm pool).
 	resolveStart := time.Now()
@@ -609,6 +617,13 @@ func (s *Sandbox) close(ctx context.Context, claimName string) error {
 		return nil
 	}
 
+	s.interruptIdleMonitor()
+	return s.closeLocked(ctx)
+}
+
+// closeLocked requires lifecycleSem. Idle cleanup acquires it before
+// checking for new activity so it never races a reconnect.
+func (s *Sandbox) closeLocked(ctx context.Context) error {
 	// If the delete fails, the managed Client must keep tracking the handle.
 	s.setReleased(false)
 
@@ -625,6 +640,7 @@ func (s *Sandbox) close(ctx context.Context, claimName string) error {
 	// admit new operations to the old (draining) WaitGroup after this point.
 	s.mu.Lock()
 	s.draining = true
+	s.idle.active = 0
 	drainWG := s.inflightOps
 	s.inflightOps = &sync.WaitGroup{}
 	s.mu.Unlock()
@@ -649,11 +665,17 @@ func (s *Sandbox) close(ctx context.Context, claimName string) error {
 	s.mu.Lock()
 	name, uid := s.claimName, s.claimUID
 	terminating := s.terminatingClaim
+	deletingIdle := s.idle.deleting
 	s.mu.Unlock()
 
 	cleanupCtx, cancel := context.WithDeadline(context.Background(), closeDeadline)
 	defer cancel()
-	err := s.deleteClaim(cleanupCtx, name, uid)
+	var err error
+	if deletingIdle {
+		err = s.k8s.deleteIdleClaim(cleanupCtx, name, s.opts.Namespace, uid, s.opts.WaitForTermination)
+	} else {
+		err = s.deleteClaim(cleanupCtx, name, uid)
+	}
 	deleteSent := err == nil
 	if err == nil && s.opts.WaitForTermination {
 		// The delete above ignores ctx so a cancelled caller still cleans
@@ -698,6 +720,8 @@ func (s *Sandbox) close(ctx context.Context, claimName string) error {
 	}
 	if err == nil {
 		s.terminatingClaim = claimRef{}
+		s.idle.deleting = false
+		s.idle.ownedUID = ""
 	}
 	s.mu.Unlock()
 	s.notifyOwner(name)
@@ -744,6 +768,7 @@ func (s *Sandbox) Disconnect(ctx context.Context) error {
 		return fmt.Errorf("sandbox[%s/%s]: disconnect timed out waiting for lifecycle lock", s.opts.Namespace, s.ClaimName())
 	}
 
+	s.interruptIdleMonitor()
 	s.setReleased(true)
 
 	// End lifecycle span since the session is being suspended.
@@ -896,7 +921,11 @@ func (s *Sandbox) Metadata(ctx context.Context, opts ...CallOption) (*Metadata, 
 // getSandboxdJSON GETs the sandboxd REST endpoint /v1/<op> and decodes its
 // JSON body into a T. op doubles as the span and error-message operation name.
 func getSandboxdJSON[T any](ctx context.Context, s *Sandbox, op string, opts []CallOption) (*T, error) {
-	defer s.trackOp()()
+	done := s.trackOp()
+	if done == nil {
+		return nil, ErrNotReady
+	}
+	defer done()
 	ctx, callCancel, maxAttempts := applyCallOptsNoRetry(ctx, opts)
 	defer callCancel()
 	ctx, span := startSpan(withLifecycleSpan(ctx, s.currentLifecycleCtx()), s.tracer, s.traceServiceName, op)
@@ -997,21 +1026,48 @@ func (s *Sandbox) errPrefix() string {
 	return "sandbox"
 }
 
-// trackOp increments the in-flight counter so Close can drain before
+// trackOp returns nil once idle cleanup has committed to deletion.
+// Otherwise, it increments the in-flight counter so Close can drain before
 // deleting the claim. The draining flag and WaitGroup swap under s.mu
 // in Close guarantee mutual exclusion: trackOp either sees draining
 // (no-op) or Close's drain captures the WaitGroup. The gap before
 // SendRequest is safe because SendRequest re-checks baseURL per attempt.
 func (s *Sandbox) trackOp() func() {
+	return s.trackActivity(true)
+}
+
+// A directory watch counts as activity until its stream ends. Explicit
+// Close only waits for setup, since a reader can stop consuming events.
+func (s *Sandbox) trackActivity(drain bool) func() {
 	s.mu.Lock()
+	if s.idle.deleting {
+		s.mu.Unlock()
+		return nil
+	}
 	if s.draining {
 		s.mu.Unlock()
 		return func() {}
 	}
 	wg := s.inflightOps
-	wg.Add(1)
+	if drain {
+		wg.Add(1)
+	}
+	s.idle.active++
 	s.mu.Unlock()
-	return wg.Done
+	return func() {
+		s.mu.Lock()
+		if s.inflightOps == wg {
+			s.idle.active--
+			if m := s.idle.monitor; m != nil && s.idle.active == 0 {
+				m.since = time.Now()
+				m.timer.Reset(m.timeout)
+			}
+		}
+		s.mu.Unlock()
+		if drain {
+			wg.Done()
+		}
+	}
 }
 
 func (s *Sandbox) setClaim(claim *extv1beta1.SandboxClaim) {

@@ -64,7 +64,11 @@ type Commands struct {
 // Run rejects WithPTY with an InvalidArgument error because Execute has no
 // terminal; use Start to run a command on a pseudo-terminal.
 func (c *Commands) Run(ctx context.Context, command string, opts ...CallOption) (*ExecutionResult, error) {
-	defer c.trackOp()()
+	done := c.trackOp()
+	if done == nil {
+		return nil, ErrNotReady
+	}
+	defer done()
 	co := resolveCallOpts(opts)
 	// No retries by default: commands are not idempotent.
 	ctx, callCancel, maxAttempts := applyCallOptsNoRetry(ctx, opts)
@@ -181,6 +185,9 @@ func (c *Commands) runSandboxd(ctx context.Context, span trace.Span, command str
 // The legacy runtime and REST-only connections return ErrUnsupportedByRuntime.
 func (c *Commands) Start(ctx context.Context, command string, opts ...CallOption) (handle *ProcessHandle, err error) {
 	done := c.trackOp()
+	if done == nil {
+		return nil, ErrNotReady
+	}
 	co := resolveCallOpts(opts)
 	var cancel context.CancelFunc
 	if co.timeout > 0 {

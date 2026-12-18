@@ -74,6 +74,7 @@ type Watchers struct {
 	log          logr.Logger
 	errPrefix    func() string
 	trackOp      func() func()
+	trackStream  func() func()
 	lifecycleCtx func() context.Context
 }
 
@@ -104,7 +105,11 @@ type Watchers struct {
 // With the legacy runtime (non-sandboxd), WatchDir returns an error because
 // the legacy python-runtime does not implement FileWatcherService.
 func (w *Watchers) WatchDir(ctx context.Context, path string, recursive bool, opts ...CallOption) (_ <-chan FileEvent, retErr error) {
-	defer w.trackOp()()
+	done := w.trackOp()
+	if done == nil {
+		return nil, ErrNotReady
+	}
+	defer done()
 	co := resolveCallOpts(opts)
 	ctx, span := startSpan(withLifecycleSpan(ctx, w.lifecycleCtx()), w.tracer, w.svcName, "watchers.watch_dir",
 		attribute.String("sandbox.path", path))
@@ -163,7 +168,14 @@ func (w *Watchers) WatchDir(ctx context.Context, path string, recursive bool, op
 	}
 
 	ch := make(chan FileEvent, 64)
-	go w.receiveEvents(ctx, stream, ch, span, callCancel)
+	streamDone := w.trackStream()
+	if streamDone == nil {
+		return nil, ErrNotReady
+	}
+	go func() {
+		defer streamDone()
+		w.receiveEvents(ctx, stream, ch, span, callCancel)
+	}()
 	return ch, nil
 }
 

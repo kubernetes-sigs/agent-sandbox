@@ -51,6 +51,7 @@ func (s *Sandbox) Suspend(ctx context.Context, opts ...CallOption) error {
 		return err
 	}
 	defer func() { <-s.lifecycleSem }()
+	s.interruptIdleMonitor()
 
 	name := s.SandboxName()
 	if name == "" {
@@ -130,6 +131,7 @@ func (s *Sandbox) Resume(ctx context.Context, opts ...CallOption) error {
 		return err
 	}
 	defer func() { <-s.lifecycleSem }()
+	s.interruptIdleMonitor()
 
 	name := s.SandboxName()
 	if name == "" {

@@ -97,6 +97,7 @@ import "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
   - [func \(s \*Sandbox\) Annotations\(\) map\[string\]string](<#Sandbox.Annotations>)
   - [func \(s \*Sandbox\) ClaimName\(\) string](<#Sandbox.ClaimName>)
   - [func \(s \*Sandbox\) Close\(ctx context.Context\) error](<#Sandbox.Close>)
+  - [func \(s \*Sandbox\) CloseWhenIdle\(ctx context.Context, timeout time.Duration\) error](<#Sandbox.CloseWhenIdle>)
   - [func \(s \*Sandbox\) Commands\(\) \*Commands](<#Sandbox.Commands>)
   - [func \(s \*Sandbox\) Copy\(ctx context.Context, source, destination string, overwrite bool, opts ...CallOption\) error](<#Sandbox.Copy>)
   - [func \(s \*Sandbox\) Delete\(ctx context.Context, path string, recursive bool, opts ...CallOption\) error](<#Sandbox.Delete>)
@@ -1467,6 +1468,17 @@ func (s *Sandbox) Close(ctx context.Context) error
 ```
 
 Close deletes the SandboxClaim and cleans up resources.
+
+<a name="Sandbox.CloseWhenIdle"></a>
+#### func \(\*Sandbox\) [CloseWhenIdle](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/idle.go>)
+
+```go
+func (s *Sandbox) CloseWhenIdle(ctx context.Context, timeout time.Duration) error
+```
+
+CloseWhenIdle waits for a full timeout without an active SDK operation, then closes the sandbox and deletes its claim, even with a Retain policy. Only use it for an exclusively owned, automatically named claim created through this handle. Other clients and detached work are invisible. A running command, process stream or directory watch holds the claim open. The clock starts at registration or when the last operation finishes.
+
+Call CloseWhenIdle from a goroutine and check its result. Cancel its context and wait for it to return before handing off the session. A lifecycle call interrupts monitoring with ErrNotReady. Cancellation cannot undo a committed close. If deletion fails, retry with Close. Set Options.ShutdownAfter as a separate hard deadline if the client process may exit.
 
 <a name="Sandbox.Commands"></a>
 #### func \(\*Sandbox\) [Commands](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/sandbox.go>)

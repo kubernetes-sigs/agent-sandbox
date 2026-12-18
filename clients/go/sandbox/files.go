@@ -192,7 +192,11 @@ func newHTTPError(resp *http.Response, op string, runtime Runtime) *HTTPError {
 // failures. Content exceeding MaxUploadSize (default 256 MB) is rejected
 // before any network I/O.
 func (f *Files) Write(ctx context.Context, path string, content []byte, opts ...CallOption) error {
-	defer f.trackOp()()
+	done := f.trackOp()
+	if done == nil {
+		return ErrNotReady
+	}
+	defer done()
 	co := resolveCallOpts(opts)
 	apply := applyCallOpts
 	if co.conditionalWrite() {
@@ -248,7 +252,11 @@ func (f *Files) Write(ctx context.Context, path string, content []byte, opts ...
 // encoding, so compatible runtimes and proxies must accept streaming request
 // bodies without a Content-Length header.
 func (f *Files) WriteReader(ctx context.Context, path string, content io.Reader, opts ...CallOption) error {
-	defer f.trackOp()()
+	done := f.trackOp()
+	if done == nil {
+		return ErrNotReady
+	}
+	defer done()
 	co := resolveCallOpts(opts)
 	ctx, callCancel, maxAttempts := applyCallOpts(ctx, opts)
 	defer callCancel()
@@ -492,7 +500,11 @@ func (f *Files) ReadTo(ctx context.Context, path string, destination io.Writer, 
 }
 
 func (f *Files) readTo(ctx context.Context, path string, destination io.Writer, opts ...CallOption) (int64, error) {
-	defer f.trackOp()()
+	done := f.trackOp()
+	if done == nil {
+		return 0, ErrNotReady
+	}
+	defer done()
 	ctx, callCancel, maxAttempts := applyCallOpts(ctx, opts)
 	defer callCancel()
 	ctx, span := startSpan(withLifecycleSpan(ctx, f.lifecycleCtx()), f.tracer, f.svcName, "read", AttrFilePath.String(path))
@@ -576,7 +588,11 @@ func isNilWriter(writer io.Writer) bool {
 // includes nested entries, and WithMaxDepth limits how deep it goes. Both
 // need the sandboxd runtime.
 func (f *Files) List(ctx context.Context, path string, opts ...CallOption) ([]FileEntry, error) {
-	defer f.trackOp()()
+	done := f.trackOp()
+	if done == nil {
+		return nil, ErrNotReady
+	}
+	defer done()
 	co := resolveCallOpts(opts)
 	ctx, callCancel, maxAttempts := applyCallOpts(ctx, opts)
 	defer callCancel()
@@ -662,7 +678,11 @@ func (f *Files) List(ctx context.Context, path string, opts ...CallOption) ([]Fi
 
 // Exists checks if a file or directory exists at the given path in the sandbox.
 func (f *Files) Exists(ctx context.Context, path string, opts ...CallOption) (bool, error) {
-	defer f.trackOp()()
+	done := f.trackOp()
+	if done == nil {
+		return false, ErrNotReady
+	}
+	defer done()
 	ctx, callCancel, maxAttempts := applyCallOpts(ctx, opts)
 	defer callCancel()
 	ctx, span := startSpan(withLifecycleSpan(ctx, f.lifecycleCtx()), f.tracer, f.svcName, "exists", AttrFilePath.String(path))
@@ -874,7 +894,11 @@ type sandboxdOp struct {
 // sandboxdFileOp sends op and fails with ErrUnsupportedByRuntime on the
 // legacy python-runtime.
 func (f *Files) sandboxdFileOp(ctx context.Context, op sandboxdOp, opts []CallOption) error {
-	defer f.trackOp()()
+	done := f.trackOp()
+	if done == nil {
+		return ErrNotReady
+	}
+	defer done()
 	name, path := op.name, op.path
 	apply := applyCallOptsNoRetry
 	if op.retry {

@@ -844,3 +844,28 @@ func formatConditions(conditions []metav1.Condition) string {
 	}
 	return b.String()
 }
+
+// A delayed idle cleanup must never delete a replacement, even on retry.
+// A conflict alone does not prove that the original claim is gone.
+func (h *K8sHelper) deleteIdleClaim(ctx context.Context, name, namespace string, uid types.UID, foreground bool) error {
+	claims := h.ExtensionsClient.SandboxClaims(namespace)
+	opts := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: &uid}}
+	if foreground {
+		policy := metav1.DeletePropagationForeground
+		opts.PropagationPolicy = &policy
+	}
+	err := claims.Delete(ctx, name, opts)
+	if err == nil || k8serrors.IsNotFound(err) {
+		return nil
+	}
+	if k8serrors.IsConflict(err) {
+		claim, getErr := claims.Get(ctx, name, metav1.GetOptions{})
+		if k8serrors.IsNotFound(getErr) || getErr == nil && claim.UID != uid {
+			return nil
+		}
+		if getErr != nil {
+			return fmt.Errorf("verify idle claim %s after delete conflict: %w", name, getErr)
+		}
+	}
+	return fmt.Errorf("delete idle claim %s: %w", name, err)
+}

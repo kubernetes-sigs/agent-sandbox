@@ -616,11 +616,13 @@ func TestTokenReview_AuthorizeTargetCacheSeparatesNamespaces(t *testing.T) {
 func TestTokenReview_AuthorizeTargetRequiresResolvedSandbox(t *testing.T) {
 	// Without a cache-resolved UID the proxy would fall back to DNS, and a
 	// caller who can write Services in the target namespace could point
-	// that name at an unrelated destination. Fail closed before the SAR.
+	// that name at an unrelated destination. An authorized caller gets a
+	// server-side failure instead.
 	cs, _ := withReactor(t, authenticatedTokenReactor)
-	sarCalls := withSARReactor(cs, func(clienttesting.Action) (bool, runtime.Object, error) {
-		t.Fatal("SubjectAccessReview must not run for an unresolved target")
-		return true, nil, nil
+	sarCalls := withSARReactor(cs, func(a clienttesting.Action) (bool, runtime.Object, error) {
+		sar := a.(clienttesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview).DeepCopy()
+		sar.Status.Allowed = true
+		return true, sar, nil
 	})
 	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{
 		Client:          cs,
@@ -637,7 +639,30 @@ func TestTokenReview_AuthorizeTargetRequiresResolvedSandbox(t *testing.T) {
 	if errors.Is(err, ErrUnauthenticated) || errors.Is(err, ErrForbidden) {
 		t.Fatalf("an unresolved target is a server-side failure, not a 401/403, got %v", err)
 	}
-	if sarCalls.Load() != 0 {
-		t.Fatalf("expected no SAR call, got %d", sarCalls.Load())
+	if sarCalls.Load() != 1 {
+		t.Fatalf("the SubjectAccessReview must run before the resolution check, got %d calls", sarCalls.Load())
+	}
+}
+
+func TestTokenReview_UnauthorizedCallerUnresolvedTargetGetsForbidden(t *testing.T) {
+	// The resolution check runs after authorization, so a caller without
+	// access learns nothing about whether the Sandbox exists.
+	cs, _ := withReactor(t, authenticatedTokenReactor)
+	withSARReactor(cs, func(a clienttesting.Action) (bool, runtime.Object, error) {
+		sar := a.(clienttesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview).DeepCopy()
+		sar.Status.Allowed = false
+		return true, sar, nil
+	})
+	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{
+		Client:          cs,
+		Log:             logr.Discard(),
+		AuthorizeTarget: true,
+	})
+	target := testAuthorizationTarget("ns", "s")
+	target.SandboxUID = ""
+
+	err := auth.Authorize(context.Background(), reqWithBearer("t1"), target)
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden rather than a resolution error, got %v", err)
 	}
 }

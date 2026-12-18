@@ -308,18 +308,6 @@ func (a *TokenReviewAuthorizer) decideTargetAccess(ctx context.Context, token st
 		return nil
 	}
 
-	// The proxy fills SandboxUID only when its Pod-IP cache resolved the
-	// name to a live, Ready Sandbox Pod. Without a UID the proxy would
-	// fall back to the DNS name <name>.<namespace>.svc, and a caller who
-	// can write Services in that namespace could point that name at an
-	// unrelated destination. The SubjectAccessReview authorized the
-	// Sandbox, not that destination, so fail closed instead.
-	if target.SandboxUID == "" {
-		a.log.V(1).Info("authz deny: target Sandbox did not resolve to a live Pod",
-			"sandbox", target.SandboxName, "namespace", target.Namespace)
-		return fmt.Errorf("tokenreview target authorization: sandbox %s/%s did not resolve to a live Pod", target.Namespace, target.SandboxName)
-	}
-
 	key := targetCacheKey(hashToken(token), target)
 	if v, hit := a.cache.Get(key); hit {
 		td := v.(*targetDecision)
@@ -330,6 +318,9 @@ func (a *TokenReviewAuthorizer) decideTargetAccess(ctx context.Context, token st
 			a.log.V(1).Info("authz deny: caller not authorized for sandbox",
 				"sandbox", target.SandboxName, "namespace", target.Namespace, "from_cache", true)
 			return ErrForbidden
+		}
+		if err := a.requireResolvedTarget(target); err != nil {
+			return err
 		}
 		a.log.V(1).Info("authz allow",
 			"sandbox", target.SandboxName,
@@ -380,6 +371,9 @@ func (a *TokenReviewAuthorizer) decideTargetAccess(ctx context.Context, token st
 			"sandbox", target.SandboxName, "namespace", target.Namespace, "from_cache", false)
 		return ErrForbidden
 	}
+	if err := a.requireResolvedTarget(target); err != nil {
+		return err
+	}
 	a.log.V(1).Info("authz allow",
 		"sandbox", target.SandboxName,
 		"namespace", target.Namespace,
@@ -387,6 +381,23 @@ func (a *TokenReviewAuthorizer) decideTargetAccess(ctx context.Context, token st
 		"from_cache", false,
 	)
 	return nil
+}
+
+// requireResolvedTarget fails closed when the proxy could not resolve the
+// authorized Sandbox to a live Pod. Without a UID the proxy would fall back to
+// the DNS name <name>.<namespace>.svc, and a caller who can write Services in
+// that namespace could point that name at an unrelated destination. The
+// SubjectAccessReview authorized the Sandbox, not that destination.
+//
+// Call this only after the SubjectAccessReview allows the caller. Returning
+// the error first would tell a caller without access whether a Sandbox exists.
+func (a *TokenReviewAuthorizer) requireResolvedTarget(target AuthorizationTarget) error {
+	if target.SandboxUID != "" {
+		return nil
+	}
+	a.log.V(1).Info("authz error: target Sandbox did not resolve to a live Pod",
+		"sandbox", target.SandboxName, "namespace", target.Namespace)
+	return fmt.Errorf("tokenreview target authorization: sandbox %s/%s did not resolve to a live Pod", target.Namespace, target.SandboxName)
 }
 
 // targetCacheKey scopes a SubjectAccessReview decision to the token and

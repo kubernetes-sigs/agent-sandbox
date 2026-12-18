@@ -38,6 +38,7 @@ vi.mock("../connection.js", async (importOriginal) => ({
 }));
 
 import {
+  SandboxClaimFailedError,
   SandboxClosedError,
   SandboxError,
   SandboxNotFoundError,
@@ -58,6 +59,8 @@ interface FakeSandbox {
     type: string;
     status: string;
     observedGeneration?: number;
+    reason?: string;
+    message?: string;
   }>;
 }
 
@@ -459,6 +462,29 @@ describe("Sandbox suspend/resume", () => {
       mockPatch.mockResolvedValue(suspending);
     });
 
+    it("suspend() rejects a terminal watch event after a transient GET", async () => {
+      const waiting = (reason: string, message = "") =>
+        sandboxObj({
+          mode: "Suspended",
+          generation: 2,
+          conditions: [{ ...cond("Ready", 2, "False"), reason, message }],
+        });
+      mockGet
+        .mockResolvedValueOnce(sandboxObj())
+        .mockResolvedValueOnce(waiting("SandboxSuspended"));
+      const watch = openWatch();
+      const done = new Sandbox(createInit()).suspend().catch((e) => e);
+      const { event } = await watch.started;
+      event("MODIFIED", waiting("InvalidConfiguration", "invalid spec"));
+      event("MODIFIED", suspended);
+
+      const err = await done;
+      expect(err).toBeInstanceOf(SandboxClaimFailedError);
+      expect(err.message).toBe(
+        "Sandbox 'test-sandbox' failed with terminal reason InvalidConfiguration: invalid spec",
+      );
+    });
+
     it("returns on the watch event that reports Suspended, without another GET", async () => {
       mockGet.mockResolvedValueOnce(sandboxObj({ mode: "Running" }));
       mockGet.mockResolvedValueOnce({
@@ -562,7 +588,13 @@ describe("Sandbox suspend/resume", () => {
     it("resume() adopts the pod IP from the watch event that reports Ready", async () => {
       mockGet
         .mockResolvedValueOnce(sandboxObj({ mode: "Suspended" }))
-        .mockResolvedValueOnce(sandboxObj({ mode: "Running", generation: 2 }));
+        .mockResolvedValueOnce(
+          sandboxObj({
+            mode: "Running",
+            generation: 2,
+            conditions: [{ ...cond("Ready", 1, "False"), reason: "PodFailed" }],
+          }),
+        );
       mockPatch.mockResolvedValue(
         sandboxObj({ mode: "Running", generation: 2 }),
       );
@@ -636,6 +668,21 @@ describe("Sandbox suspend/resume", () => {
   describe("resume()", () => {
     beforeEach(() => {
       vi.useFakeTimers();
+    });
+
+    it("rejects PodFailed on the resume GET without watching", async () => {
+      mockGet.mockResolvedValue(
+        sandboxObj({
+          mode: "Running",
+          conditions: [{ ...cond("Ready", 1, "False"), reason: "PodFailed" }],
+        }),
+      );
+      const done = new Sandbox(createInit())
+        .resume({ timeoutMs: 1000 })
+        .catch((e) => e);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await done).toBeInstanceOf(SandboxClaimFailedError);
+      expect(mockWatch).not.toHaveBeenCalled();
     });
 
     it("patches operatingMode, waits for Ready at the new generation, and adopts the new pod IP", async () => {

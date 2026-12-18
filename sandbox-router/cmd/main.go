@@ -25,6 +25,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/signal"
@@ -59,17 +60,32 @@ func main() {
 	config.RegisterFlags(flag.CommandLine, &cfg, os.LookupEnv)
 	zapOpts.BindFlags(flag.CommandLine)
 
-	// Apply config-file values BEFORE flag.Parse so CLI flags take precedence.
-	// The file path is pulled from --config / SANDBOX_ROUTER_CONFIG without
-	// touching flag.Parse, so the rest of the args are still available below.
-	if path := config.FileFromArgsAndEnv(os.Args[1:], os.Getenv); path != "" {
-		cfg.ConfigFile = path
-		if err := config.LoadFromFile(path, flag.CommandLine); err != nil {
+	// Parse the command line first to learn which flags it sets, then apply the
+	// config file, then parse again so explicit flags win over file values.
+	// Snapshot the pre-CLI values first so file-change reporting compares
+	// against the environment or built-in defaults, not the CLI.
+	configPath := config.FileFromArgsAndEnv(os.Args[1:], os.Getenv)
+	var baseline map[string]string
+	if configPath != "" {
+		baseline = config.BaselineSnapshot(flag.CommandLine, os.LookupEnv)
+	}
+	flag.Parse()
+	cliFlags := map[string]bool{}
+	flag.CommandLine.Visit(func(f *flag.Flag) { cliFlags[f.Name] = true })
+
+	var fileChanges []config.Change
+	var configFileMissing bool
+	if configPath != "" {
+		cfg.ConfigFile = configPath
+		var err error
+		fileChanges, configFileMissing, err = loadOptionalConfig(configPath, flag.CommandLine, baseline)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "config: %v\n", err)
 			os.Exit(2)
 		}
+		// Apply the command line again over the file values.
+		flag.Parse()
 	}
-	flag.Parse()
 
 	if cfg.PrintVersion {
 		fmt.Println(version.Print("sandbox-router"))
@@ -86,6 +102,31 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
 	log := ctrl.Log.WithName("sandbox-router")
 
+	// The config file is applied before the logger exists, so report it here:
+	// which settings the file applied and which ones a command-line flag
+	// overrides. A missing file is normal: the volume is optional, and the
+	// router logs that it is using flags, environment, and defaults.
+	if configPath != "" {
+		if configFileMissing {
+			log.Info("config file not found; using flags, environment, and defaults", "path", configPath)
+		} else {
+			applied, overridden := splitChanges(fileChanges, cliFlags, flag.CommandLine)
+			switch {
+			case len(applied) == 0 && len(overridden) == 0:
+				log.Info("config file loaded; no settings changed", "path", configPath)
+			default:
+				kv := []any{"path", configPath}
+				if len(applied) > 0 {
+					kv = append(kv, "applied", applied)
+				}
+				if len(overridden) > 0 {
+					kv = append(kv, "overriddenByCLI", overridden)
+				}
+				log.Info("config file loaded", kv...)
+			}
+		}
+	}
+
 	if err := cfg.Validate(); err != nil {
 		log.Error(err, "invalid configuration")
 		os.Exit(2)
@@ -97,6 +138,39 @@ func main() {
 		log.Error(err, "exited with error")
 		os.Exit(1)
 	}
+}
+
+// loadOptionalConfig applies the config file at path when it exists. A missing
+// file is reported via missing=true instead of an error: Deployments mount an
+// operator-created sandbox-router-config ConfigMap with optional: true, so the
+// path is legitimately absent until someone creates that ConfigMap. The caller
+// logs that the file is missing, and the router runs with flags, environment
+// values, and defaults. Every other failure — an unreadable file, malformed
+// YAML, an unknown key — aborts startup so a broken ConfigMap still fails loud.
+func loadOptionalConfig(path string, flagSet *flag.FlagSet, baseline map[string]string) (changes []config.Change, missing bool, err error) {
+	changes, err = config.LoadFromFileWithBaseline(path, flagSet, baseline)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, true, nil
+	}
+	return changes, false, err
+}
+
+// splitChanges reports the file settings that took effect and the ones a
+// command-line flag overrides. fileChanges holds the values the file set before
+// flag.Parse ran, so the flag set already reflects any later CLI override.
+func splitChanges(fileChanges []config.Change, cliFlags map[string]bool, flagSet *flag.FlagSet) (applied, overridden []string) {
+	for _, ch := range fileChanges {
+		if !cliFlags[ch.Key] {
+			applied = append(applied, ch.String())
+			continue
+		}
+		cliValue := ch.New
+		if f := flagSet.Lookup(ch.Key); f != nil {
+			cliValue = f.Value.String()
+		}
+		overridden = append(overridden, fmt.Sprintf("%s: %s overridden by CLI (%s)", ch.Key, ch.New, cliValue))
+	}
+	return applied, overridden
 }
 
 // cacheSyncTimeout bounds the initial pod LIST. A slow API server should not

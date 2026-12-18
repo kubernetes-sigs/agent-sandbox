@@ -19,6 +19,8 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+
+	"sigs.k8s.io/agent-sandbox/sandbox-router/authz"
 )
 
 // Header names the router consumes. Kept exported so tests and downstream
@@ -28,7 +30,11 @@ const (
 	HeaderSandboxUID       = "X-Sandbox-Uid"
 	HeaderSandboxNamespace = "X-Sandbox-Namespace"
 	HeaderSandboxPort      = "X-Sandbox-Port"
-	HeaderSandboxPodIP     = "X-Sandbox-Pod-Ip"
+	// HeaderSandboxPodIP is the caller-supplied upstream address. The
+	// authorizer treats it as outside the named Sandbox target, so the
+	// constant lives in package authz and is re-exported here for the
+	// header parser.
+	HeaderSandboxPodIP = authz.SandboxPodIPHeader
 )
 
 // Defaults preserved from the Python router.

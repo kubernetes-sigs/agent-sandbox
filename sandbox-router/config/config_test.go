@@ -36,6 +36,24 @@ func TestDefaultsAreValid(t *testing.T) {
 	}
 }
 
+func TestDefaultsAuthorizeTarget(t *testing.T) {
+	if !Defaults().AuthzTokenReviewAuthorizeTarget {
+		t.Fatal("tokenreview must authorize the target Sandbox by default")
+	}
+}
+
+func TestAuthorizeTargetFlag(t *testing.T) {
+	c := Defaults()
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	RegisterFlags(fs, &c, func(string) (string, bool) { return "", false })
+	if err := fs.Parse([]string{"--authz-tokenreview-authorize-target=false"}); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if c.AuthzTokenReviewAuthorizeTarget {
+		t.Fatal("flag should disable target authorization")
+	}
+}
+
 func TestApplyEnvDefaults(t *testing.T) {
 	cases := []struct {
 		name string
@@ -276,8 +294,17 @@ func TestValidate(t *testing.T) {
 			mut: func(c *Config) {
 				c.legacyAuthTokenSet = true
 				c.AuthzMode = AuthzTokenReview
+				c.AuthzTokenReviewAuthorizeTarget = false
 			},
 			wantErr: "ROUTER_AUTH_TOKEN is set",
+		},
+		{
+			name: "auth token with tokenreview target authorization",
+			mut: func(c *Config) {
+				c.legacyAuthTokenSet = true
+				c.AuthzMode = AuthzTokenReview
+				c.CacheEnabled = true
+			},
 		},
 		{
 			name: "auth token with tokenreview requiring a token",
@@ -285,6 +312,7 @@ func TestValidate(t *testing.T) {
 				c.legacyAuthTokenSet = true
 				c.AuthzMode = AuthzTokenReview
 				c.AuthzTokenReviewRequireToken = true
+				c.CacheEnabled = true
 			},
 		},
 		{
@@ -449,8 +477,17 @@ func TestValidate(t *testing.T) {
 				c.AuthzMode = AuthzTokenReview
 				c.AuthzTokenReviewRequireToken = true
 				c.AuthzTokenReviewAudiences = []string{"sandbox-router"}
+				c.CacheEnabled = true
 			},
 			wantErr: "",
+		},
+		{
+			name: "target authorization requires the Pod-IP cache",
+			mut: func(c *Config) {
+				c.AuthzMode = AuthzTokenReview
+				c.AuthzTokenReviewRequireToken = true
+			},
+			wantErr: "--authz-tokenreview-authorize-target requires --cache-enabled",
 		},
 		{
 			name:    "scoped-token without secret file",
@@ -663,6 +700,7 @@ func TestValidate(t *testing.T) {
 			mut: func(c *Config) {
 				c.PathRoutingPrefix = "/router"
 				c.AuthzMode = AuthzTokenReview
+				c.CacheEnabled = true
 				c.AuthzCookieName = "sid"
 				c.AuthzCookieQueryParam = "token"
 				c.AuthzCookieSameSite = CookieSameSiteNone

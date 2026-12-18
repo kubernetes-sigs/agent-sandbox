@@ -27,6 +27,7 @@ import (
 	"github.com/go-logr/logr"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
+	authorizationv1 "k8s.io/api/authorization/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
@@ -345,5 +346,323 @@ func TestHashTokenStable(t *testing.T) {
 	}
 	if len(a) != 64 {
 		t.Fatalf("sha256 hex should be 64 chars, got %d", len(a))
+	}
+}
+
+// withSARReactor wires a SubjectAccessReview reactor onto a fake
+// clientset and tracks how many SAR calls have been made.
+func withSARReactor(cs *fake.Clientset, react func(action clienttesting.Action) (bool, runtime.Object, error)) *atomic.Int64 {
+	var calls atomic.Int64
+	cs.PrependReactor("create", "subjectaccessreviews", func(a clienttesting.Action) (bool, runtime.Object, error) {
+		calls.Add(1)
+		return react(a)
+	})
+	return &calls
+}
+
+func authenticatedTokenReactor(a clienttesting.Action) (bool, runtime.Object, error) {
+	tr := a.(clienttesting.CreateAction).GetObject().(*authenticationv1.TokenReview).DeepCopy()
+	tr.Status.Authenticated = true
+	tr.Status.User = authenticationv1.UserInfo{Username: "u@example.com", UID: "uid-1"}
+	return true, tr, nil
+}
+
+func TestTokenReview_AuthorizeTargetAllowed(t *testing.T) {
+	cs, tokenCalls := withReactor(t, func(a clienttesting.Action) (bool, runtime.Object, error) {
+		tr := a.(clienttesting.CreateAction).GetObject().(*authenticationv1.TokenReview).DeepCopy()
+		tr.Status.Authenticated = true
+		tr.Status.User = authenticationv1.UserInfo{
+			Username: "alice@example.com",
+			UID:      "uid-1",
+			Groups:   []string{"team-a", "system:authenticated"},
+			Extra:    map[string]authenticationv1.ExtraValue{"scopes": {"view"}},
+		}
+		return true, tr, nil
+	})
+	var seen *authorizationv1.SubjectAccessReview
+	sarCalls := withSARReactor(cs, func(a clienttesting.Action) (bool, runtime.Object, error) {
+		sar := a.(clienttesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview).DeepCopy()
+		seen = sar
+		sar.Status.Allowed = true
+		return true, sar, nil
+	})
+	auth, err := NewTokenReviewAuthorizer(TokenReviewOptions{
+		Client:          cs,
+		Log:             logr.Discard(),
+		AuthorizeTarget: true,
+	})
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	target := testAuthorizationTarget("team-a", "box")
+	target.SandboxUID = "uid-box"
+	if err := auth.Authorize(context.Background(), reqWithBearer("t1"), target); err != nil {
+		t.Fatalf("expected allow, got %v", err)
+	}
+	if tokenCalls.Load() != 1 || sarCalls.Load() != 1 {
+		t.Fatalf("expected 1 TokenReview and 1 SubjectAccessReview, got %d and %d", tokenCalls.Load(), sarCalls.Load())
+	}
+	if seen == nil {
+		t.Fatal("SubjectAccessReview was not issued")
+	}
+	if seen.Spec.User != "alice@example.com" {
+		t.Fatalf("SAR user = %q", seen.Spec.User)
+	}
+	if seen.Spec.UID != "uid-1" {
+		t.Fatalf("SAR UID = %q", seen.Spec.UID)
+	}
+	if len(seen.Spec.Groups) != 2 || seen.Spec.Groups[0] != "team-a" {
+		t.Fatalf("SAR groups = %v", seen.Spec.Groups)
+	}
+	if got := seen.Spec.Extra["scopes"]; len(got) != 1 || got[0] != "view" {
+		t.Fatalf("SAR extra = %v", seen.Spec.Extra)
+	}
+	ra := seen.Spec.ResourceAttributes
+	if ra == nil {
+		t.Fatal("SAR has no ResourceAttributes")
+	}
+	if ra.Namespace != "team-a" || ra.Verb != "get" ||
+		ra.Group != "agents.x-k8s.io" || ra.Resource != "sandboxes" || ra.Name != "box" {
+		t.Fatalf("SAR attributes = %+v", ra)
+	}
+}
+
+func TestTokenReview_AuthorizeTargetForbidden(t *testing.T) {
+	cs, _ := withReactor(t, authenticatedTokenReactor)
+	withSARReactor(cs, func(a clienttesting.Action) (bool, runtime.Object, error) {
+		sar := a.(clienttesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview).DeepCopy()
+		sar.Status.Allowed = false
+		return true, sar, nil
+	})
+	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{
+		Client:          cs,
+		Log:             logr.Discard(),
+		AuthorizeTarget: true,
+	})
+	err := auth.Authorize(context.Background(), reqWithBearer("t1"), testAuthorizationTarget("ns", "s"))
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden, got %v", err)
+	}
+}
+
+func TestTokenReview_AuthorizeTargetCached(t *testing.T) {
+	cs, _ := withReactor(t, authenticatedTokenReactor)
+	sarCalls := withSARReactor(cs, func(a clienttesting.Action) (bool, runtime.Object, error) {
+		sar := a.(clienttesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview).DeepCopy()
+		sar.Status.Allowed = true
+		return true, sar, nil
+	})
+	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{
+		Client:          cs,
+		Log:             logr.Discard(),
+		AuthorizeTarget: true,
+	})
+	boxA := testAuthorizationTarget("ns", "box-a")
+	boxA.SandboxUID = "uid-a"
+	boxB := testAuthorizationTarget("ns", "box-b")
+	boxB.SandboxUID = "uid-b"
+
+	for range 3 {
+		if err := auth.Authorize(context.Background(), reqWithBearer("t1"), boxA); err != nil {
+			t.Fatalf("box-a: %v", err)
+		}
+	}
+	if sarCalls.Load() != 1 {
+		t.Fatalf("expected one SAR for the repeated token/target, got %d", sarCalls.Load())
+	}
+	if err := auth.Authorize(context.Background(), reqWithBearer("t1"), boxB); err != nil {
+		t.Fatalf("box-b: %v", err)
+	}
+	if sarCalls.Load() != 2 {
+		t.Fatalf("expected a second SAR for the second target, got %d", sarCalls.Load())
+	}
+}
+
+func TestTokenReview_AuthorizeTargetDisabled(t *testing.T) {
+	cs, _ := withReactor(t, authenticatedTokenReactor)
+	sarCalls := withSARReactor(cs, func(clienttesting.Action) (bool, runtime.Object, error) {
+		t.Fatal("SubjectAccessReview must not be called when AuthorizeTarget is false")
+		return true, nil, nil
+	})
+	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{Client: cs, Log: logr.Discard()})
+	if err := auth.Authorize(context.Background(), reqWithBearer("t1"), testAuthorizationTarget("ns", "s")); err != nil {
+		t.Fatalf("expected allow, got %v", err)
+	}
+	if sarCalls.Load() != 0 {
+		t.Fatalf("expected no SAR calls, got %d", sarCalls.Load())
+	}
+}
+
+func TestTokenReview_AuthorizeTargetRequiresToken(t *testing.T) {
+	cs := fake.NewClientset()
+	cs.PrependReactor("create", "tokenreviews", func(clienttesting.Action) (bool, runtime.Object, error) {
+		t.Fatal("TokenReview must not be called without a token")
+		return true, nil, nil
+	})
+	sarCalls := withSARReactor(cs, func(clienttesting.Action) (bool, runtime.Object, error) {
+		t.Fatal("SubjectAccessReview must not be called without a token")
+		return true, nil, nil
+	})
+	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{
+		Client:          cs,
+		Log:             logr.Discard(),
+		AuthorizeTarget: true,
+		// AuthorizeTarget implies RequireToken; this is the
+		// transitional-mode footgun being closed.
+		RequireToken: false,
+	})
+	err := auth.Authorize(context.Background(), reqWithBearer(""), testAuthorizationTarget("ns", "s"))
+	if !errors.Is(err, ErrUnauthenticated) {
+		t.Fatalf("expected ErrUnauthenticated, got %v", err)
+	}
+	if sarCalls.Load() != 0 {
+		t.Fatalf("expected no SAR calls, got %d", sarCalls.Load())
+	}
+}
+
+func TestTokenReview_AuthorizeTargetAPIFailure(t *testing.T) {
+	cs, _ := withReactor(t, authenticatedTokenReactor)
+	sarCalls := withSARReactor(cs, func(clienttesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("subjectaccessreviews unavailable")
+	})
+	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{
+		Client:          cs,
+		Log:             logr.Discard(),
+		AuthorizeTarget: true,
+	})
+	err := auth.Authorize(context.Background(), reqWithBearer("t1"), testAuthorizationTarget("ns", "s"))
+	if err == nil {
+		t.Fatal("expected an error when the SAR API fails")
+	}
+	// Fail closed: not an authn/authz sentinel, so the proxy returns 500.
+	if errors.Is(err, ErrUnauthenticated) || errors.Is(err, ErrForbidden) {
+		t.Fatalf("SAR API failure must not look like a deny, got %v", err)
+	}
+	_ = auth.Authorize(context.Background(), reqWithBearer("t1"), testAuthorizationTarget("ns", "s"))
+	if sarCalls.Load() != 1 {
+		t.Fatalf("expected the SAR error to be cached, got %d calls", sarCalls.Load())
+	}
+}
+
+func TestTokenReview_AuthorizeTargetRejectsPodIPOverride(t *testing.T) {
+	cs, tokenCalls := withReactor(t, func(clienttesting.Action) (bool, runtime.Object, error) {
+		t.Fatal("TokenReview must not be called for a Pod-IP override")
+		return true, nil, nil
+	})
+	sarCalls := withSARReactor(cs, func(clienttesting.Action) (bool, runtime.Object, error) {
+		t.Fatal("SubjectAccessReview must not be called for a Pod-IP override")
+		return true, nil, nil
+	})
+	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{
+		Client:          cs,
+		Log:             logr.Discard(),
+		AuthorizeTarget: true,
+	})
+	req := reqWithBearer("t1")
+	req.Header.Set(SandboxPodIPHeader, "127.0.0.1")
+
+	err := auth.Authorize(context.Background(), req, testAuthorizationTarget("ns", "s"))
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden, got %v", err)
+	}
+	if tokenCalls.Load() != 0 || sarCalls.Load() != 0 {
+		t.Fatalf("expected no API calls, got %d TokenReview and %d SubjectAccessReview",
+			tokenCalls.Load(), sarCalls.Load())
+	}
+}
+
+func TestTokenReview_AuthenticateOnlyAllowsPodIPOverride(t *testing.T) {
+	// Without target authorization the router preserves its
+	// authenticate-only behavior, including the sidecar Pod-IP path.
+	cs, _ := withReactor(t, authenticatedTokenReactor)
+	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{
+		Client:       cs,
+		Log:          logr.Discard(),
+		RequireToken: true,
+	})
+	req := reqWithBearer("t1")
+	req.Header.Set(SandboxPodIPHeader, "127.0.0.1")
+	if err := auth.Authorize(context.Background(), req, testAuthorizationTarget("ns", "s")); err != nil {
+		t.Fatalf("authenticate-only mode should allow the Pod-IP path, got %v", err)
+	}
+}
+
+func TestTokenReview_AuthorizeTargetCacheSeparatesNamespaces(t *testing.T) {
+	cs, _ := withReactor(t, authenticatedTokenReactor)
+	sarCalls := withSARReactor(cs, func(a clienttesting.Action) (bool, runtime.Object, error) {
+		sar := a.(clienttesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview).DeepCopy()
+		// Allow only the Sandbox in "team-a".
+		sar.Status.Allowed = sar.Spec.ResourceAttributes.Namespace == "team-a"
+		return true, sar, nil
+	})
+	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{
+		Client:          cs,
+		Log:             logr.Discard(),
+		AuthorizeTarget: true,
+	})
+	sameName := testAuthorizationTarget("team-a", "box")
+	if err := auth.Authorize(context.Background(), reqWithBearer("t1"), sameName); err != nil {
+		t.Fatalf("team-a: %v", err)
+	}
+	other := testAuthorizationTarget("team-b", "box")
+	if err := auth.Authorize(context.Background(), reqWithBearer("t1"), other); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("team-b: expected ErrForbidden, got %v", err)
+	}
+	if sarCalls.Load() != 2 {
+		t.Fatalf("expected one SAR per namespace, got %d", sarCalls.Load())
+	}
+}
+
+func TestTokenReview_AuthorizeTargetRequiresResolvedSandbox(t *testing.T) {
+	// Without a cache-resolved UID the proxy would fall back to DNS, and a
+	// caller who can write Services in the target namespace could point
+	// that name at an unrelated destination. An authorized caller gets a
+	// server-side failure instead.
+	cs, _ := withReactor(t, authenticatedTokenReactor)
+	sarCalls := withSARReactor(cs, func(a clienttesting.Action) (bool, runtime.Object, error) {
+		sar := a.(clienttesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview).DeepCopy()
+		sar.Status.Allowed = true
+		return true, sar, nil
+	})
+	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{
+		Client:          cs,
+		Log:             logr.Discard(),
+		AuthorizeTarget: true,
+	})
+	target := testAuthorizationTarget("ns", "s")
+	target.SandboxUID = ""
+
+	err := auth.Authorize(context.Background(), reqWithBearer("t1"), target)
+	if err == nil {
+		t.Fatal("expected an error for an unresolved target")
+	}
+	if errors.Is(err, ErrUnauthenticated) || errors.Is(err, ErrForbidden) {
+		t.Fatalf("an unresolved target is a server-side failure, not a 401/403, got %v", err)
+	}
+	if sarCalls.Load() != 1 {
+		t.Fatalf("the SubjectAccessReview must run before the resolution check, got %d calls", sarCalls.Load())
+	}
+}
+
+func TestTokenReview_UnauthorizedCallerUnresolvedTargetGetsForbidden(t *testing.T) {
+	// The resolution check runs after authorization, so a caller without
+	// access learns nothing about whether the Sandbox exists.
+	cs, _ := withReactor(t, authenticatedTokenReactor)
+	withSARReactor(cs, func(a clienttesting.Action) (bool, runtime.Object, error) {
+		sar := a.(clienttesting.CreateAction).GetObject().(*authorizationv1.SubjectAccessReview).DeepCopy()
+		sar.Status.Allowed = false
+		return true, sar, nil
+	})
+	auth, _ := NewTokenReviewAuthorizer(TokenReviewOptions{
+		Client:          cs,
+		Log:             logr.Discard(),
+		AuthorizeTarget: true,
+	})
+	target := testAuthorizationTarget("ns", "s")
+	target.SandboxUID = ""
+
+	err := auth.Authorize(context.Background(), reqWithBearer("t1"), target)
+	if !errors.Is(err, ErrForbidden) {
+		t.Fatalf("expected ErrForbidden rather than a resolution error, got %v", err)
 	}
 }

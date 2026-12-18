@@ -67,12 +67,15 @@ func TestRewriteRouterNamespaceResourceList(t *testing.T) {
 		!strings.Contains(text, "- networkpolicy.yaml\n") {
 		t.Fatalf("kustomization.yaml missing included resources:\n%s", text)
 	}
-	// rbac-tokenreview.yaml is copied for reference but stays out of the
-	// generated resource list: it grants system:auth-delegator, which is
-	// only needed when --authz-mode=tokenreview. networkpolicy.yaml is
-	// included — the OLM default ships a working policy.
-	if strings.Contains(text, "rbac-tokenreview.yaml") {
-		t.Fatalf("kustomization.yaml included excluded resources:\n%s", text)
+	// rbac-tokenreview.yaml is copied for reference and listed as a
+	// commented resource: it grants system:auth-delegator, which is only
+	// needed when --authz-mode=tokenreview. networkpolicy.yaml is included
+	// — the OLM default ships a working policy.
+	if strings.Contains(text, "\n- rbac-tokenreview.yaml\n") {
+		t.Fatalf("rbac-tokenreview.yaml must stay commented out:\n%s", text)
+	}
+	if !strings.Contains(text, "# - rbac-tokenreview.yaml\n") {
+		t.Fatalf("rbac-tokenreview.yaml should be present as a commented resource:\n%s", text)
 	}
 	if strings.Contains(text, "images:") {
 		t.Fatalf("generated kustomization.yaml must not pin images:\n%s", text)
@@ -83,6 +86,52 @@ func TestRewriteRouterNamespaceResourceList(t *testing.T) {
 	}
 	if !strings.Contains(string(rewritten), "namespace: agent-sandbox-system") {
 		t.Fatalf("deployment.yaml namespace not rewritten:\n%s", rewritten)
+	}
+}
+
+func TestRewriteRouterNamespaceAddsTokenReviewRBAC(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args string
+		want bool
+	}{
+		{name: "plain", args: "        - --authz-mode=tokenreview\n", want: true},
+		{name: "quoted", args: "        - '--authz-mode=tokenreview'\n", want: true},
+		{name: "trailing comment", args: "        - --authz-mode=tokenreview # explicit\n", want: true},
+		{name: "separate argument", args: "        - --authz-mode\n        - tokenreview\n", want: true},
+		{name: "commented out", args: "        # - --authz-mode=tokenreview\n", want: false},
+		{name: "allow-all", args: "        - --authz-mode=allow-all\n", want: false},
+		{name: "last flag wins", args: "        - --authz-mode=tokenreview\n        - --authz-mode=allow-all\n", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			body := "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  namespace: default\nspec:\n  template:\n    spec:\n      containers:\n      - args:\n" + tc.args
+			for name, content := range map[string]string{
+				"deployment.yaml":       body,
+				"rbac-tokenreview.yaml": "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  namespace: default\n",
+				"service.yaml":          "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  namespace: default\n",
+			} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+					t.Fatalf("write %s: %v", name, err)
+				}
+			}
+			if err := rewriteRouterNamespace(dir, "agent-sandbox-system"); err != nil {
+				t.Fatalf("rewriteRouterNamespace: %v", err)
+			}
+			got, err := os.ReadFile(filepath.Join(dir, "kustomization.yaml"))
+			if err != nil {
+				t.Fatalf("read kustomization.yaml: %v", err)
+			}
+			text := string(got)
+			included := strings.Contains(text, "\n- rbac-tokenreview.yaml\n")
+			commented := strings.Contains(text, "# - rbac-tokenreview.yaml\n")
+			if included != tc.want {
+				t.Fatalf("binding included = %v, want %v:\n%s", included, tc.want, text)
+			}
+			if commented == tc.want {
+				t.Fatalf("binding commented = %v, want %v:\n%s", commented, !tc.want, text)
+			}
+		})
 	}
 }
 

@@ -9,6 +9,12 @@
 {{- if hasKey .Values.controller "clusterDomain" }}
 - --cluster-domain={{ .Values.controller.clusterDomain }}
 {{- end }}
+{{- if hasKey .Values.controller "sandboxRouterNamespace" }}
+- {{ printf "--sandbox-router-namespace=%s" .Values.controller.sandboxRouterNamespace | quote }}
+{{- end }}
+{{- if hasKey .Values.controller "sandboxRouterPodSelector" }}
+- {{ printf "--sandbox-router-pod-selector=%s" .Values.controller.sandboxRouterPodSelector | quote }}
+{{- end }}
 {{- if hasKey .Values.controller "leaderElectionNamespace" }}
 - --leader-election-namespace={{ .Values.controller.leaderElectionNamespace }}
 {{- else if .Values.controller.watchNamespace }}

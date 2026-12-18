@@ -32,6 +32,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -1060,7 +1061,7 @@ func TestRoutingMigrationRejectsConcurrentOwnershipChange(t *testing.T) {
 			if kind == "service" {
 				_, err = r.reconcileService(t.Context(), sb, NameHash(sb.Name), true)
 			} else {
-				_, _, err = r.reconcilePod(t.Context(), sb, NameHash(sb.Name), nil)
+				_, _, err = r.reconcilePodWithCreate(t.Context(), sb, NameHash(sb.Name), nil, true)
 			}
 			require.True(t, k8serrors.IsConflict(err), "stale routing write must conflict, got %v", err)
 			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(sb), pod))
@@ -1197,7 +1198,7 @@ func TestRoutingIdentitySurvivesReservedMetadataAndClaimAdoption(t *testing.T) {
 	// Reusing a name does not authorize relabeling a previous incarnation's Pod.
 	replacement := sb.DeepCopy()
 	replacement.UID = "replacement-uid"
-	_, _, err = r.reconcilePod(t.Context(), replacement, NameHash(sb.Name), nil)
+	_, _, err = r.reconcilePodWithCreate(t.Context(), replacement, NameHash(sb.Name), nil, true)
 	require.ErrorContains(t, err, "owned by")
 	assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
 	_, err = r.reconcileService(t.Context(), replacement, NameHash(sb.Name), true)
@@ -1209,7 +1210,7 @@ func TestRoutingRequiresPersistedSandboxUID(t *testing.T) {
 	sb.UID = ""
 	sb.Spec.Service = new(true)
 	r := newWbReconciler(t, newFakeClient(), 0)
-	_, _, podErr := r.reconcilePod(t.Context(), sb, NameHash(sb.Name), nil)
+	_, _, podErr := r.reconcilePodWithCreate(t.Context(), sb, NameHash(sb.Name), nil, true)
 	_, serviceErr := r.reconcileService(t.Context(), sb, NameHash(sb.Name), true)
 	require.ErrorContains(t, podErr, "without a UID")
 	require.ErrorContains(t, serviceErr, "without a UID")
@@ -5150,7 +5151,7 @@ func TestReconcilePod(t *testing.T) {
 				ClusterDomain: "cluster.local",
 			}
 
-			pod, _, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil)
+			pod, _, err := r.reconcilePodWithCreate(t.Context(), sandbox, nameHash, nil, true)
 			if tc.expectErr {
 				require.Error(t, err)
 				// Verify that any initially unowned Pod remains unowned (never adopted)
@@ -5260,7 +5261,7 @@ func TestReconcilePodRecoversOwnedPodWhenTrackedPodIsMissing(t *testing.T) {
 		ClusterDomain: "cluster.local",
 	}
 
-	pod, _, err := r.reconcilePod(t.Context(), sandbox.DeepCopy(), nameHash, nil)
+	pod, _, err := r.reconcilePodWithCreate(t.Context(), sandbox.DeepCopy(), nameHash, nil, true)
 	require.NoError(t, err)
 	require.NotNil(t, pod)
 	assert.Equal(t, survivor, pod.Name)
@@ -5326,7 +5327,7 @@ func TestReconcilePodPrefersOwnedPodOverStaleAdoptionTarget(t *testing.T) {
 		ClusterDomain: "cluster.local",
 	}
 
-	pod, _, err := r.reconcilePod(t.Context(), sandbox.DeepCopy(), nameHash, nil)
+	pod, _, err := r.reconcilePodWithCreate(t.Context(), sandbox.DeepCopy(), nameHash, nil, true)
 	require.NoError(t, err)
 	require.NotNil(t, pod)
 	assert.Equal(t, survivor, pod.Name)
@@ -5378,7 +5379,7 @@ func TestReconcilePodFailsClosedForMultipleOwnedPods(t *testing.T) {
 		ClusterDomain: "cluster.local",
 	}
 
-	pod, _, err := r.reconcilePod(t.Context(), sandbox.DeepCopy(), nameHash, nil)
+	pod, _, err := r.reconcilePodWithCreate(t.Context(), sandbox.DeepCopy(), nameHash, nil, true)
 	require.Error(t, err)
 	assert.Nil(t, pod)
 	assert.Contains(t, err.Error(), "multiple Pods")
@@ -5518,7 +5519,7 @@ func TestReconcilePodWaitsForOwnedTerminatingPod(t *testing.T) {
 		ClusterDomain: "cluster.local",
 	}
 
-	pod, _, err := r.reconcilePod(t.Context(), sandbox.DeepCopy(), nameHash, nil)
+	pod, _, err := r.reconcilePodWithCreate(t.Context(), sandbox.DeepCopy(), nameHash, nil, true)
 	require.NoError(t, err)
 	require.NotNil(t, pod)
 	assert.Equal(t, terminatingPod.Name, pod.Name)
@@ -5607,7 +5608,7 @@ func TestReconcileFailedPodPolicyRetain(t *testing.T) {
 				ClusterDomain: "cluster.local",
 			}
 
-			pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, NameHash(sandbox.Name), nil)
+			pod, requeueAfter, err := r.reconcilePodWithCreate(t.Context(), sandbox, NameHash(sandbox.Name), nil, true)
 			require.NoError(t, err)
 			require.NotNil(t, pod)
 			require.Zero(t, requeueAfter)
@@ -5673,7 +5674,7 @@ func TestReconcileFailedPodPolicyRecreateCreatesReplacement(t *testing.T) {
 	}
 	r.recreateBackoff.now = func() time.Time { return now }
 
-	pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil)
+	pod, requeueAfter, err := r.reconcilePodWithCreate(t.Context(), sandbox, nameHash, nil, true)
 	require.NoError(t, err)
 	require.Nil(t, pod)
 	require.Equal(t, recreateBackoffBase, requeueAfter)
@@ -5698,14 +5699,14 @@ func TestReconcileFailedPodPolicyRecreateCreatesReplacement(t *testing.T) {
 	require.False(t, hasAnnotation)
 
 	// Create is gated by recreate backoff until the delay elapses.
-	replacement, requeueAfter, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	replacement, requeueAfter, err := r.reconcilePodWithCreate(t.Context(), liveSandbox, nameHash, nil, true)
 	require.NoError(t, err)
 	require.Nil(t, replacement)
 	require.Equal(t, recreateBackoffBase, requeueAfter)
 	assertNoEvent(t, recorder)
 
 	now = now.Add(recreateBackoffBase)
-	replacement, requeueAfter, err = r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	replacement, requeueAfter, err = r.reconcilePodWithCreate(t.Context(), liveSandbox, nameHash, nil, true)
 	require.NoError(t, err)
 	require.Zero(t, requeueAfter)
 	require.NotNil(t, replacement)
@@ -5739,7 +5740,7 @@ func TestReconcileFailedPodPolicyRecreateDoesNotBumpOnDeleteNotFound(t *testing.
 	r.recreateBackoff.recordFailure(key, "previous-pod")
 	require.Equal(t, recreateBackoffBase, r.recreateBackoff.delay(key))
 
-	pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil)
+	pod, requeueAfter, err := r.reconcilePodWithCreate(t.Context(), sandbox, nameHash, nil, true)
 	require.NoError(t, err)
 	require.Nil(t, pod)
 	require.Equal(t, recreateBackoffBase, requeueAfter, "NotFound delete must not double-count the failure")
@@ -5762,7 +5763,7 @@ func TestReconcileFailedPodPolicyRecreateBackoffSurvivesBriefRunning(t *testing.
 	}
 	r.recreateBackoff.now = func() time.Time { return now }
 
-	pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil)
+	pod, requeueAfter, err := r.reconcilePodWithCreate(t.Context(), sandbox, nameHash, nil, true)
 	require.NoError(t, err)
 	require.Nil(t, pod)
 	require.Equal(t, recreateBackoffBase, requeueAfter)
@@ -5770,7 +5771,7 @@ func TestReconcileFailedPodPolicyRecreateBackoffSurvivesBriefRunning(t *testing.
 	liveSandbox := &sandboxv1beta1.Sandbox{}
 	require.NoError(t, r.Get(t.Context(), types.NamespacedName{Name: sandboxName, Namespace: sandboxNs}, liveSandbox))
 	now = now.Add(recreateBackoffBase)
-	replacement, requeueAfter, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	replacement, requeueAfter, err := r.reconcilePodWithCreate(t.Context(), liveSandbox, nameHash, nil, true)
 	require.NoError(t, err)
 	require.Zero(t, requeueAfter)
 	require.NotNil(t, replacement)
@@ -5781,7 +5782,7 @@ func TestReconcileFailedPodPolicyRecreateBackoffSurvivesBriefRunning(t *testing.
 	running.Status.StartTime = &metav1.Time{Time: now.Add(-time.Hour)}
 	require.NoError(t, r.Status().Update(t.Context(), running))
 
-	observed, requeueAfter, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	observed, requeueAfter, err := r.reconcilePodWithCreate(t.Context(), liveSandbox, nameHash, nil, true)
 	require.NoError(t, err)
 	require.NotNil(t, observed)
 	require.Equal(t, recreateBackoffResetAfter, requeueAfter, "brief Running must not reset; requeue until decay window")
@@ -5792,7 +5793,7 @@ func TestReconcileFailedPodPolicyRecreateBackoffSurvivesBriefRunning(t *testing.
 	failedAgain.Status.Phase = corev1.PodFailed
 	require.NoError(t, r.Status().Update(t.Context(), failedAgain))
 
-	pod, requeueAfter, err = r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	pod, requeueAfter, err = r.reconcilePodWithCreate(t.Context(), liveSandbox, nameHash, nil, true)
 	require.NoError(t, err)
 	require.Nil(t, pod)
 	require.Equal(t, 2*recreateBackoffBase, requeueAfter, "crash after brief Running must double backoff")
@@ -5814,12 +5815,12 @@ func TestReconcileFailedPodPolicyRecreateResetsAfterStableRunning(t *testing.T) 
 	}
 	r.recreateBackoff.now = func() time.Time { return now }
 
-	_, _, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil)
+	_, _, err := r.reconcilePodWithCreate(t.Context(), sandbox, nameHash, nil, true)
 	require.NoError(t, err)
 	liveSandbox := &sandboxv1beta1.Sandbox{}
 	require.NoError(t, r.Get(t.Context(), types.NamespacedName{Name: sandboxName, Namespace: sandboxNs}, liveSandbox))
 	now = now.Add(recreateBackoffBase)
-	replacement, _, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	replacement, _, err := r.reconcilePodWithCreate(t.Context(), liveSandbox, nameHash, nil, true)
 	require.NoError(t, err)
 	require.NotNil(t, replacement)
 
@@ -5828,7 +5829,7 @@ func TestReconcileFailedPodPolicyRecreateResetsAfterStableRunning(t *testing.T) 
 	running.Status.StartTime = &metav1.Time{Time: now.Add(-time.Hour)}
 	require.NoError(t, r.Status().Update(t.Context(), running))
 
-	observed, requeueAfter, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	observed, requeueAfter, err := r.reconcilePodWithCreate(t.Context(), liveSandbox, nameHash, nil, true)
 	require.NoError(t, err)
 	require.NotNil(t, observed)
 	require.Equal(t, recreateBackoffResetAfter, requeueAfter,
@@ -5836,7 +5837,7 @@ func TestReconcileFailedPodPolicyRecreateResetsAfterStableRunning(t *testing.T) 
 	require.True(t, r.recreateBackoff.has(key))
 
 	now = now.Add(recreateBackoffResetAfter)
-	observed, requeueAfter, err = r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	observed, requeueAfter, err = r.reconcilePodWithCreate(t.Context(), liveSandbox, nameHash, nil, true)
 	require.NoError(t, err)
 	require.NotNil(t, observed)
 	require.Zero(t, requeueAfter)
@@ -5865,7 +5866,7 @@ func TestReconcileFailedPodPolicyRecreateDecaysOnLongLivedFailedPod(t *testing.T
 	r.recreateBackoff.observeRunning(key, failedPod.UID)
 	now = now.Add(recreateBackoffResetAfter)
 
-	pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil)
+	pod, requeueAfter, err := r.reconcilePodWithCreate(t.Context(), sandbox, nameHash, nil, true)
 	require.NoError(t, err)
 	require.Nil(t, pod)
 	require.Equal(t, recreateBackoffBase, requeueAfter, "a Pod observed Running for the decay window starts a new incident")
@@ -5883,7 +5884,7 @@ func TestReconcileFailedPodPolicyRecreateClearsBackoffOnSucceeded(t *testing.T) 
 	}
 	r.recreateBackoff.recordFailure(key, "previous-pod")
 
-	observed, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, NameHash(sandbox.Name), nil)
+	observed, requeueAfter, err := r.reconcilePodWithCreate(t.Context(), sandbox, NameHash(sandbox.Name), nil, true)
 	require.NoError(t, err)
 	require.NotNil(t, observed)
 	require.Zero(t, requeueAfter)
@@ -6130,7 +6131,7 @@ func TestReconcileFailedPodPolicyRecreatePatchBehavior(t *testing.T) {
 				ClusterDomain: "cluster.local",
 			}
 
-			pod, _, err := r.reconcilePod(t.Context(), tc.sandbox, nameHash, nil)
+			pod, _, err := r.reconcilePodWithCreate(t.Context(), tc.sandbox, nameHash, nil, true)
 			require.NoError(t, err)
 			require.Nil(t, pod)
 			require.Equal(t, tc.wantPodPatches, podPatches, tc.assertionReason)
@@ -9990,4 +9991,200 @@ func TestExpiredSandboxAppliesPVCRetention(t *testing.T) {
 			}
 		})
 	}
+}
+
+func newNetworkPolicyTestSandbox() *sandboxv1beta1.Sandbox {
+	return &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "box",
+			Namespace: "team-a",
+			UID:       "box-uid",
+		},
+	}
+}
+
+func newNetworkPolicyTestReconciler(t *testing.T, sandbox *sandboxv1beta1.Sandbox) *SandboxReconciler {
+	t.Helper()
+	return &SandboxReconciler{
+		Client:          newFakeClient(sandbox),
+		Scheme:          Scheme,
+		RouterNamespace: "agent-sandbox-system",
+		RouterPodLabels: map[string]string{"app": "sandbox-router"},
+	}
+}
+
+func networkPolicyKey(sandbox *sandboxv1beta1.Sandbox) types.NamespacedName {
+	return types.NamespacedName{
+		Name:      sandboxNetworkPolicyName(sandbox.Name, NameHash(sandbox.Name)),
+		Namespace: sandbox.Namespace,
+	}
+}
+
+func TestReconcileNetworkPolicyAllowsOnlyRouter(t *testing.T) {
+	sandbox := newNetworkPolicyTestSandbox()
+	r := newNetworkPolicyTestReconciler(t, sandbox)
+	nameHash := NameHash(sandbox.Name)
+
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
+
+	np := &networkingv1.NetworkPolicy{}
+	require.NoError(t, r.Get(t.Context(), networkPolicyKey(sandbox), np))
+	require.True(t, metav1.IsControlledBy(np, sandbox), "the Sandbox must own the policy so it is garbage collected")
+	require.Equal(t, nameHash, np.Labels[sandboxv1beta1.SandboxNameHashLabel])
+	require.Equal(t, map[string]string{
+		sandboxv1beta1.SandboxNameHashLabel: nameHash,
+		sandboxv1beta1.SandboxUIDLabel:      string(sandbox.UID),
+	}, np.Spec.PodSelector.MatchLabels)
+	require.Equal(t, []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}, np.Spec.PolicyTypes)
+	require.Empty(t, np.Spec.Egress, "standalone Sandboxes own their egress policy")
+	require.Len(t, np.Spec.Ingress, 1)
+	require.Len(t, np.Spec.Ingress[0].From, 1)
+	peer := np.Spec.Ingress[0].From[0]
+	require.Equal(t, map[string]string{"kubernetes.io/metadata.name": "agent-sandbox-system"}, peer.NamespaceSelector.MatchLabels)
+	require.Equal(t, map[string]string{"app": "sandbox-router"}, peer.PodSelector.MatchLabels)
+
+	// A second pass is a no-op, not a duplicate or a conflict.
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
+}
+
+func TestReconcileNetworkPolicySkipsTemplateBackedSandbox(t *testing.T) {
+	sandbox := newNetworkPolicyTestSandbox()
+	sandbox.OwnerReferences = []metav1.OwnerReference{claimOwnerRef()}
+	sandbox.Annotations = map[string]string{sandboxv1beta1.SandboxTemplateRefAnnotation: "template"}
+	sandbox.Labels = map[string]string{sandboxv1beta1.SandboxTemplateRefHashLabel: "template-hash"}
+	r := newNetworkPolicyTestReconciler(t, sandbox)
+
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, NameHash(sandbox.Name)))
+
+	err := r.Get(t.Context(), networkPolicyKey(sandbox), &networkingv1.NetworkPolicy{})
+	require.True(t, k8serrors.IsNotFound(err), "template-backed Sandboxes use the template's shared policy, got %v", err)
+}
+
+func TestReconcileNetworkPolicyIgnoresUserSetTemplateRef(t *testing.T) {
+	sandbox := newNetworkPolicyTestSandbox()
+	sandbox.Annotations = map[string]string{sandboxv1beta1.SandboxTemplateRefAnnotation: "template"}
+	r := newNetworkPolicyTestReconciler(t, sandbox)
+
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, NameHash(sandbox.Name)))
+
+	np := &networkingv1.NetworkPolicy{}
+	require.NoError(t, r.Get(t.Context(), networkPolicyKey(sandbox), np),
+		"an ownerless Sandbox must not skip the standalone policy by setting the template-ref annotation")
+}
+
+func TestReconcileNetworkPolicyRequiresTemplateHash(t *testing.T) {
+	sandbox := newNetworkPolicyTestSandbox()
+	sandbox.OwnerReferences = []metav1.OwnerReference{claimOwnerRef()}
+	sandbox.Annotations = map[string]string{sandboxv1beta1.SandboxTemplateRefAnnotation: "template"}
+	r := newNetworkPolicyTestReconciler(t, sandbox)
+
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, NameHash(sandbox.Name)))
+
+	np := &networkingv1.NetworkPolicy{}
+	require.NoError(t, r.Get(t.Context(), networkPolicyKey(sandbox), np),
+		"the template policy does not select a Sandbox without the propagated template hash")
+}
+
+func TestReconcileNetworkPolicyDisabledRemovesOwnedPolicy(t *testing.T) {
+	sandbox := newNetworkPolicyTestSandbox()
+	r := newNetworkPolicyTestReconciler(t, sandbox)
+	nameHash := NameHash(sandbox.Name)
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
+
+	r.RouterNamespace = ""
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
+
+	err := r.Get(t.Context(), networkPolicyKey(sandbox), &networkingv1.NetworkPolicy{})
+	require.True(t, k8serrors.IsNotFound(err), "disabled direct-path policy should be removed, got %v", err)
+}
+
+func TestReconcileNetworkPolicyRefusesUnownedPolicy(t *testing.T) {
+	sandbox := newNetworkPolicyTestSandbox()
+	foreign := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: networkPolicyKey(sandbox).Name, Namespace: sandbox.Namespace},
+	}
+	r := newNetworkPolicyTestReconciler(t, sandbox)
+	require.NoError(t, r.Create(t.Context(), foreign))
+
+	err := r.reconcileNetworkPolicy(t.Context(), sandbox, NameHash(sandbox.Name))
+	require.ErrorContains(t, err, "does not control it")
+}
+
+func TestReconcileNetworkPolicyRepairsDrift(t *testing.T) {
+	sandbox := newNetworkPolicyTestSandbox()
+	r := newNetworkPolicyTestReconciler(t, sandbox)
+	nameHash := NameHash(sandbox.Name)
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
+
+	np := &networkingv1.NetworkPolicy{}
+	require.NoError(t, r.Get(t.Context(), networkPolicyKey(sandbox), np))
+	np.Spec.Ingress = nil
+	require.NoError(t, r.Update(t.Context(), np))
+
+	require.NoError(t, r.reconcileNetworkPolicy(t.Context(), sandbox, nameHash))
+	require.NoError(t, r.Get(t.Context(), networkPolicyKey(sandbox), np))
+	require.Len(t, np.Spec.Ingress, 1)
+}
+
+func TestSandboxNetworkPolicyNameAvoidsTemplatePolicyName(t *testing.T) {
+	// The SandboxTemplate controller names its policy "<template>-network-policy".
+	// A standalone Sandbox named "<template>-network-policy" must not produce
+	// that name, or the template controller would refuse to reconcile it.
+	sandboxName := "team-network-policy"
+	name := sandboxNetworkPolicyName(sandboxName, NameHash(sandboxName))
+	require.NotEqual(t, sandboxName, name)
+	require.NotEqual(t, sandboxName+"-network-policy", name)
+	require.False(t, strings.HasSuffix(name, "-network-policy"))
+}
+
+func TestSandboxNetworkPolicyNameIncludesHash(t *testing.T) {
+	// A truncated long name must not collide with a shorter name that already
+	// ends in the truncated name's hash.
+	long := strings.Repeat("a", 63)
+	short := strings.Repeat("a", 39) + "-" + NameHash(long)
+	require.NotEqual(t,
+		sandboxNetworkPolicyName(long, NameHash(long)),
+		sandboxNetworkPolicyName(short, NameHash(short)))
+}
+
+func TestSandboxNetworkPolicyNameTrimsSeparators(t *testing.T) {
+	// Truncation can leave a trailing "." or "-", which is invalid in the
+	// generated name.
+	name := sandboxNetworkPolicyName(strings.Repeat("a", 38)+"."+strings.Repeat("b", 24), "f90c9bdf")
+	require.NotContains(t, name, ".-")
+	require.NotContains(t, name, "--")
+	require.LessOrEqual(t, len(name), 63)
+	require.True(t, strings.HasSuffix(name, "-f90c9bdf-router-ingress"))
+}
+
+func TestReconcileChildResourcesWaitsForNetworkPolicy(t *testing.T) {
+	sandbox, _ := postAdoptionFixture()
+	sandbox.Spec.Service = nil
+
+	policyErr := errors.New("injected NetworkPolicy failure")
+	failPolicy := true
+	cl := newFakeClientWithInterceptor(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*networkingv1.NetworkPolicy); ok && failPolicy {
+				return policyErr
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	r := newWbReconciler(t, cl, 0)
+	r.RouterNamespace = "agent-sandbox-system"
+	r.RouterPodLabels = map[string]string{"app": "sandbox-router"}
+
+	_, err := r.reconcileChildResources(t.Context(), sandbox, nil)
+	require.ErrorContains(t, err, "injected NetworkPolicy failure")
+
+	err = cl.Get(t.Context(), client.ObjectKeyFromObject(sandbox), &corev1.Pod{})
+	require.True(t, k8serrors.IsNotFound(err), "a Pod must not exist without its ingress policy, got %v", err)
+
+	failPolicy = false
+	_, err = r.reconcileChildResources(t.Context(), sandbox, nil)
+	require.NoError(t, err)
+
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(sandbox), &corev1.Pod{}),
+		"Pod creation must resume after the ingress policy exists")
 }

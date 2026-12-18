@@ -45,14 +45,14 @@ done
 echo "GET http://$GW/healthz -> $code"
 [ "$code" = "200" ] || { echo "ERROR: gateway not healthy."; exit 1; }
 
-podip() { kubectl -n "$NS" get pod "$1" -o jsonpath='{.status.podIP}'; }
-
 # Drive a clone through the gateway+router into the sandbox; print only exit_code.
+# The router resolves the Sandbox to its Pod IP from its own informer cache. Do
+# not send X-Sandbox-Pod-IP: target authorization rejects a raw address.
 gw_clone() {
-  local sb="$1" ip; ip="$(podip "$sb")"
+  local sb="$1"
   curl -s --max-time 90 -X POST "http://$GW/execute" \
     "${AUTH[@]}" \
-    -H "X-Sandbox-ID: $sb" -H "X-Sandbox-Namespace: $NS" -H "X-Sandbox-Pod-IP: $ip" \
+    -H "X-Sandbox-ID: $sb" -H "X-Sandbox-Namespace: $NS" \
     -H 'Content-Type: application/json' \
     -d "{\"command\":\"timeout 25 git clone --depth 1 $TEST_REPO_URL /tmp/r-$$-$RANDOM\"}" \
     | python3 -c 'import sys,json

@@ -2,9 +2,10 @@
 #
 # Ingress is open to all namespaces on the proxy port because the router is the
 # entry point for sandbox traffic — clients, SDKs, and Gateway controllers can
-# live in any namespace. --authz-mode defaults to allow-all and the OLM
-# deployment does not override it, so the default install has no L4 or L7
-# authorization layer restricting access. To harden:
+# live in any namespace. The binary and the shipped deployments default to
+# --authz-mode=allow-all, so this policy alone provides no L7 authorization.
+# To add it, uncomment the tokenreview flags in deployment.yaml, apply
+# rbac-tokenreview.yaml, and tighten the rules below as needed:
 #   1. Set --authz-mode=tokenreview (or scoped-token) for L7 authz, and/or
 #   2. Tighten the from: namespaceSelector to a known set of caller namespaces.
 #

@@ -85,7 +85,18 @@ Router command-line arguments. Unset optional flags are omitted.
 {{- with .Values.router.cacheNamespace }}
 - --cache-namespace={{ . }}
 {{- end }}
-- --authz-mode={{ include "sandbox-router.authzMode" . }}
+{{- $authzMode := include "sandbox-router.authzMode" . }}
+- --authz-mode={{ $authzMode }}
+{{- if eq $authzMode "tokenreview" }}
+{{- $tokenReview := .Values.authz.tokenreview | default dict }}
+- --authz-tokenreview-require-token={{ if hasKey $tokenReview "requireToken" }}{{ $tokenReview.requireToken }}{{ else }}true{{ end }}
+- --authz-tokenreview-authorize-target={{ if hasKey $tokenReview "authorizeTarget" }}{{ $tokenReview.authorizeTarget }}{{ else }}true{{ end }}
+{{- else if eq $authzMode "allow-all" }}
+# Authorization is off by default. To enable per-Sandbox authorization, set
+# authz.mode=tokenreview in values.yaml; the chart then adds:
+# - --authz-tokenreview-require-token=true
+# - --authz-tokenreview-authorize-target=true
+{{- end }}
 {{- if not (kindIs "invalid" .Values.router.enableTracing) }}
 - --enable-tracing={{ .Values.router.enableTracing }}
 {{- end }}

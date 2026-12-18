@@ -3617,6 +3617,26 @@ func TestClose_WaitForTermination_CancelledContextStopsWait(t *testing.T) {
 	requireForegroundDeletes(t, deletes())
 }
 
+func TestClose_WaitForTermination_DeadlineReportsTimeout(t *testing.T) {
+	c, agentsCS, extensionsCS := newWaitingSandbox()
+	setupWatchWithReactor(agentsCS, extensionsCS, readySandbox("sb"))
+	if err := c.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	c.opts.CleanupTimeout = 30 * time.Second
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := c.Close(ctx)
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("expected ErrTimeout, got: %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Errorf("Close kept waiting after the context deadline: %v", time.Since(start))
+	}
+}
+
 func TestClose_WaitForTermination_DuringOpen(t *testing.T) {
 	c, agentsCS, extensionsCS := newWaitingSandbox()
 	agentsCS.PrependWatchReactor("sandboxes", ktesting.DefaultWatchReactor(watch.NewFake(), nil))

@@ -43,6 +43,8 @@ The `extensions` module provides additional CRDs and controllers that build on t
 
 agent-sandbox follows the Kubernetes controller pattern. Users create a Sandbox custom resource, and the controller manages the underlying runtime resources.
 
+To see how Agent Sandbox fits with isolation runtimes below it, higher-level tools above it, and related CNCF projects, read [Scope and Layering](docs/scope-and-layering.md).
+
 ### Architecture Diagram
 
 ```mermaid
@@ -122,6 +124,13 @@ kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/lates
 
 # To pin to a specific version, replace "latest/download" with "download/<version>".
 ```
+
+### Other Installation Methods
+
+Two alternative packaging options also live in this repository:
+
+*   **Helm:** Install from source in `helm/` (the chart is not currently published to a Helm repository or OCI registry). See the [Helm chart README](helm/README.md) for install, upgrade, and manual CRD update steps.
+*   **Operator Lifecycle Manager (OLM):** For OLM-managed clusters, install from [OperatorHub.io](https://operatorhub.io/operator/agent-sandbox-operator) or build the bundle from source in `olm/`. See the [OLM README](olm/README.md) for details. The bundle is packaged and released separately from the main repository tags, so it may lag behind the latest Agent Sandbox release.
 
 ### Go SDK
 

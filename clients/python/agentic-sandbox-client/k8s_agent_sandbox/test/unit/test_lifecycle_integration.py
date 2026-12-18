@@ -64,6 +64,7 @@ class TestLifecycleIntegration(unittest.TestCase):
         sandbox_client.tracer_config = MagicMock()
         sandbox_client.tracer_config.enable_tracing = False
         sandbox_client._active_connection_sandboxes = {}
+        sandbox_client._pending_claims = {}
         sandbox_client.sandbox_class = MagicMock()
 
         real_helper.resolve_sandbox_name = MagicMock(return_value="sandbox-abc")
@@ -114,6 +115,7 @@ class TestLifecycleIntegration(unittest.TestCase):
         sandbox_client.tracer_config = MagicMock()
         sandbox_client.tracer_config.enable_tracing = False
         sandbox_client._active_connection_sandboxes = {}
+        sandbox_client._pending_claims = {}
         sandbox_client.sandbox_class = MagicMock()
 
         real_helper.resolve_sandbox_name = MagicMock(return_value="sandbox-abc")
@@ -148,6 +150,7 @@ class TestLifecycleIntegration(unittest.TestCase):
         sandbox_client.tracer_config = MagicMock()
         sandbox_client.tracer_config.enable_tracing = False
         sandbox_client._active_connection_sandboxes = {}
+        sandbox_client._pending_claims = {}
         sandbox_client.sandbox_class = MagicMock()
 
         with self.assertRaises(ValueError):

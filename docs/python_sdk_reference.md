@@ -146,7 +146,9 @@ the underlying infrastructure.
 - `env` - Optional environment variables to inject into the SandboxClaim.
   Setting this populates ``spec.env`` and forces a cold start
   from the warm pool template instead of adopting a pre-warmed
-  pod, which may increase startup latency.
+  pod, which may increase startup latency. SandboxTemplate
+  must set ``envVarsInjectionPolicy: Allowed``, or ``Overrides``
+  to also replace variables the template sets.
   
 
 **Example**:
@@ -193,7 +195,7 @@ If the handle is closed or missing, it re-attaches to the infrastructure.
 def list_active_sandboxes() -> List[Tuple[str, str]]
 ```
 
-Returns a list of tuples containing (namespace, claim_name) currently managed by this client.
+Returns a list of (namespace, claim_name) tuples for the open handles this client tracks.
 
 **Example**:
 
@@ -240,6 +242,10 @@ def delete_sandbox(claim_name: str, namespace: str = "default") -> None
 
 Stops the client side connection and deletes the Kubernetes resources.
 
+Raises the Kubernetes API error if the delete fails, unless the claim is
+already gone. A tracked sandbox stays tracked, so a later call or
+``delete_all()`` can retry it, and automatic cleanup retries a generated claim.
+
 **Example**:
 
   
@@ -256,6 +262,10 @@ def delete_all() -> None
 ```
 
 Cleanup all tracked sandboxes managed by this client.
+
+A failed delete is logged, and that sandbox stays tracked for a later retry.
+It also deletes a generated claim that ``create_sandbox()`` is still waiting
+for or failed to roll back. A ``create_sandbox()`` call still waiting then fails.
 
 **Example**:
 
@@ -777,7 +787,7 @@ Seconds to wait for the router tunnel. Must be positive.
 
 #### pod\_ip\_routing
 
-Send X-Sandbox-Pod-IP on REST and gRPC. Set true only when the router cache is disabled and the Sandbox has no Service.
+Send X-Sandbox-Pod-IP on REST and gRPC. Current routers ignore it. Set true only for an older router with the cache disabled and a Sandbox without a Service.
 
 <a id="k8s_agent_sandbox.models.SandboxdInClusterConnectionConfig"></a>
 

@@ -443,6 +443,7 @@ class TestAsyncSandbox(unittest.IsolatedAsyncioTestCase):
         self.mock_k8s_helper.get_sandbox.assert_awaited_once_with(
             self.sandbox_id,
             self.namespace,
+            _request_timeout=None,
         )
 
     async def test_get_sandbox_name_hash_returns_none_when_selector_missing(self):
@@ -452,6 +453,7 @@ class TestAsyncSandbox(unittest.IsolatedAsyncioTestCase):
         self.mock_k8s_helper.get_sandbox.assert_awaited_once_with(
             self.sandbox_id,
             self.namespace,
+            _request_timeout=None,
         )
 
     async def test_get_sandbox_name_hash_caching(self):
@@ -466,6 +468,27 @@ class TestAsyncSandbox(unittest.IsolatedAsyncioTestCase):
         self.mock_k8s_helper.get_sandbox.reset_mock()
         self.assertEqual(await self.sandbox.get_sandbox_name_hash(), "mycachedhash")
         self.mock_k8s_helper.get_sandbox.assert_not_awaited()
+
+    async def test_get_sandbox_name_hash_with_combined_selector(self):
+        self.mock_k8s_helper.get_sandbox.return_value = {
+            "metadata": {"name": "sandbox-633"},
+            "status": {"selector": "agents.x-k8s.io/sandbox-name-hash=004575dd,agents.x-k8s.io/sandbox-uid=sandbox-uid"},
+        }
+        self.assertEqual(await self.sandbox.get_sandbox_name_hash(), "004575dd")
+        self.assertEqual(await self.sandbox.get_sandbox_name_hash(), "004575dd")
+        self.mock_k8s_helper.get_sandbox.assert_awaited_once_with(
+            self.sandbox_id, self.namespace, _request_timeout=None,
+        )
+
+    async def test_get_sandbox_name_hash_forwards_request_timeout(self):
+        self.sandbox._sandbox_name_hash = None
+        self.mock_k8s_helper.get_sandbox.return_value = {
+            "status": {"selector": "agents.x-k8s.io/sandbox-name-hash=abc12345"},
+        }
+        self.assertEqual(await self.sandbox.get_sandbox_name_hash(request_timeout=7), "abc12345")
+        self.mock_k8s_helper.get_sandbox.assert_awaited_once_with(
+            self.sandbox_id, self.namespace, _request_timeout=7,
+        )
 
 
 def _mock_json_response(payload):

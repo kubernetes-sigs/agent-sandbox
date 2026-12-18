@@ -347,21 +347,56 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
             await self.client.delete_all()
             self.assertEqual(mock_del.call_count, 2)
 
-    async def test_close_clears_registry(self):
-        mock_sandbox = MagicMock()
+    async def test_delete_all_skips_a_pending_claim_tracked_during_cleanup(self):
+        self.client._pending_claims[("ns", "a")] = "uid-a"
+        self.client._pending_claims[("ns", "b")] = "uid-b"
+
+        async def finish_b_while_deleting(claim_name, namespace, **kwargs):
+            if claim_name == "a":
+                self.client._pending_claims.pop(("ns", "b"))
+                self.client._active_connection_sandboxes[("ns", "b")] = MagicMock()
+
+        self.mock_k8s_helper.delete_sandbox_claim = AsyncMock(side_effect=finish_b_while_deleting)
+        with patch.object(self.client, "delete_sandbox", new_callable=AsyncMock):
+            await self.client.delete_all()
+
+        self.mock_k8s_helper.delete_sandbox_claim.assert_awaited_once_with("a", "ns", expected_uid="uid-a")
+
+    async def test_failed_rollback_keeps_a_claim_cleanup_already_dropped(self):
+        async def response_lost_after_cleanup(claim_name, warmpool, namespace, **kwargs):
+            self.client._pending_claims.pop((namespace, claim_name))
+            raise ConnectionError("response lost")
+
+        self.mock_k8s_helper.delete_sandbox_claim = AsyncMock(side_effect=RuntimeError("delete failed"))
+        with patch.object(self.client, "_create_claim", side_effect=response_lost_after_cleanup), \
+                self.assertRaises(ConnectionError):
+            await self.client.create_sandbox("pool", "ns")
+
+        self.assertEqual(list(self.client._pending_claims.values()), [None])
+
+    async def test_close_keeps_generated_sandboxes_tracked(self):
+        mock_sandbox = MagicMock(_generated_claim=True)
         mock_sandbox.close_connection = AsyncMock()
+        named_sandbox = MagicMock(_generated_claim=False)
+        named_sandbox.close_connection = AsyncMock()
+        attached_sandbox = MagicMock(_generated_claim=False)
+        attached_sandbox.close_connection = AsyncMock()
         self.client._active_connection_sandboxes[("ns", "claim")] = mock_sandbox
+        self.client._active_connection_sandboxes[("ns", "named")] = named_sandbox
+        self.client._active_connection_sandboxes[("ns", "attached")] = attached_sandbox
         self.mock_k8s_helper.close = AsyncMock()
 
         await self.client.close()
 
-        self.assertEqual(len(self.client._active_connection_sandboxes), 0)
+        self.assertEqual(list(self.client._active_connection_sandboxes), [("ns", "claim")])
         mock_sandbox.close_connection.assert_awaited_once()
+        named_sandbox.close_connection.assert_awaited_once()
+        attached_sandbox.close_connection.assert_awaited_once()
         self.mock_k8s_helper.close.assert_awaited_once()
 
     async def test_close_retains_failed_connection_for_retry(self):
         """A failed connection close remains registered for a later retry."""
-        mock_sandbox = MagicMock()
+        mock_sandbox = MagicMock(_generated_claim=False)
         mock_sandbox.close_connection = AsyncMock(
             side_effect=[RuntimeError("close failed"), None]
         )
@@ -420,7 +455,8 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         self.assertIs(hook.func, AsyncSandboxClient._atexit_cleanup)
         self.assertIs(hook.args[0], client._active_connection_sandboxes)
         self.assertIs(hook.args[1], client._explicit_claims)
-        self.assertIs(hook.args[2], api_client)
+        self.assertIs(hook.args[2], client._pending_claims)
+        self.assertIs(hook.args[3], api_client)
 
     def _exit_hook_for(self, api_client):
         """Returns a client with cleanup on and the exit hook it registered."""
@@ -449,7 +485,7 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         mock_helper_instance.delete_sandbox_claim = MagicMock()
 
         with patch("k8s_agent_sandbox.async_sandbox_client.K8sHelper", return_value=mock_helper_instance):
-            AsyncSandboxClient._atexit_cleanup(registry, set(), None)
+            AsyncSandboxClient._atexit_cleanup(registry, set(), {}, None)
 
         mock_helper_instance.delete_sandbox_claim.assert_any_call(
             "claim-abc", "default", _request_timeout=_ATEXIT_DELETE_REQUEST_TIMEOUT_SECONDS, expected_uid=None
@@ -468,7 +504,7 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         mock_helper_instance = MagicMock()
 
         with patch("k8s_agent_sandbox.async_sandbox_client.K8sHelper", return_value=mock_helper_instance):
-            AsyncSandboxClient._atexit_cleanup(registry, set(), None)
+            AsyncSandboxClient._atexit_cleanup(registry, set(), {}, None)
 
         mock_helper_instance.delete_sandbox_claim.assert_called_once_with(
             "claim-abc", "default", _request_timeout=_ATEXIT_DELETE_REQUEST_TIMEOUT_SECONDS, expected_uid="u1"
@@ -489,7 +525,7 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
             "k8s_agent_sandbox.async_sandbox_client.K8sHelper",
             return_value=mock_helper_instance,
         ):
-            AsyncSandboxClient._atexit_cleanup(registry, set(), None)
+            AsyncSandboxClient._atexit_cleanup(registry, set(), {}, None)
 
         sandbox._close_for_atexit.assert_called_once_with()
         sandbox.close_connection.assert_not_awaited()
@@ -677,7 +713,7 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
 
     def test_atexit_cleanup_skips_when_no_sandboxes(self):
         with patch("k8s_agent_sandbox.async_sandbox_client.K8sHelper") as MockHelper:
-            AsyncSandboxClient._atexit_cleanup({}, set(), None)
+            AsyncSandboxClient._atexit_cleanup({}, set(), {}, None)
             MockHelper.assert_not_called()
 
     def test_atexit_cleanup_suppresses_errors(self):
@@ -691,7 +727,7 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         with patch("k8s_agent_sandbox.async_sandbox_client.K8sHelper", return_value=mock_helper_instance):
             with patch("k8s_agent_sandbox.async_sandbox_client.sys.stderr") as mock_stderr:
                 # Should not raise
-                AsyncSandboxClient._atexit_cleanup(registry, set(), None)
+                AsyncSandboxClient._atexit_cleanup(registry, set(), {}, None)
                 # Should have printed a warning
                 mock_stderr.write.assert_called()
 
@@ -701,7 +737,7 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         with patch("k8s_agent_sandbox.async_sandbox_client.K8sHelper", side_effect=Exception("no kubeconfig")):
             with patch("k8s_agent_sandbox.async_sandbox_client.sys.stderr") as mock_stderr:
                 # Should not raise
-                AsyncSandboxClient._atexit_cleanup(registry, set(), None)
+                AsyncSandboxClient._atexit_cleanup(registry, set(), {}, None)
                 # Should have printed a warning
                 mock_stderr.write.assert_called()
 
@@ -716,7 +752,7 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
 
         with patch("k8s_agent_sandbox.async_sandbox_client.sys.stderr") as mock_stderr:
             # Should not raise
-            AsyncSandboxClient._atexit_cleanup(registry, set(), None)
+            AsyncSandboxClient._atexit_cleanup(registry, set(), {}, None)
             # Should have printed a warning
             mock_stderr.write.assert_called()
 
@@ -1479,7 +1515,7 @@ class TestAsyncTLSContextReuse(unittest.IsolatedAsyncioTestCase):
             return context
 
         with patch("httpx.create_ssl_context", side_effect=create):
-            handle = await self.client.create_sandbox("pool")
+            handle = await self.client.get_sandbox("attached")
             handle.connector._ensure_client()
             await self.client.close()
             del handle
@@ -2625,8 +2661,8 @@ async def test_tracked_handle_does_not_keep_its_client_alive():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tracked", [False, True], ids=["registry-empty", "registry-tracking"])
-async def test_dropped_client_is_freed_and_its_exit_hook_still_cleans_up(tracked):
+@pytest.mark.parametrize("closed", [False, True], ids=["open", "closed"])
+async def test_dropped_client_is_freed_and_its_exit_hook_still_cleans_up(closed):
     with patch("k8s_agent_sandbox.async_sandbox_client.AsyncK8sHelper"), \
             patch("k8s_agent_sandbox.async_sandbox_client.atexit") as mock_atexit:
         client = AsyncSandboxClient(connection_config=SandboxDirectConnectionConfig(api_url="http://sandbox.invalid"))
@@ -2639,7 +2675,7 @@ async def test_dropped_client_is_freed_and_its_exit_hook_still_cleans_up(tracked
         generated = await client.create_sandbox("pool", "ns")
         explicit = await client.create_sandbox("pool", "ns", claim_name="kept")
     generated_name = generated.claim_name
-    if not tracked:
+    if closed:
         await client.close()
     # With the collector off, only reference counting can free the client.
     gc.disable()
@@ -2652,9 +2688,32 @@ async def test_dropped_client_is_freed_and_its_exit_hook_still_cleans_up(tracked
     with patch("k8s_agent_sandbox.async_sandbox_client.K8sHelper") as MockHelper:
         exit_hook()
     deleted = [c.args[:2] for c in MockHelper.return_value.delete_sandbox_claim.call_args_list]
-    assert deleted == ([(generated_name, "ns")] if tracked else [])
+    assert deleted == [(generated_name, "ns")]
     assert not generated.is_active
     assert not explicit.is_active
+
+
+@pytest.mark.asyncio
+async def test_close_keeps_a_reattached_generated_sandbox_tracked():
+    with patch("k8s_agent_sandbox.async_sandbox_client.AsyncK8sHelper"):
+        client = AsyncSandboxClient(
+            connection_config=SandboxDirectConnectionConfig(api_url="http://sandbox.invalid"), cleanup=False
+        )
+    client.sandbox_class = AsyncSandbox
+    helper = client.k8s_helper
+    helper.wait_for_claim_ready = AsyncMock(return_value="sandbox-id")
+    helper.get_sandbox_claim = AsyncMock(return_value={"metadata": {}})
+    helper.resolve_sandbox_name = AsyncMock(return_value="sandbox-id")
+    helper.get_sandbox = AsyncMock(return_value={"metadata": {"name": "sandbox-id"}})
+    helper.close = AsyncMock()
+    claim = {"metadata": {"uid": "u", "resourceVersion": "1"}, "spec": {"warmPoolRef": {"name": "pool"}}}
+    with patch.object(client, "_create_claim", new_callable=AsyncMock, return_value=claim):
+        created = await client.create_sandbox("pool", "ns")
+    await created.close_connection()
+    reattached = await client.get_sandbox(created.claim_name, "ns")
+    assert reattached is not created
+    await client.close()
+    assert list(client._active_connection_sandboxes) == [("ns", created.claim_name)]
 
 
 if __name__ == "__main__":

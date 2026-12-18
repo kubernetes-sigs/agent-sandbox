@@ -18,7 +18,7 @@ End-to-end test for the gemini-cu-sandbox example.
 
 Runs the sandbox runtime's unit tests, then creates a kind cluster, deploys
 the agent-sandbox controller with extensions, builds the
-sandbox-gemini-runtime and sandbox-router images, applies the
+sandbox-gemini-runtime and Go sandbox-router images, applies the
 SandboxTemplate, and runs the computer-use Python unittest.
 
 Requires GEMINI_API_KEY to be set in the environment.
@@ -37,9 +37,10 @@ from dev.ci.shared.runner import TestRunner
 
 EXAMPLE_DIR = os.path.join(_repo_root, "examples", "gemini-cu-sandbox")
 CLIENT_DIR = os.path.join(_repo_root, "clients", "python", "agentic-sandbox-client")
-ROUTER_DIR = os.path.join(CLIENT_DIR, "sandbox-router")
+ROUTER_DEPLOY_DIR = os.path.join(_repo_root, "sandbox-router", "deploy")
 GEMINI_IMAGE = "sandbox-gemini-runtime:latest"
-ROUTER_IMAGE = "sandbox-router:latest"
+# The router manifests carry this placeholder image.
+ROUTER_PLACEHOLDER_IMAGE = "registry.k8s.io/agent-sandbox/sandbox-router-go:latest"
 
 
 class GeminiCUSandboxTestRunner(TestRunner):
@@ -47,10 +48,14 @@ class GeminiCUSandboxTestRunner(TestRunner):
         super().__init__("gemini-cu-test", "e2e test for the gemini-cu-sandbox example")
 
     def setup_cluster(self, args):
-        # run_tests() builds sandbox-gemini-runtime and sandbox-router itself
-        # below; setup_cluster() only needs the controller image for the k8s/
-        # manifests deploy-to-kube applies, not every example in the repo.
-        return super().setup_cluster(args, extra_push_images_args=["--images", "agent-sandbox-controller"])
+        # run_tests() builds sandbox-gemini-runtime itself below;
+        # setup_cluster() only needs the controller image for the k8s/
+        # manifests deploy-to-kube applies and the Go router image, not every
+        # example in the repo.
+        return super().setup_cluster(
+            args,
+            extra_push_images_args=["--images", "agent-sandbox-controller", "sandbox-router-go"],
+        )
 
     def run_tests(self, args):
         env = os.environ.copy()
@@ -68,10 +73,21 @@ class GeminiCUSandboxTestRunner(TestRunner):
         def kubectl(*kubectl_args, check=True, **kwargs):
             return run(["kubectl", *kubectl_args], env=env, check=check, **kwargs)
 
+        def router_manifests():
+            rendered = subprocess.run(
+                ["kubectl", "kustomize", ROUTER_DEPLOY_DIR],
+                capture_output=True, text=True, check=True,
+            ).stdout
+            if ROUTER_PLACEHOLDER_IMAGE not in rendered:
+                raise RuntimeError(
+                    f"{ROUTER_PLACEHOLDER_IMAGE} not found in the router manifests")
+            router_image = f"{args.image_prefix}sandbox-router-go:{os.environ['IMAGE_TAG']}"
+            return rendered.replace(ROUTER_PLACEHOLDER_IMAGE, router_image)
+
         def cleanup():
             print("\n-- Cleaning up --")
-            kubectl("delete", "--ignore-not-found",
-                    "-f", os.path.join(ROUTER_DIR, "sandbox_router.yaml"), check=False)
+            subprocess.run(["kubectl", "delete", "--ignore-not-found", "-f", "-"],
+                           input=router_yaml, text=True, env=env, check=False)
             kubectl("delete", "--ignore-not-found",
                     "sandboxclaim", "sandbox-computeruse-claim", check=False)
             kubectl("delete", "--ignore-not-found", "secret", "gemini-api-key", check=False)
@@ -79,6 +95,9 @@ class GeminiCUSandboxTestRunner(TestRunner):
                     "-f", os.path.join(EXAMPLE_DIR, "sandbox-gemini-computer-use.yaml"), check=False)
 
         print("=== gemini-cu-sandbox e2e test ===")
+        # Render before the test creates anything, so a rendering failure
+        # leaves nothing behind and cleanup() cannot raise.
+        router_yaml = router_manifests()
         cleanup()
 
         try:
@@ -96,12 +115,8 @@ class GeminiCUSandboxTestRunner(TestRunner):
             print("\n-- Building sandbox-gemini-runtime image --")
             run(["docker", "build", "-t", GEMINI_IMAGE, "--load", EXAMPLE_DIR])
 
-            print("\n-- Building sandbox-router image --")
-            run(["docker", "buildx", "build", "--load", "-t", ROUTER_IMAGE, ROUTER_DIR])
-
-            print("\n-- Loading images into kind cluster --")
+            print("\n-- Loading sandbox-gemini-runtime into kind cluster --")
             run(["kind", "load", "docker-image", GEMINI_IMAGE, "--name", self.name])
-            run(["kind", "load", "docker-image", ROUTER_IMAGE, "--name", self.name])
 
             print("\n-- Creating gemini-api-key secret --")
             encoded_key = base64.b64encode(gemini_api_key.encode()).decode()
@@ -115,7 +130,10 @@ class GeminiCUSandboxTestRunner(TestRunner):
                            input=secret_yaml, text=True, env=env, check=True)
 
             print("\n-- Deploying sandbox-router --")
-            kubectl("apply", "-f", os.path.join(ROUTER_DIR, "sandbox_router.yaml"))
+            subprocess.run(["kubectl", "apply", "-f", "-"],
+                           input=router_yaml, text=True, env=env, check=True)
+            kubectl("-n", "agent-sandbox-system", "rollout", "status",
+                    "deployment/sandbox-router", "--timeout=180s")
 
             print("\n-- Applying sandbox-gemini-computer-use.yaml --")
             kubectl("apply", "-f", os.path.join(EXAMPLE_DIR, "sandbox-gemini-computer-use.yaml"))

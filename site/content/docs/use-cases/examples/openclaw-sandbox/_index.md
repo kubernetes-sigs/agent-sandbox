@@ -7,5 +7,7 @@ description: >
 aliases:
   - /docs/use-cases/examples/openclaw-kata-aks-sandbox/
   - /docs/use-cases/examples/openclaw-kata-aks-sandbox
+  - /docs/use-cases/examples/nullclaw-sandbox/
+  - /docs/use-cases/examples/nullclaw-sandbox
 ---
 {{% include-file file="additional/examples/openclaw-gvisor-sandbox/README.md" %}}

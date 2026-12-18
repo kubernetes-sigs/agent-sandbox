@@ -1048,8 +1048,606 @@ class FalsePositiveFilterTest(unittest.TestCase):
                 for n, b in enumerate(("b0", "b1", "b2", "b3"), start=1)}
         (flaky, consistent, _, pr_local, _), _ = self.analyze(table, artifacts, dirs=dirs)
         self.assertEqual(flaky, [])
-        self.assertEqual(consistent, [])
+        # The three outage columns span three PRs, so the lane itself is
+        # reported as broken. TestA is not.
+        self.assertEqual([f["test"] for f in consistent], ["tab.Overall"])
         self.assertEqual(pr_local, [])
+
+    def breakage_table(self, statuses):
+        ids = [f"b{i}" for i in range(len(statuses))]
+        table = {
+            "query": self.QUERY,
+            "changelists": ids,
+            "column_ids": ids,
+            "timestamps": [100 * (len(ids) - i) for i in range(len(ids))],
+            "tests": [
+                {"name": "job.Overall",
+                 "statuses": rle([12 if s == 12 else 1 for s in statuses])},
+                {"name": "pytest.test_capabilities", "statuses": rle(statuses)},
+                {"name": "pytest.test_other", "statuses": rle([1] * len(ids))},
+            ],
+        }
+        artifacts = {b: {"finished.json": {"result": "FAILURE", "revision": "x"}}
+                     for b, s in zip(ids, statuses) if s == 12}
+        return table, artifacts, ids
+
+    def test_breakage_at_head_survives_the_self_regression_filter(self):
+        # 2026-12-03: a dependency release broke one pytest test on every PR.
+        # Each failing PR changed something under examples/ or clients/, so
+        # the self-regression filter dropped the columns one PR at a time
+        # and reported the one that was left as that PR's own bug.
+        table, artifacts, ids = self.breakage_table([12, 12, 12, 12, 1, 1])
+        dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                for b, n in zip(ids, (10, 11, 12, 10, 13, 14))}
+        files = {"10": ["examples/a/README.md"], "11": ["clients/python/x.py"],
+                 "12": ["examples/b/README.md"], "13": ["README.md"],
+                 "14": ["README.md"]}
+        (flaky, consistent, _, pr_local, _), _ = self.analyze(
+            table, artifacts, dirs=dirs, pr_files=lambda pr: files[pr])
+        self.assertEqual(flaky, [])
+        self.assertEqual(pr_local, [])
+        (finding,) = consistent
+        self.assertEqual(finding["test"], "pytest.test_capabilities")
+        self.assertEqual(finding["distinct_changelists"], 3)
+        self.assertEqual(finding["self_regression_cols"], 0)
+
+    def test_a_fix_in_flight_does_not_end_breakage_at_head(self):
+        # The PR that fixes the test passes while main is still broken for
+        # every other PR. Its pass is the newest result in one case and sits
+        # inside the streak in the other.
+        for statuses, prs in (
+                ([1, 12, 12, 12, 1], (99, 10, 11, 12, 13)),
+                ([12, 1, 12, 12, 1], (10, 99, 11, 12, 13))):
+            table, artifacts, ids = self.breakage_table(statuses)
+            dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                    for b, n in zip(ids, prs)}
+            files = {"99": ["clients/integrations/harbor/tests/unit/test_environment.py"]}
+            (flaky, consistent, _, pr_local, recovered), _ = self.analyze(
+                table, artifacts, dirs=dirs,
+                pr_files=lambda pr: files.get(pr, ["examples/a/README.md"]))
+            self.assertEqual([f["test"] for f in consistent],
+                             ["pytest.test_capabilities"], statuses)
+            self.assertEqual((flaky, pr_local, recovered), ([], [], []), statuses)
+
+        # After the fix merges, other PRs pass too. The breakage is listed
+        # as recovered, and the fix PR's pass inside the streak still does
+        # not split it. The newest passing PR changes examples/, which does
+        # not make it the fix.
+        table, artifacts, ids = self.breakage_table([1, 1, 12, 1, 12, 12, 1])
+        dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                for b, n in zip(ids, (20, 21, 10, 99, 11, 12, 13))}
+        (flaky, consistent, _, pr_local, recovered), _ = self.analyze(
+            table, artifacts, dirs=dirs,
+            pr_files=lambda pr: files.get(pr, ["examples/a/README.md"]))
+        self.assertEqual((flaky, consistent, pr_local), ([], [], []))
+        (finding,) = recovered
+        self.assertEqual((finding["test"], finding["distinct_changelists"]),
+                         ("pytest.test_capabilities", 3))
+
+        # Two passes of the fix PR inside the streak do not thin the
+        # breakage window into a flake.
+        table, artifacts, ids = self.breakage_table([1, 1, 12, 1, 12, 1, 12, 1])
+        dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                for b, n in zip(ids, (20, 21, 10, 99, 11, 99, 12, 13))}
+        (flaky, consistent, _, pr_local, recovered), _ = self.analyze(
+            table, artifacts, dirs=dirs,
+            pr_files=lambda pr: files.get(pr, ["examples/a/README.md"]))
+        self.assertEqual((flaky, consistent, pr_local), ([], [], []))
+        self.assertEqual([f["test"] for f in recovered],
+                         ["pytest.test_capabilities"])
+
+        # One unrelated older failure does not turn the cleared breakage
+        # into a flake. PR 17 leaves the test's tree alone, so the
+        # self-regression filter keeps its failure.
+        table, artifacts, ids = self.breakage_table(
+            [1, 1, 12, 12, 12, 1, 1, 1, 1, 12, 1])
+        dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                for b, n in zip(ids, (20, 21, 10, 11, 12, 13, 14, 15, 16, 17, 18))}
+        files = {"17": ["docs/a.md"]}
+        (flaky, consistent, _, pr_local, recovered), _ = self.analyze(
+            table, artifacts, dirs=dirs,
+            pr_files=lambda pr: files.get(pr, ["examples/a/README.md"]))
+        self.assertEqual((flaky, consistent, pr_local), ([], [], []))
+        self.assertEqual([f["test"] for f in recovered],
+                         ["pytest.test_capabilities"])
+        # Two older failures of that one PR change nothing. Older failures
+        # on two PRs, or on PRs that cannot be resolved, get the usual flake
+        # check.
+        statuses = [1, 1, 12, 12, 12, 1, 1, 12, 1, 1, 12, 1]
+        files = {"17": ["docs/a.md"], "19": ["docs/a.md"]}
+        for older, expected in (((17, 17), "recovered"), ((17, 19), "flaky"),
+                                ((None, None), "flaky")):
+            table, artifacts, ids = self.breakage_table(statuses)
+            prs = (20, 21, 10, 11, 12, 13, 14, older[0], 15, 16, older[1], 18)
+            dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                    for b, n in zip(ids, prs) if n is not None}
+            (flaky, _, _, _, recovered), _ = self.analyze(
+                table, artifacts, dirs=dirs,
+                pr_files=lambda pr: files.get(pr, ["examples/a/README.md"]))
+            got = {"flaky": [f["test"] for f in flaky],
+                   "recovered": [f["test"] for f in recovered]}
+            self.assertEqual(got[expected], ["pytest.test_capabilities"], older)
+            self.assertEqual(sum(map(len, got.values())), 1, older)
+
+    def test_failures_older_than_the_streak_are_still_filtered(self):
+        # Three PRs fail at head. Before that, PR 14 failed twice on its
+        # own change, with an unrelated PR passing in between.
+        table, artifacts, ids = self.breakage_table([12, 12, 12, 1, 12, 1, 12, 1])
+        dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                for b, n in zip(ids, (10, 11, 12, 20, 14, 21, 14, 22))}
+        files = {"20": ["README.md"], "21": ["README.md"], "22": ["README.md"]}
+        (_, consistent, _, _, _), _ = self.analyze(
+            table, artifacts, dirs=dirs,
+            pr_files=lambda pr: files.get(pr, ["examples/a/x.py"]))
+        (finding,) = consistent
+        self.assertEqual((finding["distinct_changelists"],
+                          finding["self_regression_cols"]), (3, 2))
+
+    def test_a_pass_on_an_unrelated_pr_ends_the_streak(self):
+        # Same shape, but the passing PR does not touch the test's tree, so
+        # the test is not broken at head and the filter applies as before.
+        table, artifacts, ids = self.breakage_table([12, 1, 12, 12, 1])
+        dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                for b, n in zip(ids, (10, 99, 11, 12, 13))}
+        files = {"99": ["README.md"]}
+        (flaky, consistent, _, pr_local, _), _ = self.analyze(
+            table, artifacts, dirs=dirs,
+            pr_files=lambda pr: files.get(pr, ["examples/a/README.md"]))
+        self.assertEqual(consistent, [])
+        self.assertEqual(flaky, [])
+        self.assertEqual([p["reason"] for p in pr_local], ["pr-touches-test-sources"])
+
+    def test_a_new_test_failing_on_a_stack_of_prs_stays_pr_local(self):
+        # Three stacked PRs add the same failing test. It never passed, so
+        # it is not breakage at head however many PRs carry it.
+        table, artifacts, ids = self.breakage_table([12, 12, 12, 0, 0])
+        dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                for b, n in zip(ids, (10, 11, 12, 13, 14))}
+        (flaky, consistent, _, pr_local, _), _ = self.analyze(
+            table, artifacts, dirs=dirs,
+            pr_files=lambda pr: ["clients/integrations/new/tests/test_new.py"])
+        self.assertEqual((flaky, consistent), ([], []))
+        self.assertEqual([(p["reason"], p["runs"]) for p in pr_local],
+                         [("pr-touches-test-sources", 3)])
+
+    def test_flaky_cell_follows_the_same_exclusions_as_a_failure(self):
+        # 2026-12-04: test_health_check exists in two pytest suites. A
+        # dependency release failed one copy and 81 other tests in each run,
+        # TestGrid merged the two copies into a flaky cell, and the report
+        # filed the test as a flake with failures "across 0 PR(s)".
+        broken = [{"name": f"pytest.test_api{i}", "statuses": rle([12, 12, 1, 1])}
+                  for i in range(25)]
+        healthy = [{"name": f"pytest.test_sdk{i}", "statuses": rle([1, 1, 1, 1])}
+                   for i in range(400)]
+        table = {
+            "query": self.QUERY,
+            "changelists": ["b0", "b1", "b2", "b3"],
+            "column_ids": ["b0", "b1", "b2", "b3"],
+            "timestamps": [400, 300, 200, 100],
+            "tests": [
+                {"name": "job.Overall", "statuses": rle([12, 12, 1, 1])},
+                {"name": "pytest.test_health_check", "statuses": rle([13, 13, 1, 1])},
+            ] + broken + healthy,
+        }
+        artifacts = {b: {"finished.json": {"result": "FAILURE", "revision": "x"}}
+                     for b in ("b0", "b1")}
+        dirs = {"b0": "https://x/pr-logs/pull/o_r/10/job/b0",
+                "b1": "https://x/pr-logs/pull/o_r/11/job/b1"}
+        # 25 failing tests are far below a quarter of the 426 pytest rows.
+        # They are still a broken suite, so both columns are excluded and
+        # the flaky cells in them do not count, although they span two PRs.
+        (flaky, consistent, _, pr_local, _), _ = self.analyze(
+            table, artifacts, dirs=dirs, pr_files=lambda pr: ["README.md"])
+        self.assertEqual((flaky, consistent, pr_local), ([], [], []))
+        # Without the pytest threshold the columns count, and the cells are
+        # reported.
+        with mock.patch.object(flake_report, "PYTEST_MASS_FAILURE_TESTS", 10**6):
+            (flaky, _, _, _, _), _ = self.analyze(
+                table, artifacts, dirs=dirs, pr_files=lambda pr: ["README.md"])
+        self.assertIn("pytest.test_health_check", {f["test"] for f in flaky})
+
+    def test_pytest_mass_failure_counts_tests_not_parametrized_cases(self):
+        # One parametrized test with 25 cases fails on two PRs and passes on
+        # three others. That is one flaky test, not a broken suite.
+        cases = [{"name": f"pytest.test_param[case{i}]", "statuses": rle([12, 1, 12, 1, 1])}
+                 for i in range(25)]
+        healthy = [{"name": f"pytest.test_sdk{i}", "statuses": rle([1, 1, 1, 1, 1])}
+                   for i in range(400)]
+        table = {
+            "query": self.QUERY,
+            "changelists": ["b0", "b1", "b2", "b3", "b4"],
+            "column_ids": ["b0", "b1", "b2", "b3", "b4"],
+            "timestamps": [500, 400, 300, 200, 100],
+            "tests": [{"name": "job.Overall", "statuses": rle([12, 1, 12, 1, 1])}]
+            + cases + healthy,
+        }
+        artifacts = {b: {"finished.json": {"result": "FAILURE", "revision": "x"}}
+                     for b in ("b0", "b2")}
+        dirs = {"b0": "https://x/pr-logs/pull/o_r/10/job/b0",
+                "b2": "https://x/pr-logs/pull/o_r/11/job/b2"}
+        (flaky, consistent, _, _, _), _ = self.analyze(table, artifacts, dirs=dirs)
+        self.assertEqual(len(flaky), 25)
+        self.assertEqual(consistent, [])
+
+    def test_go_subtests_are_not_a_pytest_mass_failure(self):
+        # A Go test with 20 subtests fails on two PRs in a package of 121
+        # rows. The pytest threshold does not apply to Go packages.
+        subtests = [{"name": f"pkg.TestBig/case{i}", "statuses": rle([12, 1, 12, 1, 1])}
+                    for i in range(20)]
+        others = [{"name": f"pkg.TestOther{i}", "statuses": rle([1, 1, 1, 1, 1])}
+                  for i in range(100)]
+        table = {
+            "query": self.QUERY,
+            "changelists": ["b0", "b1", "b2", "b3", "b4"],
+            "column_ids": ["b0", "b1", "b2", "b3", "b4"],
+            "timestamps": [500, 400, 300, 200, 100],
+            "tests": [{"name": "job.Overall", "statuses": rle([12, 1, 12, 1, 1])},
+                      {"name": "pkg.TestBig", "statuses": rle([12, 1, 12, 1, 1])}]
+            + subtests + others,
+        }
+        artifacts = {b: {"finished.json": {"result": "FAILURE", "revision": "x"}}
+                     for b in ("b0", "b2")}
+        dirs = {"b0": "https://x/pr-logs/pull/o_r/10/job/b0",
+                "b2": "https://x/pr-logs/pull/o_r/11/job/b2"}
+        (flaky, consistent, _, _, _), _ = self.analyze(table, artifacts, dirs=dirs)
+        self.assertEqual([f["test"] for f in flaky], ["pkg.TestBig"])
+        self.assertEqual(consistent, [])
+
+    def test_flaky_cell_on_one_pr_is_not_a_flake(self):
+        table = {
+            "query": self.QUERY,
+            "changelists": ["b0", "b1", "b2", "b3"],
+            "column_ids": ["b0", "b1", "b2", "b3"],
+            "timestamps": [400, 300, 200, 100],
+            "tests": [
+                {"name": "job.Overall", "statuses": rle([12, 1, 12, 1])},
+                {"name": "pkg.TestF", "statuses": rle([13, 1, 13, 1])},
+                {"name": "pkg.TestG", "statuses": rle([1, 1, 1, 1])},
+            ],
+        }
+        artifacts = {b: {"finished.json": {"result": "FAILURE", "revision": "x"}}
+                     for b in ("b0", "b2")}
+        one_pr = {b: f"https://x/pr-logs/pull/o_r/7/job/{b}" for b in ("b0", "b2")}
+        (flaky, _, _, pr_local, _), _ = self.analyze(table, artifacts, dirs=one_pr)
+        self.assertEqual(flaky, [])
+        self.assertEqual([(p["test"], p["reason"], p["runs"]) for p in pr_local],
+                         [("pkg.TestF", "failing-only-on-one-pr", 2)])
+        # The same cells on two PRs are a flake, and both PRs are counted.
+        two_prs = {"b0": "https://x/pr-logs/pull/o_r/7/job/b0",
+                   "b2": "https://x/pr-logs/pull/o_r/8/job/b2"}
+        (flaky, _, _, _, _), _ = self.analyze(table, artifacts, dirs=two_prs)
+        (finding,) = flaky
+        self.assertEqual((finding["flaky_cells"], finding["distinct_changelists"]), (2, 2))
+        # A flaky cell on a PR that changes the test's package is PR-local.
+        (flaky, _, _, pr_local, _), _ = self.analyze(
+            table, artifacts, dirs=two_prs, pr_files=lambda pr: ["pkg/f_test.go"])
+        self.assertEqual(flaky, [])
+        self.assertEqual([(p["test"], p["runs"]) for p in pr_local], [("pkg.TestF", 2)])
+
+    def test_flaky_cell_on_an_unresolved_presubmit_run_is_not_a_flake(self):
+        # The PR of the run cannot be resolved. That does not make a
+        # presubmit tab a periodic one.
+        table = {
+            "query": self.QUERY,
+            "changelists": ["b0", "b1", "b2", "b3"],
+            "column_ids": ["b0", "b1", "b2", "b3"],
+            "timestamps": [400, 300, 200, 100],
+            "tests": [
+                {"name": "job.Overall", "statuses": rle([12, 1, 1, 1])},
+                {"name": "pkg.TestF", "statuses": rle([13, 1, 1, 1])},
+                {"name": "pkg.TestG", "statuses": rle([1, 1, 1, 1])},
+            ],
+        }
+        artifacts = {"b0": {"finished.json": {"result": "FAILURE", "revision": "x"}}}
+        (flaky, _, _, _, _), _ = self.analyze(table, artifacts)
+        self.assertEqual(flaky, [])
+
+    def test_flaky_cell_on_a_periodic_tab_is_a_flake(self):
+        # Periodic columns have no PR and no changelist. A test that failed
+        # and then passed in one run of main is a flake.
+        table = {
+            "query": "kubernetes-ci-logs/logs/periodic-job",
+            "changelists": ["", "", "", ""],
+            "column_ids": ["b0", "b1", "b2", "b3"],
+            "timestamps": [400, 300, 200, 100],
+            "tests": [
+                {"name": "job.Overall", "statuses": rle([12, 1, 1, 1])},
+                {"name": "pkg.TestF", "statuses": rle([13, 1, 1, 1])},
+                {"name": "pkg.TestG", "statuses": rle([1, 1, 1, 1])},
+            ],
+        }
+        artifacts = {"b0": {"finished.json": {"result": "FAILURE", "revision": "x"}}}
+        (flaky, _, _, _, _), _ = self.analyze(table, artifacts)
+        self.assertEqual([f["test"] for f in flaky], ["pkg.TestF"])
+
+    def test_intermittent_failure_is_not_breakage_at_head(self):
+        # The test fails on three PRs and passes on three others in between.
+        # Every PR changes something under examples/, so each pass looks
+        # like a change to the test's tree. Only one PR can be the fix in
+        # flight, so the streak ends at the second passing PR.
+        table, artifacts, ids = self.breakage_table([12, 1, 12, 1, 12, 1, 1])
+        dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                for b, n in zip(ids, (10, 20, 11, 21, 12, 22, 23))}
+        (flaky, consistent, _, pr_local, _), _ = self.analyze(
+            table, artifacts, dirs=dirs, pr_files=lambda pr: ["examples/a/x.py"])
+        self.assertEqual(consistent, [])
+        self.assertEqual(flaky, [])
+        self.assertEqual([p["reason"] for p in pr_local], ["pr-touches-test-sources"])
+
+    def test_suite_failing_on_three_prs_is_reported_as_a_broken_job(self):
+        # 2026-12-04: a dependency release failed 82 tests of three example
+        # suites on every PR. Each such column is excluded from the per-test
+        # rules, so the outage has to be reported at the job level.
+        def table_for(overall, prs):
+            ids = [f"b{i}" for i in range(len(overall))]
+            rows = [{"name": f"pytest.test_api{i}",
+                     "statuses": rle([12 if o == 12 else 1 for o in overall])}
+                    for i in range(25)]
+            healthy = [{"name": f"pytest.test_sdk{i}", "statuses": rle([1] * len(ids))}
+                       for i in range(400)]
+            table = {
+                "query": self.QUERY,
+                "changelists": ids,
+                "column_ids": ids,
+                "timestamps": [100 * (len(ids) - i) for i in range(len(ids))],
+                "tests": [{"name": "job.Overall", "statuses": rle(overall)}]
+                + rows + healthy,
+            }
+            artifacts = {b: {"finished.json": {"result": "FAILURE", "revision": "x"}}
+                         for b, o in zip(ids, overall) if o == 12}
+            dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                    for b, n in zip(ids, prs)}
+            return table, artifacts, dirs
+
+        table, artifacts, dirs = table_for([12, 12, 12, 12, 1], (5, 6, 7, 5, 8))
+        (flaky, consistent, _, pr_local, recovered), _ = self.analyze(
+            table, artifacts, dirs=dirs, pr_files=lambda pr: ["examples/a/x.py"])
+        self.assertEqual((flaky, pr_local, recovered), ([], [], []))
+        (finding,) = consistent
+        self.assertEqual((finding["job"], finding["fails"], finding["mass_failure_prs"]),
+                         ("breakage", 4, 3))
+        body = flake_report.issue_body_for_job(finding, "<!-- m -->", "o/r")
+        self.assertEqual(finding["suite"], "pytest")
+        self.assertIn("The whole `pytest` test suite failed on 3 unrelated PRs", body)
+        self.assertIn("**Tests failing across unrelated PRs, detected by", body)
+        self.assertIn("| Failing runs | 4 |", body)
+        report = flake_report.render_report("dash", [], [finding], [], 5)
+        self.assertIn(
+            "the whole `pytest` test suite failed in 4 run(s) across 3 PRs", report)
+
+        # Two PRs are still each PR's own breakage.
+        table, artifacts, dirs = table_for([12, 12, 12, 1], (5, 6, 5, 8))
+        (_, consistent, _, _, recovered), _ = self.analyze(table, artifacts, dirs=dirs)
+        self.assertEqual((consistent, recovered), ([], []))
+
+        # Passing runs of one PR that failed the suite earlier are the fix
+        # in flight, at the head of the window or inside the outage. Main is
+        # still broken.
+        for overall, prs in (([1, 1, 12, 12, 12, 1], (7, 7, 5, 6, 7, 8)),
+                             ([12, 1, 12, 12, 1, 1], (5, 7, 6, 7, 8, 4))):
+            table, artifacts, dirs = table_for(overall, prs)
+            (_, consistent, _, _, recovered), _ = self.analyze(
+                table, artifacts, dirs=dirs)
+            self.assertEqual([f["job"] for f in consistent], ["breakage"], overall)
+            self.assertEqual(recovered, [], overall)
+
+        # Passing runs of two PRs mean the outage has cleared.
+        table, artifacts, dirs = table_for([1, 1, 12, 12, 12, 1], (9, 10, 5, 6, 7, 8))
+        (_, consistent, _, _, recovered), _ = self.analyze(table, artifacts, dirs=dirs)
+        self.assertEqual(consistent, [])
+        self.assertEqual([f["job"] for f in recovered], ["recovered"])
+
+        # So does a cleared outage that is followed by one PR's own failure.
+        table, artifacts, dirs = table_for(
+            [12, 1, 1, 12, 12, 12, 1], (1, 9, 10, 5, 6, 7, 8))
+        (_, consistent, _, _, recovered), _ = self.analyze(table, artifacts, dirs=dirs)
+        self.assertEqual(consistent, [])
+        self.assertEqual([(f["job"], f["fails"]) for f in recovered], [("recovered", 3)])
+
+        # Three PRs that each break the suite, with a different PR passing
+        # after each one, are three PRs' own failures.
+        table, artifacts, dirs = table_for(
+            [12, 1, 12, 1, 12, 1], (5, 9, 6, 10, 7, 11))
+        (_, consistent, _, _, recovered), _ = self.analyze(table, artifacts, dirs=dirs)
+        self.assertEqual((consistent, recovered), ([], []))
+
+    def test_a_run_that_fails_one_test_ends_a_suite_outage(self):
+        # PRs 1, 3 and 4 each broke the suite. PR 2 ran in between and failed
+        # one unrelated test, so the suite itself worked on main.
+        ids = [f"b{i}" for i in range(5)]
+        rows = [{"name": f"pytest.test_api{i}", "statuses": rle([12, 1, 12, 12, 1])}
+                for i in range(25)]
+        table = {
+            "query": self.QUERY,
+            "changelists": ids,
+            "column_ids": ids,
+            "timestamps": [500, 400, 300, 200, 100],
+            "tests": [{"name": "job.Overall", "statuses": rle([12, 12, 12, 12, 1])},
+                      {"name": "pytest.test_single", "statuses": rle([1, 12, 1, 1, 1])}]
+            + rows + [{"name": f"pytest.test_sdk{i}", "statuses": rle([1] * 5)}
+                      for i in range(400)],
+        }
+        artifacts = {b: {"finished.json": {"result": "FAILURE", "revision": "x"}}
+                     for b in ids[:4]}
+        dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                for b, n in zip(ids, (1, 2, 3, 4, 5))}
+        (_, consistent, _, _, recovered), _ = self.analyze(table, artifacts, dirs=dirs)
+        self.assertEqual([f for f in consistent + recovered if f.get("job")], [])
+
+    def test_a_run_without_the_suite_does_not_end_its_outage(self):
+        # PRs 1, 3 and 4 each broke the vitest file. PR 2 failed one Go test
+        # and produced no vitest results, so it says nothing about the file.
+        # When PR 2's run does have vitest results, the file worked on main.
+        def analyze(vitest_in_pr2):
+            ids = [f"b{i}" for i in range(5)]
+            vitest = [12, vitest_in_pr2, 12, 12, 1]
+            table = {
+                "query": self.QUERY,
+                "changelists": ids,
+                "column_ids": ids,
+                "timestamps": [500, 400, 300, 200, 100],
+                "tests": [{"name": "job.Overall", "statuses": rle([12, 12, 12, 12, 1])},
+                          {"name": "pkg/a.TestSingle", "statuses": rle([1, 12, 1, 1, 1])}]
+                + [{"name": f"src/api.test.ts.case{i}", "statuses": rle(vitest)}
+                   for i in range(25)]
+                + [{"name": f"pkg/a.Test{i}", "statuses": rle([1] * 5)}
+                   for i in range(400)],
+            }
+            artifacts = {b: {"finished.json": {"result": "FAILURE", "revision": "x"}}
+                         for b in ids[:4]}
+            dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                    for b, n in zip(ids, (1, 2, 3, 4, 5))}
+            (_, consistent, _, _, recovered), _ = self.analyze(table, artifacts, dirs=dirs)
+            return [f["job"] for f in consistent + recovered if f.get("job")]
+
+        self.assertEqual(analyze(0), ["breakage"])
+        self.assertEqual(analyze(1), [])
+
+    def test_suite_outages_are_judged_per_suite(self):
+        # Three PRs each break a different Go package. No suite failed on
+        # three PRs, so the lane is not broken. The same package failing on
+        # three PRs is.
+        def analyze(broken_pkg_of_col):
+            ids = [f"b{i}" for i in range(4)]
+            rows = []
+            for pkg in ("a", "b", "c"):
+                for t in range(8):
+                    rows.append({"name": f"pkg/{pkg}.Test{t}", "statuses": rle(
+                        [12 if broken_pkg_of_col[c] in (pkg, "*") else 1
+                         for c in range(3)] + [1])})
+            table = {
+                "query": self.QUERY,
+                "changelists": ids,
+                "column_ids": ids,
+                "timestamps": [400, 300, 200, 100],
+                "tests": [{"name": "job.Overall", "statuses": rle([12, 12, 12, 1])}]
+                + rows + [{"name": f"pkg/d.Test{t}", "statuses": rle(
+                    [12 if broken_pkg_of_col[c] == "*" else 1 for c in range(3)] + [1])}
+                    for t in range(80)],
+            }
+            artifacts = {b: {"finished.json": {"result": "FAILURE", "revision": "x"}}
+                         for b in ids[:3]}
+            dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                    for b, n in zip(ids, (1, 2, 3, 4))}
+            (_, consistent, _, _, recovered), _ = self.analyze(table, artifacts, dirs=dirs)
+            return [f["job"] for f in consistent + recovered if f.get("job")]
+
+        self.assertEqual(analyze(["a", "b", "c"]), [])
+        self.assertEqual(analyze(["a", "a", "a"]), ["breakage"])
+        # A run where every package failed is a failure of package a too.
+        self.assertEqual(analyze(["a", "*", "a"]), ["breakage"])
+
+    def test_an_aborted_green_run_is_not_a_pass_of_the_suite(self):
+        # PR 1's newest run was aborted with a green Overall. It must not
+        # look like PR 1 fixing itself, which would clear the outage.
+        ids = [f"b{i}" for i in range(5)]
+        rows = [{"name": f"pytest.test_api{i}", "statuses": rle([12, 12, 12, 12, 1])}
+                for i in range(25)]
+        table = {
+            "query": self.QUERY,
+            "changelists": ids,
+            "column_ids": ids,
+            "timestamps": [500, 400, 300, 200, 100],
+            "tests": [{"name": "job.Overall", "statuses": rle([1, 12, 12, 12, 1])}]
+            + rows + [{"name": f"pytest.test_sdk{i}", "statuses": rle([1] * 5)}
+                      for i in range(400)],
+        }
+        artifacts = {b: {"finished.json": {"result": "FAILURE", "revision": "x"}}
+                     for b in ids[1:4]}
+        artifacts["b0"] = {"finished.json": {"result": "ABORTED"}}
+        dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                for b, n in zip(ids, (1, 1, 2, 3, 4))}
+        (_, consistent, _, _, recovered), _ = self.analyze(table, artifacts, dirs=dirs)
+        self.assertEqual([(f["job"], f["fails"]) for f in consistent], [("breakage", 3)])
+        self.assertEqual(recovered, [])
+
+    def test_one_suite_failure_does_not_resolve_the_passing_runs(self):
+        # Finding the PR of a column costs a GCS lookup. One PR's own suite
+        # failure must not trigger that for every green run in the window.
+        rows = [{"name": f"pytest.test_api{i}", "statuses": rle([1, 1, 1, 1, 1, 12])}
+                for i in range(25)]
+        ids = [f"b{i}" for i in range(6)]
+        table = {
+            "query": self.QUERY,
+            "changelists": ids,
+            "column_ids": ids,
+            "timestamps": [600, 500, 400, 300, 200, 100],
+            "tests": [{"name": "job.Overall", "statuses": rle([1, 1, 1, 1, 1, 12])}]
+            + rows + [{"name": f"pytest.test_sdk{i}", "statuses": rle([1] * 6)}
+                      for i in range(400)],
+        }
+        resolved = []
+
+        def fake_fetcher(gcs_query, build_id):
+            def fetch(name):
+                return {"finished.json": {"result": "FAILURE", "revision": "x"}}.get(name)
+
+            def resolved_dir():
+                resolved.append(build_id)
+                return f"https://x/pr-logs/pull/o_r/7/job/{build_id}"
+            fetch.resolved_dir = resolved_dir
+            return fetch
+
+        with mock.patch.object(flake_report, "fetch_json", return_value=table), \
+             mock.patch.object(flake_report, "make_artifact_fetcher", fake_fetcher):
+            _, consistent, _, _, recovered = flake_report.analyze_tab("dash", "tab", 6)
+        self.assertEqual((consistent, recovered), ([], []))
+        self.assertEqual(set(resolved), {"b5"})
+
+    def test_a_tab_reports_one_open_breakage(self):
+        # Pre-test failures on three PRs and suite failures on three other
+        # PRs are both open. update_issues keeps one issue per tab, so the
+        # tab gets one breakage finding: the one that failed last.
+        ids = [f"b{i}" for i in range(7)]
+        rows = [{"name": f"pytest.test_api{i}", "statuses": rle([12, 12, 12, 0, 0, 0, 1])}
+                for i in range(25)]
+        table = {
+            "query": self.QUERY,
+            "changelists": ids,
+            "column_ids": ids,
+            "timestamps": [100 * (7 - i) for i in range(7)],
+            "tests": [{"name": "job.Overall", "statuses": rle([12] * 6 + [1])}]
+            + rows + [{"name": f"pytest.test_sdk{i}",
+                       "statuses": rle([1, 1, 1, 0, 0, 0, 1])} for i in range(400)],
+        }
+        artifacts = {b: {"finished.json": {"result": "FAILURE", "revision": "x"},
+                         "clone-records.json": [{"failed": False}],
+                         "build-log.txt": "ERROR: Generated files out-of-date"}
+                     for b in ids[:6]}
+        dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                for b, n in zip(ids, (1, 2, 3, 4, 5, 6, 7))}
+        (_, consistent, infra, _, _), _ = self.analyze(table, artifacts, dirs=dirs)
+        self.assertEqual(infra["pretest_failures"], 3)
+        (finding,) = [f for f in consistent if f.get("job")]
+        self.assertEqual((finding["mass_failure_prs"], finding["last_failure_ts"]), (3, 700))
+
+    def test_a_pass_in_a_broken_column_still_counts_for_the_test(self):
+        # test_capabilities failed at head and was fixed. The runs after the
+        # fix all fall in columns where another suite is broken. Its passes
+        # there show that it has recovered.
+        broken = [{"name": f"pytest.test_api{i}", "statuses": rle([12, 12, 12, 1, 1, 1, 1])}
+                  for i in range(25)]
+        ids = [f"b{i}" for i in range(7)]
+        table = {
+            "query": self.QUERY,
+            "changelists": ids,
+            "column_ids": ids,
+            "timestamps": [100 * (7 - i) for i in range(7)],
+            "tests": [
+                {"name": "job.Overall", "statuses": rle([12, 12, 12, 12, 12, 12, 1])},
+                {"name": "pytest.test_capabilities",
+                 "statuses": rle([1, 1, 1, 12, 12, 12, 1])},
+            ] + broken + [{"name": f"pytest.test_sdk{i}", "statuses": rle([1] * 7)}
+                          for i in range(400)],
+        }
+        artifacts = {b: {"finished.json": {"result": "FAILURE", "revision": "x"}}
+                     for b in ids[:6]}
+        dirs = {b: f"https://x/pr-logs/pull/o_r/{n}/job/{b}"
+                for b, n in zip(ids, (1, 2, 3, 4, 5, 6, 7))}
+        (flaky, consistent, _, _, recovered), _ = self.analyze(table, artifacts, dirs=dirs)
+        self.assertEqual(flaky, [])
+        self.assertEqual([f["test"] for f in consistent], ["tab.Overall"])
+        self.assertEqual([f["test"] for f in recovered], ["pytest.test_capabilities"])
 
     def test_consistent_requires_history(self):
         table = {
@@ -1145,6 +1743,102 @@ class FalsePositiveFilterTest(unittest.TestCase):
             changelists=["c0", "c1", "c2", "c1", "c4", "c5", "c6", "c7"])
         self.assertEqual([f["test"] for f in flaky], ["pkg.TestA"])
         self.assertEqual(recovered, [])
+
+
+class OutageRuleTest(unittest.TestCase):
+    """find_suite_outage and breakage_at_head_streak on bare columns.
+
+    Each run is "P" or "F" with the PR it ran on, newest first."""
+
+    def suite_outage(self, runs):
+        prs = [pr for _, pr in runs]
+        result = flake_report.find_suite_outage(
+            range(len(runs)), lambda i: runs[i][0] == "P",
+            lambda i: runs[i][0] == "F", lambda i: prs[i])
+        return result and (result[0], result[2])
+
+    def test_suite_outage_tolerates_a_few_passes_of_one_pr(self):
+        # PR 3 failed first and now carries the fix. It passes at the head
+        # and inside the stretch.
+        runs = [("P", 3), ("F", 1), ("P", 3), ("F", 2), ("F", 3), ("P", 8)]
+        self.assertEqual(self.suite_outage(runs), ([1, 3, 4], False))
+
+    def test_suite_outage_ends_at_a_pass_of_a_pr_that_never_failed(self):
+        # PR 9 is a healthy PR, so its pass shows that main works. The
+        # failures on both sides of it are each PR's own.
+        runs = [("F", 5), ("P", 9), ("F", 6), ("F", 7)]
+        self.assertIsNone(self.suite_outage(runs))
+        # A pass that is older than the PR's newest failure is not a fix.
+        runs = [("F", 9), ("F", 5), ("P", 9), ("F", 6), ("F", 7)]
+        self.assertIsNone(self.suite_outage(runs))
+        # Neither is a pass whose PR failed before another PR's pass.
+        runs = [("F", 1), ("P", 9), ("F", 2), ("F", 3), ("P", 8), ("F", 9)]
+        self.assertIsNone(self.suite_outage(runs))
+
+    def test_suite_outage_fails_closed_on_unknown_prs(self):
+        # Passing runs whose PR cannot be resolved are not one PR's fix.
+        runs = [("P", None), ("F", 1), ("P", None), ("F", 2), ("P", None),
+                ("F", 3), ("P", None)]
+        self.assertIsNone(self.suite_outage(runs))
+
+    def test_suite_outage_bounds_the_passes_of_the_one_pr(self):
+        # A quiet tab: PR 9 passes over and over between three PRs that each
+        # broke their own suite.
+        runs = ([("P", 9), ("F", 1)] + [("P", 9)] * 10 + [("F", 2)]
+                + [("P", 9)] * 10 + [("F", 3), ("P", 9)])
+        self.assertIsNone(self.suite_outage(runs))
+
+    def test_suite_outage_stays_open_when_a_failing_pr_fixes_itself(self):
+        # PR 3 failed in the stretch and then passed. Its author may have
+        # pinned a dependency on that branch, so main is still broken.
+        runs = [("P", 3), ("F", 3), ("F", 2), ("F", 1), ("P", 9), ("P", 8)]
+        self.assertEqual(self.suite_outage(runs), ([1, 2, 3], False))
+        # A pass of a second PR clears the outage.
+        self.assertEqual(self.suite_outage([("P", 4)] + runs), ([2, 3, 4], True))
+
+    def test_suite_outage_ends_at_a_second_passing_pr(self):
+        runs = [("P", 8), ("F", 1), ("P", 9), ("F", 2), ("F", 3)]
+        self.assertIsNone(self.suite_outage(runs))
+
+    def test_cleared_suite_outage_keeps_its_own_fix_pr(self):
+        # PRs 8 and 9 passed after the outage. PR 3 carried the fix and
+        # passed inside the stretch.
+        runs = [("P", 8), ("P", 9), ("F", 1), ("P", 3), ("F", 2), ("F", 3)]
+        self.assertEqual(self.suite_outage(runs), ([2, 4, 5], True))
+        # PR 9 used up its passes at the head, so its passes between three
+        # PRs that each broke their own suite still end the stretch.
+        runs = [("P", 9)] * 4 + [("F", 1), ("P", 9), ("F", 2), ("P", 9), ("F", 3)]
+        self.assertIsNone(self.suite_outage(runs))
+
+    def streak(self, runs, own=()):
+        prs = [pr for _, pr in runs]
+        fails = [i for i, (r, _) in enumerate(runs) if r == "F"]
+        passes = [i for i, (r, _) in enumerate(runs) if r == "P"]
+        return flake_report.breakage_at_head_streak(
+            fails, passes, lambda i: prs[i], lambda i: prs[i] in own)
+
+    def test_streak_leaves_older_failures_out(self):
+        # PR 8 passed, so the streak is the three newest failures. PR 4's
+        # older failures are not part of it.
+        runs = [("F", 1), ("F", 2), ("F", 3), ("P", 8), ("F", 4), ("P", 9), ("F", 4)]
+        self.assertEqual(self.streak(runs), ([0, 1, 2], set()))
+
+    def test_streak_ignores_a_few_head_passes_of_the_fix_pr_only(self):
+        runs = [("P", 9), ("P", 9), ("F", 1), ("F", 2), ("F", 3), ("P", 8)]
+        self.assertEqual(self.streak(runs, own={9}), ([2, 3, 4], {0, 1}))
+        # The same PR passing more often than a fix in flight would.
+        runs = [("P", 9)] * 4 + runs[2:]
+        self.assertEqual(self.streak(runs, own={9}), ([4, 5, 6], set()))
+        # A head pass on a PR that leaves the test's tree alone.
+        runs = [("P", 9), ("F", 1), ("F", 2), ("F", 3), ("P", 8)]
+        self.assertEqual(self.streak(runs), ([1, 2, 3], set()))
+
+    def test_streak_needs_three_resolved_prs(self):
+        runs = [("F", 1), ("F", 2), ("F", None), ("P", 8)]
+        self.assertIsNone(self.streak(runs))
+        # A failure on an unknown PR does not veto three known ones.
+        runs = [("F", 1), ("F", None), ("F", 2), ("F", 3), ("P", 8)]
+        self.assertEqual(self.streak(runs), ([0, 1, 2, 3], set()))
 
 
 class PretestOutageTest(unittest.TestCase):

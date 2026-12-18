@@ -11,6 +11,7 @@ CRDs are bundled in the `crds/` directory and are installed automatically by Hel
 helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
   --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version>
 ```
 
@@ -22,6 +23,7 @@ Extensions add support for `SandboxWarmPool`, `SandboxTemplate`, and `SandboxCla
 helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
   --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version> \
   --set controller.extensions=true
 ```
@@ -80,10 +82,12 @@ The following table lists the configurable parameters and their defaults. For fl
 | `image.pullPolicy` | Image pull policy | `IfNotPresent` |
 | `imagePullSecrets` | List of image pull secrets (e.g. `[{name: my-secret}]`) to add to the Deployment | `[]` |
 | `replicaCount` | Number of controller replicas | `1` |
+| `deploymentLabels` | Extra labels added to the controller Deployment (chart labels take precedence on conflict) | `{}` |
 | `namespace.create` | Create the namespace as part of the release | `true` |
 | `namespace.name` | Namespace to deploy into | `agent-sandbox-system` |
 | `controller.leaderElect` | Enable leader election | `true` |
-| `controller.leaderElectionNamespace` | Namespace for the leader election resource (auto-detected if empty) | `""` |
+| `controller.leaderElectionNamespace` | Namespace for the leader election resource (auto-detected if empty). The chart does not generate namespace-specific leader-election RBAC; advanced users must configure it when using namespace-scoped RBAC. | `""` |
+| `controller.watchNamespace` | Namespace(s) to watch; comma-separated for multi-namespace mode. Falls back to `WATCH_NAMESPACE` env var. Empty means cluster-scoped. When set, the chart injects `--leader-election-namespace=<release-namespace>`. ClusterRoles and ClusterRoleBindings are not rendered, and NOTES leaves workload and leader-election Roles and RoleBindings to advanced users. See [configuration](../docs/configuration.md#helm-behavior) for details. | `""` |
 | `controller.clusterDomain` | Kubernetes cluster domain for service FQDN generation | `"cluster.local"` |
 | `controller.kubeApiQps` | Client-side QPS limit for the Kubernetes API client (`-1` = unlimited) | `-1.0` |
 | `controller.kubeApiBurst` | Burst limit for the Kubernetes API client | `10` |
@@ -117,6 +121,10 @@ The following table lists the configurable parameters and their defaults. For fl
 | `nodeSelector` | Node selector for the controller pod | `{}` |
 | `tolerations` | Tolerations for the controller pod | `[]` |
 | `affinity` | Affinity rules for the controller pod | `{}` |
+| `priorityClassName` | `priorityClassName` for the controller pod (must already exist); omitted when empty | `""` |
+| `topologySpreadConstraints` | Topology spread constraints for the controller pod | `[]` |
+| `pdb.enabled` | Create a `PodDisruptionBudget` for the controller | `false` |
+| `pdb.minAvailable` | Controller pods that must stay available during voluntary disruptions | `1` |
 | `podSecurityContext` | Pod `securityContext`; only rendered when set (e.g. Kyverno / Pod Security) | `null` |
 | `containerSecurityContext` | Container `securityContext` for the controller; only rendered when set | `null` |
 | `podAnnotations` | Annotations added to the controller pod template (e.g. service-mesh sidecar toggles, Prometheus scrape autodiscovery) | `{}` |
@@ -130,6 +138,50 @@ The following table lists the configurable parameters and their defaults. For fl
 | `metrics.prometheusRule.additionalLabels` | Extra labels on the `PrometheusRule` (often required to match the Prometheus `ruleSelector`, e.g. `release: kube-prometheus-stack`) | `{}` |
 | `metrics.prometheusRule.additionalGroups` | Additional Prometheus rule groups appended after the chart's starter rule group | `[]` |
 
+### High availability
+
+With `replicaCount` of 2 or more, these opt-in settings protect the controller replicas from being evicted together (the PDB covers voluntary disruptions only) and spread them across nodes. `ScheduleAnyway` is best-effort: both replicas can still land on one node if only one fits. Use `DoNotSchedule` to forbid that.
+
+```yaml
+# ha-values.yaml
+replicaCount: 2
+priorityClassName: agent-sandbox-controller  # an existing PriorityClass
+pdb:
+  enabled: true
+  minAvailable: 1  # keep this below replicaCount, or node drains will block
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+    labelSelector:
+      matchLabels:
+        app.kubernetes.io/name: agent-sandbox
+        app.kubernetes.io/instance: agent-sandbox  # your Helm release name
+```
+
+For an existing release, use the release namespace shown by `helm list -A`. If you change `namespace.create` from `true` to `false`, Helm deletes the namespace and everything in it.
+
+```bash
+helm upgrade agent-sandbox ./helm/ \
+  --namespace <release namespace> \
+  --reset-then-reuse-values \
+  --set image.tag=<version> \
+  -f ha-values.yaml
+```
+
+`--reset-then-reuse-values` needs Helm 3.14 or later. It applies the new chart defaults and then reuses the release's custom values.
+
+For a new release, run the following command.
+
+```bash
+helm install agent-sandbox ./helm/ \
+  --namespace agent-sandbox-system \
+  --create-namespace \
+  --set namespace.create=false \
+  --set image.tag=<version> \
+  -f ha-values.yaml
+```
+
 ## Metrics
 
 The controller serves Prometheus metrics over HTTP at `:8080/metrics` (exposed by the controller `Service` on the `metrics` port).
@@ -140,6 +192,7 @@ To let the Prometheus Operator both scrape the controller and load the chart's s
 helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
   --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version> \
   --set metrics.serviceMonitor.enabled=true \
   --set metrics.prometheusRule.enabled=true \
@@ -153,7 +206,7 @@ helm install agent-sandbox ./helm/ \
 
 ## Development
 
-The chart embeds content generated by the `//go:generate` directives in [`codegen.go`](../codegen.go): the CRDs in `crds/`, and the controller-gen RBAC rules in `templates/rbac.generated.yaml` and `templates/extensions-rbac.generated.yaml`. Regenerate them with `make fix-go-generate`.
+The chart embeds content generated by the `//go:generate` directives in [`codegen.go`](../codegen.go): the CRDs in `crds/`, and the controller-gen RBAC rules in `files/rbac.generated.yaml` and `files/extensions-rbac.generated.yaml`. Regenerate them with `make fix-go-generate`.
 
 That content is versioned by `Chart.yaml` rather than by its own contents, so **any change to it requires a chart version bump** — otherwise two charts with different contents claim the same version. This is enforced in presubmit by `dev/tools/verify-chart-version`.
 

@@ -24,6 +24,11 @@ dependencies = [
     "playwright==1.63.0",
 ]
 
+# Name the module, because setuptools refuses to guess when the directory also
+# holds test_bridge.py.
+[tool.setuptools]
+py-modules = ["bridge"]
+
 [build-system]
 requires = ["setuptools>=70"]
 build-backend = "setuptools.build_meta"

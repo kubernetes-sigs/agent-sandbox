@@ -9,7 +9,7 @@ ships examples for three isolation tiers:
 
 | Tier | Runtime | Isolation | Example |
 |---|---|---|---|
-| Zero overhead | `runc` (default) | Linux namespaces + cgroups | `hello-world-sandbox/` |
+| Zero overhead | `runc` (default) | Linux namespaces + cgroups | `quickstart/` |
 | Process-level | `gVisor` (`runsc`) | User-space kernel intercept | `openclaw-gvisor-sandbox/` |
 | Hardware-level | `kata` (`kata-qemu`, `kata-fc`) | VM per pod | `firecracker-sandbox/`, `kata-gke-sandbox/` |
 

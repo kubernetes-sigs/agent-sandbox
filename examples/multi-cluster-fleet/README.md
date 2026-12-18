@@ -93,7 +93,7 @@ rather than supplied. Do not pass it a full `ref:tag` via `IMAGE`; that
 variable is the bare image *name* inside the composed reference (override
 `REGION`/`REPO`/`IMAGE` individually if the defaults don't fit).
 
-The image build context is the **repo root**, not `fleet/` — the Dockerfile
+The image build context is the **repo root**, not `examples/multi-cluster-fleet/` — the Dockerfile
 copies both the in-repo Python SDK and `examples/multi-cluster-fleet/python`.
 
 Deploy one member per cluster. `CLUSTER_NAME` must match the context it is

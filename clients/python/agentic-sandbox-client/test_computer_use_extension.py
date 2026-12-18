@@ -157,7 +157,7 @@ class TestComputerUseSandbox(unittest.TestCase):
         try:
             with self.assertRaises(TimeoutError) as cm:
                 sandbox_client.create_sandbox(warmpool_name, "default", sandbox_ready_timeout=30)
-            self.assertIn("did not become ready within", str(cm.exception))
+            self.assertIn("Could not resolve claim readiness", str(cm.exception))
         finally:
             sandbox_client.delete_all()
 

@@ -262,7 +262,7 @@ var (
 	//   For cold launches, the requested warm pool reference name (from
 	//   SandboxClaim spec.warmPoolRef.name).
 	// - pod_condition: "ready" when the Sandbox has Ready=True at creation/adoption time; otherwise "not_ready".
-	// - created_by: the component that created the claim (e.g. "go-client", "python-client", "controller", "unknown").
+	// - created_by: the component that created the claim (e.g. "go-client", "python-client", "typescript-client", "controller", "unknown").
 	SandboxClaimCreationTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "agent_sandbox_claim_creation_total",
@@ -282,7 +282,7 @@ var (
 	//   Note this sentinel differs from the "__unknown__" the SandboxClaim metrics use, so the two
 	//   families do not join on sandbox_template for templateless Sandboxes.
 	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
-	// - created_by: the component that created the sandbox (e.g. "go-client", "python-client", "controller", "unknown").
+	// - created_by: the component that created the sandbox (e.g. "go-client", "python-client", "typescript-client", "controller", "unknown").
 	AgentSandboxesDesc = prometheus.NewDesc(
 		"agent_sandboxes",
 		"Monitor the point-in-time number of sandboxes in the cluster.",
@@ -373,10 +373,10 @@ func recordLatencyDuration(histogram *prometheus.HistogramVec, duration time.Dur
 }
 
 // NormalizeCreatedBy returns the createdBy label normalized to a known allow-list
-// (go-client, python-client, controller) or "unknown" for anything else.
+// (go-client, python-client, typescript-client, controller) or "unknown" for anything else.
 func NormalizeCreatedBy(createdBy string) string {
 	switch createdBy {
-	case "go-client", "python-client", "controller":
+	case "go-client", "python-client", "typescript-client", "controller":
 		return createdBy
 	default:
 		return "unknown"

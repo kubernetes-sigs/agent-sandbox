@@ -21,6 +21,9 @@ export const SANDBOX_API_VERSION = "v1beta1";
 export const SANDBOX_PLURAL_NAME = "sandboxes";
 
 export const POD_NAME_ANNOTATION = "agents.x-k8s.io/pod-name";
+export const CLIENT_REQUEST_TIME_ANNOTATION =
+  "agents.x-k8s.io/client-first-requested-at";
+export const CREATED_BY_LABEL = "agents.x-k8s.io/created-by";
 
 // Groups a sandbox's snapshots across pod recreations; written to status.selector.
 export const SANDBOX_NAME_HASH_LABEL = "agents.x-k8s.io/sandbox-name-hash";

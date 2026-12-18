@@ -61,6 +61,10 @@ const maxRecursiveEntries = 10000
 
 var errListingTooLarge = errors.New("listing too large")
 
+// maxExcludePatterns caps the exclude queries on one listing, since the
+// listing matches every entry against each of them.
+const maxExcludePatterns = 64
+
 // Caps on one extract=tar request. A small gzip body can expand a thousand
 // times over, so these keep one request from filling the sandbox disk or inodes.
 const (
@@ -288,6 +292,10 @@ func (s *RESTServer) handleGetFile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	exclude, ok := s.excludeQuery(w, r)
+	if !ok {
+		return
+	}
 
 	target, ok := s.resolvePath(w, r)
 	if !ok {
@@ -315,7 +323,7 @@ func (s *RESTServer) handleGetFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if info.IsDir() {
-		s.serveDirectoryListing(w, r, target, maxDepth)
+		s.serveDirectoryListing(w, r, target, maxDepth, exclude)
 		return
 	}
 
@@ -373,9 +381,55 @@ func (s *RESTServer) listDepth(w http.ResponseWriter, r *http.Request) (depth in
 	return depth, true
 }
 
-// serveDirectoryListing lists target up to maxDepth levels deep. Entry names
-// are paths relative to target, so a flat listing yields plain names.
-func (s *RESTServer) serveDirectoryListing(w http.ResponseWriter, r *http.Request, target string, maxDepth int) {
+// excludeQuery reads the repeated "exclude" query parameter: glob patterns
+// that a listing matches against each entry's base name. It writes a 400 and
+// returns ok=false when a pattern is empty, malformed, or contains "/", or when
+// there are too many. "/" is reserved for matching paths relative to the
+// listed directory.
+func (s *RESTServer) excludeQuery(w http.ResponseWriter, r *http.Request) (patterns []string, ok bool) {
+	patterns = r.URL.Query()["exclude"]
+	if len(patterns) > maxExcludePatterns {
+		s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT",
+			fmt.Sprintf("at most %d exclude patterns are allowed", maxExcludePatterns))
+		return nil, false
+	}
+	for _, p := range patterns {
+		var msg string
+		switch {
+		case p == "":
+			msg = "exclude pattern must not be empty"
+		case strings.ContainsRune(p, 0):
+			msg = "exclude pattern contains a NUL byte"
+		case strings.ContainsRune(p, '/'):
+			msg = fmt.Sprintf("exclude pattern %q must not contain \"/\"; it matches base names only", p)
+		default:
+			if _, err := filepath.Match(p, ""); err != nil {
+				msg = fmt.Sprintf("exclude pattern %q is malformed", p)
+			}
+		}
+		if msg != "" {
+			s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", msg)
+			return nil, false
+		}
+	}
+	return patterns, true
+}
+
+// excluded reports whether name matches any of patterns, which excludeQuery
+// has already validated.
+func excluded(name string, patterns []string) bool {
+	for _, p := range patterns {
+		if matched, _ := filepath.Match(p, name); matched {
+			return true
+		}
+	}
+	return false
+}
+
+// serveDirectoryListing lists target up to maxDepth levels deep, leaving out
+// entries whose base names match exclude. Entry names are paths relative to
+// target, so a flat listing yields plain names.
+func (s *RESTServer) serveDirectoryListing(w http.ResponseWriter, r *http.Request, target string, maxDepth int, exclude []string) {
 	requestPath := r.PathValue("path")
 	entries := []FileEntry{}
 	// WalkDir visits each directory's entries in name order and does not
@@ -386,6 +440,14 @@ func (s *RESTServer) serveDirectoryListing(w http.ResponseWriter, r *http.Reques
 		}
 		if p == target {
 			return walkErr
+		}
+		// Match before anything else, so an excluded directory is never read
+		// and its contents never count toward the entry cap.
+		if excluded(d.Name(), exclude) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		if walkErr != nil {
 			return nil // Unreadable subdirectory: keep it listed, without contents.
@@ -410,7 +472,7 @@ func (s *RESTServer) serveDirectoryListing(w http.ResponseWriter, r *http.Reques
 	})
 	if errors.Is(err, errListingTooLarge) {
 		s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT",
-			fmt.Sprintf("listing exceeds %d entries; lower max_depth or list a subdirectory", s.maxListEntries))
+			fmt.Sprintf("listing exceeds %d entries; lower max_depth, exclude entries, or list a subdirectory", s.maxListEntries))
 		return
 	}
 	if err != nil {

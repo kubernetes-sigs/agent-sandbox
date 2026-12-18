@@ -573,8 +573,8 @@ func isNilWriter(writer io.Writer) bool {
 }
 
 // List returns the contents of a directory in the sandbox. WithRecursive
-// includes nested entries, and WithMaxDepth limits how deep it goes. Both
-// need the sandboxd runtime.
+// includes nested entries, WithMaxDepth limits how deep it goes, and
+// WithExclude leaves out entries by name. All three need the sandboxd runtime.
 func (f *Files) List(ctx context.Context, path string, opts ...CallOption) ([]FileEntry, error) {
 	defer f.trackOp()()
 	co := resolveCallOpts(opts)
@@ -597,15 +597,25 @@ func (f *Files) List(ctx context.Context, path string, opts ...CallOption) ([]Fi
 			return nil, fmt.Errorf("%s: list(%q): %w", f.errPrefix(), path, err)
 		}
 		endpoint = ep
+		query := url.Values{}
 		if co.recursive {
-			query := url.Values{"recursive": {"true"}}
+			query.Set("recursive", "true")
 			if co.maxDepth > 0 {
 				query.Set("max_depth", strconv.Itoa(co.maxDepth))
 			}
+		}
+		for _, pattern := range co.exclude {
+			query.Add("exclude", pattern)
+		}
+		if len(query) > 0 {
 			endpoint += "?" + query.Encode()
 		}
 	} else if co.recursive {
 		err := fmt.Errorf("%s: list(%q): %w: the legacy python-runtime cannot list recursively", f.errPrefix(), path, ErrUnsupportedByRuntime)
+		recordError(span, err)
+		return nil, err
+	} else if len(co.exclude) > 0 {
+		err := fmt.Errorf("%s: list(%q): %w: the legacy python-runtime cannot exclude entries", f.errPrefix(), path, ErrUnsupportedByRuntime)
 		recordError(span, err)
 		return nil, err
 	}

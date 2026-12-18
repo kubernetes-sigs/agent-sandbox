@@ -98,6 +98,7 @@ type callOptions struct {
 	createOnly  bool
 	recursive   bool
 	maxDepth    int // 0 = unlimited
+	exclude     []string
 }
 
 // WithTimeout sets the total timeout for a single operation. HTTP operations
@@ -196,6 +197,20 @@ func WithMaxDepth(n int) CallOption {
 		if n > 0 {
 			o.maxDepth = n
 		}
+	}
+}
+
+// WithExclude makes Files.List leave out entries whose base names match any
+// of patterns, at every depth. Patterns use path.Match syntax and must not
+// contain "/". For example, ".*" leaves out hidden entries such as .git. The
+// listing does not descend into an excluded directory, so excluded entries do
+// not count toward sandboxd's 10000-entry limit on recursive listings.
+// Repeated calls add patterns. List returns ErrUnsupportedByRuntime on the
+// legacy python-runtime, and a sandboxd that predates this option ignores it.
+// Other operations ignore it.
+func WithExclude(patterns ...string) CallOption {
+	return func(o *callOptions) {
+		o.exclude = append(o.exclude, patterns...)
 	}
 }
 

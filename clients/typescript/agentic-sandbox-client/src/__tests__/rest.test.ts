@@ -1619,6 +1619,15 @@ describe("SandboxdRestClient.list", () => {
       opts: { recursive: false, maxDepth: 2 },
       query: "?max_depth=2",
     },
+    {
+      opts: { exclude: [".*", "node_modules"] },
+      query: "?exclude=.*&exclude=node_modules",
+    },
+    {
+      opts: { recursive: true, exclude: ["*.pyc"] },
+      query: "?recursive=true&exclude=*.pyc",
+    },
+    { opts: { exclude: [] }, query: "" },
   ])("sends list query '$query'", async ({ opts, query }) => {
     activeServer = await startServer((_req, res) => {
       res.writeHead(200, { "Content-Type": "application/json" });

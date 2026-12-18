@@ -18,7 +18,7 @@ import asyncio
 import io
 import logging
 import urllib.parse
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import Any, Awaitable, BinaryIO, Protocol
 
 import httpx
@@ -324,19 +324,25 @@ class AsyncFilesystem:
         timeout: int = 60,
         recursive: bool = False,
         max_depth: int | None = None,
+        exclude: Sequence[str] | None = None,
     ) -> list[FileEntry]:
         """List files and directories at a sandbox-relative path.
 
         With ``recursive=True`` the listing includes nested entries, and entry
         names are paths relative to ``path``. ``max_depth`` limits how many
         levels it descends, where 1 lists only the directory's own entries.
-        ``recursive=True`` needs the sandboxd runtime; the legacy python-runtime
-        raises NotImplementedError.
+        ``exclude`` leaves out entries whose base names match any of its glob
+        patterns, at every depth, and the listing does not descend into an
+        excluded directory. For example, ``exclude=[".*", "node_modules"]``
+        skips hidden entries and ``node_modules``. A pattern must not contain
+        ``/``. ``recursive`` and ``exclude`` need the sandboxd runtime; the
+        legacy python-runtime raises NotImplementedError. A sandboxd that
+        predates ``exclude`` ignores it.
         """
         span = trace.get_current_span()
         if span.is_recording():
             span.set_attribute("sandbox.file.path", path)
-        endpoint = _list_endpoint(self.connector, path, recursive, max_depth)
+        endpoint = _list_endpoint(self.connector, path, recursive, max_depth, exclude)
         # sandboxd wraps directory entries in a DirectoryListing envelope;
         # the legacy runtime returns the entry list directly.
         if self.connector.is_sandboxd():

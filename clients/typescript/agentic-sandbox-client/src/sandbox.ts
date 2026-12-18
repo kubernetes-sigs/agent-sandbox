@@ -2581,6 +2581,16 @@ export class Sandbox {
       opts?.maxDepth,
       Number.MAX_SAFE_INTEGER,
     );
+    const exclude: unknown = opts?.exclude;
+    if (
+      exclude !== undefined &&
+      (!Array.isArray(exclude) ||
+        !exclude.every((p) => typeof p === "string" && p.length > 0))
+    ) {
+      throw invalidArgumentError(
+        "exclude must be an array of non-empty strings",
+      );
+    }
     const timeoutMs = validateTimeoutMs("timeoutMs", opts?.timeoutMs);
     return this.operate<DirectoryListing>(
       "files.list",
@@ -2594,7 +2604,12 @@ export class Sandbox {
         if (span.isRecording())
           span.setAttribute("sandbox.file.count", result.entries.length);
       },
-      (gen, signal) => gen.rest.list(path, { recursive, maxDepth }, signal),
+      (gen, signal) =>
+        gen.rest.list(
+          path,
+          { recursive, maxDepth, exclude: opts?.exclude },
+          signal,
+        ),
     );
   }
 

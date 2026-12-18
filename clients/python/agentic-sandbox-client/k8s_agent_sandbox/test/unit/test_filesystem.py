@@ -513,6 +513,25 @@ class TestAsyncSandboxdFilesystem(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ctx.exception.status_code, 409)
         self.assertNotIn("API_KEY", str(ctx.exception))
 
+    async def test_list_exclude_sends_query(self):
+        response = MagicMock()
+        response.json.return_value = {"path": "/notes", "entries": []}
+        self.connector.send_request.return_value = response
+
+        await self.fs.list("notes", recursive=True, exclude=[".*", "node_modules"])
+
+        args, _ = self.connector.send_request.call_args
+        self.assertEqual(
+            args[:2],
+            ("GET", "v1/files/notes?type=directory&recursive=true"
+                    "&exclude=.%2A&exclude=node_modules"),
+        )
+
+    async def test_list_rejects_string_exclude(self):
+        with self.assertRaisesRegex(ValueError, "exclude"):
+            await self.fs.list("notes", exclude=".*")
+        self.connector.send_request.assert_not_called()
+
     async def test_list_rejects_invalid_max_depth(self):
         with self.assertRaisesRegex(ValueError, "max_depth"):
             await self.fs.list("notes", recursive=True, max_depth=0)
@@ -523,6 +542,13 @@ class TestAsyncSandboxdFilesystem(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(NotImplementedError):
             await self.fs.list("notes", recursive=True)
+        self.connector.send_request.assert_not_called()
+
+    async def test_list_exclude_raises_on_legacy(self):
+        self.connector.is_sandboxd.return_value = False
+
+        with self.assertRaises(NotImplementedError):
+            await self.fs.list("notes", exclude=[".*"])
         self.connector.send_request.assert_not_called()
 
     async def test_list_rejects_non_list_entries(self):

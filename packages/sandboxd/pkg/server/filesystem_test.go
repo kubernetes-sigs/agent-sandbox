@@ -673,6 +673,70 @@ func TestGetRecursiveListingEntryCap(t *testing.T) {
 	require.Len(t, listingNames(t, rec), 3)
 }
 
+func TestGetListingExclude(t *testing.T) {
+	_, handler, root := newRESTFixture(t)
+	for _, dir := range []string{".git/objects", "node_modules/pkg", "src/.cache", "src/lib"} {
+		require.NoError(t, os.MkdirAll(filepath.Join(root, dir), 0o755))
+	}
+	for _, file := range []string{".env", ".git/HEAD", "node_modules/pkg/index.js", "src/.cache/x", "src/lib/m.pyc", "src/main.py"} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, file), []byte("x"), 0o644))
+	}
+
+	tests := []struct {
+		name  string
+		query string
+		want  []string
+	}{
+		{"hidden entries at every depth", "recursive=true&exclude=.*",
+			[]string{"node_modules", "node_modules/pkg", "node_modules/pkg/index.js", "src", "src/lib", "src/lib/m.pyc", "src/main.py"}},
+		{"repeated patterns", "recursive=true&exclude=.*&exclude=node_modules&exclude=*.pyc",
+			[]string{"src", "src/lib", "src/main.py"}},
+		{"character class", "recursive=true&exclude=[.n]*",
+			[]string{"src", "src/lib", "src/lib/m.pyc", "src/main.py"}},
+		{"flat listing", "exclude=.*&exclude=src",
+			[]string{"node_modules"}},
+		{"no match", "exclude=nothing",
+			[]string{".env", ".git", "node_modules", "src"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doRequest(handler, http.MethodGet, "/v1/files/?"+tc.query, nil, nil)
+			require.Equal(t, tc.want, listingNames(t, rec))
+		})
+	}
+}
+
+func TestGetRecursiveListingExcludeSkipsEntryCap(t *testing.T) {
+	s, handler, root := newRESTFixture(t)
+	s.maxListEntries = 3
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "node_modules", "pkg"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "node_modules", "pkg", "index.js"), []byte("x"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "src"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "src", "main.py"), []byte("x"), 0o644))
+
+	rec := doRequest(handler, http.MethodGet, "/v1/files/?recursive=true", nil, nil)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+
+	// The excluded directory is not entered, so its contents do not count.
+	rec = doRequest(handler, http.MethodGet, "/v1/files/?recursive=true&exclude=node_modules", nil, nil)
+	require.Equal(t, []string{"src", "src/main.py"}, listingNames(t, rec))
+}
+
+func TestGetListingExcludeSkipsUnreadableDirectory(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any directory")
+	}
+	_, handler, root := newRESTFixture(t)
+	locked := filepath.Join(root, ".locked")
+	require.NoError(t, os.MkdirAll(locked, 0o755))
+	require.NoError(t, os.Chmod(locked, 0))
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	require.NoError(t, os.WriteFile(filepath.Join(root, "f.txt"), []byte("x"), 0o644))
+
+	rec := doRequest(handler, http.MethodGet, "/v1/files/?recursive=true&exclude=.*", nil, nil)
+	require.Equal(t, []string{"f.txt"}, listingNames(t, rec))
+}
+
 func TestGetRecursiveListingIsRelativeToRequestedDirectory(t *testing.T) {
 	_, handler, root := newRESTFixture(t)
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "a", "b"), 0o755))
@@ -699,6 +763,12 @@ func TestGetRecursiveListingInvalidQuery(t *testing.T) {
 		"recursive=true&max_depth=-1",
 		"recursive=true&max_depth=deep",
 		"max_depth=0",
+		"exclude=",
+		"exclude=a/b",
+		"exclude=[",
+		"exclude=%00",
+		"recursive=true&exclude=.*&exclude=src/*",
+		"exclude=" + strings.Repeat("x&exclude=", maxExcludePatterns) + "x",
 	} {
 		// The query is rejected for files and missing paths too, before lookup.
 		for _, path := range []string{"", "f.txt", "nope"} {

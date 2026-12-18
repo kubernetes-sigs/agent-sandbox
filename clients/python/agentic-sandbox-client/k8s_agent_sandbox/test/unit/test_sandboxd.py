@@ -218,6 +218,11 @@ class TestSandboxdFilesystem(unittest.TestCase):
              "v1/files/notes?type=directory&recursive=true&max_depth=2"),
             # max_depth has no effect without recursive.
             ({"max_depth": 2}, "v1/files/notes?type=directory"),
+            ({"exclude": [".*", "node_modules"]},
+             "v1/files/notes?type=directory&exclude=.%2A&exclude=node_modules"),
+            ({"recursive": True, "exclude": ("*.pyc",)},
+             "v1/files/notes?type=directory&recursive=true&exclude=%2A.pyc"),
+            ({"exclude": []}, "v1/files/notes?type=directory"),
         ):
             with self.subTest(kwargs=kwargs):
                 self._fs.list("notes", **kwargs)
@@ -245,6 +250,13 @@ class TestSandboxdFilesystem(unittest.TestCase):
             with self.subTest(depth=depth), self.assertRaisesRegex(
                     ValueError, "max_depth"):
                 self._fs.list("notes", recursive=True, max_depth=depth)
+        self._connector.send_request.assert_not_called()
+
+    def test_list_rejects_invalid_exclude(self):
+        for exclude in (".*", b".*", [""], [".*", 1]):
+            with self.subTest(exclude=exclude), self.assertRaisesRegex(
+                    ValueError, "exclude"):
+                self._fs.list("notes", exclude=exclude)
         self._connector.send_request.assert_not_called()
 
     def test_exists_true_on_head_ok(self):
@@ -454,6 +466,14 @@ class TestLegacyFileOpsUnsupported(unittest.TestCase):
         fs = Filesystem(connector, MagicMock(), trace_service_name="test")
         with self.assertRaises(NotImplementedError):
             fs.list("d", recursive=True)
+        connector.send_request.assert_not_called()
+
+    def test_exclude_list_raises_on_legacy(self):
+        connector = MagicMock()
+        connector.is_sandboxd.return_value = False
+        fs = Filesystem(connector, MagicMock(), trace_service_name="test")
+        with self.assertRaises(NotImplementedError):
+            fs.list("d", exclude=[".*"])
         connector.send_request.assert_not_called()
 
 

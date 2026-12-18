@@ -60,6 +60,7 @@ paths:
         - $ref: "#/components/parameters/Stat"
         - $ref: "#/components/parameters/ListRecursive"
         - $ref: "#/components/parameters/ListMaxDepth"
+        - $ref: "#/components/parameters/ListExclude"
       responses:
         "200":
           description: File contents, directory listing, or metadata for the requested path
@@ -92,12 +93,13 @@ paths:
         - $ref: "#/components/parameters/Stat"
         - $ref: "#/components/parameters/ListRecursive"
         - $ref: "#/components/parameters/ListMaxDepth"
+        - $ref: "#/components/parameters/ListExclude"
       responses:
         "200":
           description: Path exists
         "400":
           description: >
-            The type, stat, recursive, or max_depth query is invalid, or a recursive listing
+            The type, stat, recursive, max_depth, or exclude query is invalid, or a recursive listing
             exceeds 10000 entries, or the path is a special file such as a named pipe, or the
             path contains a NUL byte, is too long, or loops through symbolic links
         "403":
@@ -434,6 +436,24 @@ components:
         With recursive=true, the number of directory levels to list. 1 lists only the
         direct children. Omit it for no depth limit. A listing of more than 10000
         entries fails with 400. Ignored unless recursive=true.
+    ListExclude:
+      name: exclude
+      in: query
+      required: false
+      style: form
+      explode: true
+      schema:
+        type: array
+        maxItems: 64
+        items:
+          type: string
+          minLength: 1
+      description: >
+        Glob patterns, repeated as exclude=a&exclude=b, that leave entries out of a directory
+        listing. Each pattern matches an entry's base name at any depth, with the syntax of
+        Go's path.Match. A pattern must not contain "/". The listing does not descend into an
+        excluded directory, and excluded entries do not count toward the 10000-entry limit.
+        For example, exclude=.* leaves out hidden entries such as .git. Ignored for files.
 
   schemas:
     DirectoryListing:

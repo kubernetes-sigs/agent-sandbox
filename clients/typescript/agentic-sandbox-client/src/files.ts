@@ -181,7 +181,9 @@ export class SandboxFiles {
   /**
    * Lists a directory's immediate entries, or its descendants when
    * `opts.recursive` is true. `opts.maxDepth` limits recursive traversal;
-   * entry names are relative to `path`. Errors if `path` names a file.
+   * entry names are relative to `path`. `opts.exclude` leaves out entries
+   * whose base names match its glob patterns and does not descend into
+   * excluded directories. Errors if `path` names a file.
    * Older sandboxd versions ignore these options and return a flat listing.
    */
   list(path: string, opts?: ListOptions): Promise<DirectoryListing> {

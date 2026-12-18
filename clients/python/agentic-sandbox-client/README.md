@@ -337,8 +337,10 @@ On the sandboxd runtime, `files.mkdir(path, parents=False)`,
 `files.move(source, destination, overwrite=False)` and
 `files.copy(source, destination, overwrite=False)` create, rename and copy
 paths. `files.list(path, recursive=True, max_depth=2)` includes nested entries,
-named relative to `path`. The legacy runtime raises `NotImplementedError` for
-all of these.
+named relative to `path`. `files.list(path, recursive=True,
+exclude=[".*", "node_modules"])` leaves out entries whose base names match a
+glob, here hidden entries and `node_modules`, and doesn't descend into them.
+The legacy runtime raises `NotImplementedError` for all of these.
 
 `files.write(path, content, append=True)` adds to the end of a file, and
 `create_only=True` fails with a 412 `SandboxRequestError` if the path exists.

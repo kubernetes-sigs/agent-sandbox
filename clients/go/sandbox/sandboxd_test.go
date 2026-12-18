@@ -410,6 +410,9 @@ func TestSandboxdList_RecursiveQuery(t *testing.T) {
 		{"recursive", []CallOption{WithRecursive()}, "recursive=true"},
 		{"max depth", []CallOption{WithRecursive(), WithMaxDepth(2)}, "max_depth=2&recursive=true"},
 		{"max depth alone", []CallOption{WithMaxDepth(2)}, ""},
+		{"exclude", []CallOption{WithExclude(".*", "node_modules")}, "exclude=.%2A&exclude=node_modules"},
+		{"exclude repeated", []CallOption{WithExclude(".*"), WithExclude("*.pyc")}, "exclude=.%2A&exclude=%2A.pyc"},
+		{"exclude recursive", []CallOption{WithRecursive(), WithExclude(".*")}, "exclude=.%2A&recursive=true"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got string

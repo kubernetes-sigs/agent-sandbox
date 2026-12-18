@@ -209,7 +209,7 @@ during iteration (TypeScript).
 
 | Method | Endpoint | Purpose |
 |---|---|---|
-| `GET` | `/v1/files/{path}` | File → raw bytes (`application/octet-stream`); directory → JSON `DirectoryListing`. Optional `type` query (`file` or `directory`, also on `HEAD`): `409` if the path is the other kind. `recursive=true` lists nested directories too, and `max_depth=N` limits how deep (entry names become paths relative to the listed directory). A recursive listing over 10000 entries fails with `400`. |
+| `GET` | `/v1/files/{path}` | File → raw bytes (`application/octet-stream`); directory → JSON `DirectoryListing`. Optional `type` query (`file` or `directory`, also on `HEAD`): `409` if the path is the other kind. `recursive=true` lists nested directories too, and `max_depth=N` limits how deep (entry names become paths relative to the listed directory). Repeat `exclude=PATTERN` to leave out entries whose base names match a glob, such as `exclude=.*` for hidden entries or `exclude=node_modules`. The listing does not descend into an excluded directory. A recursive listing over 10000 entries fails with `400`, and excluded entries don't count toward that limit. |
 | `GET` | `/v1/files/{path}?stat=true` | Metadata for one file or directory as a JSON `FileEntry`. |
 | `HEAD` | `/v1/files/{path}` | Existence/metadata probe without transferring the body. |
 | `PUT` | `/v1/files/{path}` | Atomic write (temp file + rename), auto-creates parents. Optional `mode` query (`^0[0-7]{3}$`, default `0644` for a new file, an existing file keeps its permission bits). `append=true` adds to the end of the file instead (not atomic). `type=directory` creates a directory instead (body ignored, `parents=true` also creates missing parents, default mode `0755`). `If-None-Match: *` creates the file only if the path does not exist, else `412`. `extract=tar` unpacks a tar body, optionally gzipped, into the directory at the path (not atomic). Accepts raw bytes or `multipart/form-data` (`file` part). |
@@ -368,6 +368,9 @@ curl -sf localhost:8080/v1/files/src
 
 # List it with nested directories, two levels deep
 curl -sf "localhost:8080/v1/files/src?recursive=true&max_depth=2"
+
+# List the whole tree, skipping hidden entries and node_modules
+curl -sf "localhost:8080/v1/files/src?recursive=true&exclude=.*&exclude=node_modules"
 
 # Existence probe
 curl -sf -I localhost:8080/v1/files/src/main.py

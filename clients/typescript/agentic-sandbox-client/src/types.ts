@@ -280,6 +280,14 @@ export interface ListOptions extends RuntimeCallOptions {
    * when recursive is false or omitted.
    */
   maxDepth?: number;
+  /**
+   * Glob patterns that leave out entries whose base names match, at every
+   * depth, such as `[".*", "node_modules"]` for hidden entries and
+   * `node_modules`. The listing does not descend into an excluded directory.
+   * Patterns must be non-empty and must not contain `/`. A sandboxd that
+   * predates this option ignores it.
+   */
+  exclude?: readonly string[];
 }
 
 export interface DeleteOptions extends RuntimeCallOptions {

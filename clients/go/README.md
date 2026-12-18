@@ -118,7 +118,7 @@ if err != nil { log.Fatal(err) }
 fmt.Println(entries)
 ```
 
-With `Runtime: sandbox.RuntimeSandboxd` in `sandbox.Options`, `sb.List(ctx, ".", sandbox.WithRecursive(), sandbox.WithMaxDepth(2))` also lists nested entries. The default legacy runtime returns `ErrUnsupportedByRuntime`.
+With `Runtime: sandbox.RuntimeSandboxd` in `sandbox.Options`, `sb.List(ctx, ".", sandbox.WithRecursive(), sandbox.WithMaxDepth(2))` also lists nested entries. Add `sandbox.WithExclude(".*", "node_modules")` to leave out entries whose base names match a glob, such as hidden entries; the listing does not descend into excluded directories. The default legacy runtime returns `ErrUnsupportedByRuntime` for these options.
 
 ### 4. Custom Ports
 

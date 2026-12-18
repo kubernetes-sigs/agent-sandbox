@@ -19,7 +19,7 @@ import logging
 import posixpath
 import secrets
 import urllib.parse
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, BinaryIO, List, Protocol
 
 from urllib3.fields import RequestField
@@ -249,29 +249,46 @@ def _check_write_options(
 
 
 def _list_endpoint(
-    connector: _RuntimeProbe, path: str, recursive: bool, max_depth: int | None
+    connector: _RuntimeProbe,
+    path: str,
+    recursive: bool,
+    max_depth: int | None,
+    exclude: Sequence[str] | None = None,
 ) -> str:
     """Return the sandboxd endpoint for a directory listing.
 
-    Raises NotImplementedError when ``recursive`` is set on the legacy
-    runtime, and ValueError when ``max_depth`` is not a positive integer.
+    Raises NotImplementedError when ``recursive`` or ``exclude`` is set on the
+    legacy runtime, and ValueError when ``max_depth`` is not a positive integer
+    or ``exclude`` is not a sequence of non-empty strings.
     """
     if max_depth is not None and (
         isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1
     ):
         raise ValueError(f"list: max_depth must be a positive integer, got {max_depth!r}")
+    # A bare string is a sequence of characters, so reject it rather than
+    # sending one pattern per character.
+    if exclude is not None and (
+        isinstance(exclude, (str, bytes))
+        or not all(isinstance(p, str) and p for p in exclude)
+    ):
+        raise ValueError(
+            f"list: exclude must be a sequence of non-empty strings, got {exclude!r}")
     if recursive and not connector.is_sandboxd():
         raise NotImplementedError(
             "recursive listing is only supported by the sandboxd runtime; the "
             "legacy python-runtime lists a single directory level"
         )
+    if exclude and not connector.is_sandboxd():
+        raise NotImplementedError(
+            "exclude is only supported by the sandboxd runtime")
     # type=directory makes sandboxd answer 409 for a file instead of
     # returning its contents.
-    query = {"type": "directory"}
+    query = [("type", "directory")]
     if recursive:
-        query["recursive"] = "true"
+        query.append(("recursive", "true"))
         if max_depth is not None:
-            query["max_depth"] = str(max_depth)
+            query.append(("max_depth", str(max_depth)))
+    query.extend(("exclude", p) for p in exclude or ())
     return _sandboxd_files_endpoint(path) + "?" + urllib.parse.urlencode(query)
 
 
@@ -640,20 +657,26 @@ class Filesystem:
         timeout: int = 60,
         recursive: bool = False,
         max_depth: int | None = None,
+        exclude: Sequence[str] | None = None,
     ) -> List[FileEntry]:
         """List files and directories at a sandbox-relative path.
 
         With ``recursive=True`` the listing includes nested entries, and entry
         names are paths relative to ``path``. ``max_depth`` limits how many
         levels it descends, where 1 lists only the directory's own entries.
-        ``recursive=True`` needs the sandboxd runtime; the legacy python-runtime
-        raises NotImplementedError.
+        ``exclude`` leaves out entries whose base names match any of its glob
+        patterns, at every depth, and the listing does not descend into an
+        excluded directory. For example, ``exclude=[".*", "node_modules"]``
+        skips hidden entries and ``node_modules``. A pattern must not contain
+        ``/``. ``recursive`` and ``exclude`` need the sandboxd runtime; the
+        legacy python-runtime raises NotImplementedError. A sandboxd that
+        predates ``exclude`` ignores it.
         """
         span = trace.get_current_span()
         if span.is_recording():
             span.set_attribute("sandbox.file.path", path)
         encoded_path = urllib.parse.quote(path, safe='')
-        endpoint = _list_endpoint(self.connector, path, recursive, max_depth)
+        endpoint = _list_endpoint(self.connector, path, recursive, max_depth, exclude)
 
         if self.connector.is_sandboxd():
             response = self.connector.send_request(

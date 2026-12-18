@@ -1299,6 +1299,10 @@ describe("Sandbox files.list()", () => {
     await sandbox.files.list("list-dir", recursiveOptions);
     await sandbox.files.list("list-dir", { recursive: true });
     await sandbox.files.list("list-dir", { maxDepth: 3 });
+    await sandbox.files.list("list-dir", {
+      recursive: true,
+      exclude: [".*", "node_modules"],
+    });
 
     expect(restBackend.fileRequests).toEqual([
       "GET /v1/files/list-dir",
@@ -1306,6 +1310,7 @@ describe("Sandbox files.list()", () => {
       "GET /v1/files/list-dir?recursive=true&max_depth=2",
       "GET /v1/files/list-dir?recursive=true",
       "GET /v1/files/list-dir?max_depth=3",
+      "GET /v1/files/list-dir?recursive=true&exclude=.*&exclude=node_modules",
     ]);
     expect(restBackend.healthHits).toBe(1);
     expect(events).toContain("attr:sandbox.file.operation=list");
@@ -1342,6 +1347,26 @@ describe("Sandbox files.list()", () => {
     await expect(
       sandbox.files.list("list-dir", { maxDepth: 0 }),
     ).rejects.toMatchObject({ telemetryCode: "invalid_argument" });
+    expect(restBackend.healthHits).toBe(0);
+    expect(restBackend.fileRequests).toEqual([]);
+  });
+
+  it("rejects invalid exclude before connecting", async () => {
+    restBackend = await startRestBackend();
+    api = await startFakeApiServer({ 18080: restBackend.port, 19090: 1 });
+    sandbox = makeSandbox({
+      apiServerPort: api.port,
+      restPort: 18080,
+      grpcPort: 19090,
+    });
+
+    for (const exclude of [".*", [""], [".*", 1], null]) {
+      await expect(
+        sandbox.files.list("list-dir", {
+          exclude: exclude as string[],
+        }),
+      ).rejects.toMatchObject({ telemetryCode: "invalid_argument" });
+    }
     expect(restBackend.healthHits).toBe(0);
     expect(restBackend.fileRequests).toEqual([]);
   });

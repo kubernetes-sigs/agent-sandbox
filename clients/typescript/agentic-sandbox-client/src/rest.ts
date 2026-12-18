@@ -529,12 +529,22 @@ function normalizeApiCode(
   }
 }
 
+/** Request query parameters. An array value sends the key once per item. */
+type QueryParams = Record<string, string | readonly string[]>;
+
 export class SandboxdRestClient {
   constructor(private readonly opts: SandboxdRestClientOptions) {}
 
-  private url(path: string, query?: Record<string, string>): string {
-    const qs = query ? `?${new URLSearchParams(query).toString()}` : "";
-    return `${this.opts.baseUrl}${path}${qs}`;
+  private url(path: string, query?: QueryParams): string {
+    if (!query) return `${this.opts.baseUrl}${path}`;
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(query)) {
+      // An array value repeats the key, as in exclude=a&exclude=b.
+      for (const item of typeof value === "string" ? [value] : value) {
+        params.append(key, item);
+      }
+    }
+    return `${this.opts.baseUrl}${path}?${params.toString()}`;
   }
 
   /**
@@ -546,7 +556,7 @@ export class SandboxdRestClient {
     method: string,
     path: string,
     init: {
-      query?: Record<string, string>;
+      query?: QueryParams;
       body?: BodyInit;
       headers?: Record<string, string>;
       signal: AbortSignal;
@@ -1048,14 +1058,19 @@ export class SandboxdRestClient {
 
   async list(
     path: string,
-    opts: { recursive?: boolean; maxDepth?: number },
+    opts: {
+      recursive?: boolean;
+      maxDepth?: number;
+      exclude?: readonly string[];
+    },
     signal: AbortSignal,
   ): Promise<DirectoryListing> {
     const encoded = resolveSandboxPath(path, "list");
     const reqPath = `/v1/files/${encoded}`;
-    const query: Record<string, string> = {};
+    const query: QueryParams = {};
     if (opts.recursive) query.recursive = "true";
     if (opts.maxDepth !== undefined) query.max_depth = String(opts.maxDepth);
+    if (opts.exclude && opts.exclude.length > 0) query.exclude = opts.exclude;
     const { response, controller } = await this.request("GET", reqPath, {
       signal,
       query: Object.keys(query).length > 0 ? query : undefined,

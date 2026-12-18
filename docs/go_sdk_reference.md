@@ -14,6 +14,7 @@ import "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
   - [func WithAppend\(\) CallOption](<#WithAppend>)
   - [func WithCreateOnly\(\) CallOption](<#WithCreateOnly>)
   - [func WithEnv\(env map\[string\]string\) CallOption](<#WithEnv>)
+  - [func WithExclude\(patterns ...string\) CallOption](<#WithExclude>)
   - [func WithMaxAttempts\(n int\) CallOption](<#WithMaxAttempts>)
   - [func WithMaxDepth\(n int\) CallOption](<#WithMaxDepth>)
   - [func WithPTY\(cols, rows uint32\) CallOption](<#WithPTY>)
@@ -238,6 +239,15 @@ WithEnv sets environment variables for a single Run or Commands.Start, merged ov
 ```
 result, err := client.Run(ctx, "echo $GREETING", sandbox.WithEnv(map[string]string{"GREETING": "hi"}))
 ```
+
+<a name="WithExclude"></a>
+#### func [WithExclude](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/types.go>)
+
+```go
+func WithExclude(patterns ...string) CallOption
+```
+
+WithExclude makes Files.List leave out entries whose base names match any of patterns, at every depth. Patterns use path.Match syntax and must not contain "/". For example, ".\*" leaves out hidden entries such as .git. The listing does not descend into an excluded directory, so excluded entries do not count toward sandboxd's 10000\-entry limit on recursive listings. Repeated calls add patterns. List returns ErrUnsupportedByRuntime on the legacy python\-runtime, and a sandboxd that predates this option ignores it. Other operations ignore it.
 
 <a name="WithMaxAttempts"></a>
 #### func [WithMaxAttempts](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/types.go>)
@@ -796,7 +806,7 @@ Only supported by the sandboxd runtime.
 func (f *Files) List(ctx context.Context, path string, opts ...CallOption) ([]FileEntry, error)
 ```
 
-List returns the contents of a directory in the sandbox. WithRecursive includes nested entries, and WithMaxDepth limits how deep it goes. Both need the sandboxd runtime.
+List returns the contents of a directory in the sandbox. WithRecursive includes nested entries, WithMaxDepth limits how deep it goes, and WithExclude leaves out entries by name. All three need the sandboxd runtime.
 
 <a name="Files.Mkdir"></a>
 #### func \(\*Files\) [Mkdir](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/files.go>)

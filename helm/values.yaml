@@ -5,7 +5,7 @@ namespace:
 
 image:
   repository: registry.k8s.io/agent-sandbox/agent-sandbox-controller
-  tag: ""  # required, eg. v0.3.10
+  tag: ""  # required from source; defaults to Chart.appVersion when packaged (e.g. v0.3.10)
   pullPolicy: IfNotPresent
 
 # imagePullSecrets adds image pull secrets to the controller PodSpec (spec.template.spec.imagePullSecrets).

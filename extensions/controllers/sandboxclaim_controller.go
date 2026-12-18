@@ -1251,8 +1251,8 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 				if err != nil {
 					recreateResolveErr = err
 				} else {
-					expectedTemplate = template
-					expectedBlueprintHash, recreateResolveErr = computeSandboxBlueprintHash(template)
+					expectedTemplate = withPoolPriorityClass(template, warmPool)
+					expectedBlueprintHash, recreateResolveErr = computeSandboxBlueprintHash(expectedTemplate)
 				}
 			}
 		}
@@ -1594,7 +1594,25 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 	adopted.Spec.PodTemplate.ObjectMeta.Labels = ensureClaimIdentityLabels(adopted.Spec.PodTemplate.ObjectMeta.Labels, claim)
 
 	// Resolve the template hash and metadata used by reconcileActive.
-	template, templateErr := r.getTemplate(ctx, claim)
+	var template *extensionsv1beta1.SandboxTemplate
+	warmPool, templateErr := r.getWarmPool(ctx, claim)
+	if templateErr == nil {
+		template, templateErr = r.getTemplateForWarmPool(ctx, claim.Namespace, warmPool)
+	}
+	// Without the template, a resumed Pod could keep the pool's priority; retry.
+	// If the pool is unreadable, the Pod's class shows the pool set one only when it
+	// differs from the template's class.
+	var poolSetsPriority bool
+	if warmPool != nil {
+		poolSetsPriority = warmPool.Spec.PriorityClassName != ""
+	} else if class := adopted.Spec.PodTemplate.Spec.PriorityClassName; class != "" {
+		tmpl := &extensionsv1beta1.SandboxTemplate{}
+		key := client.ObjectKey{Namespace: claim.Namespace, Name: r.resolveTemplateName(adopted)}
+		poolSetsPriority = r.Get(ctx, key, tmpl) != nil || tmpl.Spec.PodTemplate.Spec.PriorityClassName != class
+	}
+	if templateErr != nil && poolSetsPriority {
+		return fmt.Errorf("failed to resolve template for priority class during adoption: %w", templateErr)
+	}
 	if templateHash == "" && template != nil {
 		templateHash = SandboxTemplateRefHash(template.Name)
 	} else if templateHash == "" && templateErr != nil {
@@ -1632,6 +1650,12 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 
 		// Force an exact match
 		adopted.Spec.PodTemplate.ObjectMeta = mergedMeta
+
+		// The pool's priorityClassName is for idle Pods; a resumed Pod uses the template's.
+		if warmPool.Spec.PriorityClassName != "" {
+			spec, tspec := &adopted.Spec.PodTemplate.Spec, &template.Spec.PodTemplate.Spec
+			spec.PriorityClassName, spec.Priority, spec.PreemptionPolicy = tspec.PriorityClassName, tspec.Priority, tspec.PreemptionPolicy
+		}
 
 		// A pool member carries no PVC retention policy. Apply the template's
 		// at handover, before the Sandbox holds a user's data.

@@ -140,6 +140,14 @@ func checkOwnership(obj client.Object, sandbox *sandboxv1beta1.Sandbox) (resourc
 	return resourceOwnedByOther, controllerRef
 }
 
+// authoritativeReader returns APIReader, or the cached client when APIReader is unset (tests).
+func (r *SandboxReconciler) authoritativeReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
 // sandboxCanAdopt reports whether the Sandbox may take ownership of an
 // unowned child. It reads the Sandbox from the API server because the
 // informer cache can show a child released by an orphan delete before it
@@ -147,12 +155,8 @@ func checkOwnership(obj client.Object, sandbox *sandboxv1beta1.Sandbox) (resourc
 // dependents only after the deletion is recorded, so a read made after the
 // child was seen unowned observes it.
 func (r *SandboxReconciler) sandboxCanAdopt(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) (bool, error) {
-	reader := client.Reader(r.Client)
-	if r.APIReader != nil {
-		reader = r.APIReader
-	}
 	live := &sandboxv1beta1.Sandbox{}
-	if err := reader.Get(ctx, client.ObjectKeyFromObject(sandbox), live); err != nil {
+	if err := r.authoritativeReader().Get(ctx, client.ObjectKeyFromObject(sandbox), live); err != nil {
 		if k8serrors.IsNotFound(err) {
 			return false, nil
 		}
@@ -317,9 +321,10 @@ func (m *lifecycleTimeMap) markError(key types.NamespacedName, uid types.UID) bo
 type SandboxReconciler struct {
 	client.Client
 	// APIReader reads directly from the API server, bypassing the informer
-	// cache. Used only to confirm that a Sandbox still exists and is not being
-	// deleted before it adopts an unowned child. Falls back to Client when
-	// unset (e.g. in unit tests with a fake client).
+	// cache. Used to confirm that a Sandbox still exists and is not being
+	// deleted before it adopts an unowned child, and to fetch a Pod whose
+	// create returned AlreadyExists before the cache saw it. Falls back to
+	// Client when unset (e.g. in unit tests with a fake client).
 	APIReader     client.Reader
 	Scheme        *runtime.Scheme
 	Recorder      events.EventRecorder
@@ -2174,7 +2179,7 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 			logger.Info("Pod already exists, fetching existing pod",
 				"Pod.Namespace", pod.Namespace, "Pod.Name", pod.Name)
 			existingPod := &corev1.Pod{}
-			if getErr := r.Get(ctx, types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, existingPod); getErr != nil {
+			if getErr := r.authoritativeReader().Get(ctx, types.NamespacedName{Name: pod.Name, Namespace: pod.Namespace}, existingPod); getErr != nil {
 				return nil, 0, fmt.Errorf("pod already exists but failed to fetch: %w", getErr)
 			}
 			return reconcileExistingPod(existingPod)

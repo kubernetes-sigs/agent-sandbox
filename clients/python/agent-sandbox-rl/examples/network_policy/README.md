@@ -33,7 +33,7 @@ example removes; the identity part needs one more cluster-side change, described
 | Egress | public IPs only; private, link-local and cluster ranges denied | same, plus UDP/TCP 53 to kube-dns |
 | Pod DNS | controller sets `dnsPolicy: None` with public resolvers | pod default (`ClusterFirst`), hence the kube-dns rule |
 | Sandbox-to-sandbox traffic | denied | denied |
-| FQDN or L7 rules | not expressible | not expressible; layer [`ClusterNetworkPolicy`](../../../network-policy-api-sandbox) on top |
+| FQDN or L7 rules | not expressible | not expressible; layer [`ClusterNetworkPolicy`](../../../../../examples/network-policy-api-sandbox) on top |
 
 The controller only rewrites pod DNS in secure-by-default mode (Managed with no
 custom rules). Unmanaged pods keep cluster DNS, which is why the policy allows
@@ -144,7 +144,7 @@ Cilium cluster it also prints how many identities still carry per-pod keys.
 Policies are additive, so per-tenant allows (a model gateway, an artifact mirror) go
 in a second policy in the same namespace with the same `podSelector`, and
 cluster-wide guardrails and FQDN allowlists go in `ClusterNetworkPolicy` objects as
-in [network-policy-api-sandbox](../../../network-policy-api-sandbox).
+in [network-policy-api-sandbox](../../../../../examples/network-policy-api-sandbox).
 
 ## GKE Dataplane V2 identities
 

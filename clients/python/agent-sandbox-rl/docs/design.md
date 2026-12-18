@@ -30,7 +30,7 @@ Generalizes the cluster-verified code in this example (`warmpool.py`,
 ## Packaging
 
 All code lives under this example:
-`examples/agent-sandbox-rl/`.
+`clients/python/agent-sandbox-rl/`.
 - `pyproject.toml`: `name = "agent-sandbox-rl"`, import package `agent_sandbox_rl`,
   explicit dev version (`0.1.0.dev0`; switch to setuptools-scm on release). Deps:
   `k8s-agent-sandbox`, `kubernetes`, `pydantic>=2`. Extras: `swebench` →
@@ -42,7 +42,7 @@ All code lives under this example:
 ## Package layout
 
 ```
-examples/agent-sandbox-rl/
+clients/python/agent-sandbox-rl/
   pyproject.toml, README.md
   agent_sandbox_rl/
     __init__.py          # public exports
@@ -206,7 +206,7 @@ patterns (`unittest.mock`, `pytest-asyncio`).
 
 ## Verification (live)
 
-1. `pip install -e clients/python/agentic-sandbox-client -e 'examples/agent-sandbox-rl[swebench]'`; `pytest` green (sync+async).
+1. `pip install -e clients/python/agentic-sandbox-client -e 'clients/python/agent-sandbox-rl[swebench]'`; `pytest` green (sync+async).
 2. **Single-cluster smoke** (the GKE cluster we use): `SweBenchSource(limit=2)` →
    `from_kubeconfig` → `preflight` → `setup(naive)` → `acquire_batch` →
    `hostnames()` → `/testbed` probe → `teardown`; namespace empty after.

@@ -245,7 +245,7 @@ describe("initializeTracer — parallel call safety", () => {
       SpanStatusCode: { ERROR: 2 },
       trace: {
         getTracer: vi.fn(),
-        setSpanInContext: vi.fn((_s: unknown, ctx: unknown) => ctx),
+        setSpan: vi.fn((ctx: unknown, _s: unknown) => ctx),
         getSpan: vi.fn(),
       },
       context: {
@@ -253,7 +253,6 @@ describe("initializeTracer — parallel call safety", () => {
         with: vi.fn((_: unknown, fn: () => unknown) => fn()),
         bind: vi.fn(),
       },
-      propagation: { inject: vi.fn() },
     }));
 
     // Fresh import after doMock so module-level state (otelLoadPromise) is clean.
@@ -279,7 +278,7 @@ describe("initializeTracer — parallel call safety", () => {
       SpanStatusCode: { ERROR: 2 },
       trace: {
         getTracer: vi.fn(),
-        setSpanInContext: vi.fn((_s: unknown, ctx: unknown) => ctx),
+        setSpan: vi.fn((ctx: unknown, _s: unknown) => ctx),
         getSpan: vi.fn(),
       },
       context: {
@@ -287,7 +286,6 @@ describe("initializeTracer — parallel call safety", () => {
         with: vi.fn((_: unknown, fn: () => unknown) => fn()),
         bind: vi.fn(),
       },
-      propagation: { inject: vi.fn() },
     }));
     vi.doMock("@opentelemetry/sdk-trace-node", () => ({
       // SDK 2.0: no addSpanProcessor(); span processors arrive via the
@@ -365,7 +363,7 @@ describe("initializeTracer — beforeExit shutdown error handling", () => {
       SpanStatusCode: { ERROR: 2 },
       trace: {
         getTracer: vi.fn(),
-        setSpanInContext: vi.fn((_s: unknown, ctx: unknown) => ctx),
+        setSpan: vi.fn((ctx: unknown, _s: unknown) => ctx),
         getSpan: vi.fn(),
       },
       context: {
@@ -373,7 +371,6 @@ describe("initializeTracer — beforeExit shutdown error handling", () => {
         with: vi.fn((_: unknown, fn: () => unknown) => fn()),
         bind: vi.fn(),
       },
-      propagation: { inject: vi.fn() },
     }));
     vi.doMock("@opentelemetry/sdk-trace-node", () => ({
       NodeTracerProvider: class {
@@ -403,5 +400,75 @@ describe("initializeTracer — beforeExit shutdown error handling", () => {
     expect(mockLogger.error).toHaveBeenCalledWith(
       expect.stringContaining("shutdown failed"),
     );
+  });
+});
+
+describe("TracerManager with the real @opentelemetry/api", () => {
+  const traceId = "4bf92f3577b34da6a3ce929d0e0e4736";
+  const spanId = "00f067aa0ba902b7";
+
+  async function load() {
+    for (const mod of [
+      "@opentelemetry/api",
+      "@opentelemetry/sdk-trace-node",
+      "@opentelemetry/resources",
+      "@opentelemetry/sdk-trace-base",
+      "@opentelemetry/exporter-trace-otlp-grpc",
+    ]) {
+      vi.doUnmock(mod);
+    }
+    const api = await import("@opentelemetry/api");
+    const { initializeTracer, TracerManager } = await import(
+      "../trace-manager.js"
+    );
+    await initializeTracer("my-service", makeMockLogger());
+    return { api, TracerManager };
+  }
+
+  function useFixedSpanProvider(api: typeof import("@opentelemetry/api")) {
+    const span = api.trace.wrapSpanContext({
+      traceId,
+      spanId,
+      traceFlags: api.TraceFlags.SAMPLED,
+      traceState: api.createTraceState("vendor=value"),
+    });
+    api.trace.setGlobalTracerProvider({
+      getTracer: () =>
+        ({
+          startSpan: () => span,
+        }) as unknown as import("@opentelemetry/api").Tracer,
+    });
+  }
+
+  afterEach(async () => {
+    const api = await import("@opentelemetry/api");
+    api.trace.disable();
+    api.propagation.disable();
+    vi.resetModules();
+  });
+
+  it("writes only traceparent and tracestate from the lifecycle span", async () => {
+    const { api, TracerManager } = await load();
+    useFixedSpanProvider(api);
+    api.propagation.setGlobalPropagator({
+      inject: (_ctx, carrier, setter) => setter.set(carrier, "x-extra", "1"),
+      extract: (ctx) => ctx,
+      fields: () => ["x-extra"],
+    });
+
+    const mgr = new TracerManager("my-service");
+    mgr.startLifecycleSpan();
+
+    expect(JSON.parse(mgr.getTraceContextJson())).toEqual({
+      traceparent: `00-${traceId}-${spanId}-01`,
+      tracestate: "vendor=value",
+    });
+  });
+
+  it("returns an empty string for an invalid span context", async () => {
+    const { TracerManager } = await load();
+    const mgr = new TracerManager("my-service");
+    mgr.startLifecycleSpan();
+    expect(mgr.getTraceContextJson()).toBe("");
   });
 });

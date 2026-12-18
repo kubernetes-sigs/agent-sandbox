@@ -220,7 +220,8 @@ gVisor does not support direct pod port-forwarding. Use the Go Sandbox Router
 when direct access is unavailable. The Router forwards HTTP and WebSocket
 traffic to the sandbox pod.
 
-If you deployed with `scripts/apply.sh`, skip the installation commands below.
+If you deployed with `scripts/apply.sh` or installed the Router with its Helm
+chart, skip the installation commands below.
 For a manual installation, run them from `examples/vscode-sandbox`. If you
 started from the repository root, first run `cd examples/vscode-sandbox`.
 
@@ -245,9 +246,9 @@ so turn on the Router's path routing. It is off by default, and both ways to
 connect below need it. If you installed the Router with its Helm chart, run
 the chart's
 [upgrade command](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/helm/README.md#upgrading)
-with `--set router.pathRoutingPrefix=/sandboxes` in place of the `image.tag`
-setting. Otherwise add this flag to the container `args` in
-`../../sandbox-router/deploy/deployment.yaml`:
+from the repository root with `--set router.pathRoutingPrefix=/sandboxes` in
+place of the `image.tag` setting. Otherwise add this flag to the container
+`args` in `../../sandbox-router/deploy/deployment.yaml`:
 
 ```yaml
 - --path-routing-prefix=/sandboxes

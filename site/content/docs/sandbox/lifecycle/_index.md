@@ -231,6 +231,8 @@ The `restartPolicy` on a sandbox's pod template determines whether the container
 | `OnFailure` | Restarts on non-zero exit only | Only on clean exit (exit 0) | Yes | Medium — crashes don't trigger TTL |
 | `Always` (Kubernetes default) | Restarts on any exit | **Never** — container restarts indefinitely | Yes | **High — no cleanup without `shutdownTime`** |
 
+Once `Finished` records `PodSucceeded` (all containers exited 0, which needs `restartPolicy: Never` or `OnFailure`), the controller doesn't create another Pod, even if the Pod is deleted or the Sandbox is suspended and resumed. To run the workload again, create a new Sandbox or SandboxClaim.
+
 ### Why this matters
 
 When `restartPolicy` is omitted, Kubernetes defaults to `Always`. If a pool operator relies on

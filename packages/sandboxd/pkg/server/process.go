@@ -309,7 +309,13 @@ func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.Proc
 			defer sendMu.Unlock()
 			return time.Since(lastSend)
 		}, func() error {
-			return send(&processv1.StartResponse{Event: &processv1.StartResponse_Keepalive{Keepalive: &processv1.KeepAlive{}}})
+			sendMu.Lock()
+			defer sendMu.Unlock()
+			if time.Since(lastSend) < keepAlive {
+				return nil
+			}
+			lastSend = time.Now()
+			return stream.Send(&processv1.StartResponse{Event: &processv1.StartResponse_Keepalive{Keepalive: &processv1.KeepAlive{}}})
 		})
 	}
 
@@ -431,7 +437,10 @@ func runKeepAlive(interval time.Duration, idle func() time.Duration, send func()
 				if send() != nil {
 					return
 				}
-				wait = interval
+				// send may skip if output arrived first; re-measure.
+				if wait = interval - idle(); wait <= 0 {
+					wait = interval
+				}
 			}
 			timer.Reset(wait)
 		}

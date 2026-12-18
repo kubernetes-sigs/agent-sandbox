@@ -240,29 +240,24 @@ Wait for the Router Deployment before connecting:
 kubectl -n agent-sandbox-system rollout status deployment/sandbox-router --timeout=180s
 ```
 
-##### Via Router Port-Forward Tunnel
-
 A browser cannot add the Router's `X-Sandbox-*` headers when it opens a page,
-so turn on the Router's path routing. It is off by default. If you installed
-the Router with its Helm chart, run the chart's
+so turn on the Router's path routing. It is off by default, and both ways to
+connect below need it. If you installed the Router with its Helm chart, run
+the chart's
 [upgrade command](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/helm/README.md#upgrading)
 with `--set router.pathRoutingPrefix=/sandboxes` in place of the `image.tag`
-setting, and skip to the port-forward.
-
-Add this flag to the container `args` in
+setting. Otherwise add this flag to the container `args` in
 `../../sandbox-router/deploy/deployment.yaml`:
 
 ```yaml
 - --path-routing-prefix=/sandboxes
 ```
 
-Do not add `--path-routing-preserve-prefix`. `code-server` does not work with
-it.
+After editing the file, re-run the `kubectl set image` command above, or
+`scripts/apply.sh` with the same arguments if you deployed with it, and wait
+for the rollout again.
 
-Re-run the `kubectl set image` command from the installation step above. If
-you deployed with `scripts/apply.sh`, re-run the script with the same
-arguments instead. Then wait for the rollout with the `rollout status` command
-from the same step.
+##### Via Router Port-Forward Tunnel
 
 Port-forward to the Router Service:
 
@@ -287,14 +282,10 @@ with a certificate for your hostname. Before routing external traffic to
 to limit access to the intended Sandbox and port. A browser cannot send a
 bearer token header when it opens a page, so also set up
 [browser-session credentials](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/README.md#browser-session-credentials).
-The Gateway terminates TLS, so the Router also needs
-`--authz-trust-forwarded-proto`, or `https://<your-hostname>` in
-`--authz-cookie-allowed-origins`. Without one of them it rejects
-`code-server`'s WebSocket. Use `--authz-trust-forwarded-proto` only when the
-Gateway is the only way to reach the Router and it overwrites any
-`X-Forwarded-Proto` header a client sends.
+The Gateway terminates TLS, so add `https://<your-hostname>` to
+`--authz-cookie-allowed-origins`.
 
-With path routing on as above, open
+With path routing on, open
 `https://<your-hostname>/sandboxes/default/sandbox-example/13337/?<query-param>=<token>`
 and sign in.
 

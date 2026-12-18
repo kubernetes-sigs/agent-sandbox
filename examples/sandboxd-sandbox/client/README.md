@@ -59,3 +59,6 @@ read back 36 bytes, content matches
   coreutils but no language runtimes. To run one (e.g. `python3`), build a
   sandboxd image that includes it, or use the binary-injection topology
   (`../deploy/b-inject-binary.yaml`).
+
+To load per-session configuration and assets into a prewarmed Pod and verify
+that they survive Pod replacement, see the [persistent workspace example](../workspace/).

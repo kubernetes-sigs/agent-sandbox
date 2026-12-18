@@ -1,0 +1,90 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: sandboxd-workspace
+spec:
+  # A claim that supplies either field would bypass the warm pool.
+  envVarsInjectionPolicy: Disallowed
+  volumeClaimTemplatesPolicy: Disallowed
+  networkPolicyManagement: Managed
+  networkPolicy: {}
+  # Each pool member gets its own disk before a user claims it.
+  volumeClaimTemplates:
+    - metadata:
+        name: workspace
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+  podTemplate:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: Always
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sandboxd
+          image: us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/sandboxd:latest-main
+          imagePullPolicy: IfNotPresent
+          # Only the trusted client uses Pod port-forwarding.
+          args: ["--listen-host=127.0.0.1"]
+          env:
+            - name: AGENT_PROFILE
+              value: unassigned
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+          # A kubelet HTTP probe cannot reach a loopback-only listener.
+          readinessProbe:
+            exec:
+              command:
+                - /bin/bash
+                - -ec
+                - |
+                  exec 3<>/dev/tcp/127.0.0.1/8080
+                  printf 'GET /v1/health HTTP/1.0\r\n\r\n' >&3
+                  read -r _ status _ <&3
+                  [[ "$status" == 200 ]]
+                  : <>/dev/tcp/127.0.0.1/9090
+            periodSeconds: 3
+            timeoutSeconds: 2
+---
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxWarmPool
+metadata:
+  name: sandboxd-workspace
+spec:
+  replicas: 1
+  sandboxTemplateRef:
+    name: sandboxd-workspace

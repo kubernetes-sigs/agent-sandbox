@@ -143,6 +143,49 @@ class CommitClassificationAndSignalsTest(unittest.TestCase):
             generate_release_notes.parse_helm_chart_version_change("no version change")
         )
 
+    def test_collect_release_signals_crd_files_prompt_diff_check(self):
+        commits = [
+            {
+                "files": [
+                    "k8s/crds/extensions.agents.x-k8s.io_sandboxtemplates.yaml",
+                    "helm/crds/agents.x-k8s.io_sandboxes.yaml",
+                    "helm/crds/extensions.agents.x-k8s.io_sandboxtemplates.yaml",
+                ]
+            }
+        ]
+        with mock.patch.object(
+            generate_release_notes.subprocess,
+            "run",
+            return_value=mock.Mock(stdout=""),
+        ):
+            signals = generate_release_notes.collect_release_signals(
+                "v1.0.14", "v1.0.15", commits
+            )
+        self.assertEqual(len(signals), 1)
+        self.assertIn(
+            "agents.x-k8s.io_sandboxes.yaml, "
+            "extensions.agents.x-k8s.io_sandboxtemplates.yaml",
+            signals[0],
+        )
+        self.assertIn("helm/crds/", signals[0])
+        self.assertNotIn("Helm users must apply updated CRDs manually", signals[0])
+
+    def test_build_prompt_crd_guidance_for_helm_users(self):
+        prompt = generate_release_notes.build_prompt(
+            enriched_commits=[],
+            breaking_changes="",
+            contributors=["@alice"],
+            tag="v1.0.16",
+            installation_notes="### Installation",
+            release_signals=[],
+        )
+        self.assertIn("Reserve `### ⚠️ Action Required`", prompt)
+        self.assertIn(
+            "Never tell Helm users to apply `sandbox-with-extensions.yaml`, "
+            "`sandbox.yaml`, or `extensions.yaml`",
+            prompt,
+        )
+
     def test_truncate_text_on_newline(self):
         text = "line1\nline2\nline3\nline4\n" + ("x" * 100)
         truncated = generate_release_notes.truncate_text(text, 60)

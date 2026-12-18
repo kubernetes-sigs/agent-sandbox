@@ -408,16 +408,13 @@ describe("TracerManager with the real @opentelemetry/api", () => {
   const spanId = "00f067aa0ba902b7";
 
   async function load() {
-    for (const mod of [
-      "@opentelemetry/api",
-      "@opentelemetry/sdk-trace-node",
-      "@opentelemetry/resources",
-      "@opentelemetry/sdk-trace-base",
-      "@opentelemetry/exporter-trace-otlp-grpc",
-    ]) {
-      vi.doUnmock(mod);
-    }
+    vi.doUnmock("@opentelemetry/api");
+    // Fail the SDK import so initializeTracer cannot register a real provider.
+    vi.doMock("@opentelemetry/sdk-trace-node", () => {
+      throw new Error("not installed");
+    });
     const api = await import("@opentelemetry/api");
+    api.trace.disable();
     const { initializeTracer, TracerManager } = await import(
       "../trace-manager.js"
     );

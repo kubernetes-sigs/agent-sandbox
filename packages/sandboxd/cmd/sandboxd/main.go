@@ -16,6 +16,7 @@
 // KEP-539.2. It serves the hybrid runtime API from inside a sandbox pod:
 //
 //	gRPC  :9090  ProcessService    — streaming process execution
+//	gRPC  :9090  PortService       — TCP tunnel to loopback ports
 //	HTTP  :8080  FilesystemService — stateless file operations & probes
 //
 // Both listeners bind to --listen-host (default 0.0.0.0), so the daemon is
@@ -87,6 +88,7 @@ type config struct {
 	streamChunkSize   int
 	authTokenSHA256   string
 	authTokenFile     string
+	noPortForward     bool
 	printVersion      bool
 	executionPolicy   server.ExecutionPolicy
 }
@@ -127,6 +129,8 @@ func main() {
 		"Hex SHA-256 digest of a bearer token required on every gRPC call and REST request except GET /v1/health. The token itself never reaches the daemon. Mutually exclusive with --auth-token-file; both empty disables authentication.")
 	flag.StringVar(&cfg.authTokenFile, "auth-token-file", "",
 		"File holding a bearer token (e.g. a mounted Secret), required like --auth-token-sha256. Mutually exclusive with it.")
+	flag.BoolVar(&cfg.noPortForward, "disable-port-forward", false,
+		"Do not serve PortService, which tunnels TCP connections to loopback ports in the sandbox.")
 	flag.BoolVar(&cfg.printVersion, "version", false, "Print version information and exit.")
 	zapOpts.BindFlags(flag.CommandLine)
 	flag.Parse()
@@ -194,12 +198,13 @@ func run(cfg *config, log logr.Logger) error {
 	}
 
 	srv, err := server.New(server.Options{
-		RootDir:           cfg.rootDir,
-		MetadataEnvPrefix: cfg.metadataEnvPrefix,
-		StreamChunkSize:   cfg.streamChunkSize,
-		ExecutionPolicy:   cfg.executionPolicy,
-		AuthTokenSHA256:   authDigest,
-		Log:               log.WithName("rest"),
+		RootDir:            cfg.rootDir,
+		MetadataEnvPrefix:  cfg.metadataEnvPrefix,
+		StreamChunkSize:    cfg.streamChunkSize,
+		ExecutionPolicy:    cfg.executionPolicy,
+		AuthTokenSHA256:    authDigest,
+		DisablePortForward: cfg.noPortForward,
+		Log:                log.WithName("rest"),
 	})
 	if err != nil {
 		return fmt.Errorf("build server: %w", err)

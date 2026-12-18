@@ -9,7 +9,7 @@
    Anthropic, Prime Intellect, Alibaba) has converged on per-cluster agent +
    object-storage coordination. We match the industry pattern.
 3. **Durable state** — the driver must be able to crash and recover. The RL
-   PoC (`examples/agent-sandbox-rl/`) keeps state in-process — a killed driver
+   PoC (`clients/python/agent-sandbox-rl/`) keeps state in-process — a killed driver
    orphans placement bookkeeping and requires a label-scoped sweep to recover.
 4. **Capacity-aware placement** — production workloads cannot use static
    weights; placement must respond to live cluster pressure.

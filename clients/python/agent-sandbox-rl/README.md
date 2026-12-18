@@ -3,6 +3,9 @@
 Generic, **multi-cluster** batch orchestration for running SWE-bench-style RL and
 evaluation workloads on [Agent Sandbox](https://agent-sandbox.sigs.k8s.io/).
 
+The package lives next to the Python SDK as an extension to it. Its distribution
+name is `k8s-agent-sandbox-rl` and its import name is `agent_sandbox_rl`.
+
 It builds on [`k8s-agent-sandbox`](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/python/agentic-sandbox-client)
 and turns the full run lifecycle into a small, framework-agnostic API:
 
@@ -15,9 +18,9 @@ point is a `SandboxHandle` (stable hostname, endpoint, router-free `exec`). Sync
 **and** async; low-level **primitives** *and* a managed **runner**; one cluster
 or many. Targets the **v1beta1 ("beta")** Agent Sandbox API.
 
-- Design: [`docs/design.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/design.md)
-- Architecture & lifecycle: [`docs/architecture.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/architecture.md)
-- RL-framework integration: [`examples/rl_integration.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/examples/rl_integration.md)
+- Design: [`docs/design.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/docs/design.md)
+- Architecture & lifecycle: [`docs/architecture.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/docs/architecture.md)
+- RL-framework integration: [`examples/rl_integration.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/examples/rl_integration.md)
 
 ## Why
 
@@ -67,11 +70,11 @@ Both the SDK and this package are installed editable from the repo. Run from the
 ```bash
 # core: SDK + this package
 pip install -e clients/python/agentic-sandbox-client \
-            -e examples/agent-sandbox-rl
+            -e clients/python/agent-sandbox-rl
 
 # with the SWE-bench dataset loader (recommended for SWE-bench runs)
 pip install -e clients/python/agentic-sandbox-client \
-            -e 'examples/agent-sandbox-rl[swebench]'
+            -e 'clients/python/agent-sandbox-rl[swebench]'
 ```
 
 ### Dependencies & extras
@@ -89,7 +92,7 @@ collectors (Prometheus is the optional `metrics` extra below).
 | `tracing` | `opentelemetry-api` / `-sdk` / `-exporter-otlp` (~=1.39) | OpenTelemetry span export (`enable_tracing=True`). No-op when absent. |
 | `test` | `pytest`, `pytest-asyncio`, `pytest-xdist` | Running the mocked unit tests. |
 
-Combine extras with commas, e.g. `…/agent-sandbox-rl[swebench,async,metrics]`.
+Combine extras with commas, e.g. `clients/python/agent-sandbox-rl[swebench,async,metrics]`.
 
 The **R2E-Gym adapter** (`adapters.r2egym`) needs R2E-Gym, which isn't on PyPI —
 install it from its checkout (`pip install -e path/to/R2E-Gym`); the adapter
@@ -120,7 +123,7 @@ fleet = SandboxFleet(FleetConfig(
 
 ```bash
 # unit tests (mocked, no cluster needed)
-pytest examples/agent-sandbox-rl
+pytest clients/python/agent-sandbox-rl
 
 # import + reach your cluster
 python -c "import agent_sandbox_rl as a; print('agent-sandbox-rl', a.__version__)"
@@ -229,7 +232,7 @@ when the image set is too big for disk** (windowed = fits by construction), with
 for RL.
 For repeated passes over the same dataset (RL epochs), use **`epochs=N`** to keep
 pools resident between passes (re-pulls then hit the node layer cache — see
-[Strategies & tuning](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/strategies.md)), or **`keep_warm=True`** to drive your
+[Strategies & tuning](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/docs/strategies.md)), or **`keep_warm=True`** to drive your
 own loop:
 
 ```python
@@ -434,7 +437,7 @@ fleet = SandboxFleet(FleetConfig(
 fleet.run(rollout_fn, strategy="naive", keep_warm=True)       # reuse across steps
 ```
 
-The [load test](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/tests/loadtest.py) reproduces both: `--tasks-per-image 1` (eval) vs
+The [load test](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/tests/loadtest.py) reproduces both: `--tasks-per-image 1` (eval) vs
 `--tasks-per-image G --warm-per-task --colocate` (RL). Add `reuse` to `--strategies`
 (e.g. `--strategies naive,pipelined,reuse`) to compare recycling against the warm-pool
 strategies in the same run (`--max-reuses`/`--reset-timeout`/`--check-env` tune it).
@@ -586,7 +589,7 @@ When several people share a cluster, give each a namespace of their own and keep
 the task images shared. The image layers live in the node's image cache, below
 the namespace, so the second user on a node starts without a pull; the running
 pods live in the namespace, so the quota, the RBAC and the network policy are
-per user. [`examples/multi_tenant`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/examples/multi_tenant/README.md) is the
+per user. [`examples/multi_tenant`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/examples/multi_tenant/README.md) is the
 worked example: an admin provisions `rl-<user>` (Role, ResourceQuota,
 LimitRange, one NetworkPolicy) and pre-pulls the image list once; each user
 runs experiments in their namespace with `run_isolation="names"`, and the
@@ -676,7 +679,7 @@ way to declare a fresh grading sidecar next to the runtime container),
 NetworkPolicy per template; `"Unmanaged"` to run one namespace-wide policy on the
 shared `app=agent-sandbox-rl` pod label instead, and `preflight()` warns if no policy
 selects the fleet's pods; see
-[`examples/network_policy`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/examples/network_policy/README.md)).
+[`examples/network_policy`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/examples/network_policy/README.md)).
 
 **Dataset rows and image manifests:** `load_tasks` takes a `TaskSource`, a list of
 images, `Task`s, or dataset rows (dicts). A row's image is found under the SDK's
@@ -748,7 +751,7 @@ fleet.load_tasks(source, image_rewrite=make_rewriter(
   cold-start time goes — `wait_pool_ready` dominates a cold run (the sample report
   shows it as ~34 s of a 48 s run), so pre-pulling (or a persistent node-level
   image cache) is the single biggest lever for repeated/RL runs. See
-  [docs/strategies.md §4](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/strategies.md#4-caching--amortization-levers-avoid-the-pull).
+  [docs/strategies.md §4](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/docs/strategies.md#4-caching--amortization-levers-avoid-the-pull).
 - **Watch-based readiness**: `wait_for_pool_ready` watches the WarmPool and
   returns at the `readyReplicas` event (near-exact timing, no fixed poll grid),
   reconnecting and falling back to a short re-check on watch drops.
@@ -908,7 +911,7 @@ Three layers, mirroring the `k8s-agent-sandbox` SDK so traces/metrics interopera
 
    `examples/run_swebench_fleet.py` writes a timestamped `.txt` + `.json` report
    to `REPORT_DIR` when that env var is set. See
-   [`performance_reports/README.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/performance_reports/README.md) for a full
+   [`performance_reports/README.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/performance_reports/README.md) for a full
    breakdown of every phase and metric. (Note: per-phase totals are *summed*
    durations, so under concurrency they exceed the wall-clock `TOTAL`.)
 
@@ -943,11 +946,11 @@ Three layers, mirroring the `k8s-agent-sandbox` SDK so traces/metrics interopera
 
 ## Performance tuning
 
-**[docs/strategies.md](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/strategies.md)** is the consolidated reference — every
+**[docs/strategies.md](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/docs/strategies.md)** is the consolidated reference — every
 strategy, sizing mode, and caching/infra lever, with the workload each fits and the
-exact flag. It opens with a [decision table](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/strategies.md#1-pick-your-config-decision-table)
+exact flag. It opens with a [decision table](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/docs/strategies.md#1-pick-your-config-decision-table)
 (workload → strategy → flags) and an
-[all-levers-at-a-glance](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/strategies.md#all-levers-at-a-glance) table.
+[all-levers-at-a-glance](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/docs/strategies.md#all-levers-at-a-glance) table.
 
 For **eval** (1:1 sweeps), wall-clock is dominated by **image pull**, not task work.
 The levers — `pipelined` (overlap pull with execution), `epochs`/`keep_warm` +
@@ -1085,7 +1088,7 @@ assert fleet.active_pools and fleet.release_calls
 ## Testing
 
 ```bash
-pytest examples/agent-sandbox-rl   # mocked, no cluster
+pytest clients/python/agent-sandbox-rl   # mocked, no cluster
 ```
 
 This suite is also wired into the repo's unit-test runner
@@ -1099,5 +1102,5 @@ Phases 1–8 implemented and live-verified on GKE (agent-sandbox `v0.5.0rc1`):
 config/sizing, multi-cluster, template/warm-pool CRUD, sources/placement/handles,
 fleet primitives, strategies + parallel execution, preflight, pre-pull, async,
 the SWE-bench adapter + example, and observability (RunReport + Prometheus +
-OpenTelemetry). See [`docs/architecture.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/architecture.md)
-and [`CHANGELOG.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/CHANGELOG.md).
+OpenTelemetry). See [`docs/architecture.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/docs/architecture.md)
+and [`CHANGELOG.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agent-sandbox-rl/CHANGELOG.md).

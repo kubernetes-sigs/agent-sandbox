@@ -155,6 +155,10 @@ module:
     target: assets/additional/python-agentic-sandbox-client
     files: ["README.md"]
   - disableWatch: true
+    source: ../clients/python/agent-sandbox-rl
+    target: assets/additional/python-agent-sandbox-rl
+    files: ["README.md"]
+  - disableWatch: true
     source: ../clients/go
     target: assets/additional/go-client
     files: ["README.md"]

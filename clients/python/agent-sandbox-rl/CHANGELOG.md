@@ -5,6 +5,15 @@ All notable changes to `agent-sandbox-rl`. Format loosely follows
 
 ## [0.1.0.dev0] — unreleased
 
+### Changed
+- **The package moved from `examples/agent-sandbox-rl` to
+  `clients/python/agent-sandbox-rl`,** next to the Python SDK it extends. Update
+  editable installs and `#subdirectory=` URLs to the new path.
+- **The distribution is now named `k8s-agent-sandbox-rl`,** to match
+  `k8s-agent-sandbox`. Update requirement lines that name `agent-sandbox-rl`. The
+  import name `agent_sandbox_rl`, the `app=agent-sandbox-rl` label and the
+  `agent-sandbox-rl/run-id` pod label do not change.
+
 ### Fixed
 - **Concurrent first acquires build one `SandboxClient` per cluster.**
   `Cluster.sandbox_client` was built lazily with no lock, so a step of threads
@@ -87,7 +96,7 @@ All notable changes to `agent-sandbox-rl`. Format loosely follows
   of policies that churn with the pools, and the per-template label they select
   on has to stay identity-relevant on GKE Dataplane V2 (Cilium). With `"Unmanaged"` the controller creates none and
   a single policy on the shared `app=agent-sandbox-rl` pod label covers every
-  sandbox in the namespace; `examples/agent-sandbox-rl/examples/network_policy` has that
+  sandbox in the namespace; `clients/python/agent-sandbox-rl/examples/network_policy` has that
   policy and a verify script. `preflight()` warns when the templates are
   Unmanaged and no NetworkPolicy in the namespace selects the fleet's pods.
   Unset (the default) leaves the field out and never flips an existing template,

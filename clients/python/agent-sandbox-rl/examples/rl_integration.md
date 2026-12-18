@@ -249,7 +249,7 @@ results = await fleet.run(async_rollout, strategy="sliding", concurrency=64)
 ## OpenHands (agent SDK)
 
 OpenHands conversations run against a *workspace*; the
-[`openhands-k8s-agent-sandbox`](../../../clients/integrations/openhands)
+[`openhands-k8s-agent-sandbox`](../../../integrations/openhands)
 integration binds one to an agent-sandbox pod. `adapters.openhands` puts those
 workspaces on **fleet-managed** pods (same ownership inversion as R2E-Gym: the
 fleet acquires/releases, the workspace only binds). Two forms, matching who

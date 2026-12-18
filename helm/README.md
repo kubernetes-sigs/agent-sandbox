@@ -11,6 +11,7 @@ CRDs are bundled in the `crds/` directory and are installed automatically by Hel
 helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
   --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version>
 ```
 
@@ -22,6 +23,7 @@ Extensions add support for `SandboxWarmPool`, `SandboxTemplate`, and `SandboxCla
 helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
   --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version> \
   --set controller.extensions=true
 ```
@@ -157,9 +159,25 @@ topologySpreadConstraints:
         app.kubernetes.io/instance: agent-sandbox  # your Helm release name
 ```
 
+For an existing release, use the release namespace shown by `helm list -A`. If you change `namespace.create` from `true` to `false`, Helm deletes the namespace and everything in it.
+
 ```bash
-helm upgrade --install agent-sandbox ./helm/ \
+helm upgrade agent-sandbox ./helm/ \
+  --namespace <release namespace> \
+  --reset-then-reuse-values \
+  --set image.tag=<version> \
+  -f ha-values.yaml
+```
+
+`--reset-then-reuse-values` needs Helm 3.14 or later. It applies the new chart defaults and then reuses the release's custom values.
+
+For a new release, run the following command.
+
+```bash
+helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
+  --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version> \
   -f ha-values.yaml
 ```
@@ -174,6 +192,7 @@ To let the Prometheus Operator both scrape the controller and load the chart's s
 helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
   --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version> \
   --set metrics.serviceMonitor.enabled=true \
   --set metrics.prometheusRule.enabled=true \

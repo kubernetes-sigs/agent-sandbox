@@ -31,7 +31,7 @@ Guidance for AI coding agents working in this repository. Human contributors sho
 | [clients/go/](clients/go/) | Hand-written high-level Go SDK that wraps the `SandboxClaim` lifecycle and exposes Gateway / port-forward / direct connectivity. Editable. |
 | [clients/python/agentic-sandbox-client/](clients/python/agentic-sandbox-client/) | Hand-written Python SDK. Directory is named `agentic-sandbox-client` but the package publishes to PyPI as **`k8s-agent-sandbox`** — that's the name to import in docs and examples. |
 | [clients/typescript/agentic-sandbox-client/](clients/typescript/agentic-sandbox-client/) | Hand-written TypeScript SDK (`Node >= 22`, ESM, `vitest`, Biome). |
-| [clients/integrations/](clients/integrations/) | Ecosystem adapters (`mcp-server`, `deepagents`, `gymnasium`, `nemo-gym`, `openhands`). |
+| [clients/integrations/](clients/integrations/) | Ecosystem adapters (`mcp-server`, `deepagents`, `deer-flow`, `gymnasium`, `nemo-gym`, `openhands`). |
 | [examples/](examples/) | Runnable sample manifests and demo apps. |
 | [test/e2e/](test/e2e/), [test/benchmarks/](test/benchmarks/) | End-to-end and benchmark suites (Go-driven; some scenarios shell out via the Python SDK). |
 | [dev/tools/](dev/tools/) | Repo tooling (lint, generate, deploy-kind, release scripts). Most `make` targets shell out here. |

@@ -47,6 +47,13 @@ func TestSandboxShutdownTime(t *testing.T) {
 			LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + NameHash(sandboxObj.Name) + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxObj.UID),
 			Conditions: []metav1.Condition{
 				{
+					Type:               string(sandboxv1beta1.SandboxConditionDisruptionProtected),
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: 1,
+					Reason:             sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested,
+					Message:            "Disruption protection is not requested",
+				},
+				{
 					Type:               string(sandboxv1beta1.SandboxConditionSuspended),
 					Status:             metav1.ConditionFalse,
 					ObservedGeneration: 1,
@@ -94,6 +101,13 @@ func TestSandboxShutdownTime(t *testing.T) {
 			Service:     "",
 			ServiceFQDN: "",
 			Conditions: []metav1.Condition{
+				{
+					Type:               string(sandboxv1beta1.SandboxConditionDisruptionProtected),
+					Status:             metav1.ConditionFalse,
+					ObservedGeneration: 2,
+					Reason:             sandboxv1beta1.SandboxReasonDisruptionProtectionNotRequested,
+					Message:            "Disruption protection is not requested",
+				},
 				{
 					Type:               string(sandboxv1beta1.SandboxConditionSuspended),
 					Status:             metav1.ConditionFalse,

@@ -19,6 +19,42 @@ Package v1beta1 contains API Schema definitions for the agents v1beta1 API group
 
 
 
+#### DisruptionProtection
+
+
+
+DisruptionProtection asks the controller to keep a PodDisruptionBudget for the
+Sandbox's Pod for a limited time. The PodDisruptionBudget blocks voluntary
+evictions, such as node drains, so a long-running tool call is not cut short.
+It does not stop involuntary disruptions such as node failure, spot
+interruption or a node group scale-in that ignores PodDisruptionBudgets.
+
+
+
+_Appears in:_
+- [SandboxSpec](#sandboxspec)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `durationSeconds` _integer_ | durationSeconds is how long the protection lasts. The period starts when the controller<br />first creates the PodDisruptionBudget, and the controller records its end in<br />status.disruptionProtection.endTime. A Sandbox gets one period: changing<br />durationSeconds, or removing and setting disruptionProtection again, does not<br />change that end time. Must be between 1 and 86400 (24 hours). |  | Maximum: 86400 <br />Minimum: 1 <br />Required: \{\} <br /> |
+
+
+#### DisruptionProtectionStatus
+
+
+
+DisruptionProtectionStatus is the observed state of the disruption protection.
+
+
+
+_Appears in:_
+- [SandboxStatus](#sandboxstatus)
+
+| Field | Description | Default | Validation |
+| --- | --- | --- | --- |
+| `endTime` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | endTime is when the protection period ends. The controller sets it once,<br />when it first creates the PodDisruptionBudget, and keeps it after the period<br />ends so a later reconcile does not start a new period. |  | Optional: \{\} <br /> |
+
+
 #### EmbeddedObjectMetadata
 
 
@@ -269,6 +305,7 @@ _Appears in:_
 | `shutdownTime` _[Time](https://kubernetes.io/docs/reference/generated/kubernetes-api/v/#time-v1-meta)_ | shutdownTime is the absolute time at which the Sandbox expires. When the current<br />time reaches shutdownTime, the controller tears down the underlying resources<br />(Pod and Service) and then applies shutdownPolicy to the Sandbox object itself.<br />If unset, the Sandbox never expires and lives until it is explicitly deleted. |  | Format: date-time <br />Optional: \{\} <br /> |
 | `shutdownPolicy` _[ShutdownPolicy](#shutdownpolicy)_ | shutdownPolicy determines what happens to the Sandbox object itself when it expires<br />(i.e. when shutdownTime is reached). The underlying resources (Pod, Service) are<br />always deleted on expiry regardless of this policy; shutdownPolicy governs only the<br />Sandbox object:<br />  - Retain (default): the Sandbox object is kept after its resources are torn down.<br />    Its live status fields are cleared and a Ready=False condition with reason<br />    SandboxExpired is set so the expiry is observable.<br />  - Delete: the Sandbox object is deleted once its underlying resources are removed.<br />This field has no effect while shutdownTime is unset, since the Sandbox never expires. | Retain | Enum: [Delete Retain] <br />Optional: \{\} <br /> |
 | `operatingMode` _[SandboxOperatingMode](#sandboxoperatingmode)_ | operatingMode specifies the desired operational state of the Sandbox:<br />  - Running (default): the controller keeps a backing Pod running.<br />  - Suspended: the controller terminates the backing Pod but retains the<br />    Sandbox object and its volumes so it can later be resumed. Resuming creates a new<br />    Pod from the current podTemplate that reattaches the retained volumes.<br />This field declares intent only. The observed readiness of the Sandbox is<br />reported by the Ready condition, and the progress of a suspension by the<br />Suspended condition; a Sandbox in Running mode is not Ready until its Pod is<br />actually up (see SandboxConditionReady).<br />Defaults to Running if not specified. | Running | Enum: [Running Suspended] <br />Optional: \{\} <br /> |
+| `disruptionProtection` _[DisruptionProtection](#disruptionprotection)_ | disruptionProtection makes the controller create a PodDisruptionBudget that<br />selects only this Sandbox's Pod and requires it to stay available, for the<br />requested duration. The controller removes the PodDisruptionBudget when the period<br />ends, when this field is removed, and when the Sandbox expires or is deleted.<br />Progress is reported by the DisruptionProtected condition and<br />status.disruptionProtection. |  | Optional: \{\} <br /> |
 
 
 #### SandboxStatus
@@ -290,6 +327,7 @@ _Appears in:_
 | `selector` _string_ | selector is the label selector for pods. |  | Optional: \{\} <br /> |
 | `podIPs` _string array_ | podIPs are the IP addresses of the underlying pod.<br />A pod may have multiple IPs in dual-stack clusters.<br />This field is populated only while a backing pod exists. It is cleared whenever<br />the pod is absent, for example when the Sandbox is suspended<br />(operatingMode: Suspended) or before the pod has been created. |  | Optional: \{\} <br /> |
 | `nodeName` _string_ | nodeName is the name of the node where the underlying pod is scheduled.<br />Like podIPs, it is cleared whenever the pod is absent (e.g. while suspended). |  | Optional: \{\} <br /> |
+| `disruptionProtection` _[DisruptionProtectionStatus](#disruptionprotectionstatus)_ | disruptionProtection reports the period of the PodDisruptionBudget requested<br />by spec.disruptionProtection. It is kept when that field is removed, so a<br />Sandbox gets one period. |  | Optional: \{\} <br /> |
 
 
 #### ShutdownPolicy

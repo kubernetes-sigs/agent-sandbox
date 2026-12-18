@@ -2427,6 +2427,19 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: runAsUserName
       type:
         scalar: string
+- name: io.k8s.sigs.agent-sandbox.api.v1beta1.DisruptionProtection
+  map:
+    fields:
+    - name: durationSeconds
+      type:
+        scalar: numeric
+      default: 0
+- name: io.k8s.sigs.agent-sandbox.api.v1beta1.DisruptionProtectionStatus
+  map:
+    fields:
+    - name: endTime
+      type:
+        namedType: Time.v1.meta.apis.pkg.apimachinery.k8s.io
 - name: io.k8s.sigs.agent-sandbox.api.v1beta1.EmbeddedObjectMetadata
   map:
     fields:
@@ -2508,6 +2521,9 @@ var schemaYAML = typed.YAMLObject(`types:
 - name: io.k8s.sigs.agent-sandbox.api.v1beta1.SandboxSpec
   map:
     fields:
+    - name: disruptionProtection
+      type:
+        namedType: io.k8s.sigs.agent-sandbox.api.v1beta1.DisruptionProtection
     - name: failedPodPolicy
       type:
         scalar: string
@@ -2545,6 +2561,9 @@ var schemaYAML = typed.YAMLObject(`types:
           elementType:
             namedType: Condition.v1.meta.apis.pkg.apimachinery.k8s.io
           elementRelationship: atomic
+    - name: disruptionProtection
+      type:
+        namedType: io.k8s.sigs.agent-sandbox.api.v1beta1.DisruptionProtectionStatus
     - name: nodeName
       type:
         scalar: string

@@ -63,13 +63,13 @@ daemon.
    and will not find a template or warm pool living in another one.
 
 3. A [deer-flow](https://github.com/bytedance/deer-flow) checkout with the
-   harness installed (not published on PyPI), plus this project's Python SDK
-   with the gRPC extra:
+   harness installed (not published on PyPI), plus this provider (which pulls
+   in the Python SDK with the gRPC extra):
 
    ```bash
    git clone https://github.com/bytedance/deer-flow.git
    cd deer-flow/backend && uv sync --all-packages
-   uv pip install "k8s-agent-sandbox[grpc]"
+   uv pip install "git+https://github.com/kubernetes-sigs/agent-sandbox.git@<tag>#subdirectory=clients/integrations/deer-flow-sandbox"
    ```
 
 ## Run the model-free demo

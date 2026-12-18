@@ -977,7 +977,7 @@ NewK8sHelper creates a K8sHelper by loading kubeconfig and constructing all requ
 func (h *K8sHelper) WaitForSandboxReady(ctx context.Context, sandboxName, namespace string) error
 ```
 
-WaitForSandboxReady waits until the named Sandbox has a true Ready condition. sandboxName is the backing Sandbox name, not the SandboxClaim name. It does not connect to the runtime. Use a context deadline to bound the wait; cancellation and deadline errors are detectable with errors.Is. A missing Sandbox is waited for, while deletion observed during the watch returns ErrSandboxDeleted. A terminal Ready=False reason such as PodFailed returns ErrClaimFailed. API list/watch failures are retried until ctx ends.
+WaitForSandboxReady waits until the named Sandbox has a true Ready condition. Pass the backing Sandbox name. The method leaves runtime connectivity to the caller. It waits for a missing Sandbox and returns ErrSandboxDeleted if the watch reports deletion. A terminal Ready=False reason such as PodFailed causes the method to return ErrClaimFailed. Use a context deadline to bound the wait and errors.Is to detect cancellation and deadline errors. If Kubernetes denies the watch request, the method returns Forbidden immediately. It retries other API list/watch failures until ctx ends.
 
 <a name="Key"></a>
 ### type [Key](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)

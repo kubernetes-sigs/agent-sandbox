@@ -203,7 +203,7 @@ kubectl delete -f https://github.com/kubernetes-sigs/agent-sandbox/releases/down
 kubectl delete -f https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${VERSION}/sandbox.yaml
 ```
 
-For Helm-based installations, see the [Helm chart README](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/helm/README.md#uninstallation).
+For Helm-based installations, see the [Helm chart README](helm/README.md#uninstallation).
 
 ## Configuration & Performance Tuning
 

@@ -673,6 +673,61 @@ func TestGetRecursiveListingEntryCap(t *testing.T) {
 	require.Len(t, listingNames(t, rec), 3)
 }
 
+func TestGetListingExcludeAndTruncate(t *testing.T) {
+	s, handler, root := newRESTFixture(t)
+	for _, f := range []string{".git/HEAD", "node_modules/m/i.js", "src/a.py", "src/.env", "src/a.pyc", "b.txt"} {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(root, f)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(root, f), []byte("x"), 0o644))
+	}
+
+	tests := []struct {
+		name  string
+		query string
+		want  []string
+	}{
+		{"hidden", "recursive=true&exclude_hidden=true",
+			[]string{"b.txt", "node_modules", "node_modules/m", "node_modules/m/i.js", "src", "src/a.py", "src/a.pyc"}},
+		{"glob", "recursive=true&exclude=node_modules&exclude=*.pyc&exclude_hidden=true",
+			[]string{"b.txt", "src", "src/a.py"}},
+		{"flat", "exclude=src&exclude_hidden=1", []string{"b.txt", "node_modules"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doRequest(handler, http.MethodGet, "/v1/files/?"+tc.query, nil, nil)
+			require.Equal(t, tc.want, listingNames(t, rec))
+		})
+	}
+
+	rec := doRequest(handler, http.MethodGet, "/v1/files/?exclude=%5B", nil, nil)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+
+	s.maxListEntries = 3
+	for _, tc := range []struct {
+		query     string
+		want      []string
+		truncated bool
+	}{
+		{"recursive=true&truncate=true", []string{".git", ".git/HEAD", "b.txt"}, true},
+		{"recursive=true&truncate=true&max_entries=2", []string{".git", ".git/HEAD"}, true},
+		{"recursive=true&truncate=true&max_entries=99", []string{".git", ".git/HEAD", "b.txt"}, true},
+		{"recursive=true&truncate=true&exclude_hidden=true&exclude=node_modules&exclude=src", []string{"b.txt"}, false},
+	} {
+		rec := doRequest(handler, http.MethodGet, "/v1/files/?"+tc.query, nil, nil)
+		require.Equal(t, tc.want, listingNames(t, rec), tc.query)
+		var listing DirectoryListing
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &listing))
+		require.Equal(t, tc.truncated, listing.Truncated, tc.query)
+	}
+
+	// Without truncate, max_entries still fails an oversized listing.
+	rec = doRequest(handler, http.MethodGet, "/v1/files/?recursive=true&max_entries=2", nil, nil)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	rec = doRequest(handler, http.MethodGet, "/v1/files/?recursive=true&max_entries=0", nil, nil)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	rec = doRequest(handler, http.MethodGet, "/v1/files/?truncate=maybe", nil, nil)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
 func TestGetRecursiveListingIsRelativeToRequestedDirectory(t *testing.T) {
 	_, handler, root := newRESTFixture(t)
 	require.NoError(t, os.MkdirAll(filepath.Join(root, "a", "b"), 0o755))

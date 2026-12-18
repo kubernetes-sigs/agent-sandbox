@@ -60,6 +60,10 @@ paths:
         - $ref: "#/components/parameters/Stat"
         - $ref: "#/components/parameters/ListRecursive"
         - $ref: "#/components/parameters/ListMaxDepth"
+        - $ref: "#/components/parameters/ListExcludeHidden"
+        - $ref: "#/components/parameters/ListExclude"
+        - $ref: "#/components/parameters/ListTruncate"
+        - $ref: "#/components/parameters/ListMaxEntries"
       responses:
         "200":
           description: File contents, directory listing, or metadata for the requested path
@@ -92,12 +96,16 @@ paths:
         - $ref: "#/components/parameters/Stat"
         - $ref: "#/components/parameters/ListRecursive"
         - $ref: "#/components/parameters/ListMaxDepth"
+        - $ref: "#/components/parameters/ListExcludeHidden"
+        - $ref: "#/components/parameters/ListExclude"
+        - $ref: "#/components/parameters/ListTruncate"
+        - $ref: "#/components/parameters/ListMaxEntries"
       responses:
         "200":
           description: Path exists
         "400":
           description: >
-            The type, stat, recursive, or max_depth query is invalid, or a recursive listing
+            The type, stat, or a listing query is invalid, or a recursive listing
             exceeds 10000 entries, or the path is a special file such as a named pipe, or the
             path contains a NUL byte, is too long, or loops through symbolic links
         "403":
@@ -434,6 +442,49 @@ components:
         With recursive=true, the number of directory levels to list. 1 lists only the
         direct children. Omit it for no depth limit. A listing of more than 10000
         entries fails with 400. Ignored unless recursive=true.
+    ListExcludeHidden:
+      name: exclude_hidden
+      in: query
+      required: false
+      schema:
+        type: boolean
+        default: false
+      description: >
+        If true, a directory listing omits entries whose names start with "." and does
+        not enter hidden directories.
+    ListExclude:
+      name: exclude
+      in: query
+      required: false
+      style: form
+      explode: true
+      schema:
+        type: array
+        items:
+          type: string
+      description: >
+        A glob such as "node_modules" or "*.pyc", matched against each entry's name. Repeat
+        the parameter for more globs. A directory that matches is omitted and not entered.
+    ListTruncate:
+      name: truncate
+      in: query
+      required: false
+      schema:
+        type: boolean
+        default: false
+      description: >
+        If true, a listing over the entry limit returns the first entries with
+        truncated=true instead of failing with 400.
+    ListMaxEntries:
+      name: max_entries
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+      description: >
+        The entry limit for a listing of more than one level. It cannot raise the limit
+        above the server's 10000. Without truncate=true, a larger listing fails with 400.
 
   schemas:
     DirectoryListing:
@@ -449,6 +500,9 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/FileEntry"
+        truncated:
+          type: boolean
+          description: True when truncate=true cut the listing at the entry limit. Omitted otherwise.
 
     FileEntry:
       type: object

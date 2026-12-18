@@ -31,6 +31,8 @@ type FileEntry struct {
 type DirectoryListing struct {
 	Path    string      `json:"path"`
 	Entries []FileEntry `json:"entries"`
+	// Truncated is true when truncate=true cut the listing at max_entries.
+	Truncated bool `json:"truncated,omitempty"`
 }
 
 // HealthResponse is returned by GET /v1/health.

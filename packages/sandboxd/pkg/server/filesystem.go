@@ -30,6 +30,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -284,7 +285,7 @@ func (s *RESTServer) handleGetFile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	maxDepth, ok := s.listDepth(w, r)
+	opts, ok := s.listOptions(w, r)
 	if !ok {
 		return
 	}
@@ -315,7 +316,7 @@ func (s *RESTServer) handleGetFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if info.IsDir() {
-		s.serveDirectoryListing(w, r, target, maxDepth)
+		s.serveDirectoryListing(w, r, target, opts)
 		return
 	}
 
@@ -349,35 +350,90 @@ func typeMismatch(want string, isDir bool) string {
 	return ""
 }
 
-// listDepth returns how many directory levels a listing descends: 1 unless
-// recursive=true, then max_depth when given and unlimited otherwise. It writes
-// a 400 and returns ok=false on an invalid value.
-func (s *RESTServer) listDepth(w http.ResponseWriter, r *http.Request) (depth int, ok bool) {
-	recursive, ok := s.boolQuery(w, r, "recursive")
-	if !ok {
-		return 0, false
-	}
-	depth = math.MaxInt
-	if raw := r.URL.Query().Get("max_depth"); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 1 {
-			s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT",
-				fmt.Sprintf("max_depth %q must be a positive integer", raw))
-			return 0, false
-		}
-		depth = n
-	}
-	if !recursive {
-		depth = 1
-	}
-	return depth, true
+// listOptions are the query settings of a directory listing.
+type listOptions struct {
+	// depth is how many directory levels the listing descends.
+	depth int
+	// maxEntries caps a listing deeper than one level.
+	maxEntries int
+	// truncate returns the first maxEntries entries instead of failing.
+	truncate      bool
+	excludeHidden bool
+	// exclude holds base-name globs. A matching directory is not entered.
+	exclude []string
 }
 
-// serveDirectoryListing lists target up to maxDepth levels deep. Entry names
-// are paths relative to target, so a flat listing yields plain names.
-func (s *RESTServer) serveDirectoryListing(w http.ResponseWriter, r *http.Request, target string, maxDepth int) {
+// skips reports whether a listing omits an entry with this base name.
+func (o listOptions) skips(name string) bool {
+	if o.excludeHidden && strings.HasPrefix(name, ".") {
+		return true
+	}
+	for _, pattern := range o.exclude {
+		if ok, _ := path.Match(pattern, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// listOptions reads the listing queries. Depth is 1 unless recursive=true,
+// then max_depth when given and unlimited otherwise. It writes a 400 and
+// returns ok=false on an invalid value.
+func (s *RESTServer) listOptions(w http.ResponseWriter, r *http.Request) (opts listOptions, ok bool) {
+	recursive, ok := s.boolQuery(w, r, "recursive")
+	if !ok {
+		return opts, false
+	}
+	if opts.truncate, ok = s.boolQuery(w, r, "truncate"); !ok {
+		return opts, false
+	}
+	if opts.excludeHidden, ok = s.boolQuery(w, r, "exclude_hidden"); !ok {
+		return opts, false
+	}
+	var err error
+	if opts.depth, err = positiveQuery(r, "max_depth", math.MaxInt); err != nil {
+		s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+		return opts, false
+	}
+	if !recursive {
+		opts.depth = 1
+	}
+	if opts.maxEntries, err = positiveQuery(r, "max_entries", s.maxListEntries); err != nil {
+		s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT", err.Error())
+		return opts, false
+	}
+	opts.maxEntries = min(opts.maxEntries, s.maxListEntries)
+	for _, pattern := range r.URL.Query()["exclude"] {
+		if _, err := path.Match(pattern, ""); err != nil {
+			s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT",
+				fmt.Sprintf("exclude %q is not a valid glob", pattern))
+			return opts, false
+		}
+		opts.exclude = append(opts.exclude, pattern)
+	}
+	return opts, true
+}
+
+// positiveQuery reads an optional positive integer query parameter and returns
+// def when it is absent.
+func positiveQuery(r *http.Request, name string, def int) (int, error) {
+	raw := r.URL.Query().Get(name)
+	if raw == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("%s %q must be a positive integer", name, raw)
+	}
+	return n, nil
+}
+
+// serveDirectoryListing lists target as opts describes. Entry names are paths
+// relative to target, so a flat listing yields plain names.
+func (s *RESTServer) serveDirectoryListing(w http.ResponseWriter, r *http.Request, target string, opts listOptions) {
 	requestPath := r.PathValue("path")
 	entries := []FileEntry{}
+	truncated := false
 	// WalkDir visits each directory's entries in name order and does not
 	// follow symlinks, so a link to a directory is listed but never entered.
 	err := filepath.WalkDir(target, func(p string, d fs.DirEntry, walkErr error) error {
@@ -386,6 +442,12 @@ func (s *RESTServer) serveDirectoryListing(w http.ResponseWriter, r *http.Reques
 		}
 		if p == target {
 			return walkErr
+		}
+		if opts.skips(d.Name()) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		if walkErr != nil {
 			return nil // Unreadable subdirectory: keep it listed, without contents.
@@ -398,19 +460,23 @@ func (s *RESTServer) serveDirectoryListing(w http.ResponseWriter, r *http.Reques
 		if !ok {
 			return nil
 		}
-		if maxDepth > 1 && len(entries) >= s.maxListEntries {
+		if opts.depth > 1 && len(entries) >= opts.maxEntries {
+			if opts.truncate {
+				truncated = true
+				return fs.SkipAll
+			}
 			return errListingTooLarge
 		}
 		entries = append(entries, entry)
 		// SkipDir on a non-directory would skip the rest of its parent.
-		if d.IsDir() && strings.Count(entry.Name, "/")+1 >= maxDepth {
+		if d.IsDir() && strings.Count(entry.Name, "/")+1 >= opts.depth {
 			return fs.SkipDir
 		}
 		return nil
 	})
 	if errors.Is(err, errListingTooLarge) {
 		s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT",
-			fmt.Sprintf("listing exceeds %d entries; lower max_depth or list a subdirectory", s.maxListEntries))
+			fmt.Sprintf("listing exceeds %d entries; lower max_depth, exclude entries, set truncate=true, or list a subdirectory", opts.maxEntries))
 		return
 	}
 	if err != nil {
@@ -422,7 +488,7 @@ func (s *RESTServer) serveDirectoryListing(w http.ResponseWriter, r *http.Reques
 	if !strings.HasPrefix(relPath, "/") {
 		relPath = "/" + relPath
 	}
-	s.writeJSON(w, http.StatusOK, DirectoryListing{Path: relPath, Entries: entries})
+	s.writeJSON(w, http.StatusOK, DirectoryListing{Path: relPath, Entries: entries, Truncated: truncated})
 }
 
 // fileEntry describes d, which lives at sandboxPath below the sandbox root, as

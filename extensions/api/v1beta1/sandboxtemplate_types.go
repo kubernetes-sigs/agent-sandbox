@@ -35,7 +35,8 @@ type EnvVarsInjectionPolicy string
 
 const (
 	// SandboxIDLabel is the label key applied to the Pod to identify the owning Claim UID.
-	// The SandboxClaim controller injects this label into the Pod
+	// The SandboxClaim controller sets it on the Sandbox, and the Sandbox controller
+	// copies it to the Pod while a SandboxClaim owns the Sandbox.
 	// System-injected labels/annotations shouldn't be touched.
 	SandboxIDLabel = "agents.x-k8s.io/claim-uid"
 

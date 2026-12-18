@@ -943,6 +943,19 @@ class TestK8sHelperWatchResourceVersion(unittest.TestCase):
         self.assertEqual(mock_watch.stream.call_args.kwargs["resource_version"], "12345")
 
     @patch("k8s_agent_sandbox.k8s_helper.watch.Watch")
+    def test_watch_starts_from_initial_claim_resource_version(self, mock_watch_class, mock_config, mock_api_cls, mock_core_cls):
+        mock_watch = MagicMock()
+        mock_watch.stream.return_value = [self._ready_event()]
+        mock_watch_class.return_value = mock_watch
+        initial_claim = {"metadata": {"name": "test-claim", "resourceVersion": "12345"}}
+
+        helper = K8sHelper()
+        name = helper.wait_for_claim_ready("test-claim", "default", timeout=5, initial_claim=initial_claim)
+
+        self.assertEqual(name, "warm-sandbox-1")
+        self.assertEqual(mock_watch.stream.call_args.kwargs["resource_version"], "12345")
+
+    @patch("k8s_agent_sandbox.k8s_helper.watch.Watch")
     def test_watch_410_gone_restarts_from_zero(self, mock_watch_class, mock_config, mock_api_cls, mock_core_cls):
         """A compacted-away resourceVersion (410 Gone) restarts the watch
         from "0" instead of failing the wait."""

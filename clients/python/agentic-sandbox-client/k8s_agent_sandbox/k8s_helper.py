@@ -138,7 +138,7 @@ class K8sHelper:
 
     def resolve_sandbox_name(
         self, claim_name: str, namespace: str, timeout: int, resource_version: str | None = None,
-        *, initial_claim: dict[str, Any] | None = None,
+        *, expected_uid: str | None = None, initial_claim: dict[str, Any] | None = None,
     ) -> str:
         """Resolves the actual Sandbox name from the SandboxClaim status.
         With warm pool adoption, the sandbox name may differ from the claim
@@ -149,11 +149,14 @@ class K8sHelper:
             resource_version: Optional resourceVersion to start the watch
                 from (e.g. ``metadata.resourceVersion`` of the create
                 response). Defaults to ``"0"`` — see ``_watch_claim``.
+            expected_uid: If provided, reject a terminating claim and events
+                for a same-name replacement.
             initial_claim: Optional GET response to evaluate before
                 waiting for future watch events.
         """
         return self._watch_claim(claim_name, namespace, timeout, require_ready=False,
-                                 resource_version=resource_version, initial_claim=initial_claim)
+                                 resource_version=resource_version,
+                                 expected_uid=expected_uid, initial_claim=initial_claim)
 
     def wait_for_claim_ready(
         self, claim_name: str, namespace: str, timeout: int, resource_version: str | None = None,
@@ -197,7 +200,7 @@ class K8sHelper:
         Ready condition is True.
 
         The watch always starts from an explicit resourceVersion — the
-        claim's own (from the create response) when the caller has it, else
+        claim's own (from ``resource_version`` or ``initial_claim``) when the caller has it, else
         ``"0"`` — so the apiserver serves it from the watch cache. A watch
         with UNSET resourceVersion forces a quorum etcd read to establish
         initial state on every wait, which at high claim rates is pure
@@ -211,7 +214,7 @@ class K8sHelper:
                        if require_ready else
                        f"SandboxClaim '{claim_name}' was deleted while resolving sandbox name")
         deadline = time.monotonic() + timeout
-        rv = resource_version or "0"
+        rv = resource_version or ((initial_claim or {}).get("metadata") or {}).get("resourceVersion") or "0"
         logger.info(f"Watching claim '{claim_name}' for {wait_target} (from resourceVersion={rv})...")
         while True:
             # timeoutSeconds is integral; preserve a positive fractional budget.
@@ -247,7 +250,7 @@ class K8sHelper:
                         metadata = claim_object.get("metadata") or {}
                         if expected_uid is not None and metadata.get("uid") != expected_uid:
                             raise SandboxNotFoundError(
-                                f"SandboxClaim '{claim_name}' was replaced while waiting for readiness."
+                                f"SandboxClaim '{claim_name}' was replaced while waiting for {wait_target}."
                             )
                         if expected_uid is not None and metadata.get("deletionTimestamp"):
                             raise SandboxNotFoundError(f"SandboxClaim '{claim_name}' is terminating.")

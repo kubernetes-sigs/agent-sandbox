@@ -294,6 +294,8 @@ class Sandbox:
         but leaves the remote Kubernetes Sandbox infrastructure running.
         
         Use this to free up local resources (like port-forwards or HTTP sessions).
+        The client keeps tracking the sandbox, so ``delete_all()`` still deletes it,
+        and so does automatic cleanup unless ``create_sandbox()`` got a ``claim_name``.
         """
         if self._is_closed:
             return

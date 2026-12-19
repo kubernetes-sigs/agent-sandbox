@@ -10539,3 +10539,46 @@ func TestAdoptSandboxFromCandidatesSkipsMemberWithTerminatingPVC(t *testing.T) {
 	require.NoError(t, c.Get(ctx, types.NamespacedName{Namespace: keys[0].Namespace, Name: keys[0].Name}, live))
 	require.False(t, metav1.IsControlledBy(live, claim), "the member must keep its pool ownership")
 }
+
+// A member can report PVCTerminating after getCandidate picked it and the
+// claim committed its assignment. Neither recovery path may then hand it to
+// the claim: the member stays with the pool and the claim drops the
+// reference, so its next pass adopts another member or cold-starts.
+func TestAdoptionRecoveryRejectsMemberWithTerminatingPVC(t *testing.T) {
+	assign := func(t *testing.T, c client.Client, claim *extensionsv1beta1.SandboxClaim, name string) {
+		t.Helper()
+		claim.Annotations = map[string]string{extensionsv1beta1.AssignedSandboxNameAnnotation: name}
+		require.NoError(t, c.Update(context.Background(), claim))
+	}
+	assertRejected := func(t *testing.T, c client.Client, claim *extensionsv1beta1.SandboxClaim, key queue.SandboxKey) {
+		t.Helper()
+		live := &sandboxv1beta1.Sandbox{}
+		require.NoError(t, c.Get(context.Background(), types.NamespacedName{Namespace: key.Namespace, Name: key.Name}, live))
+		require.False(t, metav1.IsControlledBy(live, claim), "the member must keep its pool ownership")
+		ref := metav1.GetControllerOf(live)
+		require.NotNil(t, ref)
+		require.Equal(t, extensionsv1beta1.SandboxWarmPoolKind, ref.Kind)
+		fresh := &extensionsv1beta1.SandboxClaim{}
+		require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(claim), fresh))
+		require.NotEqual(t, key.Name, fresh.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation], "the claim must drop its reference to the member")
+	}
+
+	t.Run("after a conflict on the ownership patch", func(t *testing.T) {
+		c, reconciler, claim, keys := newPVCTerminatingFixture(t, sandboxv1beta1.SandboxReasonPVCTerminating)
+		assign(t, c, claim, keys[0].Name)
+
+		_, err := reconciler.resolveAdoptionCompletion(context.Background(), claim, keys[0].Name)
+		require.ErrorIs(t, err, errAdoptionConflict)
+		assertRejected(t, c, claim, keys[0])
+	})
+
+	t.Run("on a later pass over the committed assignment", func(t *testing.T) {
+		c, reconciler, claim, keys := newPVCTerminatingFixture(t, sandboxv1beta1.SandboxReasonPVCTerminating)
+		reconciler.Recorder = events.NewFakeRecorder(10)
+		reconciler.DisableObservabilityAnnotations = true
+		assign(t, c, claim, keys[0].Name)
+
+		_, _ = reconciler.Reconcile(context.Background(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)})
+		assertRejected(t, c, claim, keys[0])
+	})
+}

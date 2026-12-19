@@ -21,6 +21,7 @@ import urllib.parse
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+import httpx2
 import requests
 
 from k8s_agent_sandbox import AsyncSandboxClient, SandboxClient
@@ -655,18 +656,20 @@ class TestAsyncSandboxdFilesystem(unittest.IsolatedAsyncioTestCase):
         response.aclose.assert_awaited_once_with()
 
     async def test_stat_invalidates_the_transport_when_the_body_read_fails(self):
-        response = MagicMock(aclose=AsyncMock())
-        response.headers = {"Content-Type": "application/json"}
-        response.extensions = {"sandboxd_transport_token": (token := object())}
-        response.aread = AsyncMock(side_effect=httpx.ReadError("lost"))
-        self.connector.send_request.return_value = response
-        self.connector.invalidate_sandboxd_transport = AsyncMock()
+        for backend in (httpx, httpx2):
+            with self.subTest(backend=backend.__name__):
+                response = MagicMock(aclose=AsyncMock())
+                response.headers = {"Content-Type": "application/json"}
+                response.extensions = {"sandboxd_transport_token": (token := object())}
+                response.aread = AsyncMock(side_effect=backend.ReadError("lost"))
+                self.connector.send_request.return_value = response
+                self.connector.invalidate_sandboxd_transport = AsyncMock()
 
-        with self.assertRaises(httpx.ReadError):
-            await self.fs.stat("notes.txt")
-        self.connector.invalidate_sandboxd_transport.assert_awaited_once_with(
-            None, transport_token=token)
-        response.aclose.assert_awaited_once_with()
+                with self.assertRaises(backend.ReadError):
+                    await self.fs.stat("notes.txt")
+                self.connector.invalidate_sandboxd_transport.assert_awaited_once_with(
+                    None, transport_token=token)
+                response.aclose.assert_awaited_once_with()
 
     @patch("k8s_agent_sandbox.files.async_filesystem.trace")
     async def test_delete_records_path_in_trace(self, mock_trace):
@@ -1194,28 +1197,31 @@ class TestAsyncFilesystemStreamingRead(unittest.IsolatedAsyncioTestCase):
         response.aclose.assert_awaited_once_with()
 
     async def test_read_to_invalidates_sandboxd_after_stream_transport_failure(self):
-        self.connector.is_sandboxd.return_value = True
-        response = async_streaming_response([])
-        transport_token = object()
-        response.extensions = {"sandboxd_transport_token": transport_token}
+        for backend in (httpx, httpx2):
+            with self.subTest(backend=backend.__name__):
+                self.connector.invalidate_sandboxd_transport = AsyncMock()
+                self.connector.is_sandboxd.return_value = True
+                response = async_streaming_response([])
+                transport_token = object()
+                response.extensions = {"sandboxd_transport_token": transport_token}
 
-        async def broken_stream(*, chunk_size: int):
-            del chunk_size
-            yield b"partial"
-            raise httpx.ReadError("connection lost")
+                async def broken_stream(*, chunk_size: int):
+                    del chunk_size
+                    yield b"partial"
+                    raise backend.ReadError("connection lost")
 
-        response.aiter_bytes = broken_stream
-        self.connector.send_request.return_value = response
-        destination = AsyncPartialWriter(max_write=10)
+                response.aiter_bytes = broken_stream
+                self.connector.send_request.return_value = response
+                destination = AsyncPartialWriter(max_write=10)
 
-        with self.assertRaises(httpx.ReadError):
-            await self.filesystem.read_to("file.bin", destination)
+                with self.assertRaises(backend.ReadError):
+                    await self.filesystem.read_to("file.bin", destination)
 
-        self.assertEqual(destination.content, b"partial")
-        self.connector.invalidate_sandboxd_transport.assert_awaited_once_with(
-            None, transport_token=transport_token
-        )
-        response.aclose.assert_awaited_once_with()
+                self.assertEqual(destination.content, b"partial")
+                self.connector.invalidate_sandboxd_transport.assert_awaited_once_with(
+                    None, transport_token=transport_token
+                )
+                response.aclose.assert_awaited_once_with()
 
     async def test_router_refreshes_pod_ip_after_stream_transport_failure(self):
         get_pod_ip = AsyncMock(side_effect=["10.0.0.8", "10.0.0.9"])

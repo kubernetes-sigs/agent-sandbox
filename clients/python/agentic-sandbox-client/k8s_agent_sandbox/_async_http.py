@@ -48,3 +48,12 @@ def backend_for_client(client: AsyncHTTPClient) -> ModuleType:
         if backend is not None and isinstance(client, backend.AsyncClient):
             return backend
     raise TypeError("Expected an httpx.AsyncClient or httpx2.AsyncClient.")
+
+
+def http_error_types() -> tuple[type[Exception], ...]:
+    """Return HTTP error classes from the loaded backends."""
+    return tuple(
+        backend.HTTPError
+        for name in _BACKENDS
+        if (backend := sys.modules.get(name)) is not None
+    )

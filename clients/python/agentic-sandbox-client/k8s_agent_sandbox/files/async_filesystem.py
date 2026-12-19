@@ -21,8 +21,7 @@ import urllib.parse
 from collections.abc import AsyncIterator
 from typing import Any, Awaitable, BinaryIO, Protocol
 
-import httpx
-
+from k8s_agent_sandbox._async_http import http_error_types
 from k8s_agent_sandbox.async_connector import AsyncSandboxConnector
 from k8s_agent_sandbox.exceptions import SandboxRequestError, SandboxResponseTooLargeError
 from k8s_agent_sandbox.files.filesystem import (
@@ -303,7 +302,7 @@ class AsyncFilesystem:
                             f"File size exceeds limit of {max_bytes} bytes."
                         )
                 total += await _write_all(destination, chunk)
-        except httpx.HTTPError:
+        except http_error_types():
             transport_token = response.extensions.get("sandboxd_transport_token")
             if transport_token is not None:
                 await self.connector.invalidate_sandboxd_transport(
@@ -451,7 +450,7 @@ class AsyncFilesystem:
             _require_stat_json(response.headers)
             await response.aread()
             return _stat_entry(response)
-        except httpx.HTTPError:
+        except http_error_types():
             transport_token = response.extensions.get("sandboxd_transport_token")
             if transport_token is not None:
                 await self.connector.invalidate_sandboxd_transport(

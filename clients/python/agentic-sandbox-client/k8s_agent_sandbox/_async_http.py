@@ -1,6 +1,16 @@
+from __future__ import annotations
+
 import os
+import sys
 from importlib import import_module
 from types import ModuleType
+from typing import TYPE_CHECKING, TypeAlias
+
+if TYPE_CHECKING:
+    import httpx
+    import httpx2
+
+    AsyncHTTPClient: TypeAlias = httpx.AsyncClient | httpx2.AsyncClient
 
 _BACKENDS = ("httpx", "httpx2")
 _BACKEND_ENVVAR_NAME = "K8S_AGENT_SANDBOX_HTTP_BACKEND"
@@ -29,3 +39,11 @@ def load_http_backend() -> ModuleType:
         f"The async SDK requires {missing}. Install with "
         f"`pip install 'k8s-agent-sandbox[{extra}]'`"
     )
+
+
+def backend_for_client(client: AsyncHTTPClient) -> ModuleType:
+    for name in _BACKENDS:
+        backend = sys.modules.get(name)
+        if backend is not None and isinstance(client, backend.AsyncClient):
+            return backend
+    raise TypeError("Expected an httpx.AsyncClient or httpx2.AsyncClient.")

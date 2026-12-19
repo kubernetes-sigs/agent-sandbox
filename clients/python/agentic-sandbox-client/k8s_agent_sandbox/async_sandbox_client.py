@@ -34,6 +34,7 @@ from kubernetes import client as sync_client
 from kubernetes_asyncio import client as async_client
 from kubernetes_asyncio.client import ApiException
 
+from ._async_http import load_http_backend
 from .claim_adoption import validate_claim_name, validate_claim_for_adoption, is_already_exists
 from .async_k8s_helper import AsyncK8sHelper
 from .async_connector import _DefaultSSLContext
@@ -184,6 +185,7 @@ class AsyncSandboxClient(Generic[T]):
                 "Sandboxd Pod and router tunnels support async port-forwarding."
             )
 
+        self._http_backend = load_http_backend()
         self.connection_config = connection_config
         self.file_config = file_config
 
@@ -255,6 +257,7 @@ class AsyncSandboxClient(Generic[T]):
         """Attach client-owned TLS setup and termination tracking to a handle."""
         # Preserve existing sandbox_class constructor signatures.
         sandbox.connector._default_ssl_context = self._default_ssl_context
+        sandbox.connector._default_http_backend = self._http_backend
         sandbox._on_terminated = functools.partial(self._untrack, self._active_connection_sandboxes)
 
     async def create_sandbox(

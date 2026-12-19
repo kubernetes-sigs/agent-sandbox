@@ -18,6 +18,7 @@ Router-based connections share an ``httpx`` client. The sandboxd runtime uses
 either a direct in-cluster address or one ``kubectl port-forward`` to a Pod or
 router. The connector owns both REST and gRPC transports.
 """
+from __future__ import annotations
 
 import asyncio
 import inspect
@@ -26,13 +27,15 @@ import math
 import os
 import socket
 import ssl
-from collections.abc import Callable
-from typing import Any, Awaitable
+from collections.abc import Awaitable, Callable
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, cast
 
 import certifi
 import httpx
 
 
+from ._async_http import backend_for_client, load_http_backend
 from .async_k8s_helper import AsyncK8sHelper
 from .exceptions import (
     SandboxNoServiceError,
@@ -52,6 +55,9 @@ from .models import (
 )
 from .metrics import record_discovery_latency
 from .utils import async_kubectl_kubeconfig_args, merge_headers, sandboxd_auth_headers
+
+if TYPE_CHECKING:
+    from ._async_http import AsyncHTTPClient
 
 logger = logging.getLogger(__name__)
 
@@ -259,7 +265,8 @@ class AsyncSandboxConnector:
         self._extra_headers: dict[str, str] = {}
         self._ssl_context: ssl.SSLContext | None = None
         self._default_ssl_context: Callable[[], ssl.SSLContext] = _create_default_ssl_context
-        self._client: httpx.AsyncClient | None = None
+        self._default_http_backend: ModuleType | None = None
+        self._http: tuple[AsyncHTTPClient, ModuleType] | None = None
         if isinstance(connection_config, SandboxDirectConnectionConfig):
             self._extra_headers = connection_config.extra_headers
             if connection_config.ca_cert or connection_config.client_cert:
@@ -267,22 +274,28 @@ class AsyncSandboxConnector:
                 # rotations. Report invalid paths during handle construction.
                 self._ssl_context = _build_ssl_context(connection_config)
 
-    def transfer_state_from(self, other: "AsyncSandboxConnector") -> None:
+    def transfer_state_from(self, other: AsyncSandboxConnector) -> None:
         """Carry the default SSL-context provider when the handle replaces a closed connector."""
+        self._default_http_backend = other._default_http_backend
         self._default_ssl_context = other._default_ssl_context
 
-    def _ensure_client(self) -> httpx.AsyncClient:
+    def _ensure_http(self) -> tuple[AsyncHTTPClient, ModuleType]:
         """Create the HTTP client on first use within this connector's event loop."""
-        if self._client is None:
+        if self._http is None:
             self._ensure_open()
             # Initialization is synchronous, so tasks on one event loop cannot
             # publish competing clients or contexts.
+            backend = self._default_http_backend or load_http_backend()
             context = self._ssl_context or self._default_ssl_context()
-            transport = httpx.AsyncHTTPTransport(verify=context)
-            self._client = httpx.AsyncClient(
-                transport=transport, timeout=httpx.Timeout(60.0)
-            )
-        return self._client
+            transport = backend.AsyncHTTPTransport(verify=context)
+            client = backend.AsyncClient(transport=transport, timeout=60.0)
+            self._default_http_backend = backend
+            self._http = client, backend
+        return self._http
+
+    def _ensure_client(self) -> httpx.AsyncClient:
+        client, _ = self._ensure_http()
+        return cast("httpx.AsyncClient", client)
 
     @property
     def client(self) -> httpx.AsyncClient:
@@ -290,9 +303,8 @@ class AsyncSandboxConnector:
         return self._ensure_client()
 
     @client.setter
-    def client(self, value: httpx.AsyncClient) -> None:
-        # Preserve support for callers that replace the HTTP client.
-        self._client = value
+    def client(self, value: AsyncHTTPClient) -> None:
+        self._http = value, backend_for_client(value)
 
     async def _resolve_base_url(self) -> str:
         """Resolve the HTTP endpoint for the configured connection mode."""
@@ -744,8 +756,9 @@ class AsyncSandboxConnector:
             self._closed = True
             errors: list[BaseException] = []
             try:
-                if self._client is not None:
-                    await self._client.aclose()
+                if self._http is not None:
+                    client, _ = self._http
+                    await client.aclose()
             except BaseException as exc:
                 errors.append(exc)
             finally:

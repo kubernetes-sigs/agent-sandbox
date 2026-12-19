@@ -34,6 +34,7 @@ spec:
             memory: "512Mi"
             ephemeral-storage: "512Mi"
       restartPolicy: "OnFailure"
+  envVarsInjectionPolicy: Allowed
   volumeClaimTemplatesPolicy: Overrides
   volumeClaimTemplates:
     - metadata:

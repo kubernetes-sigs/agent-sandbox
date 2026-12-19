@@ -19,7 +19,9 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from importlib.machinery import SourceFileLoader
 from unittest import mock
 from unittest.mock import patch, MagicMock
@@ -48,6 +50,7 @@ def _make_args(**overrides):
         container_engine="docker",
         image_tag="test-tag",
         controller_only=False,
+        published_only=False,
     )
     for k, v in overrides.items():
         setattr(base, k, v)
@@ -67,7 +70,8 @@ class BuildxDockerfileArgTest(unittest.TestCase):
     """
 
     def _captured_build_cmd(
-        self, srcdir, dockerfile_path, service_name="svc", **arg_overrides
+        self, srcdir, dockerfile_path, service_name="svc",
+        stub_image_name=True, **arg_overrides
     ):
         captured = {}
 
@@ -80,13 +84,15 @@ class BuildxDockerfileArgTest(unittest.TestCase):
         orig_image_name = push_images.utils.get_full_image_name
         push_images.subprocess.run = fake_run
         push_images._get_version_build_args = lambda: []
-        push_images.utils.get_full_image_name = (
-            lambda args, service_name, tag: f"example.local/{service_name}:{tag}"
-        )
+        if stub_image_name:
+            push_images.utils.get_full_image_name = (
+                lambda args, service_name, tag: f"example.local/{service_name}:{tag}"
+            )
         try:
             args = argparse.Namespace(
                 docker_build_output_type="docker",
                 extra_image_tags=[],
+                image_prefix=None,
                 platform=None,
             )
             for k, v in arg_overrides.items():
@@ -125,6 +131,21 @@ class BuildxDockerfileArgTest(unittest.TestCase):
         )
         self.assertEqual(captured["cwd"], ".")
 
+    def test_build_only_exports_nothing(self):
+        cmd = self._captured_build_cmd(
+            srcdir=".",
+            dockerfile_path=os.path.join(".", "Dockerfile"),
+            docker_build_output_type="cacheonly",
+            # The real helper raises without an image prefix.
+            stub_image_name=False,
+            extra_image_tags=["latest"],
+        )["cmd"]
+        self.assertIn("--output=type=cacheonly", cmd)
+        self.assertNotIn("-t", cmd)
+        # Registry cache and multi-platform builds belong to registry pushes.
+        self.assertEqual(
+            [a for a in cmd if a.startswith(("--cache-", "--platform="))], [])
+
     def _platform_args(self, service_name="svc", **arg_overrides):
         cmd = self._captured_build_cmd(
             srcdir=".",
@@ -151,7 +172,7 @@ class BuildxDockerfileArgTest(unittest.TestCase):
     def test_slow_example_images_push_amd64_only(self):
         self.assertEqual(
             self._platform_args(
-                service_name="langchain", docker_build_output_type="registry"
+                service_name="analytics-tool", docker_build_output_type="registry"
             ),
             ["--platform=linux/amd64"],
         )
@@ -159,7 +180,7 @@ class BuildxDockerfileArgTest(unittest.TestCase):
     def test_slow_example_images_keep_explicit_arm64(self):
         self.assertEqual(
             self._platform_args(
-                service_name="langchain",
+                service_name="analytics-tool",
                 docker_build_output_type="registry",
                 platform="linux/arm64",
             ),
@@ -169,7 +190,7 @@ class BuildxDockerfileArgTest(unittest.TestCase):
     def test_slow_example_images_keep_explicit_multi_arch(self):
         self.assertEqual(
             self._platform_args(
-                service_name="langchain",
+                service_name="analytics-tool",
                 docker_build_output_type="registry",
                 platform="linux/amd64,linux/arm64",
             ),
@@ -186,6 +207,7 @@ class ControllerOnlySelectionTest(unittest.TestCase):
     def test_controller_only_rejects_non_controller_image_request(self):
         args = argparse.Namespace(
             controller_only=True,
+            published_only=False,
             image_tag="testtag",
             images=["sandbox-router-go"],
             container_engine="docker",
@@ -205,6 +227,7 @@ class ControllerOnlySelectionTest(unittest.TestCase):
     def test_controller_only_builds_only_controller_image(self):
         args = argparse.Namespace(
             controller_only=True,
+            published_only=False,
             image_tag="testtag",
             images=[],
             container_engine="docker",
@@ -246,6 +269,7 @@ class ControllerOnlySelectionTest(unittest.TestCase):
         # must stay valid, so a future tightening cannot break it unnoticed.
         args = argparse.Namespace(
             controller_only=True,
+            published_only=False,
             image_tag="testtag",
             images=["agent-sandbox-controller"],
             container_engine="docker",
@@ -282,6 +306,116 @@ class ControllerOnlySelectionTest(unittest.TestCase):
             "testtag",
         )
 
+class PublishedOnlySelectionTest(unittest.TestCase):
+    """The published-only mode builds the published images and nothing else."""
+
+    _DISCOVERED = [
+        (".", ["examples", "clients", "packages", "sandbox-router"], ["Dockerfile"]),
+        (os.path.join(".", "examples", "aider-sandbox"), [], ["Dockerfile"]),
+        (os.path.join(".", "examples", "chrome-sandbox"), [], ["Dockerfile"]),
+        (os.path.join(".", "examples", "python-runtime-sandbox"), [], ["Dockerfile"]),
+        (
+            os.path.join(".", "clients", "python", "agentic-sandbox-client", "sandbox-router"),
+            [],
+            ["Dockerfile"],
+        ),
+        (os.path.join(".", "packages", "sandboxd"), [], ["Dockerfile"]),
+        (os.path.join(".", "sandbox-router"), [], ["Dockerfile"]),
+    ]
+
+    def _args(self, **overrides):
+        args = argparse.Namespace(
+            controller_only=False,
+            published_only=True,
+            image_tag="testtag",
+            images=[],
+            container_engine="docker",
+            kind_cluster_name=None,
+            docker_build_output_type="registry",
+        )
+        for k, v in overrides.items():
+            setattr(args, k, v)
+        return args
+
+    def _run(self, discovered):
+        with (
+            mock.patch.object(push_images.os, "walk", return_value=discovered),
+            mock.patch.object(push_images, "create_buildx_builder_if_not_exists"),
+            mock.patch.object(push_images, "build_and_push_image") as build_image,
+            mock.patch("builtins.print"),
+        ):
+            push_images.main(self._args())
+        return [c.args[1] for c in build_image.call_args_list]
+
+    def test_builds_published_images_only(self):
+        self.assertEqual(
+            self._run(self._DISCOVERED),
+            [
+                # IMAGES_TO_PROMOTE order, then the staging-only images.
+                "agent-sandbox-controller",
+                "chrome-sandbox",
+                "python-runtime-sandbox",
+                "sandbox-router-go",
+                "sandboxd",
+                "sandbox-router",
+            ],
+        )
+
+    def test_missing_published_image_fails(self):
+        without_sandboxd = [
+            entry for entry in self._DISCOVERED
+            if entry[0] != os.path.join(".", "packages", "sandboxd")
+        ]
+        with self.assertRaisesRegex(SystemExit, r"no Dockerfile found.*sandboxd"):
+            self._run(without_sandboxd)
+
+    def test_rejects_images_and_controller_only(self):
+        for overrides in ({"images": ["aider-sandbox"]}, {"controller_only": True}):
+            with self.subTest(overrides=overrides):
+                with (
+                    mock.patch.object(push_images.os, "walk", return_value=[]),
+                    self.assertRaisesRegex(SystemExit, "--published-only cannot be combined"),
+                ):
+                    push_images.main(self._args(**overrides))
+
+    def test_repo_has_a_dockerfile_for_every_published_image(self):
+        # Walks the real tree: a published image whose directory moves or is
+        # renamed must fail here, not in the postsubmit.
+        repo_root = os.path.dirname(os.path.dirname(_SCRIPT_DIR))
+        old_cwd = os.getcwd()
+        os.chdir(repo_root)
+        try:
+            with (
+                mock.patch.object(push_images, "create_buildx_builder_if_not_exists"),
+                mock.patch.object(push_images, "build_and_push_image") as build_image,
+                mock.patch("builtins.print"),
+            ):
+                push_images.main(self._args())
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(
+            sorted(c.args[1] for c in build_image.call_args_list),
+            sorted(push_images.utils.IMAGES_TO_PROMOTE + push_images.STAGING_ONLY_IMAGES),
+        )
+
+    def test_every_staging_image_the_repo_references_is_published(self):
+        # The postsubmit pushes only the published images (plus the Helm chart
+        # under charts/agent-sandbox). A manifest or FROM line that names any
+        # other staging artifact would pull a tag that nothing refreshes.
+        repo_root = os.path.dirname(os.path.dirname(_SCRIPT_DIR))
+        prefix = "k8s-staging-images/agent-sandbox/"
+        references = subprocess.run(
+            ["git", "grep", "-hoE", rf"{prefix}[a-z0-9-]+(/[a-z0-9-]+)*"],
+            cwd=repo_root, capture_output=True, text=True, check=True,
+        ).stdout.split()
+        referenced = {reference[len(prefix):] for reference in references}
+        self.assertTrue(referenced)
+        published = set(push_images.utils.IMAGES_TO_PROMOTE + push_images.STAGING_ONLY_IMAGES) | {
+            "charts/agent-sandbox",
+        }
+        self.assertEqual(referenced - published, set())
+
+
 class DockerfileOverridesTest(unittest.TestCase):
     """Per-Dockerfile overrides in main() must produce the documented image
     name and build context; otherwise discovery would build the example
@@ -291,6 +425,7 @@ class DockerfileOverridesTest(unittest.TestCase):
     def _build_calls(self, discovered_dockerfiles):
         args = argparse.Namespace(
             controller_only=False,
+            published_only=False,
             image_tag="testtag",
             images=[],
             container_engine="docker",
@@ -371,16 +506,17 @@ class DockerfileOverridesTest(unittest.TestCase):
 class RepoImageNamesUniqueTest(unittest.TestCase):
     """Every Dockerfile in the repo must map to a distinct image name.
 
-    Presubmits pass an explicit --images list, so only the postsubmit image
-    push walks the whole tree. A colliding directory name (e.g. two examples
-    each with an image/ directory) then fails that job after merge before
-    any image is pushed, including core ones.
+    Presubmits and the postsubmit select images by name, so only an unfiltered
+    run builds every Dockerfile: `make deploy-kind CONTROLLER_ONLY=false`, or
+    push-images without --images. A colliding directory name (e.g. two examples
+    each with an image/ directory) fails that run before it builds any image.
     """
 
     def test_no_duplicate_image_names(self):
         repo_root = os.path.dirname(os.path.dirname(_SCRIPT_DIR))
         args = argparse.Namespace(
             controller_only=False,
+            published_only=False,
             image_tag="testtag",
             images=[],
             container_engine="docker",
@@ -420,13 +556,14 @@ class BuildOrderAndFailureTest(unittest.TestCase):
         (os.path.join(".", "examples"), ["aider-sandbox", "chrome-sandbox"], []),
         (os.path.join(".", "examples", "aider-sandbox"), [], ["Dockerfile"]),
         (os.path.join(".", "examples", "chrome-sandbox"), [], ["Dockerfile"]),
-        (os.path.join(".", "examples", "langchain"), [], ["Dockerfile"]),
+        (os.path.join(".", "examples", "analytics-tool"), [], ["Dockerfile"]),
         (os.path.join(".", "sandbox-router"), [], ["Dockerfile"]),
     ]
 
     def _args(self, output_type="registry"):
         return argparse.Namespace(
             controller_only=False,
+            published_only=False,
             image_tag="testtag",
             images=[],
             container_engine="docker",
@@ -467,7 +604,7 @@ class BuildOrderAndFailureTest(unittest.TestCase):
                 "sandbox-router-go",
                 # Everything else in walk order.
                 "aider-sandbox",
-                "langchain",
+                "analytics-tool",
             ],
         )
 
@@ -478,12 +615,63 @@ class BuildOrderAndFailureTest(unittest.TestCase):
 
         with mock.patch.object(push_images.sys, "stderr"):
             built, exit_message = self._run(build_side_effect=fail_aider)
-        self.assertIn("langchain", built)
+        self.assertIn("analytics-tool", built)
         # aider-sandbox appears twice: the failed attempt and its retry.
         self.assertEqual(len(set(built)), 5)
         self.assertIsNotNone(exit_message)
         self.assertIn("1 of 5", exit_message)
         self.assertIn("aider-sandbox", exit_message)
+
+    def test_junit_report_has_one_case_per_image(self):
+        def fail_aider(args, service_name, *rest):
+            if service_name == "aider-sandbox":
+                raise subprocess.CalledProcessError(1, ["docker", "buildx", "build"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # The report directory does not exist yet.
+            path = os.path.join(tmp, "artifacts", "junit_build-images.xml")
+            args = self._args("cacheonly")
+            args.junit_report = path
+            with (
+                mock.patch.object(push_images.os, "walk", return_value=self._DISCOVERED),
+                mock.patch.object(push_images, "create_buildx_builder_if_not_exists"),
+                mock.patch.object(push_images, "build_and_push_image", side_effect=fail_aider),
+                mock.patch("builtins.print"),
+                mock.patch.object(push_images.sys, "stderr"),
+            ):
+                # The report must exist even though the run exits with an error.
+                with self.assertRaises(SystemExit):
+                    push_images.main(args)
+            suite = ET.parse(path).getroot()
+
+        self.assertEqual(suite.get("tests"), "5")
+        self.assertEqual(suite.get("failures"), "1")
+        failed = {
+            case.get("name") for case in suite.iter("testcase")
+            if case.find("failure") is not None
+        }
+        self.assertEqual(failed, {"aider-sandbox"})
+        self.assertEqual(len(list(suite.iter("testcase"))), 5)
+
+    def test_junit_report_for_a_clean_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "junit_build-images.xml")
+            args = self._args("cacheonly")
+            args.junit_report = path
+            with (
+                mock.patch.object(push_images.os, "walk", return_value=self._DISCOVERED),
+                mock.patch.object(push_images, "create_buildx_builder_if_not_exists"),
+                mock.patch.object(push_images, "build_and_push_image"),
+                mock.patch("builtins.print"),
+            ):
+                push_images.main(args)
+            suite = ET.parse(path).getroot()
+
+            leftovers = os.listdir(tmp)
+
+        self.assertEqual(suite.get("tests"), "5")
+        self.assertEqual(suite.get("failures"), "0")
+        self.assertEqual(leftovers, ["junit_build-images.xml"])
 
     def test_failed_registry_push_is_retried_once(self):
         # The first aider-sandbox attempt fails the way an expired Cloud Build
@@ -500,7 +688,7 @@ class BuildOrderAndFailureTest(unittest.TestCase):
             built, exit_message = self._run(build_side_effect=fail_aider_once)
         self.assertIsNone(exit_message)
         self.assertEqual(built.count("aider-sandbox"), 2)
-        self.assertEqual(built.count("langchain"), 1)
+        self.assertEqual(built.count("analytics-tool"), 1)
 
     def test_image_failing_twice_is_reported(self):
         def fail_aider(args, service_name, *rest):
@@ -522,6 +710,16 @@ class BuildOrderAndFailureTest(unittest.TestCase):
         self.assertEqual(built.count("aider-sandbox"), 1)
         self.assertIsNotNone(exit_message)
 
+    def test_build_only_builds_are_retried(self):
+        def fail_aider(args, service_name, *rest):
+            if service_name == "aider-sandbox":
+                raise subprocess.CalledProcessError(1, ["docker", "buildx", "build"])
+
+        with mock.patch.object(push_images.sys, "stderr"):
+            built, exit_message = self._run(build_side_effect=fail_aider, output_type="cacheonly")
+        self.assertEqual(built.count("aider-sandbox"), 2)
+        self.assertIsNotNone(exit_message)
+
     def test_failed_builder_setup_does_not_stop_later_images(self):
         calls = {"n": 0}
 
@@ -535,7 +733,7 @@ class BuildOrderAndFailureTest(unittest.TestCase):
         # but every image after it is.
         self.assertEqual(
             built,
-            ["agent-sandbox-controller", "sandbox-router-go", "aider-sandbox", "langchain"],
+            ["agent-sandbox-controller", "sandbox-router-go", "aider-sandbox", "analytics-tool"],
         )
         self.assertIsNotNone(exit_message)
         self.assertIn("1 of 5", exit_message)
@@ -775,6 +973,40 @@ class CLITest(unittest.TestCase):
         with unittest.mock.patch("sys.stderr"):
             with self.assertRaises(SystemExit):
                 p.parse_args(["--container-engine", "containerd"])
+
+    def test_published_only_flag(self):
+        self.assertFalse(self._make_parser().parse_args([]).published_only)
+        self.assertTrue(self._make_parser().parse_args(["--published-only"]).published_only)
+
+    def test_output_type_follows_the_destination(self):
+        # The parser reads these variables when it is built.
+        os.environ.pop("KIND_CLUSTER_NAME", None)
+        os.environ.pop("CONTAINER_ENGINE", None)
+        parser = self._make_parser()
+        cases = [
+            ([], "registry"),
+            (["--kind-cluster-name", "kind"], "docker"),
+            (["--build-only"], "cacheonly"),
+            (["--build-only", "--published-only"], "cacheonly"),
+        ]
+        for argv, want in cases:
+            with self.subTest(argv=argv):
+                args = parser.parse_args(argv)
+                self.assertEqual(push_images.docker_build_output_type(args), want)
+
+    def test_build_only_rejects_kind_cluster(self):
+        os.environ.pop("CONTAINER_ENGINE", None)
+        args = self._make_parser().parse_args(
+            ["--build-only", "--kind-cluster-name", "kind"])
+        with self.assertRaisesRegex(SystemExit, "--build-only cannot be combined"):
+            push_images.docker_build_output_type(args)
+
+    def test_build_only_rejects_podman(self):
+        os.environ.pop("KIND_CLUSTER_NAME", None)
+        args = self._make_parser().parse_args(
+            ["--build-only", "--container-engine", "podman"])
+        with self.assertRaisesRegex(SystemExit, "--build-only requires"):
+            push_images.docker_build_output_type(args)
 
     def test_podman_requires_kind_cluster(self):
         """main() exits with an error when podman is used without --kind-cluster-name."""

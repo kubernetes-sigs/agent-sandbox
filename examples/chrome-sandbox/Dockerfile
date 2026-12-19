@@ -3,7 +3,7 @@
 # Go toolchain always runs natively instead of under QEMU emulation. Running `go build`
 # under emulation can crash the Go runtime/GC ("found pointer to free object").
 # See https://github.com/golang/go/issues/69255#issuecomment-2523276831
-FROM --platform=$BUILDPLATFORM golang:1.27.4 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS builder
 
 # Declare TARGETARCH/TARGETOS to make them available in this build stage.
 ARG TARGETARCH
@@ -18,7 +18,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -o /chrome-sand
 
 #----------------------
 # Use a base image with a minimal set of packages.
-FROM debian:13-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 #----------------------
 # Install general prerequisite packages.

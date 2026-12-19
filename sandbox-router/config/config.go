@@ -257,6 +257,9 @@ type Config struct {
 	// to enforce Bearer-token authentication via the K8s TokenReview
 	// API.
 	AuthzMode AuthzMode
+	// legacyAuthTokenSet records that ROUTER_AUTH_TOKEN is set. Set by
+	// applyEnvDefaults and checked by Validate.
+	legacyAuthTokenSet bool
 	// AuthzTokenReviewTTL bounds how long a TokenReview decision is
 	// cached. Shorter values catch revocations sooner; longer values
 	// reduce apiserver load.
@@ -486,6 +489,12 @@ func (c *Config) Validate() error {
 	case AuthzAllowAll, AuthzTokenReview, AuthzScopedToken:
 	default:
 		return fmt.Errorf("invalid --authz-mode %q (want allow-all, tokenreview, or scoped-token)", c.AuthzMode)
+	}
+	if c.legacyAuthTokenSet && (c.AuthzMode == AuthzAllowAll ||
+		c.AuthzMode == AuthzTokenReview && !c.AuthzTokenReviewRequireToken) {
+		return fmt.Errorf("%s is set but this router does not enforce it and --authz-mode=%s would accept requests without credentials; "+
+			"use --authz-mode=scoped-token, or tokenreview with --authz-tokenreview-require-token, or unset %s",
+			EnvAuthToken, c.AuthzMode, EnvAuthToken)
 	}
 	if c.AuthzTokenReviewTTL <= 0 {
 		return fmt.Errorf("--authz-tokenreview-ttl must be positive, got %s", c.AuthzTokenReviewTTL)

@@ -488,6 +488,10 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		}
 		var recreateRequeue time.Duration
 		recreateRequeue, err = r.reconcileChildResources(ctx, sandbox, wd)
+		if _, conflict := errors.AsType[*childResourceConflictError](err); conflict {
+			// Retry without publishing status derived from stale child objects.
+			return ctrl.Result{}, err
+		}
 		expiredAfterReconcile, requeueAfter := checkSandboxExpiry(sandbox, time.Now())
 		result.RequeueAfter = requeueAfter
 		if expiredAfterReconcile {
@@ -536,6 +540,13 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 // Sandbox whose namespace is terminating; normally it is gone by then.
 const namespaceTerminatingRequeue = 30 * time.Second
 
+type childResourceConflictError struct {
+	err error
+}
+
+func (e *childResourceConflictError) Error() string { return e.err.Error() }
+func (e *childResourceConflictError) Unwrap() error { return e.err }
+
 func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, wd *writeDeferral) (time.Duration, error) {
 	// Create a hash from the sandbox.Name and use it as label value
 	nameHash := NameHash(sandbox.Name)
@@ -566,7 +577,6 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	// Reconcile PVCs from volumeClaimTemplates
 	recordChildErr(r.reconcilePVCs(ctx, sandbox, nameHash))
 
-	// Reconcile Pod
 	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, wd)
 	podMappingConflict := isMultipleSandboxPodsError(podErr)
 	if podMappingConflict {
@@ -577,35 +587,41 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		recordChildErr(podErr)
 	}
 
-	if pod == nil {
-		sandbox.Status.PodIPs = nil
-		sandbox.Status.NodeName = ""
-	} else {
-		sandbox.Status.LabelSelector = sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash
-		if isOwnedBySandbox(pod, sandbox) {
-			sandbox.Status.PodIPs = podIPsFromStatus(pod.Status.PodIPs)
-			sandbox.Status.NodeName = pod.Spec.NodeName
-		} else {
-			sandbox.Status.PodIPs = nil
-			sandbox.Status.NodeName = ""
-		}
-	}
-
-	// Do not create or change routing while the backing Pod mapping is ambiguous.
-	// Only an existing, UID-owned Service's legacy owner API version may change;
-	// its selector, ports and other metadata remain available for inspection.
+	// Ambiguous Pod ownership leaves enabled or unset Services unchanged.
+	// Other Pod errors defer existing routing changes, but not creation or ports.
+	// Explicit Service removal does not depend on Pod reconciliation succeeding.
+	serviceDisabled := sandbox.Spec.Service != nil && !*sandbox.Spec.Service
 	var svc *corev1.Service
-	if !podMappingConflict {
-		var svcErr error
-		svc, svcErr = r.reconcileService(ctx, sandbox, nameHash)
+	var svcErr error
+	if serviceDisabled || !podMappingConflict {
+		svc, svcErr = r.reconcileService(ctx, sandbox, nameHash, podErr == nil)
 		recordChildErr(svcErr)
 	} else {
+		// Preserve routing under ambiguous Pod ownership; only refresh the
+		// legacy reference on an existing, UID-owned Service.
 		existingService := &corev1.Service{}
 		if getErr := r.Get(ctx, client.ObjectKeyFromObject(sandbox), existingService); getErr == nil {
 			recordChildErr(r.refreshDependentOwnerReferences(ctx, sandbox, existingService))
 		} else if !k8serrors.IsNotFound(getErr) {
 			recordChildErr(getErr)
 		}
+	}
+
+	if k8serrors.IsConflict(podErr) || k8serrors.IsConflict(svcErr) {
+		// Include any independent errors in the retry, but defer all status
+		// changes until the conflicting child writes can be reevaluated.
+		return recreateRequeue, &childResourceConflictError{err: conditionErrors}
+	}
+
+	if svcErr == nil && podErr == nil && sandbox.UID != "" && (pod != nil || sandbox.Status.LabelSelector != "") {
+		sandbox.Status.LabelSelector = sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandbox.UID)
+	}
+	if isOwnedBySandbox(pod, sandbox) {
+		sandbox.Status.PodIPs = podIPsFromStatus(pod.Status.PodIPs)
+		sandbox.Status.NodeName = pod.Spec.NodeName
+	} else {
+		sandbox.Status.PodIPs = nil
+		sandbox.Status.NodeName = ""
 	}
 
 	// compute and set overall conditions
@@ -1278,6 +1294,62 @@ func NameHash(objectName string) string {
 	return string(buf[:])
 }
 
+// releaseRetainedPVC removes the sandbox's owner references from pvc, so a
+// retained PVC is not garbage collected with the sandbox.
+func (r *SandboxReconciler) releaseRetainedPVC(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, pvc *corev1.PersistentVolumeClaim) error {
+	patch := client.MergeFromWithOptions(pvc.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	if !removeSandboxOwnerReferences(pvc, sandbox) {
+		return nil
+	}
+	log.FromContext(ctx).Info("Removing Sandbox owner reference from PVC because retention policy is Retain", "PVC.Name", pvc.Name, "Sandbox.Name", sandbox.Name)
+	if err := r.Patch(ctx, pvc, patch); err != nil {
+		return fmt.Errorf("failed to patch PVC without owner reference: %w", err)
+	}
+	return nil
+}
+
+// retainExistingPVCs applies a Retain policy to the sandbox's existing PVCs
+// without creating any: it is the expiry path's counterpart of reconcilePVCs,
+// which an expired sandbox no longer reaches. Under Delete it does nothing.
+func (r *SandboxReconciler) retainExistingPVCs(ctx context.Context, sandbox *sandboxv1beta1.Sandbox) error {
+	if sandbox.Spec.PersistentVolumeClaimRetentionPolicy.EffectiveWhenDeleted() != sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
+		return nil
+	}
+	for _, pvcTemplate := range sandbox.Spec.VolumeClaimTemplates {
+		pvc := &corev1.PersistentVolumeClaim{}
+		pvcName := pvcTemplate.Name + "-" + sandbox.Name
+		if err := r.Get(ctx, types.NamespacedName{Name: pvcName, Namespace: sandbox.Namespace}, pvc); err != nil {
+			if k8serrors.IsNotFound(err) {
+				continue
+			}
+			return fmt.Errorf("failed to get PVC: %w", err)
+		}
+		if err := r.releaseRetainedPVC(ctx, sandbox, pvc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// removeSandboxOwnerReferences drops every owner reference to sandbox from
+// obj and reports whether any was removed.
+func removeSandboxOwnerReferences(obj client.Object, sandbox *sandboxv1beta1.Sandbox) bool {
+	ownerRefs := obj.GetOwnerReferences()
+	filtered := make([]metav1.OwnerReference, 0, len(ownerRefs))
+	removed := false
+	for _, ref := range ownerRefs {
+		if ref.UID == sandbox.UID {
+			removed = true
+			continue
+		}
+		filtered = append(filtered, ref)
+	}
+	if removed {
+		obj.SetOwnerReferences(filtered)
+	}
+	return removed
+}
+
 // hasSystemReservedPrefix reports whether a key uses a label/annotation prefix
 // reserved for the sandbox system or its extensions.
 func hasSystemReservedPrefix(key string) bool {
@@ -1506,7 +1578,12 @@ func generatedServicePortName(port int32, protocol corev1.Protocol, reservedName
 	}
 }
 
-func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) (*corev1.Service, error) {
+// updateRouting gates selector changes and adoption of existing Services until
+// Pod reconciliation succeeds. New Services can safely use UID routing immediately.
+func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, updateRouting bool) (*corev1.Service, error) {
+	if sandbox.UID == "" {
+		return nil, fmt.Errorf("cannot reconcile Service for Sandbox %q without a UID", sandbox.Name)
+	}
 	logger := log.FromContext(ctx)
 	desired := sandbox.Spec.Service
 	desiredPorts := servicePortsForSandbox(sandbox)
@@ -1531,7 +1608,7 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 				Spec: corev1.ServiceSpec{
 					ClusterIP: "None",
 					Selector: map[string]string{
-						sandboxv1beta1.SandboxNameHashLabel: nameHash,
+						sandboxv1beta1.SandboxUIDLabel: string(sandbox.UID),
 					},
 					Ports: desiredPorts,
 				},
@@ -1592,6 +1669,12 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 			r.clearServiceStatus(sandbox)
 			return nil, nil
 		}
+		if !updateRouting {
+			// Adoption changes ownership and routing together.
+			logger.V(4).Info("Deferring Service adoption until Pod reconciliation succeeds",
+				"Service.Name", service.Name, "Sandbox.Name", sandbox.Name)
+			return nil, nil
+		}
 		// desired is true + unowned service — adopt
 		isAdoptablePool := service.Labels != nil && service.Labels[sandboxv1beta1.SandboxAdoptableLabel] == "true"
 		hasTrackingLabel := service.Labels != nil && service.Labels[sandboxv1beta1.SandboxNameHashLabel] == nameHash
@@ -1628,7 +1711,7 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 		}
 		service.Labels[sandboxv1beta1.SandboxNameHashLabel] = nameHash
 		service.Spec.Selector = map[string]string{
-			sandboxv1beta1.SandboxNameHashLabel: nameHash,
+			sandboxv1beta1.SandboxUIDLabel: string(sandbox.UID),
 		}
 		service.Spec.Ports = desiredPorts
 
@@ -1641,10 +1724,11 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 
 	case resourceOwnedBySandbox:
 		desiredSelector := map[string]string{
-			sandboxv1beta1.SandboxNameHashLabel: nameHash,
+			sandboxv1beta1.SandboxUIDLabel: string(sandbox.UID),
 		}
-		originalService := service.DeepCopy()
-		patch := client.MergeFrom(originalService)
+		// All owned-Service updates, including ports and labels, require the
+		// resourceVersion to match so changes after the ownership check cause a retry.
+		patch := client.MergeFromWithOptions(service.DeepCopy(), client.MergeFromWithOptimisticLock{})
 		needsUpdate := false
 
 		if service.Labels == nil {
@@ -1654,7 +1738,7 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 			service.Labels[sandboxv1beta1.SandboxNameHashLabel] = nameHash
 			needsUpdate = true
 		}
-		if !apiequality.Semantic.DeepEqual(service.Spec.Selector, desiredSelector) {
+		if updateRouting && !apiequality.Semantic.DeepEqual(service.Spec.Selector, desiredSelector) {
 			service.Spec.Selector = desiredSelector
 			needsUpdate = true
 		}
@@ -1664,7 +1748,6 @@ func (r *SandboxReconciler) reconcileService(ctx context.Context, sandbox *sandb
 		}
 		// A Service created before v1.0 still names its Sandbox as v1alpha1.
 		if refs, changed := utils.RefreshedOwnerReferences(service.OwnerReferences, sandbox.UID, sandboxv1beta1.GroupVersion.String()); changed {
-			patch = client.MergeFromWithOptions(originalService, client.MergeFromWithOptimisticLock{})
 			service.OwnerReferences = refs
 			needsUpdate = true
 		}
@@ -1743,6 +1826,10 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 	defer end()
 
 	sandboxKey := types.NamespacedName{Namespace: sandbox.Namespace, Name: sandbox.Name}
+
+	if sandbox.UID == "" {
+		return nil, 0, fmt.Errorf("cannot reconcile Pod for Sandbox %q without a UID", sandbox.Name)
+	}
 
 	// List all pods carrying this sandbox's tracking label (sandboxv1beta1.SandboxNameHashLabel),
 	// via the cache field index registered in SetupWithManager. The label only
@@ -1860,6 +1947,10 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 		}
 		needsUpdate := false
 		ownership, controllerRef := checkOwnership(pod, sandbox)
+		routingChanged := pod.Labels[sandboxv1beta1.SandboxUIDLabel] != string(sandbox.UID)
+		if routingChanged || ownership == resourceUnowned {
+			patch = client.MergeFromWithOptions(pod.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		}
 		switch ownership {
 		case resourceOwnedByOther:
 			logger.V(4).Info("Refusing to adopt pod: pod is owned by a different controller",
@@ -1920,17 +2011,15 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 			// pod, strips the safe-to-evict marker the pool stamped on it, and
 			// updates the propagated-keys tracking annotations.
 			//
-			// Nothing on the Sandbox-Ready path gates on this patch (the Service
-			// selector uses the name-hash label, which never changes), and every
+			// Once the routing label matches the Sandbox UID, every other
 			// key it touches is recomputed from informer state on the next
 			// reconcile — so it is RECOVERABLE and eligible for deferral, with
 			// one bound: the safe-to-evict strip protects the adopted pod from
 			// cluster-autoscaler eviction, so a deferred write must land within
 			// min(window, podMetadataFlushBound) (<1s), well inside any
-			// realistic autoscaler scan interval. Synchronous mode
-			// (WriteBehindWindow 0, the default) keeps the single
-			// optimistic-lock-free merge patch: one API round-trip, no
-			// 409/backoff risk.
+			// realistic autoscaler scan interval. Ordinary metadata updates keep
+			// the optimistic-lock-free merge patch. Ownership and routing
+			// updates require the resourceVersion to match.
 			//
 			// Deferral mechanism (RequeueAfter): while the window has
 			// not elapsed, the patch is SKIPPED — the in-memory pod already
@@ -1941,14 +2030,13 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 			// falls through to the same synchronous r.Patch below: identical
 			// targeted merge patch, no pending-mutation store.
 			//
-			// Deferral only applies when the pod is already owned by this
-			// sandbox: ownership transfers (SetControllerReference above,
-			// needsUpdate=true) are adoption-lock-adjacent and stay synchronous.
+			// Ownership and routing changes stay synchronous and use optimistic
+			// locking so a concurrent ownership change cannot be overwritten.
 			metadataUpdated := r.updatePodMetadata(ctx, pod, sandbox, nameHash)
 			if metadataUpdated || needsUpdate {
 				// deferred: no write this pass; Reconcile requeues this request
 				// for the flush pass.
-				deferrable := wd != nil && ownership == resourceOwnedBySandbox && !needsUpdate && !ownerReferenceChanged
+				deferrable := wd != nil && ownership == resourceOwnedBySandbox && !needsUpdate && !routingChanged && !ownerReferenceChanged
 				deferred := deferrable && !wd.shouldWrite()
 				if !deferred {
 					if err := r.Patch(ctx, pod, patch); err != nil {
@@ -2049,6 +2137,7 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 	}
 	// Assign system-owned labels after merging user input so they cannot be overridden.
 	podLabels[sandboxv1beta1.SandboxNameHashLabel] = nameHash
+	podLabels[sandboxv1beta1.SandboxUIDLabel] = string(sandbox.UID)
 
 	// Propagate extension-owned labels from the Sandbox CR to the Pod, provided the Sandbox is
 	// owned by an extensions controller (SandboxClaim or SandboxWarmPool).
@@ -2152,6 +2241,10 @@ func (r *SandboxReconciler) updatePodMetadata(ctx context.Context, pod *corev1.P
 		pod.Labels[sandboxv1beta1.SandboxNameHashLabel] = nameHash
 		updated = true
 	}
+	if pod.Labels[sandboxv1beta1.SandboxUIDLabel] != string(sandbox.UID) {
+		pod.Labels[sandboxv1beta1.SandboxUIDLabel] = string(sandbox.UID)
+		updated = true
+	}
 	// Propagate pod template labels to the existing pod (e.g., after warm pool adoption),
 	// skipping system-reserved keys so a user-supplied template cannot override them.
 	var managedLabelKeys []string
@@ -2168,7 +2261,7 @@ func (r *SandboxReconciler) updatePodMetadata(ctx context.Context, pod *corev1.P
 	}
 	// Handle deletion of labels removed from the template. System keys recorded in the
 	// propagated list by an older (vulnerable) controller are also scrubbed, except the
-	// controller-owned name-hash label.
+	// controller-owned discovery and routing labels.
 	propagatedLabelsStr := pod.Annotations[sandboxv1beta1.SandboxPropagatedLabelsAnnotation]
 	if propagatedLabelsStr != "" {
 		propagatedLabels := strings.SplitSeq(propagatedLabelsStr, ",")
@@ -2177,7 +2270,7 @@ func (r *SandboxReconciler) updatePodMetadata(ctx context.Context, pod *corev1.P
 				continue
 			}
 			if isSystemLabel(k) {
-				if k == sandboxv1beta1.SandboxNameHashLabel {
+				if k == sandboxv1beta1.SandboxNameHashLabel || k == sandboxv1beta1.SandboxUIDLabel {
 					continue
 				}
 				if _, exists := pod.Labels[k]; exists {
@@ -2329,6 +2422,8 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 	ctx, end := r.Tracer.StartSpan(ctx, nil, "reconcilePVCs", nil)
 	defer end()
 
+	retentionWhenDeleted := sandbox.Spec.PersistentVolumeClaimRetentionPolicy.EffectiveWhenDeleted()
+
 	for _, pvcTemplate := range sandbox.Spec.VolumeClaimTemplates {
 		pvc := &corev1.PersistentVolumeClaim{}
 		pvcName := pvcTemplate.Name + "-" + sandbox.Name
@@ -2354,6 +2449,16 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 						pvcName, sandboxv1beta1.SandboxAdoptableLabel, sandboxv1beta1.SandboxNameHashLabel)
 				}
 
+				if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
+					logger.V(4).Info("Using unowned PVC without adopting because retention policy is Retain", "PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
+					// A non-controller owner reference to this sandbox would still
+					// make the PVC a garbage-collection dependent; drop it too.
+					if err := r.releaseRetainedPVC(ctx, sandbox, pvc); err != nil {
+						return err
+					}
+					continue
+				}
+
 				canAdopt, err := r.sandboxCanAdopt(ctx, sandbox)
 				if err != nil {
 					return err
@@ -2375,12 +2480,18 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 				}
 
 			case resourceOwnedBySandbox:
-				// A PVC created before v1.0 still names its Sandbox as v1alpha1.
-				if refs, changed := utils.RefreshedOwnerReferences(pvc.OwnerReferences, sandbox.UID, sandboxv1beta1.GroupVersion.String()); changed {
-					patch := client.MergeFromWithOptions(pvc.DeepCopy(), client.MergeFromWithOptimisticLock{})
-					pvc.OwnerReferences = refs
-					if err := r.Patch(ctx, pvc, patch); err != nil {
-						return fmt.Errorf("failed to refresh owner reference on PVC: %w", err)
+				if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
+					if err := r.releaseRetainedPVC(ctx, sandbox, pvc); err != nil {
+						return err
+					}
+				} else {
+					// A PVC created before v1.0 still names its Sandbox as v1alpha1.
+					if refs, changed := utils.RefreshedOwnerReferences(pvc.OwnerReferences, sandbox.UID, sandboxv1beta1.GroupVersion.String()); changed {
+						patch := client.MergeFromWithOptions(pvc.DeepCopy(), client.MergeFromWithOptimisticLock{})
+						pvc.OwnerReferences = refs
+						if err := r.Patch(ctx, pvc, patch); err != nil {
+							return fmt.Errorf("failed to refresh owner reference on PVC: %w", err)
+						}
 					}
 				}
 			}
@@ -2408,8 +2519,10 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 			},
 			Spec: pvcTemplate.Spec,
 		}
-		if err := ctrl.SetControllerReference(sandbox, pvc, r.Scheme); err != nil {
-			return fmt.Errorf("SetControllerReference for PVC failed: %w", err)
+		if retentionWhenDeleted != sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
+			if err := ctrl.SetControllerReference(sandbox, pvc, r.Scheme); err != nil {
+				return fmt.Errorf("SetControllerReference for PVC failed: %w", err)
+			}
 		}
 		if err := r.Create(ctx, pvc, client.FieldOwner(sandboxControllerFieldOwner)); err != nil {
 			logger.Error(err, "Failed to create PVC", "PVC.Namespace", sandbox.Namespace, "PVC.Name", pvcName)
@@ -2471,9 +2584,14 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 		}
 	}
 
-	// Keep the owner available for retries until its PVC references are repaired.
-	// Pod and Service cleanup above still proceeds on a repair failure.
-	if ownerRefreshErr == nil && sandbox.Spec.ShutdownPolicy != nil && *sandbox.Spec.ShutdownPolicy == sandboxv1beta1.ShutdownPolicyDelete {
+	// Release retained PVCs before the sandbox can be deleted below, so the
+	// garbage collector never sees them as its dependents.
+	retainErr := r.retainExistingPVCs(ctx, sandbox)
+	if retainErr != nil {
+		allErrors = errors.Join(allErrors, retainErr)
+	}
+
+	if ownerRefreshErr == nil && retainErr == nil && sandbox.Spec.ShutdownPolicy != nil && *sandbox.Spec.ShutdownPolicy == sandboxv1beta1.ShutdownPolicyDelete {
 		if err := r.Delete(ctx, sandbox); err != nil && !k8serrors.IsNotFound(err) {
 			allErrors = errors.Join(allErrors, fmt.Errorf("failed to delete sandbox: %w", err))
 		} else {

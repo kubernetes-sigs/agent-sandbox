@@ -211,17 +211,34 @@ class TestSandboxdFilesystem(unittest.TestCase):
         resp.json.return_value = {"path": "/notes", "entries": []}
         self._connector.send_request.return_value = resp
         for kwargs, endpoint in (
-            ({}, "v1/files/notes"),
-            ({"recursive": True}, "v1/files/notes?recursive=true"),
+            ({}, "v1/files/notes?type=directory"),
+            ({"recursive": True},
+             "v1/files/notes?type=directory&recursive=true"),
             ({"recursive": True, "max_depth": 2},
-             "v1/files/notes?recursive=true&max_depth=2"),
+             "v1/files/notes?type=directory&recursive=true&max_depth=2"),
             # max_depth has no effect without recursive.
-            ({"max_depth": 2}, "v1/files/notes"),
+            ({"max_depth": 2}, "v1/files/notes?type=directory"),
         ):
             with self.subTest(kwargs=kwargs):
                 self._fs.list("notes", **kwargs)
                 args, _ = self._last_call()
                 self.assertEqual(args[:2], ("GET", endpoint))
+
+    def test_list_on_a_file_raises_409_without_its_contents(self):
+        # Like sandboxd, return the file for a plain GET and 409 for
+        # type=directory.
+        def send_request(method, endpoint, **kwargs):
+            if "type=directory" in endpoint:
+                raise SandboxRequestError("path is a file", status_code=409)
+            resp = MagicMock()
+            resp.text = "API_KEY=secret"
+            resp.json.side_effect = ValueError
+            return resp
+        self._connector.send_request.side_effect = send_request
+        with self.assertRaises(SandboxRequestError) as ctx:
+            self._fs.list("notes.txt")
+        self.assertEqual(ctx.exception.status_code, 409)
+        self.assertNotIn("API_KEY", str(ctx.exception))
 
     def test_list_rejects_invalid_max_depth(self):
         for depth in (0, -1, True, "2"):
@@ -333,6 +350,7 @@ class TestSandboxdFilesystem(unittest.TestCase):
             lambda: self._fs.mkdir("/"),
             lambda: self._fs.move(".", "b"),
             lambda: self._fs.copy("/", "b"),
+            lambda: self._fs.delete("//", recursive=True),
         ):
             with self.subTest(), self.assertRaisesRegex(ValueError, "sandbox root"):
                 call()

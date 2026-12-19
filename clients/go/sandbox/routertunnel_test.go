@@ -357,6 +357,7 @@ type fakeGRPCRouter struct {
 
 	mu          sync.Mutex
 	grpcHeaders []http.Header
+	restHeaders []http.Header
 }
 
 func startFakeGRPCRouter(t *testing.T, grpcPort int, svc processv1.ProcessServiceServer) *fakeGRPCRouter {
@@ -390,6 +391,9 @@ func startFakeGRPCRouterWith(t *testing.T, grpcPort int, register func(*grpc.Ser
 			return
 		}
 		if req.URL.Path == "/v1/health" {
+			r.mu.Lock()
+			r.restHeaders = append(r.restHeaders, req.Header.Clone())
+			r.mu.Unlock()
 			_, _ = io.WriteString(w, `{"status":"ok","uptime_seconds":1}`)
 			return
 		}
@@ -414,6 +418,15 @@ func (r *fakeGRPCRouter) lastGRPCHeaders(t *testing.T) http.Header {
 	defer r.mu.Unlock()
 	require.NotEmpty(t, r.grpcHeaders, "expected the router to receive a gRPC call")
 	return r.grpcHeaders[len(r.grpcHeaders)-1]
+}
+
+// lastRESTHeaders returns the headers of the most recent /v1/health request.
+func (r *fakeGRPCRouter) lastRESTHeaders(t *testing.T) http.Header {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	require.NotEmpty(t, r.restHeaders, "expected the router to receive a REST request")
+	return r.restHeaders[len(r.restHeaders)-1]
 }
 
 // newRouterPortForwardSandbox returns a router-port-forward Sandbox whose fake
@@ -531,6 +544,31 @@ func TestRouterPortForward_SandboxdTokenUsesOwnHeader(t *testing.T) {
 	h := router.lastGRPCHeaders(t)
 	require.Equal(t, "tok", h.Get(headerSandboxdToken))
 	require.Empty(t, h.Get("Authorization"))
+}
+
+// With both tokens set, the router token travels in Authorization and the
+// sandboxd token in X-Sandboxd-Token, on both REST and gRPC.
+func TestRouterPortForward_RouterAuthTokenSentAsBearer(t *testing.T) {
+	opts := routerPortForwardOpts()
+	opts.SandboxdAuthToken = "sandboxd-tok"
+	opts.RouterAuthToken = "router-tok"
+	svc := &fakeProcessService{response: &processv1.ExecuteResponse{}}
+	router := startFakeGRPCRouter(t, opts.SandboxdGRPCPort, svc)
+	sb, fw, _ := newRouterPortForwardSandboxWith(t, router.port, opts)
+	require.NoError(t, sb.connector.Connect(context.Background()))
+	t.Cleanup(func() {
+		_ = sb.connector.Close()
+		waitForwardReturned(t, fw)
+	})
+
+	_, err := sb.Health(context.Background())
+	require.NoError(t, err)
+	_, err = sb.Run(context.Background(), "true")
+	require.NoError(t, err)
+	for name, h := range map[string]http.Header{"REST": router.lastRESTHeaders(t), "gRPC": router.lastGRPCHeaders(t)} {
+		require.Equal(t, "Bearer router-tok", h.Get("Authorization"), name)
+		require.Equal(t, "sandboxd-tok", h.Get(headerSandboxdToken), name)
+	}
 }
 
 // A custom SandboxdGRPCPort must reach the router as X-Sandbox-Port.

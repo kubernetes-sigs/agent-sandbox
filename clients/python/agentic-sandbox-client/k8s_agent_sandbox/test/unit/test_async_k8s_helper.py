@@ -567,6 +567,14 @@ class TestAsyncK8sHelperDeleteSandboxClaim(unittest.IsolatedAsyncioTestCase):
 
         await self.helper.delete_sandbox_claim("missing-claim", "default")
 
+    async def test_delete_invalid_name_sends_no_request(self):
+        self.helper.custom_objects_api.delete_namespaced_custom_object = AsyncMock()
+
+        for name in ("", ".", ".."):
+            await self.helper.delete_sandbox_claim(name, "default")
+
+        self.helper.custom_objects_api.delete_namespaced_custom_object.assert_not_called()
+
     async def test_delete_non_404_reraises(self):
         from kubernetes_asyncio import client as async_client
         exc = async_client.ApiException(status=403)
@@ -1160,3 +1168,24 @@ class TestAsyncK8sHelperWatchTimeout(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAsyncK8sHelperGetSandboxTimeout(unittest.IsolatedAsyncioTestCase):
+
+    async def asyncSetUp(self):
+        self.helper = AsyncK8sHelper()
+        self.helper._initialized = True
+        self.helper.custom_objects_api = MagicMock()
+        self.helper.custom_objects_api.get_namespaced_custom_object = AsyncMock(
+            return_value={"metadata": {"name": "sb"}}
+        )
+
+    async def test_request_timeout_passed_through(self):
+        await self.helper.get_sandbox("sb", "ns", _request_timeout=7)
+        kwargs = self.helper.custom_objects_api.get_namespaced_custom_object.call_args.kwargs
+        self.assertEqual(kwargs["_request_timeout"], 7)
+
+    async def test_request_timeout_defaults_to_none(self):
+        await self.helper.get_sandbox("sb", "ns")
+        kwargs = self.helper.custom_objects_api.get_namespaced_custom_object.call_args.kwargs
+        self.assertIsNone(kwargs["_request_timeout"])

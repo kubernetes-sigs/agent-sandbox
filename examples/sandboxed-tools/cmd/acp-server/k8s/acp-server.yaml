@@ -8,7 +8,7 @@
 #   export IMAGE=kind.local/sandboxed-tools-acp-server:latest
 #   envsubst < examples/sandboxed-tools/cmd/acp-server/k8s/acp-server.yaml | kubectl apply -f -
 #   kubectl -n default port-forward deployment/sandboxed-tools-acp-server 8090:8090
-#   cd examples/agentclientprotocol && go run . -addr localhost:8090
+#   cd examples/sandboxed-tools && go run ./cmd/acp-client -addr localhost:8090
 #
 # The server has no authentication: anything that can reach it can create
 # sessions, approve its own tool calls, and run commands in sandboxes under

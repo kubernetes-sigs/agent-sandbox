@@ -29,9 +29,7 @@ TOC is auto-generated via `make toc-update`.
 
 Reinforcement-learning and batch workloads need 100K–1M concurrent sandboxes, which is more than any single Kubernetes cluster holds. This KEP proposes a **fleet layer** that spreads `SandboxWarmPool` objects across N clusters from one declarative spec: a single-replica `fleet-member` Deployment on each cluster, plus a stateless `fleetctl` planner CLI that an admin runs from outside the fleet. The two coordinate through one object-storage bucket.
 
-There is no hub apiserver, no shared etcd, no cross-cluster networking, and no new CRD. The fleet layer only decides *which cluster gets which warm pool*; the existing `SandboxWarmPool` and `SandboxTemplate` controllers do all the actual work. It would ship as a reference example and Python library under a new top-level `fleet/` directory, not as part of the core controller.
-
-That directory does not exist in the repository yet. The implementation is proposed in a companion PR; this KEP is written to stand on its own and deliberately does not link into `fleet/`, so it stays valid whichever order the two merge in. See [Implementation Guidance](#implementation-guidance).
+There is no hub apiserver, no shared etcd, no cross-cluster networking, and no new CRD. The fleet layer only decides *which cluster gets which warm pool*; the existing `SandboxWarmPool` and `SandboxTemplate` controllers do all the actual work. It ships as a reference example and Python library in [`examples/multi-cluster-fleet/`](../../../examples/multi-cluster-fleet/), not as part of the core controller. See [Implementation Guidance](#implementation-guidance).
 
 The design is not hypothetical — it has run at **1,069,000 concurrent sandboxes across six clusters** from a single `fleetctl apply`, reproduced twice. See [Scalability](#scalability).
 
@@ -363,18 +361,18 @@ Two SDK gaps were found while building this and are worth filing separately: `Sa
 
 #### Implementation Guidance
 
-The implementation is written and validated at the scale reported below, but it is **not in this repository yet** — it is proposed in a companion PR that adds a new top-level `fleet/` directory. Nothing in this KEP links into that directory, so this document does not break if the two land out of order or if the layout below changes during review. Proposed layout:
+The implementation lives in [`examples/multi-cluster-fleet/`](../../../examples/multi-cluster-fleet/) and is validated at the scale reported below. It is an example, not a supported component of the project. The paths below are relative to that directory:
 
 | Path | Contents |
 | --- | --- |
-| `fleet/python/agent_sandbox_fleet/planner.py` | `plan()` — the stateless `(spec, inventory) → assignments` function |
-| `fleet/python/agent_sandbox_fleet/placement.py` | The six placement selectors and `PlannerRegistry` |
-| `fleet/python/agent_sandbox_fleet/budget.py` | Hamilton largest-remainder split |
-| `fleet/python/agent_sandbox_fleet/sizing.py` | Per-pool replica calculation |
-| `fleet/python/agent_sandbox_fleet/fleet_member.py` | The daemon: reconcile loop, capacity loop, leader election |
-| `fleet/python/agent_sandbox_fleet/leaselock.py` | `coordination.k8s.io` Lease lock for the kubernetes client's election loop |
-| `fleet/python/agent_sandbox_fleet/cli.py` | `fleetctl apply` (with `--dry-run` plan-delta preview) / `status` / `show-assignments` / `show-registry` |
-| `fleet/deploy/` | Member Deployment, RBAC, image build |
+| `python/agent_sandbox_fleet/planner.py` | `plan()` — the stateless `(spec, inventory) → assignments` function |
+| `python/agent_sandbox_fleet/placement.py` | The six placement selectors and `PlannerRegistry` |
+| `python/agent_sandbox_fleet/budget.py` | Hamilton largest-remainder split |
+| `python/agent_sandbox_fleet/sizing.py` | Per-pool replica calculation |
+| `python/agent_sandbox_fleet/fleet_member.py` | The daemon: reconcile loop, capacity loop, leader election |
+| `python/agent_sandbox_fleet/leaselock.py` | `coordination.k8s.io` Lease lock for the kubernetes client's election loop |
+| `python/agent_sandbox_fleet/cli.py` | `fleetctl apply` (with `--dry-run` plan-delta preview) / `status` / `show-assignments` / `show-registry` |
+| `deploy/` | Member Deployment, RBAC, image build |
 
 Notes for anyone extending it:
 

@@ -72,6 +72,33 @@ async def test_watch_invalidates_unavailable_transport(asynchronous, unavailable
         connector.invalidate_sandboxd_transport.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_async_watch_cancels_stream_when_consumer_stops():
+    pytest.importorskip("grpc")
+    from types import SimpleNamespace
+
+    from k8s_agent_sandbox.watcher.async_file_watcher import AsyncFileWatcher
+
+    connector = MagicMock()
+    connector.connect = AsyncMock()
+    connector.grpc_channel = AsyncMock()
+    watcher = AsyncFileWatcher(connector, MagicMock(), "test")
+    stub = MagicMock()
+    stream = stub.WatchDir.return_value
+    stream.__aiter__.return_value = [SimpleNamespace(type=1, path="done", error="")]
+
+    with patch(
+        "k8s_agent_sandbox.watcher._watcher_stubs.watcher_pb2_grpc.FileWatcherServiceStub",
+        return_value=stub,
+    ):
+        events = watcher.watch(".")
+        async for _ in events:
+            break
+        await events.aclose()
+
+    stream.cancel.assert_called_once()
+
+
 class TestFileWatcher(unittest.TestCase):
     """Tests for the sync FileWatcher."""
 

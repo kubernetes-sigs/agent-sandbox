@@ -178,12 +178,12 @@ number to watch when changing the cluster.
 ## Recorded runs
 
 Oracle agent on `terminal-bench-sample@2.0`, 2026-10-30, the integration at the
-state of this PR. Both runs ended with every claim deleted; `cleanup --all` then
+time of writing. Both runs ended with every claim deleted; `cleanup --all` then
 removed the 10 templates and 10 pools and their NetworkPolicies.
 
 | Cluster | Trials | Pass | Infra errors | env setup p50 / p95 | Notes |
 | --- | --- | --- | --- | --- | --- |
-| GKE, `barkland-test`, controller v1.0.8, e2-standard-4 default pool, 4 concurrent | 10 | 7 | 0 | 6.6 s / 24.1 s (first run on cold nodes: 4.4 s / 66 s, the 1.3 GB `qemu-alpine-ssh` pull) | x86 nodes |
+| GKE, controller v1.0.8, e2-standard-4 default pool, 4 concurrent | 10 | 7 | 0 | 6.6 s / 24.1 s (first run on cold nodes: 4.4 s / 66 s, the 1.3 GB `qemu-alpine-ssh` pull) | x86 nodes |
 | kind on an Apple Silicon laptop, controller built from this tree, 2 concurrent | 10 | 7 | 0 | 1.0 s / 1.6 s (images already on the node) | amd64 images under emulation |
 
 Per task, GKE run:

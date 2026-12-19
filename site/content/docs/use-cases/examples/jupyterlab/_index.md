@@ -7,5 +7,7 @@ description: >
 aliases:
   - /docs/guides/jupyterlab/
   - /docs/guides/jupyterlab
+  - /docs/use-cases/examples/analytics-tool/
+  - /docs/use-cases/examples/analytics-tool
 ---
 {{% include-file file="additional/examples/jupyterlab/README.md" %}}

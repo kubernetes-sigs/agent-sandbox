@@ -40,7 +40,9 @@
         its raw samples) — back out by editing the query. Counter-style metrics
         (<code>_total</code>/<code>_count</code>/<code>_sum</code>/<code>_bucket</code>) plot as
         per-second rates by default — untick "rate" for raw cumulative values. Dashed blue lines mark
-        phase starts.
+        phase starts. Separate queries with a standalone <code>;</code> to stack one panel per query on this page:
+        each part uses the same grammar, the charts share the time axis and phase marks, clicks inside
+        a panel narrow only that panel, and the URL hash keeps the whole set.
     </div>
     <div id="mx-results" class="watch-results"></div>
     <div style="text-align: center; margin-top: 12px;">
@@ -67,8 +69,11 @@
     const moreEl = document.getElementById('mx-more');
 
     let log = null;
-    let groups = [];   // search result: [{metric, counter, indices}]
-    let rendered = 0;
+    let yAxisWidth = 0;   // y-axis width shared by the stacked charts
+    const naturalYWidth = new WeakMap();   // stacked chart -> its own y-axis width
+    // A single query (no standalone ";") is panel 0.
+    let panelGroups = [];   // search result per panel index: [{metric, counter, indices}]
+    let panelParts = [];    // query part per panel index
 
     // Chart.js plugin drawing a dashed vertical line and label at each phase
     // start, for charts whose x axis is linear offset-seconds (report.js's
@@ -108,6 +113,8 @@
     }
 
     function fmtTime(sec) {
+        // A sample whose ts did not parse carries a NaN offset; Date rejects it.
+        if (!Number.isFinite(sec)) return '—';
         const iso = new Date(START_MS + sec * 1000).toISOString();
         const sign = sec < 0 ? '−' : '+';
         return `${iso.slice(11, 23)} <span class="watch-muted">${sign}${Math.abs(sec).toFixed(1)}s</span>`;
@@ -135,17 +142,11 @@
         </div>`;
     }
 
-    function renderMore() {
-        const next = groups.slice(rendered, rendered + RENDER_CHUNK);
-        resultsEl.insertAdjacentHTML('beforeend', next.map((g, i) => groupHtml(g, rendered + i)).join(''));
-        rendered += next.length;
-        moreEl.hidden = rendered >= groups.length;
-        moreEl.textContent = `Show more (${(groups.length - rendered).toLocaleString()} remaining)`;
-    }
-
     // setQuery drives every drill-down: the query is the single source of
     // truth for what the page shows.
     function setQuery(q) {
+        // A pending debounce would re-render this same query and discard the view built here.
+        clearTimeout(debounce);
         searchEl.value = q;
         history.replaceState(null, '', q ? '#q=' + encodeURIComponent(q) : '#');
         runSearch();
@@ -154,25 +155,117 @@
     // lockMetric pins one metric exactly, keeping any field/label filters
     // already in the query (their raw tokens) but dropping bare text and
     // previous metric: terms — those were for finding the metric.
-    function lockMetric(metric) {
-        const kept = (searchEl.value || '').trim().split(/\s+/).filter(tok => {
+    function lockMetric(queryText, metric) {
+        const kept = (queryText || '').trim().split(/\s+/).filter(tok => {
             const sep = tok.indexOf(':');
             if (sep <= 0 || sep === tok.length - 1) return false;
             return tok.slice(0, sep).toLowerCase() !== 'metric';
         });
-        setQuery([`metric:=${metric}`, ...kept].join(' '));
+        return [`metric:=${metric}`, ...kept].join(' ');
+    }
+
+    // splitPanels cuts a query at each standalone ";", one part per panel. The pattern avoids a
+    // lookbehind, which Safari before 16.4 cannot parse.
+    function splitPanels(q) {
+        return (q || '').split(/(?:^|\s);(?=\s|$)/).map(part => part.trim()).filter(Boolean);
+    }
+
+    // p indexes the rendered panels. The input may hold an edit the debounce has not rendered, so
+    // the other panels' text comes from it only while it still holds the same number of panels.
+    function setSubQuery(p, q) {
+        const typed = splitPanels(searchEl.value);
+        const parts = (typed.length === panelParts.length ? typed : panelParts).slice();
+        parts[p] = q;
+        setQuery(parts.join(' ; '));
+    }
+
+    function chartsIn(el) {
+        return [...el.querySelectorAll('canvas')].map(canvas => Chart.getChart(canvas)).filter(Boolean);
+    }
+
+    function destroyCharts(el) {
+        for (const chart of chartsIn(el)) chart.destroy();
+    }
+
+    // Stacked charts share the widest y axis, so equal times line up across panels. The width is
+    // re-derived from each chart's own, so it also shrinks when the widest panel goes away.
+    function alignYAxes() {
+        const charts = chartsIn(resultsEl);
+        yAxisWidth = Math.max(0, ...charts.map(chart => naturalYWidth.get(chart) || 0));
+        for (const chart of charts) {
+            if (chart.scales.y.width !== yAxisWidth) chart.update();
+        }
+    }
+
+    function clearResults() {
+        destroyCharts(resultsEl);
+        resultsEl.innerHTML = '';
+        moreEl.hidden = true;
+        panelParts = [];
+        yAxisWidth = 0;
+    }
+
+    // A panel whose part is unchanged keeps its DOM and its search, so narrowing one panel leaves
+    // the others' rate toggle and Show more state alone. A single query's panel 0 is not rendered
+    // as a panel, so it is never kept.
+    function renderPanels(parts) {
+        if (panelParts.length < 2) clearResults();
+        const old = [...resultsEl.children];
+        const groups = [];
+        const seen = new Set();   // a series that several panels match counts once
+        parts.forEach((part, p) => {
+            const kept = part === panelParts[p];
+            const gs = groups[p] = kept ? panelGroups[p] : searchMetricSeries(log, part);
+            for (const g of gs) for (const i of g.indices) seen.add(i);
+            if (kept) return;
+            const note = gs.length === 1 ? `${escapeHtml(gs[0].metric)} ${badge('info', gs[0].counter ? 'counter' : 'gauge')}`
+                : badge('warning', gs.length ? `${gs.length.toLocaleString()} metrics match — click one to lock it into this panel` : 'no match');
+            const panel = document.createElement('div');
+            panel.className = 'mx-panel';
+            panel.dataset.p = String(p);
+            panel.innerHTML = `<div class="mx-panel-head"><span class="mx-metric">${escapeHtml(part)}</span> ${note}</div>`;
+            const detail = document.createElement('div');
+            detail.className = 'watch-row-detail';
+            panel.appendChild(detail);
+            if (old[p]) {
+                destroyCharts(old[p]);
+                resultsEl.replaceChild(panel, old[p]);
+            } else {
+                resultsEl.appendChild(panel);
+            }
+            if (gs.length === 1) {
+                renderDetail(detail, gs[0], true);
+            } else if (gs.length > 1) {
+                const more = document.createElement('button');
+                more.type = 'button';
+                more.className = 'watch-more';
+                panel.appendChild(more);
+                paginate(detail, gs, more, RENDER_CHUNK, groupHtml);
+            }
+        });
+        for (const extra of old.slice(parts.length)) {
+            destroyCharts(extra);
+            resultsEl.removeChild(extra);
+        }
+        panelGroups = groups;
+        panelParts = parts;
+        statusEl.textContent = `${parts.length} panels, ${seen.size.toLocaleString()} / ${log.series.length.toLocaleString()} series`;
+        alignYAxes();
     }
 
     function runSearch() {
         if (!log) return;
-        for (const canvas of resultsEl.querySelectorAll('canvas')) {
-            const chart = Chart.getChart(canvas);
-            if (chart) chart.destroy();
+        const parts = splitPanels(searchEl.value);
+        if (parts.length > 1) {
+            renderPanels(parts);
+            return;
         }
-        groups = searchMetricSeries(log, searchEl.value);
+        clearResults();
+        const part = parts[0] || '';
+        const groups = searchMetricSeries(log, part);
+        panelParts = [part];
+        panelGroups = [groups];
         const matched = groups.reduce((n, g) => n + g.indices.length, 0);
-        resultsEl.innerHTML = '';
-        rendered = 0;
         statusEl.textContent = `${groups.length.toLocaleString()} metrics, ${matched.toLocaleString()} / ${log.series.length.toLocaleString()} series`;
         if (groups.length === 1) {
             // The query pins down one metric: show it expanded, no list.
@@ -182,15 +275,16 @@
             detail.className = 'watch-row-detail';
             resultsEl.querySelector('.watch-row').appendChild(detail);
             renderDetail(detail, g);
-            moreEl.hidden = true;
         } else {
-            renderMore();
+            paginate(resultsEl, groups, moreEl, RENDER_CHUNK, groupHtml);
         }
     }
 
     // renderDetail fills in one expanded metric: rate toggle, chart of the
     // first MAX_PLOTTED matching series, and the full series table.
-    function renderDetail(detailEl, g) {
+    // A stacked panel shares the run's time axis and y-axis width with the other panels, and starts
+    // a lone series' raw samples collapsed so the next chart stays close.
+    function renderDetail(detailEl, g, stacked = false) {
         const sorted = g.indices.slice().sort((a, b) => {
             const x = log.series[a], y = log.series[b];
             return x.source.localeCompare(y.source) || x.instance.localeCompare(y.instance)
@@ -220,7 +314,7 @@
                     <td>${fmtValue(min)}</td><td>${fmtValue(max)}</td><td>${fmtValue(s.v[s.v.length - 1])}</td>
                 </tr>`;
             }).join('')}</tbody></table>
-            ${sorted.length === 1 ? `<div class="watch-muted" style="margin-top:10px;">raw samples</div>${samplesHtml(log.series[sorted[0]])}` : ''}`;
+            ${sorted.length === 1 ? `<details${stacked ? '' : ' open'} style="margin-top:10px;"><summary class="watch-muted">raw samples</summary>${samplesHtml(log.series[sorted[0]])}</details>` : ''}`;
 
         const plot = () => {
             const canvas = detailEl.querySelector('canvas');
@@ -237,6 +331,26 @@
             });
             const options = lineChartOptions(rate ? 'per second' : 'value');
             options.scales.x.type = 'linear';
+            if (stacked) {
+                // Pin every panel to the whole run, so a metric that appears late still lines up.
+                // Whole seconds, because Chart.js labels explicit bounds as edge ticks. A log with
+                // no parseable timestamp has no range to pin.
+                const min = Math.floor(log.tMin), max = Math.ceil(log.tMax);
+                if (Number.isFinite(min)) {
+                    // Equal bounds would be a zero-width axis, so widen a lone scrape time.
+                    options.scales.x.min = min === max ? min - 1 : min;
+                    options.scales.x.max = min === max ? max + 1 : max;
+                }
+                // Chart.js re-fits a chart on its own after a legend click, a resize or a rate
+                // toggle, and each can change the width its y axis needs. Realign on the next
+                // frame, because the chart is in the middle of its layout here.
+                options.scales.y.afterFit = scale => {
+                    const changed = naturalYWidth.get(scale.chart) !== scale.width;
+                    naturalYWidth.set(scale.chart, scale.width);
+                    scale.width = Math.max(scale.width, yAxisWidth);
+                    if (changed) requestAnimationFrame(alignYAxes);
+                };
+            }
             options.scales.x.title.text = 'seconds since run start';
             options.plugins.legend.display = datasets.length > 1;
             new Chart(canvas.getContext('2d'), {
@@ -265,15 +379,17 @@
     // metric, a series row locks the whole series.
     function activate(e) {
         if (window.getSelection().toString()) return;
+        const panel = e.target.closest('.mx-panel');
+        const p = panel ? Number(panel.dataset.p) : 0;
         const seriesRow = e.target.closest('tr[data-s]');
         if (seriesRow) {
-            setQuery(lockTerms(log.series[Number(seriesRow.dataset.s)]));
+            setSubQuery(p, lockTerms(log.series[Number(seriesRow.dataset.s)]));
             return;
         }
         const head = e.target.closest('.watch-row-head');
-        if (head) {
-            lockMetric(groups[Number(head.closest('.watch-row').dataset.g)].metric);
-        }
+        if (!head) return;
+        const gi = Number(head.closest('.watch-row').dataset.g);
+        setSubQuery(p, lockMetric(panelParts[p], panelGroups[p][gi].metric));
     }
 
     resultsEl.addEventListener('click', activate);
@@ -294,16 +410,13 @@
         }, 150);
     });
 
-    moreEl.addEventListener('click', renderMore);
-
     (async () => {
         try {
             log = await loadMetricsLog(METRICS_LOG, START_MS, (stage, detail) => {
                 statusEl.textContent = detail ? `${stage} (${detail})` : stage + '…';
             });
-            if (location.hash.startsWith('#q=')) {
-                searchEl.value = decodeURIComponent(location.hash.slice(3));
-            }
+            const q = hashQuery();
+            if (q !== null) searchEl.value = q;
             runSearch();
         } catch (err) {
             statusEl.textContent = 'load failed';

@@ -36,6 +36,7 @@ from .constants import (
     TERMINAL_CLAIM_READY_REASONS,
 )
 from .models import AdditionalPodMetadata
+from .claim_adoption import is_valid_dns_subdomain
 from .exceptions import SandboxClaimFailedError, SandboxMetadataError, SandboxNotFoundError, SandboxTemplateNotFoundError, SandboxWarmPoolNotFoundError
 from .utils import (
     construct_sandbox_claim_env_spec,
@@ -422,6 +423,10 @@ class AsyncK8sHelper:
 
     async def delete_sandbox_claim(self, name: str, namespace: str, *, expected_uid: str | None = None) -> None:
         """Deletes a SandboxClaim, optionally requiring a matching UID."""
+        # An empty or "." name would DELETE the collection URL and remove every
+        # claim in the namespace.
+        if not is_valid_dns_subdomain(name):
+            return
         await self._ensure_initialized()
 
         delete_kwargs: dict[str, Any] = {}
@@ -463,7 +468,10 @@ class AsyncK8sHelper:
             **request_options,
         ))
 
-    async def get_sandbox(self, name: str, namespace: str) -> dict[str, Any] | None:
+    async def get_sandbox(
+        self, name: str, namespace: str,
+        _request_timeout: float | tuple[float, float] | None = None,
+    ) -> dict[str, Any] | None:
         """Gets a Sandbox custom resource."""
         await self._ensure_initialized()
 
@@ -474,6 +482,7 @@ class AsyncK8sHelper:
                 namespace=namespace,
                 plural=SANDBOX_PLURAL_NAME,
                 name=name,
+                _request_timeout=_request_timeout,
             ))
         except client.ApiException as e:
             if e.status == 404:

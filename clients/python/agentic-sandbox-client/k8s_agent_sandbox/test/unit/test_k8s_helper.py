@@ -439,6 +439,16 @@ class TestK8sHelperDeleteSandboxClaim(unittest.TestCase):
         helper = K8sHelper()
         helper.delete_sandbox_claim("missing-claim", "default")
 
+    def test_delete_invalid_name_sends_no_request(self, mock_config, mock_api_cls, mock_core_cls):
+        mock_api = MagicMock()
+        mock_api_cls.return_value = mock_api
+
+        helper = K8sHelper()
+        for name in ("", ".", ".."):
+            helper.delete_sandbox_claim(name, "default")
+
+        mock_api.delete_namespaced_custom_object.assert_not_called()
+
     def test_delete_non_404_reraises(self, mock_config, mock_api_cls, mock_core_cls):
         mock_api = MagicMock()
         mock_api_cls.return_value = mock_api

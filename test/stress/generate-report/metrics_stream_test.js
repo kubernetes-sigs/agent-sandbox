@@ -112,6 +112,36 @@ test('blank, malformed, and truncated records do not discard valid samples', asy
     assertFixtureLog(await app.loadMetricsLog('metrics.jsonl', startMs));
 });
 
+test('indexing records the log time range in offset seconds', async () => {
+    const data = Buffer.from([
+        '{"ts":"2026-10-16T00:00:01.500Z","metric":"a","value":1}',
+        '{"ts":"2026-10-16T00:30:12.437Z","metric":"a","value":2}',
+        '{"ts":"2026-10-15T23:59:57.469Z","metric":"b","value":3}',
+        // A sample without a timestamp must not widen or poison the range.
+        '{"metric":"b","value":4}',
+    ].join('\n'));
+    const app = createExplorerContext();
+    const log = await app.indexMetricsStream(streamOf([data]), startMs);
+    assert.equal(log.tMin, -2.531);
+    assert.equal(log.tMax, 1812.437);
+});
+
+test('rates skip the intervals around a sample with an unparseable timestamp', async () => {
+    const data = Buffer.from([
+        '{"ts":"2026-10-16T00:00:00Z","metric":"a_total","value":0}',
+        '{"ts":"2026-10-16T00:00:10Z","metric":"a_total","value":10}',
+        // The indexer keeps this sample with a NaN offset.
+        '{"ts":"garbage","metric":"a_total","value":15}',
+        '{"ts":"2026-10-16T00:00:30Z","metric":"a_total","value":30}',
+        '{"ts":"2026-10-16T00:00:40Z","metric":"a_total","value":50}',
+    ].join('\n'));
+    const app = createExplorerContext();
+    const log = await app.indexMetricsStream(streamOf([data]), startMs);
+    const rate = app.rateSeries(log.series[0]);
+    assert.deepEqual([...rate.t], [5, 35]);
+    assert.deepEqual([...rate.v], [1, 2]);
+});
+
 test('network failures and corrupt gzip reject instead of returning a partial index', async () => {
     const failed = new ReadableStream({ start(controller) { controller.error(new Error('network failed')); } });
     for (const body of [failed, streamOf([Uint8Array.of(0x1f, 0x8b, 0xff)]), streamOf([gzipSync(bytes).subarray(0, -4)])]) {

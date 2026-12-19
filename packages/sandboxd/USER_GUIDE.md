@@ -122,8 +122,11 @@ explicitly as shown in [Agent Sandbox SDK access](#agent-sandbox-sdk-access).
 | `ResizeTTY` | Unary | Resize the pseudo-terminal window (`cols`, `rows`). |
 
 Errors surface as standard gRPC status codes (`NOT_FOUND` for unknown
-process IDs, `PERMISSION_DENIED` for a `cwd` escaping the sandbox root,
-`FAILED_PRECONDITION` for `ResizeTTY` on a process without a PTY).
+process IDs, `FAILED_PRECONDITION` for `ResizeTTY` on a process without a
+PTY). A `cwd` that escapes the sandbox root or that sandboxd lacks
+permission to access returns `PERMISSION_DENIED`. A `cwd` that is not a
+directory, contains a NUL byte, is too long, or loops through symbolic links
+returns `INVALID_ARGUMENT`.
 
 `exit_code` is the process's exit status, or `128+n` when signal `n` killed
 it (e.g. `137` for `SIGKILL`), as a shell reports it.
@@ -190,8 +193,9 @@ mode) also arrive as `ERROR` events, but the stream continues.
 
 Errors that prevent the watch from starting surface as standard gRPC
 status codes (`NOT_FOUND` for a non-existent path, `PERMISSION_DENIED`
-for a path escaping the sandbox root, `INVALID_ARGUMENT` for a
-non-directory path).
+for a path that escapes the sandbox root or that sandboxd lacks permission
+to access, `INVALID_ARGUMENT` for a non-directory path or one that contains
+a NUL byte, is too long, or loops through symbolic links).
 
 `FileWatcherService` is optional for compatible runtimes. The SDKs reject
 the call with `ErrUnsupportedByRuntime` (Go) / `RuntimeError` (Python) when
@@ -208,7 +212,7 @@ during iteration (TypeScript).
 | `GET` | `/v1/files/{path}` | File → raw bytes (`application/octet-stream`); directory → JSON `DirectoryListing`. Optional `type` query (`file` or `directory`, also on `HEAD`): `409` if the path is the other kind. `recursive=true` lists nested directories too, and `max_depth=N` limits how deep (entry names become paths relative to the listed directory). A recursive listing over 10000 entries fails with `400`. |
 | `GET` | `/v1/files/{path}?stat=true` | Metadata for one file or directory as a JSON `FileEntry`. |
 | `HEAD` | `/v1/files/{path}` | Existence/metadata probe without transferring the body. |
-| `PUT` | `/v1/files/{path}` | Atomic write (temp file + rename), auto-creates parents. Optional `mode` query (`^0[0-7]{3}$`, default `0644`). `append=true` adds to the end of the file instead (not atomic). `type=directory` creates a directory instead (body ignored, `parents=true` also creates missing parents, default mode `0755`). `If-None-Match: *` creates the file only if the path does not exist, else `412`. `extract=tar` unpacks a tar body, optionally gzipped, into the directory at the path (not atomic). Accepts raw bytes or `multipart/form-data` (`file` part). |
+| `PUT` | `/v1/files/{path}` | Atomic write (temp file + rename), auto-creates parents. Optional `mode` query (`^0[0-7]{3}$`, default `0644` for a new file, an existing file keeps its permission bits). `append=true` adds to the end of the file instead (not atomic). `type=directory` creates a directory instead (body ignored, `parents=true` also creates missing parents, default mode `0755`). `If-None-Match: *` creates the file only if the path does not exist, else `412`. `extract=tar` unpacks a tar body, optionally gzipped, into the directory at the path (not atomic). Accepts raw bytes or `multipart/form-data` (`file` part). |
 | `DELETE` | `/v1/files/{path}` | Remove a file or directory; `recursive=true` for `rm -rf` behavior; `409` on a non-empty directory otherwise. A symlink as the last path component is removed itself, not followed. |
 | `POST` | `/v1/files/{path}:move` | Rename or move to the required `destination` query path, auto-creating parents. `409` if the destination exists, except that `overwrite=true` replaces a file with a file. Directories are never replaced. A symlink as the last path component is moved or replaced itself, not followed. |
 | `POST` | `/v1/files/{path}:copy` | Same as `:move`, but copies. Directories are copied recursively, files keep their mode, and symlinks inside a directory are copied as links. |
@@ -218,10 +222,15 @@ during iteration (TypeScript).
 All `{path}` values are resolved against the sandbox root (`/workspace` by
 default) via symlink-aware sanitization; traversal attempts return
 `403 {"code":"PERMISSION_DENIED"}`.
-A write that finds the sandbox filesystem full (or its quota exhausted)
-returns `507 {"code":"RESOURCE_EXHAUSTED"}`, and a path or path component
-longer than the filesystem allows returns `400 {"code":"INVALID_ARGUMENT"}`; other
-unexpected filesystem errors return `500 {"code":"INTERNAL"}`.
+A write that finds the sandbox filesystem full, its quota exhausted, or a file
+size limit reached returns `507 {"code":"RESOURCE_EXHAUSTED"}`.
+A path that contains a NUL byte, is longer than the filesystem allows, or loops
+through symbolic links returns `400 {"code":"INVALID_ARGUMENT"}`.
+A write or delete on a read-only filesystem, such as a read-only volume mounted
+under the root, returns `403 {"code":"PERMISSION_DENIED"}`.
+A path that is in use returns `409 {"code":"CONFLICT"}`, for example when a
+request moves a mount point or appends to a running executable.
+Other filesystem errors return `500 {"code":"INTERNAL"}`.
 
 For example, `GET /v1/files/notes.txt?stat=true` returns:
 
@@ -317,7 +326,7 @@ Complete, runnable manifests for both (plus an end-to-end SDK client) live in
 | `--rest-port` | `8080` | Port for the REST API. |
 | `--root-dir` | `/workspace` | Sandbox root confining all file operations and working directories. Created if missing. |
 | `--metadata-env-prefix` | `SANDBOX_` | Env var prefix exposed on `/v1/metadata`. |
-| `--shutdown-timeout` | `10s` | Grace period for in-flight requests and child processes. |
+| `--shutdown-timeout` | `10s` | Maximum time for graceful shutdown. Child processes, including in-flight `Execute` commands, get SIGTERM at shutdown and SIGKILL after 2s or this timeout, whichever is shorter. |
 | `--http-idle-timeout` | `60s` | Close idle HTTP keep-alive connections after this duration. |
 | `--stream-chunk-size` | `4096` | Buffer size in bytes for streaming process stdout/stderr chunks. |
 | `--execute-default-time-limit` | `0` | Default unary execution time limit, as a Go duration such as `2s`. Zero leaves it unset. |
@@ -529,7 +538,7 @@ The client ServiceAccount needs `get` permission on the namespaced Sandbox,
 and the Sandbox NetworkPolicy must admit the client on both sandboxd ports.
 See the Python SDK README for the full synchronous and asynchronous examples.
 
-The Python gRPC path requires the `grpc` extra: `pip install k8s-agent-sandbox[grpc]`.
+The Python gRPC path requires the `grpc` extra: `pip install "k8s-agent-sandbox[grpc]"`.
 
 ## Security model
 

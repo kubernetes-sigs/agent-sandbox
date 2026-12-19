@@ -51,7 +51,9 @@ class AsyncFileWatcher:
         Yields :class:`~k8s_agent_sandbox.models.FileEvent` instances
         asynchronously. The iterator terminates when the underlying gRPC
         stream ends (server closes, client disconnects, or the watched
-        directory is removed).
+        directory is removed). Leaving the loop stops iteration, but cleanup
+        may be deferred. If you keep a reference to the generator or need
+        deterministic cleanup, use ``await gen.aclose()``.
 
         Args:
             path: Sandbox-relative directory path to watch. Defaults to
@@ -107,9 +109,9 @@ class AsyncFileWatcher:
 
             # For server-streaming RPCs, stub.WatchDir() returns the stream
             # immediately; gRPC errors surface during iteration, not at the
-            # call site. Wrap both to be safe.
+            # call site.
+            stream = stub.WatchDir(request)
             try:
-                stream = stub.WatchDir(request)
                 async for proto_event in stream:
                     yield FileEvent(
                         type=_event_type_name(proto_event.type),
@@ -129,6 +131,8 @@ class AsyncFileWatcher:
                 raise RuntimeError(
                     f"sandboxd file watcher service failed ({code}): {details}"
                 ) from e
+            finally:
+                stream.cancel()
         except Exception:
             if span.is_recording():
                 try:

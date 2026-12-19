@@ -16,13 +16,18 @@
 
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
+import _thread
 import functools
 import inspect
 import ipaddress
 import json
 import os
+import signal
+import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Literal, ParamSpec, TypeVar, cast
 
@@ -68,28 +73,42 @@ P = ParamSpec("P")
 R = TypeVar("R")
 
 
+_skip_latency_metric_var: ContextVar[bool] = ContextVar(
+    "skip_latency_metric", default=False
+)
+
+
+def skip_latency_metric() -> None:
+    """Suppress the latency sample of the current record_latency invocation only."""
+    _skip_latency_metric_var.set(True)
+
+
 def record_latency(metric: Any) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Decorator to measure and record execution latency to a Prometheus metric.
 
-    Does not record metrics if self._skip_latency_metric is set to True during execution.
+    Does not record metrics if skip_latency_metric() is called during execution.
+    Suppression is local to the invocation, so a concurrent call cannot suppress
+    another call's sample.
     """
     def decorator(func: Callable[P, R]) -> Callable[P, R]:
         @functools.wraps(func)
         def wrapper(self: Any, *args: P.args, **kwargs: P.kwargs) -> R:
-            self._skip_latency_metric = False
+            token = _skip_latency_metric_var.set(False)
             start_time = time.perf_counter()
             response = None
             try:
                 response = func(self, *args, **kwargs)
                 return response
             except Exception as e:
-                if not getattr(self, "_skip_latency_metric", False):
+                if not _skip_latency_metric_var.get():
                     status = "failure"
                     duration = (time.perf_counter() - start_time) * 1000.0
                     metric.labels(status=status).observe(duration)
                 raise
             finally:
-                if response is not None and not getattr(self, "_skip_latency_metric", False):
+                skip = _skip_latency_metric_var.get()
+                _skip_latency_metric_var.reset(token)
+                if response is not None and not skip:
                     duration = (time.perf_counter() - start_time) * 1000.0
                     status = "success" if getattr(response, "success", False) else "failure"
                     metric.labels(status=status).observe(duration)
@@ -399,3 +418,73 @@ async def async_kubectl_kubeconfig_args(api_client: Any | None) -> AsyncIterator
             break
     with _temporary_kubeconfig(api_client, authorization) as args:
         yield args
+
+
+# Total time SIGTERM cleanup may take, kept well inside the Kubernetes default 30 s grace period.
+_SIGTERM_CLEANUP_TIMEOUT_SECONDS = 10
+
+# Keyed by a token per registration, so a stale stop function cannot remove a later one.
+_sigterm_cleanups: dict[object, tuple[int, Callable[[], None]]] = {}
+
+
+def run_cleanup_on_sigterm(cleanup: Callable[[], None]) -> Callable[[], None]:
+    """Runs cleanup on SIGTERM, then terminates the process as SIGTERM normally would.
+
+    Returns a function that stops it, and the last one stopped restores the default
+    SIGTERM action. Registering the same cleanup again returns a no-op. Only the main
+    thread can install the handler. An existing SIGTERM handler or an ignored SIGTERM
+    is left alone.
+    """
+    if any(registered is cleanup for _, registered in _sigterm_cleanups.values()):
+        return lambda: None
+    token = object()
+    _sigterm_cleanups[token] = (os.getpid(), cleanup)
+    _swap_sigterm_handler(signal.SIG_DFL, _on_sigterm)
+
+    def stop() -> None:
+        _sigterm_cleanups.pop(token, None)
+        if not _sigterm_cleanups:
+            _swap_sigterm_handler(_on_sigterm, signal.SIG_DFL)
+
+    return stop
+
+
+def _swap_sigterm_handler(old: Any, new: Any) -> None:
+    # signal.signal() only works on the main thread.
+    if threading.current_thread() is threading.main_thread() and signal.getsignal(signal.SIGTERM) is old:
+        signal.signal(signal.SIGTERM, new)
+
+
+def _terminate(signum: int) -> None:
+    # raise_signal() signals the calling thread, so the default action ends the
+    # process before it returns, also when called from the timeout thread.
+    signal.raise_signal(signum)
+    # PID 1 does not get the default SIGTERM action, so exit explicitly.
+    os._exit(128 + signum)
+
+
+def _terminate_after_timeout(signum: int) -> None:
+    time.sleep(_SIGTERM_CLEANUP_TIMEOUT_SECONDS)
+    _terminate(signum)
+
+
+def _on_sigterm(signum: int, frame: Any) -> None:
+    # Clean up here rather than raising SystemExit: interpreter exit waits for
+    # non-daemon threads before atexit runs, so it may never get there.
+    signal.signal(signum, signal.SIG_DFL)
+    try:
+        # Ends the process if cleanup takes too long, for example on a stalled API server.
+        # Not threading.Timer, which can deadlock or never fire if the signal interrupted
+        # the main thread while it held one of threading's internal locks.
+        _thread.start_new_thread(_terminate_after_timeout, (signum,))
+        pid = os.getpid()
+        for owner, cleanup in list(_sigterm_cleanups.values()):
+            # A forked child must not delete sandboxes its parent still uses.
+            if owner == pid:
+                try:
+                    cleanup()
+                except Exception as e:
+                    if sys.stderr is not None:
+                        print(f"[agent-sandbox] Warning: SIGTERM cleanup failed: {e}", file=sys.stderr)
+    finally:
+        _terminate(signum)

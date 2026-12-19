@@ -13,7 +13,7 @@ All file operations are also available as async methods via `AsyncSandboxClient`
 ## Prerequisites
 
 - A running Kubernetes cluster with the [Agent Sandbox Controller]({{< ref "/docs/getting_started/overview" >}}) installed.
-- The [Sandbox Router](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/sandbox-router/README.md) deployed in your cluster.
+- The [Sandbox Router]({{< ref "/docs/getting_started/install_prerequisites" >}}) deployed in your cluster.
 - The [Python SDK]({{< ref "/docs/python-client" >}}) installed: `pip install k8s-agent-sandbox`.
 - A `SandboxWarmPool` named `python-sandbox-pool` (backed by a `SandboxTemplate`) applied to your cluster. The `SandboxTemplate` defines the pod spec (image, resources, probes, optional `runtimeClassName` for gVisor/Kata) used when a sandbox is created, and the `SandboxWarmPool` pre-warms instances of it. Both must exist in the target namespace before `create_sandbox(warmpool=...)` will succeed — otherwise the call returns a `NotFound` error.
 

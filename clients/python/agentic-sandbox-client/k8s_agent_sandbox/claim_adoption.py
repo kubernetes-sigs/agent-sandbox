@@ -26,14 +26,18 @@ _DNS1123_SUBDOMAIN_RE = re.compile(
 _DNS1123_SUBDOMAIN_MAX_LENGTH = 253
 
 
+def is_valid_dns_subdomain(name: str) -> bool:
+    """Reports whether name is a valid DNS-1123 subdomain."""
+    return (
+        isinstance(name, str)
+        and 0 < len(name) <= _DNS1123_SUBDOMAIN_MAX_LENGTH
+        and _DNS1123_SUBDOMAIN_RE.fullmatch(name) is not None
+    )
+
+
 def validate_claim_name(name: str) -> None:
     """Validates an explicit SandboxClaim name as a DNS-1123 subdomain."""
-    if (
-        not isinstance(name, str)
-        or not name
-        or len(name) > _DNS1123_SUBDOMAIN_MAX_LENGTH
-        or not _DNS1123_SUBDOMAIN_RE.fullmatch(name)
-    ):
+    if not is_valid_dns_subdomain(name):
         raise ValueError(
             f"Claim name '{name}' must be a valid DNS-1123 subdomain "
             "(lowercase alphanumerics, '-' and '.', starting and ending with an "

@@ -27,6 +27,7 @@ package controllers
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -40,6 +41,7 @@ import (
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	sandboxcontrollers "sigs.k8s.io/agent-sandbox/controllers"
 	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
+	asmetrics "sigs.k8s.io/agent-sandbox/internal/metrics"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -101,11 +103,18 @@ func (c *laggingClient) List(ctx context.Context, list client.ObjectList, opts .
 	return nil
 }
 
-// catchUp makes all previous creates cache-visible (the informer caught up).
-func (c *laggingClient) catchUp() {
+// catchUp makes all previous creates cache-visible (the informer caught up)
+// and returns the keys it revealed.
+func (c *laggingClient) catchUp() []types.NamespacedName {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	revealed := make([]types.NamespacedName, 0, len(c.hidden))
+	for key := range c.hidden {
+		namespace, name, _ := strings.Cut(key, "/")
+		revealed = append(revealed, types.NamespacedName{Namespace: namespace, Name: name})
+	}
 	c.hidden = map[string]struct{}{}
+	return revealed
 }
 
 func (c *laggingClient) createCount() int {
@@ -185,6 +194,52 @@ func TestReconcilePool_NoOverCreationWithStaleCache(t *testing.T) {
 	}
 	require.Equal(t, int(replicas), lc.createCount(), "steady state must not create more sandboxes")
 	require.Equal(t, replicas, warmPool.Status.Replicas)
+}
+
+// TestReconcilePool_AddEventBetweenListAndGateDoesNotDuplicateCreate: the add
+// event for one pass's create lands between the next pass's List and its
+// expectations gate, so the gate reads satisfied while the List still lacks
+// the new member.
+func TestReconcilePool_AddEventBetweenListAndGateDoesNotDuplicateCreate(t *testing.T) {
+	const replicas = int32(1)
+	warmPool, template := newOverCreationFixture(replicas)
+	scheme := newTestScheme()
+	lc := newLaggingClient(newFakeClient(scheme, template, warmPool))
+
+	var h *warmPoolSandboxEventHandler
+	// The List hook returns the lagging snapshot (own creates hidden), then
+	// lets the informer catch up and deliver those creates' add events through
+	// the real handler before reconcilePool reaches its gate.
+	c := interceptor.NewClient(lc, interceptor.Funcs{
+		List: func(ctx context.Context, inner client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := inner.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			for _, key := range lc.catchUp() {
+				sb := &sandboxv1beta1.Sandbox{}
+				if err := inner.Get(ctx, key, sb); err != nil {
+					return err
+				}
+				h.Create(ctx, event.CreateEvent{Object: sb}, nil)
+			}
+			return nil
+		},
+	})
+	r := SandboxWarmPoolReconciler{Client: c, Scheme: scheme, MaxBatchSize: sandboxCreateDeleteMaxBatchSize}
+	h = &warmPoolSandboxEventHandler{EventHandler: handler.Funcs{}, expectations: r.exp()}
+	ctx := context.Background()
+
+	// Pass 1: empty pool, one create.
+	_, err := r.reconcilePool(ctx, warmPool)
+	require.NoError(t, err)
+	require.Equal(t, 1, lc.createCount())
+
+	// Pass 2: the List misses the new member, and its add event lands right
+	// after the List.
+	_, err = r.reconcilePool(ctx, warmPool)
+	require.NoError(t, err)
+	require.Equal(t, int(replicas), lc.createCount(),
+		"a pass whose List predates the add event must not create again")
 }
 
 // TestReconcilePool_NoOverCreationConcurrent asserts the create gate is
@@ -514,6 +569,118 @@ func TestReconcilePool_FailedMemberMutationKeepsPopulation(t *testing.T) {
 				"only owned active members may count in status.replicas")
 			require.Equal(t, tc.wantReadyReplicas, updated.Status.ReadyReplicas,
 				"only owned active members may count in status.readyReplicas")
+		})
+	}
+}
+
+func TestReconcilePool_RoutingConflictDoesNotEvictReadyMember(t *testing.T) {
+	for _, kind := range []string{"service", "pod"} {
+		t.Run(kind, func(t *testing.T) {
+			template := createTemplate("default")
+			template.Spec.Service = new(true)
+			pool := &extensionsv1beta1.SandboxWarmPool{
+				ObjectMeta: metav1.ObjectMeta{Name: "conflict-pool", Namespace: "default", UID: "pool-uid"},
+				Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+					Replicas: new(int32(1)), TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: template.Name},
+				},
+			}
+			sb := createPoolSandbox(pool.Name, pool.Namespace, sandboxcontrollers.NameHash(pool.Name), template, "-old")
+			sb.UID = "sandbox-uid"
+			sb.Spec.Service = new(true)
+			sb.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour))
+			sb.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: extensionsv1beta1.GroupVersion.String(), Kind: "SandboxWarmPool",
+				Name: pool.Name, UID: pool.UID, Controller: new(true),
+			}}
+			sb.Status.Conditions = []metav1.Condition{
+				{Type: "Ready", Status: metav1.ConditionTrue, Reason: sandboxv1beta1.SandboxReasonDependenciesReady,
+					LastTransitionTime: sb.CreationTimestamp},
+				{Type: "PodScheduled", Status: metav1.ConditionTrue, Reason: sandboxv1beta1.SandboxReasonPodScheduled,
+					LastTransitionTime: sb.CreationTimestamp},
+			}
+			owner := metav1.OwnerReference{
+				APIVersion: sandboxv1beta1.GroupVersion.String(), Kind: "Sandbox",
+				Name: sb.Name, UID: sb.UID, Controller: new(true),
+			}
+			hash := sandboxcontrollers.NameHash(sb.Name)
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: sb.Name, Namespace: sb.Namespace, UID: "pod-uid",
+					Labels: map[string]string{sandboxv1beta1.SandboxNameHashLabel: hash}, OwnerReferences: []metav1.OwnerReference{owner},
+				},
+				Spec: corev1.PodSpec{NodeName: "node-1", Containers: []corev1.Container{{Name: "test-container", Image: "test-image"}}},
+				Status: corev1.PodStatus{
+					Phase: corev1.PodRunning, PodIPs: []corev1.PodIP{{IP: "10.0.0.9"}},
+					Conditions: []corev1.PodCondition{
+						{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+						{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+					},
+				},
+			}
+			service := &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: sb.Name, Namespace: sb.Namespace, OwnerReferences: []metav1.OwnerReference{owner}},
+				Spec:       corev1.ServiceSpec{ClusterIP: corev1.ClusterIPNone, Selector: map[string]string{sandboxv1beta1.SandboxNameHashLabel: hash}},
+			}
+			scheme := newTestScheme()
+			cl := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&sandboxv1beta1.Sandbox{}, &extensionsv1beta1.SandboxWarmPool{}).
+				WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
+				WithIndex(&corev1.Pod{}, ".metadata.labels["+sandboxv1beta1.SandboxNameHashLabel+"]", func(obj client.Object) []string {
+					return []string{obj.GetLabels()[sandboxv1beta1.SandboxNameHashLabel]}
+				}).
+				WithObjects(template, pool, sb, pod, service).Build()
+			var cachedPod *corev1.Pod
+			var cachedService *corev1.Service
+			stale := false
+			cachedClient := interceptor.NewClient(cl, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					switch obj := obj.(type) {
+					case *corev1.Pod:
+						if stale && kind == "pod" {
+							cachedPod.DeepCopyInto(obj)
+							return nil
+						}
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						cachedPod = obj.DeepCopy()
+						return nil
+					case *corev1.Service:
+						if stale && kind == "service" {
+							cachedService.DeepCopyInto(obj)
+							return nil
+						}
+						if err := c.Get(ctx, key, obj, opts...); err != nil {
+							return err
+						}
+						cachedService = obj.DeepCopy()
+						return nil
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			core := sandboxcontrollers.SandboxReconciler{
+				Client: cachedClient, Scheme: scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local",
+			}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+			_, err := core.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			before := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, before))
+			stale = true
+			warm := SandboxWarmPoolReconciler{
+				Client: cl, Scheme: scheme, MaxBatchSize: 1, Recorder: events.NewFakeRecorder(20),
+			}
+			for range 3 {
+				_, err = core.Reconcile(t.Context(), req)
+				require.True(t, k8serrors.IsConflict(err), "stale routing write must retry: %v", err)
+				_, err = warm.reconcilePool(t.Context(), pool)
+				require.NoError(t, err)
+				after := &sandboxv1beta1.Sandbox{}
+				require.NoError(t, cl.Get(t.Context(), req.NamespacedName, after), "routing conflict must not cause stuck-member deletion")
+				require.Equal(t, before.Status, after.Status)
+				require.Equal(t, int32(1), pool.Status.ReadyReplicas)
+			}
 		})
 	}
 }

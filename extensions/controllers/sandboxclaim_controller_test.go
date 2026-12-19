@@ -974,9 +974,9 @@ func TestSandboxClaimReconcile(t *testing.T) {
 			claimToReconcile: claimWithEnvOverrideNotAllowed,
 			existingObjects:  []client.Object{templateWithEnvAllowed, warmPoolWithEnvAllowed},
 			expectSandbox:    false,
-			expectError:      true,
+			expectError:      false,
 			expectedCondition: metav1.Condition{
-				Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: "ReconcilerError", Message: "Error seen: environment variable override is not allowed by the template policy for variable \"EXISTING_VAR\"",
+				Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: "EnvVarsInjectionRejected", Message: "environment variable injection rejected: environment variable override is not allowed by the template policy for variable \"EXISTING_VAR\"",
 			},
 		},
 		{
@@ -1093,9 +1093,9 @@ func TestSandboxClaimReconcile(t *testing.T) {
 			claimToReconcile: claimTargetInvalid,
 			existingObjects:  []client.Object{templateMultiContainer, warmPoolMultiContainer},
 			expectSandbox:    false,
-			expectError:      true,
+			expectError:      false,
 			expectedCondition: metav1.Condition{
-				Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: "ReconcilerError", Message: "Error seen: target container \"does-not-exist\" not found in template for environment variable \"INVALID_ENV\"",
+				Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionFalse, Reason: "EnvVarsInjectionRejected", Message: "environment variable injection rejected: target container \"does-not-exist\" not found in template for environment variable \"INVALID_ENV\"",
 			},
 		},
 		{
@@ -1666,6 +1666,54 @@ func TestSandboxClaimCleanupPolicy(t *testing.T) {
 	}
 }
 
+// TestSandboxClaimExpiredCleanupFailureBacksOff checks that a failed Sandbox
+// delete on an expired Retain claim keeps the ClaimExpired reason and returns
+// the error, so the workqueue backs off instead of requeueing every millisecond.
+func TestSandboxClaimExpiredCleanupFailureBacksOff(t *testing.T) {
+	scheme := newScheme(t)
+	past := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "expired-claim", Namespace: "default", UID: "expired-claim"},
+		Spec: extensionsv1beta1.SandboxClaimSpec{
+			WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "pool"},
+			Lifecycle:   &extensionsv1beta1.Lifecycle{ShutdownPolicy: extensionsv1beta1.ShutdownPolicyRetain, ShutdownTime: &past},
+		},
+		Status: extensionsv1beta1.SandboxClaimStatus{Conditions: []metav1.Condition{{
+			Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionFalse,
+			Reason: extensionsv1beta1.ClaimExpiredReason,
+		}}},
+	}
+	sandbox := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: claim.Name, Namespace: claim.Namespace,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(claim, extensionsv1beta1.GroupVersion.WithKind(extensionsv1beta1.SandboxClaimKind))},
+		},
+	}
+	denied := k8errors.NewForbidden(schema.GroupResource{Resource: "sandboxes"}, sandbox.Name, errors.New("denied"))
+	c := interceptor.NewClient(
+		fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim, sandbox).WithStatusSubresource(claim).Build(),
+		interceptor.Funcs{Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error {
+			return denied
+		}},
+	)
+	recorder := events.NewFakeRecorder(10)
+	r := &SandboxClaimReconciler{Client: c, Scheme: scheme, Recorder: recorder, Tracer: asmetrics.NewNoOp(), WarmSandboxQueue: queue.NewSimpleSandboxQueue()}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+
+	for range 3 {
+		res, err := r.Reconcile(context.Background(), req)
+		require.ErrorIs(t, err, denied)
+		require.Zero(t, res.RequeueAfter)
+
+		var got extensionsv1beta1.SandboxClaim
+		require.NoError(t, c.Get(context.Background(), req.NamespacedName, &got))
+		ready := meta.FindStatusCondition(got.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+		require.NotNil(t, ready)
+		require.Equal(t, extensionsv1beta1.ClaimExpiredReason, ready.Reason)
+	}
+	require.Empty(t, recorder.Events)
+}
+
 func TestSandboxClaimMirrorsFinishedConditionAndSchedulesTTL(t *testing.T) {
 	scheme := newScheme(t)
 	ttl := int32(120)
@@ -2161,6 +2209,270 @@ func TestCreateSandboxPropagatesVolumeClaimTemplates(t *testing.T) {
 // fixtures to mark "backing Pod exists and is networked".
 const testNetworkedPodIP = "10.244.0.5"
 
+func TestCreateSandboxPropagatesPersistentVolumeClaimRetentionPolicy(t *testing.T) {
+	scheme := newScheme(t)
+	claimName := "pvc-retention-claim"
+
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default", UID: types.UID(claimName)},
+		Spec: extensionsv1beta1.SandboxClaimSpec{
+			WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "pvc-retention-warmpool"},
+		},
+	}
+
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-retention-warmpool", Namespace: "default"},
+		Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: "pvc-retention-template"}},
+	}
+
+	template := &extensionsv1beta1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "pvc-retention-template", Namespace: "default"},
+		Spec: extensionsv1beta1.SandboxTemplateSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+				PodTemplate: sandboxv1beta1.PodTemplate{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "app", Image: "test"}},
+					},
+				},
+				PersistentVolumeClaimRetentionPolicy: &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
+					WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
+				},
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(claim, template, warmPool).
+		WithStatusSubresource(claim).Build()
+
+	reconciler := &SandboxClaimReconciler{
+		Client:           fakeClient,
+		Scheme:           scheme,
+		Recorder:         events.NewFakeRecorder(10),
+		Tracer:           asmetrics.NewNoOp(),
+		WarmSandboxQueue: queue.NewSimpleSandboxQueue(),
+	}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: claimName, Namespace: "default"}}
+	_, err := reconciler.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	sandbox := &sandboxv1beta1.Sandbox{}
+	err = fakeClient.Get(context.Background(), types.NamespacedName{Name: claimName, Namespace: "default"}, sandbox)
+	require.NoError(t, err)
+	require.NotNil(t, sandbox.Spec.PersistentVolumeClaimRetentionPolicy)
+	require.Equal(t, sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain, sandbox.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted)
+}
+
+// TestReconcileActiveKeepsClaimedSandboxPersistentVolumeClaimRetentionPolicy
+// pins that a template edit doesn't change the retention policy of a Sandbox
+// the claim already holds.
+func TestReconcileActiveKeepsClaimedSandboxPersistentVolumeClaimRetentionPolicy(t *testing.T) {
+	scheme := newScheme(t)
+
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "existing-retention-claim", Namespace: "default", UID: "claim-uid"},
+		Spec: extensionsv1beta1.SandboxClaimSpec{
+			WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "existing-retention-warmpool"},
+		},
+	}
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "existing-retention-warmpool", Namespace: "default"},
+		Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: "existing-retention-template"}},
+	}
+	template := &extensionsv1beta1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "existing-retention-template", Namespace: "default"},
+		Spec: extensionsv1beta1.SandboxTemplateSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+				PodTemplate: sandboxv1beta1.PodTemplate{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "app", Image: "new-template-image"}},
+					},
+				},
+				PersistentVolumeClaimRetentionPolicy: &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
+					WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyDelete,
+				},
+			},
+		},
+	}
+	existingSandbox := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      claim.Name,
+			Namespace: claim.Namespace,
+			Labels: map[string]string{
+				sandboxTemplateRefHash: SandboxTemplateRefHash(template.Name),
+			},
+			Annotations: map[string]string{
+				sandboxv1beta1.SandboxTemplateRefAnnotation: template.Name,
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: extensionsv1beta1.GroupVersion.String(),
+				Kind:       "SandboxClaim",
+				Name:       claim.Name,
+				UID:        claim.UID,
+				Controller: new(true),
+			}},
+		},
+		Spec: sandboxv1beta1.SandboxSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+				PodTemplate: sandboxv1beta1.PodTemplate{
+					ObjectMeta: sandboxv1beta1.PodMetadata{
+						Labels: map[string]string{
+							extensionsv1beta1.SandboxIDLabel: string(claim.UID),
+							sandboxTemplateRefHash:           SandboxTemplateRefHash(template.Name),
+						},
+					},
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "app", Image: "old-running-image"}},
+					},
+				},
+				PersistentVolumeClaimRetentionPolicy: &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
+					WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
+				},
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(claim, warmPool, template, existingSandbox).
+		WithStatusSubresource(claim).
+		Build()
+
+	reconciler := &SandboxClaimReconciler{
+		Client:           fakeClient,
+		Scheme:           scheme,
+		Recorder:         events.NewFakeRecorder(10),
+		Tracer:           asmetrics.NewNoOp(),
+		WarmSandboxQueue: queue.NewSimpleSandboxQueue(),
+	}
+
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+	_, err := reconciler.Reconcile(context.Background(), req)
+	require.NoError(t, err)
+
+	updated := &sandboxv1beta1.Sandbox{}
+	err = fakeClient.Get(context.Background(), types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}, updated)
+	require.NoError(t, err)
+	require.NotNil(t, updated.Spec.PersistentVolumeClaimRetentionPolicy)
+	require.Equal(t, sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain, updated.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted)
+}
+
+// TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy covers the
+// handover of a warm-pool member. The pool creates members without a policy;
+// the cases that set one cover a member that carries a policy all the same.
+func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) {
+	retain := sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain
+	del := sandboxv1beta1.PersistentVolumeClaimRetentionPolicyDelete
+	for _, tc := range []struct {
+		name           string
+		templateExists bool
+		templatePolicy sandboxv1beta1.PersistentVolumeClaimRetentionPolicyType
+		memberPolicy   sandboxv1beta1.PersistentVolumeClaimRetentionPolicyType
+		want           sandboxv1beta1.PersistentVolumeClaimRetentionPolicyType
+		wantWarning    bool
+	}{
+		{name: "applies the template's Retain to a member without a policy", templateExists: true, templatePolicy: retain, want: retain},
+		{name: "applies the template's Delete to a member without a policy", templateExists: true, templatePolicy: del, want: del},
+		{name: "replaces a policy the member carries with the template's", templateExists: true, templatePolicy: del, memberPolicy: retain, want: del},
+		{name: "falls back to Retain without the template", want: retain, wantWarning: true},
+		{name: "no warning when the member already retains", memberPolicy: retain, want: retain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newScheme(t)
+			poolName := "retention-pool"
+			warmPoolUID := types.UID("retention-pool-uid")
+			template := &extensionsv1beta1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "retention-template", Namespace: "default"},
+				Spec: extensionsv1beta1.SandboxTemplateSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+					PodTemplate: sandboxv1beta1.PodTemplate{Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "app", Image: "app-image"}},
+					}},
+					PersistentVolumeClaimRetentionPolicy: &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{WhenDeleted: tc.templatePolicy},
+				}},
+			}
+			warmPool := &extensionsv1beta1.SandboxWarmPool{
+				ObjectMeta: metav1.ObjectMeta{Name: poolName, Namespace: "default", UID: warmPoolUID},
+				Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: template.Name}},
+			}
+			claim := &extensionsv1beta1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "retention-claim", Namespace: "default", UID: "retention-claim-uid"},
+				Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: poolName}},
+			}
+			member := &sandboxv1beta1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "retention-pool-member",
+					Namespace: "default",
+					Labels: map[string]string{
+						warmPoolSandboxLabel:   sandboxcontrollers.NameHash(poolName),
+						sandboxTemplateRefHash: SandboxTemplateRefHash(template.Name),
+					},
+					OwnerReferences: []metav1.OwnerReference{{
+						APIVersion: extensionsv1beta1.GroupVersion.String(),
+						Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+						Name:       poolName,
+						UID:        warmPoolUID,
+						Controller: new(true),
+					}},
+				},
+				Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+					PodTemplate: sandboxv1beta1.PodTemplate{Spec: corev1.PodSpec{
+						Containers: []corev1.Container{{Name: "app", Image: "app-image"}},
+					}},
+				}},
+				Status: sandboxv1beta1.SandboxStatus{
+					Conditions: []metav1.Condition{{
+						Type:   string(sandboxv1beta1.SandboxConditionReady),
+						Status: metav1.ConditionTrue,
+						Reason: "DependenciesReady",
+					}},
+					PodIPs: []string{testNetworkedPodIP},
+				},
+			}
+
+			if tc.memberPolicy != "" {
+				member.Spec.PersistentVolumeClaimRetentionPolicy = &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{WhenDeleted: tc.memberPolicy}
+			}
+
+			objects := []client.Object{claim, warmPool, member}
+			if tc.templateExists {
+				objects = append(objects, template)
+			}
+			fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+				WithObjects(objects...).
+				WithStatusSubresource(claim).
+				Build()
+			warmQueue := queue.NewSimpleSandboxQueue()
+			warmQueue.Add(queue.GetNamespacedWarmPoolName("default", poolName), queue.SandboxKey{Namespace: "default", Name: member.Name})
+			recorder := events.NewFakeRecorder(10)
+			reconciler := &SandboxClaimReconciler{
+				Client:           fakeClient,
+				Scheme:           scheme,
+				Recorder:         recorder,
+				Tracer:           asmetrics.NewNoOp(),
+				WarmSandboxQueue: warmQueue,
+			}
+
+			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+			_, err := reconciler.Reconcile(context.Background(), req)
+			require.NoError(t, err)
+
+			adopted := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, fakeClient.Get(context.Background(), types.NamespacedName{Name: member.Name, Namespace: "default"}, adopted))
+			require.True(t, metav1.IsControlledBy(adopted, claim), "the warm-pool member should have been handed to the claim")
+			require.NotNil(t, adopted.Spec.PersistentVolumeClaimRetentionPolicy)
+			require.Equal(t, tc.want, adopted.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted)
+
+			var warned bool
+			for len(recorder.Events) > 0 {
+				if e := <-recorder.Events; strings.Contains(e, "PVCsRetainedWithoutTemplate") {
+					warned = strings.HasPrefix(e, corev1.EventTypeWarning)
+				}
+			}
+			require.Equal(t, tc.wantWarning, warned)
+		})
+	}
+}
+
 func TestSandboxClaimSandboxAdoption(t *testing.T) {
 	template := &extensionsv1beta1.SandboxTemplate{
 		ObjectMeta: metav1.ObjectMeta{
@@ -2643,6 +2955,31 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 			},
 			expectSandboxAdoption:   true,
 			expectedAdoptedSandbox:  "prelabel-recreate",
+			expectNewSandboxCreated: false,
+		},
+		{
+			// A pool member doesn't carry the template's PVC retention policy. A
+			// policy-only template edit changes the blueprint hash but leaves the
+			// member current, so the claim must adopt it rather than cold-start.
+			name:             "adopts candidate under Recreate after a policy-only template edit",
+			warmPoolStrategy: recreateStrategy,
+			existingObjects: []client.Object{
+				func() client.Object {
+					edited := template.DeepCopy()
+					edited.Spec.PersistentVolumeClaimRetentionPolicy = &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
+						WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
+					}
+					return edited
+				}(),
+				claim,
+				func() client.Object {
+					sb := withBlueprintHash(createWarmPoolSandbox("policy-edit-recreate", metav1.Now(), true), "pre-edit-hash")
+					ApplySandboxSecureDefaults(template, &sb.Spec.PodTemplate.Spec)
+					return sb
+				}(),
+			},
+			expectSandboxAdoption:   true,
+			expectedAdoptedSandbox:  "policy-edit-recreate",
 			expectNewSandboxCreated: false,
 		},
 		{
@@ -3495,6 +3832,33 @@ func TestRecordCreationLatencyMetric(t *testing.T) {
 			setupReconciler: func(r *SandboxClaimReconciler) {
 				key := types.NamespacedName{Name: "stored-time", Namespace: "default"}
 				r.observedTimes.Store(key, observedTimeEntry{timestamp: time.Now().Add(-5 * time.Second), uid: "uid-stored-time"})
+			},
+		},
+		{
+			name: "records controller latency from observedTimes when observability annotations are disabled",
+			claim: &extensionsv1beta1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:              "unpersisted-time",
+					Namespace:         "default",
+					UID:               "uid-unpersisted-time",
+					CreationTimestamp: pastTime,
+					Annotations: map[string]string{
+						asmetrics.WebhookAnnotation: time.Now().Add(-5 * time.Second).Format(time.RFC3339Nano),
+					},
+				},
+				Spec: extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-warmpool"}},
+				Status: extensionsv1beta1.SandboxClaimStatus{
+					Conditions: []metav1.Condition{{Type: string(sandboxv1beta1.SandboxConditionReady), Status: metav1.ConditionTrue}},
+				},
+			},
+			oldStatus:                      &extensionsv1beta1.SandboxClaimStatus{},
+			expectedObservations:           1,
+			expectedControllerObservations: 1,
+			expectedAnnotation:             true,
+			setupReconciler: func(r *SandboxClaimReconciler) {
+				r.DisableObservabilityAnnotations = true
+				key := types.NamespacedName{Name: "unpersisted-time", Namespace: "default"}
+				r.observedTimes.Store(key, observedTimeEntry{timestamp: time.Now().Add(-5 * time.Second), uid: "uid-unpersisted-time"})
 			},
 		},
 		{
@@ -8322,6 +8686,155 @@ func newPoolCandidateSandbox(name string) *sandboxv1beta1.Sandbox {
 	}
 }
 
+func TestSandboxClaimMetadataConflict(t *testing.T) {
+	const key = "sandbox.users.io/profile"
+	const assigned = extensionsv1beta1.AssignedSandboxNameAnnotation
+	for _, tc := range []struct {
+		name                  string
+		warm                  bool
+		pending               bool
+		changeClaimOnConflict bool
+	}{
+		{name: "cold path label conflict"},
+		{name: "fresh warm adoption", warm: true},
+		{name: "pending warm adoption", warm: true, pending: true},
+		{name: "claim changes during assignment write", warm: true, changeClaimOnConflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			scheme := newScheme(t)
+			claim, template, pool, _ := newOptimisticLockTestObjects()
+			candidate := newPoolCandidateSandbox("pool-sb-1")
+			claim.Annotations = nil
+			if tc.pending {
+				claim.Annotations = map[string]string{assigned: candidate.Name}
+			}
+			if !tc.warm {
+				template.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{key: "template"}
+				claim.Spec.AdditionalPodMetadata.Labels = map[string]string{key: "different"}
+			} else {
+				template.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{key: "template"}
+				claim.Spec.AdditionalPodMetadata.Annotations = map[string]string{key: "different"}
+				if tc.changeClaimOnConflict {
+					claim.Spec.AdditionalPodMetadata.Annotations[key] = "template"
+				}
+			}
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+			objects := []client.Object{claim, template, pool}
+			warmQueue := queue.NewSimpleSandboxQueue()
+			if tc.warm {
+				objects = append(objects, candidate)
+				warmQueue.Add(queue.GetNamespacedWarmPoolName(pool.Namespace, pool.Name),
+					queue.SandboxKey{Namespace: candidate.Namespace, Name: candidate.Name})
+			}
+			rawClient := fake.NewClientBuilder().
+				WithScheme(scheme).
+				WithObjects(objects...).
+				WithStatusSubresource(claim).
+				Build()
+
+			assignmentWrites := 0
+			cachedClient := interceptor.NewClient(rawClient, interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if updated, ok := obj.(*extensionsv1beta1.SandboxClaim); ok && updated.Annotations[assigned] == candidate.Name {
+						assignmentWrites++
+						if tc.changeClaimOnConflict && assignmentWrites == 1 {
+							// Race the assignment with a spec edit. The stale update will get a 409.
+							var fresh extensionsv1beta1.SandboxClaim
+							require.NoError(t, c.Get(ctx, req.NamespacedName, &fresh))
+							fresh.Spec.AdditionalPodMetadata.Annotations[key] = "different"
+							fresh.Generation++
+							require.NoError(t, c.Update(ctx, &fresh))
+						}
+					}
+					return c.Update(ctx, obj, opts...)
+				},
+			})
+			reconciler := &SandboxClaimReconciler{
+				Client: cachedClient, APIReader: rawClient, Scheme: scheme,
+				WarmSandboxQueue: warmQueue, Tracer: asmetrics.NewNoOp(),
+			}
+			result, err := reconciler.Reconcile(ctx, req)
+			if tc.changeClaimOnConflict {
+				require.NoError(t, err)
+				require.Equal(t, 1, assignmentWrites)
+				// The spec update enqueues the new generation.
+				result, err = reconciler.Reconcile(ctx, req)
+			} else {
+				require.Zero(t, assignmentWrites)
+			}
+			require.NoError(t, err)
+			require.True(t, result.IsZero())
+			var actual extensionsv1beta1.SandboxClaim
+			require.NoError(t, rawClient.Get(ctx, req.NamespacedName, &actual))
+			require.Empty(t, actual.Status.SandboxStatus.Name)
+			if tc.pending {
+				require.Equal(t, candidate.Name, actual.Annotations[assigned])
+			} else {
+				require.NotContains(t, actual.Annotations, assigned)
+			}
+			ready := meta.FindStatusCondition(actual.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			require.Equal(t, metav1.ConditionFalse, ready.Status)
+			require.Equal(t, "InvalidMetadata", ready.Reason)
+			require.Contains(t, ready.Message, key)
+
+			var sandboxes sandboxv1beta1.SandboxList
+			require.NoError(t, rawClient.List(ctx, &sandboxes, client.InNamespace(claim.Namespace)))
+			if tc.warm {
+				require.Len(t, sandboxes.Items, 1)
+				require.True(t, metav1.IsControlledBy(&sandboxes.Items[0], pool))
+				// Fixing the Claim lets it adopt the same candidate.
+				actual.Spec.AdditionalPodMetadata.Annotations[key] = "template"
+				require.NoError(t, rawClient.Update(ctx, &actual))
+				_, err := reconciler.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, rawClient.Get(ctx, req.NamespacedName, &actual))
+				require.Equal(t, candidate.Name, actual.Status.SandboxStatus.Name)
+			} else {
+				require.Empty(t, sandboxes.Items)
+			}
+		})
+	}
+}
+
+func TestSandboxClaimAdoptionMetadataWithoutTemplate(t *testing.T) {
+	const key = "sandbox.users.io/profile"
+	const assigned = extensionsv1beta1.AssignedSandboxNameAnnotation
+	ctx := context.Background()
+	scheme := newScheme(t)
+	claim, template, pool, _ := newOptimisticLockTestObjects()
+	candidate := newPoolCandidateSandbox(claim.Annotations[assigned])
+	candidate.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{key: "old"}
+	claim.Spec.AdditionalPodMetadata.Labels = map[string]string{key: "new"}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(claim).
+		WithObjects(claim, pool, candidate).Build()
+	r := &SandboxClaimReconciler{
+		Client: c, APIReader: c, Scheme: scheme,
+		WarmSandboxQueue: queue.NewSimpleSandboxQueue(), Tracer: asmetrics.NewNoOp(),
+	}
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+	result, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.Positive(t, result.RequeueAfter)
+
+	var actual extensionsv1beta1.SandboxClaim
+	require.NoError(t, c.Get(ctx, req.NamespacedName, &actual))
+	ready := meta.FindStatusCondition(actual.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, "TemplateNotFound", ready.Reason)
+	require.Equal(t, candidate.Name, actual.Annotations[assigned])
+
+	// The pending adoption can finish once the template allows the requested value.
+	template.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{key: "new"}
+	require.NoError(t, c.Create(ctx, template))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, req.NamespacedName, &actual))
+	require.Equal(t, candidate.Name, actual.Status.SandboxStatus.Name)
+}
+
 // TestSandboxClaimAdoptionCompletionConflictDoesNotSwitchCandidates pins the
 // no-flip invariant: a 409 on the adoption patch is resolved on the SAME
 // candidate, never by switching to the next one mid-pass (measured: stale
@@ -9617,4 +10130,292 @@ func TestCreateSandboxAlreadyExistsAuthoritativeReadFailure(t *testing.T) {
 	result, reconcileErr := reconciler.Reconcile(context.Background(), req)
 	require.NoError(t, reconcileErr, "sentinel should be converted to nil error")
 	require.Equal(t, cacheLagRequeueDelay, result.RequeueAfter, "expected bounded requeue delay when the authoritative read fails")
+}
+
+// TestSandboxClaimReplacesDeletedSandbox: status still names a deleted
+// cold-created Sandbox and no warm member is available. The claim must clear
+// the stale binding (including serviceFQDN) and create a replacement instead
+// of staying Ready with the dead Sandbox's values.
+func TestSandboxClaimReplacesDeletedSandbox(t *testing.T) {
+	scheme := newScheme(t)
+	template := &extensionsv1beta1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
+		Spec: extensionsv1beta1.SandboxTemplateSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container", Image: "test-image"}}},
+		}}},
+	}
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-warmpool", Namespace: "default"},
+		Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: "test-template"}},
+	}
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "claim-uid"},
+		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-warmpool"}},
+		Status: extensionsv1beta1.SandboxClaimStatus{
+			SandboxStatus: extensionsv1beta1.SandboxStatus{
+				Name:        "test-claim",
+				PodIPs:      []string{"10.0.0.1"},
+				ServiceFQDN: "test-claim.default.svc.cluster.local",
+			},
+			Conditions: []metav1.Condition{{
+				Type:               string(sandboxv1beta1.SandboxConditionReady),
+				Status:             metav1.ConditionTrue,
+				Reason:             "SandboxReady",
+				LastTransitionTime: metav1.Now(),
+			}},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(template, warmPool, claim).
+		WithStatusSubresource(claim).
+		Build()
+	reconciler := &SandboxClaimReconciler{
+		Client:           fakeClient,
+		Scheme:           scheme,
+		WarmSandboxQueue: queue.NewSimpleSandboxQueue(),
+		Recorder:         events.NewFakeRecorder(10),
+		Tracer:           asmetrics.NewNoOp(),
+	}
+
+	ctx := context.Background()
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: "default"}}
+	_, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	var sandbox sandboxv1beta1.Sandbox
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "test-claim"}, &sandbox),
+		"expected a replacement Sandbox for the deleted one")
+
+	var updated extensionsv1beta1.SandboxClaim
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &updated))
+	require.Equal(t, "test-claim", updated.Status.SandboxStatus.Name)
+	require.Empty(t, updated.Status.SandboxStatus.ServiceFQDN, "stale serviceFQDN must not survive the deleted Sandbox")
+	require.Empty(t, updated.Status.SandboxStatus.PodIPs, "stale podIPs must not survive the deleted Sandbox")
+
+	ready := meta.FindStatusCondition(updated.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, metav1.ConditionFalse, ready.Status, "claim must not stay Ready=True for a deleted Sandbox")
+}
+
+// TestSandboxClaimReplacesDeletedAdoptedSandbox: adopted binding recorded in
+// both the assigned-sandbox annotation and status. After that Sandbox is
+// deleted with an empty warm pool, both references clear and a cold
+// replacement is created.
+func TestSandboxClaimReplacesDeletedAdoptedSandbox(t *testing.T) {
+	scheme := newScheme(t)
+	template := &extensionsv1beta1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
+		Spec: extensionsv1beta1.SandboxTemplateSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container", Image: "test-image"}}},
+		}}},
+	}
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-warmpool", Namespace: "default"},
+		Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: "test-template"}},
+	}
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-claim",
+			Namespace: "default",
+			UID:       "claim-uid",
+			Annotations: map[string]string{
+				extensionsv1beta1.AssignedSandboxNameAnnotation: "warm-sb-1",
+			},
+		},
+		Spec: extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-warmpool"}},
+		Status: extensionsv1beta1.SandboxClaimStatus{
+			SandboxStatus: extensionsv1beta1.SandboxStatus{
+				Name:        "warm-sb-1",
+				ServiceFQDN: "warm-sb-1.default.svc.cluster.local",
+			},
+			Conditions: []metav1.Condition{{
+				Type:               string(sandboxv1beta1.SandboxConditionReady),
+				Status:             metav1.ConditionTrue,
+				Reason:             "SandboxReady",
+				LastTransitionTime: metav1.Now(),
+			}},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(template, warmPool, claim).
+		WithStatusSubresource(claim).
+		Build()
+	reconciler := &SandboxClaimReconciler{
+		Client:           fakeClient,
+		Scheme:           scheme,
+		WarmSandboxQueue: queue.NewSimpleSandboxQueue(),
+		Recorder:         events.NewFakeRecorder(10),
+		Tracer:           asmetrics.NewNoOp(),
+	}
+
+	ctx := context.Background()
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: "default"}}
+	_, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+
+	var sandbox sandboxv1beta1.Sandbox
+	require.NoError(t, fakeClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "test-claim"}, &sandbox),
+		"expected a cold replacement after the adopted Sandbox was deleted")
+
+	var updated extensionsv1beta1.SandboxClaim
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &updated))
+	require.Equal(t, "test-claim", updated.Status.SandboxStatus.Name)
+	require.Empty(t, updated.Status.SandboxStatus.ServiceFQDN, "stale serviceFQDN must not survive the deleted Sandbox")
+	require.NotContains(t, updated.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation,
+		"annotation pointing at the deleted Sandbox must be removed")
+}
+
+// TestSandboxClaimClearsDeletedAdoptedSandboxWithoutReplacement: adopted
+// Sandbox deleted and no template to create a replacement. The stale binding
+// must still be cleared.
+func TestSandboxClaimClearsDeletedAdoptedSandboxWithoutReplacement(t *testing.T) {
+	scheme := newScheme(t)
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-warmpool", Namespace: "default"},
+		Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: "missing-template"}},
+	}
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-claim",
+			Namespace: "default",
+			UID:       "claim-uid",
+			Annotations: map[string]string{
+				extensionsv1beta1.AssignedSandboxNameAnnotation: "warm-sb-1",
+			},
+		},
+		Spec: extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-warmpool"}},
+		Status: extensionsv1beta1.SandboxClaimStatus{
+			SandboxStatus: extensionsv1beta1.SandboxStatus{
+				Name:        "warm-sb-1",
+				PodIPs:      []string{"10.0.0.1"},
+				ServiceFQDN: "warm-sb-1.default.svc.cluster.local",
+			},
+		},
+	}
+
+	fakeClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(warmPool, claim).
+		WithStatusSubresource(claim).
+		Build()
+	reconciler := &SandboxClaimReconciler{
+		Client:           fakeClient,
+		Scheme:           scheme,
+		WarmSandboxQueue: queue.NewSimpleSandboxQueue(),
+		Recorder:         events.NewFakeRecorder(10),
+		Tracer:           asmetrics.NewNoOp(),
+	}
+
+	ctx := context.Background()
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: "default"}}
+	_, _ = reconciler.Reconcile(ctx, req)
+
+	var replacement sandboxv1beta1.Sandbox
+	err := fakeClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "test-claim"}, &replacement)
+	require.True(t, k8errors.IsNotFound(err), "no replacement can be created without a template")
+
+	var updated extensionsv1beta1.SandboxClaim
+	require.NoError(t, fakeClient.Get(ctx, req.NamespacedName, &updated))
+	require.NotContains(t, updated.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation,
+		"annotation pointing at the deleted Sandbox must be removed")
+	require.Empty(t, updated.Status.SandboxStatus.Name, "stale name must not survive the deleted Sandbox")
+	require.Empty(t, updated.Status.SandboxStatus.ServiceFQDN, "stale serviceFQDN must not survive the deleted Sandbox")
+	require.Empty(t, updated.Status.SandboxStatus.PodIPs, "stale podIPs must not survive the deleted Sandbox")
+}
+
+// TestSandboxClaimStatusBindingCacheLag: cached Get reports NotFound for the
+// status-named Sandbox while the API server still has it. Confirm via
+// APIReader and keep the binding instead of clearing and creating a duplicate.
+func TestSandboxClaimStatusBindingCacheLag(t *testing.T) {
+	scheme := newScheme(t)
+	template := &extensionsv1beta1.SandboxTemplate{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
+		Spec: extensionsv1beta1.SandboxTemplateSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container", Image: "test-image"}}},
+		}}},
+	}
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-warmpool", Namespace: "default"},
+		Spec:       extensionsv1beta1.SandboxWarmPoolSpec{TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: "test-template"}},
+	}
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-claim",
+			Namespace: "default",
+			UID:       "claim-uid",
+			Annotations: map[string]string{
+				extensionsv1beta1.AssignedSandboxNameAnnotation: "warm-sb-1",
+			},
+		},
+		Spec: extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-warmpool"}},
+		Status: extensionsv1beta1.SandboxClaimStatus{
+			SandboxStatus: extensionsv1beta1.SandboxStatus{
+				Name:        "warm-sb-1",
+				ServiceFQDN: "warm-sb-1.default.svc.cluster.local",
+			},
+		},
+	}
+	sandbox := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "warm-sb-1",
+			Namespace: "default",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: extensionsv1beta1.GroupVersion.String(),
+				Kind:       extensionsv1beta1.SandboxClaimKind,
+				Name:       claim.Name,
+				UID:        claim.UID,
+				Controller: new(true),
+			}},
+		},
+	}
+
+	cachedKey := types.NamespacedName{Namespace: "default", Name: "warm-sb-1"}
+	lagActive := true
+	cachedClient := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(template, warmPool, claim, sandbox).
+		WithStatusSubresource(claim).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, inner client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if lagActive && key == cachedKey {
+					if _, ok := obj.(*sandboxv1beta1.Sandbox); ok {
+						return k8errors.NewNotFound(schema.GroupResource{Group: sandboxv1beta1.GroupVersion.Group, Resource: "sandboxes"}, key.Name)
+					}
+				}
+				return inner.Get(ctx, key, obj, opts...)
+			},
+		}).
+		Build()
+	apiReader := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(claim, sandbox).
+		Build()
+
+	reconciler := &SandboxClaimReconciler{
+		Client:           cachedClient,
+		APIReader:        apiReader,
+		Scheme:           scheme,
+		WarmSandboxQueue: queue.NewSimpleSandboxQueue(),
+		Recorder:         events.NewFakeRecorder(10),
+		Tracer:           asmetrics.NewNoOp(),
+	}
+
+	ctx := context.Background()
+	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: "default"}}
+	_, err := reconciler.Reconcile(ctx, req)
+	require.NoError(t, err)
+	lagActive = false
+
+	var bound sandboxv1beta1.Sandbox
+	require.NoError(t, cachedClient.Get(ctx, cachedKey, &bound))
+	require.Equal(t, sandboxv1beta1.SandboxLaunchTypeWarm, bound.Labels[sandboxv1beta1.SandboxLaunchTypeLabel],
+		"Sandbox confirmed via APIReader must stay bound")
+
+	var replacement sandboxv1beta1.Sandbox
+	err = cachedClient.Get(ctx, types.NamespacedName{Namespace: "default", Name: "test-claim"}, &replacement)
+	require.True(t, k8errors.IsNotFound(err), "must not create a replacement while the bound Sandbox is alive")
+
+	var updated extensionsv1beta1.SandboxClaim
+	require.NoError(t, cachedClient.Get(ctx, req.NamespacedName, &updated))
+	require.Equal(t, "warm-sb-1", updated.Status.SandboxStatus.Name)
+	require.Equal(t, "warm-sb-1", updated.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation])
 }

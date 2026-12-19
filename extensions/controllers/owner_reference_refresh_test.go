@@ -107,7 +107,7 @@ func TestSandboxWarmPoolRefreshesV1alpha1SandboxOwner(t *testing.T) {
 
 	// A template error skips the staleness checks; the owner refresh does not depend on them.
 	poolKey := types.NamespacedName{Name: pool.Name, Namespace: pool.Namespace}
-	_, _, err := r.filterActiveSandboxes(context.Background(), poolKey, pool, []sandboxv1beta1.Sandbox{*sb}, nil, "", errors.New("template unavailable"))
+	_, _, err := r.filterActiveSandboxes(context.Background(), poolKey, pool, []sandboxv1beta1.Sandbox{*sb}, nil, "", "", errors.New("template unavailable"))
 	require.NoError(t, err)
 
 	live := &sandboxv1beta1.Sandbox{}
@@ -190,12 +190,12 @@ func TestSandboxWarmPoolOwnerRefreshPreservesConcurrentAdoption(t *testing.T) {
 	})
 	r := &SandboxWarmPoolReconciler{Client: cached, Scheme: scheme}
 	poolKey := client.ObjectKeyFromObject(pool)
-	_, _, err := r.filterActiveSandboxes(ctx, poolKey, pool, []sandboxv1beta1.Sandbox{*stale}, nil, "", errors.New("no template"))
+	_, _, err := r.filterActiveSandboxes(ctx, poolKey, pool, []sandboxv1beta1.Sandbox{*stale}, nil, "", "", errors.New("no template"))
 	require.True(t, k8errors.IsConflict(err), "a stale owner array must be rejected: %v", err)
 	live := &sandboxv1beta1.Sandbox{}
 	require.NoError(t, raw.Get(ctx, client.ObjectKeyFromObject(sb), live))
 	require.Equal(t, []metav1.OwnerReference{adopted}, live.OwnerReferences)
-	active, _, err := r.filterActiveSandboxes(ctx, poolKey, pool, []sandboxv1beta1.Sandbox{*live}, nil, "", errors.New("no template"))
+	active, _, err := r.filterActiveSandboxes(ctx, poolKey, pool, []sandboxv1beta1.Sandbox{*live}, nil, "", "", errors.New("no template"))
 	require.NoError(t, err)
 	require.Empty(t, active, "the next pass must leave claim-owned sandboxes alone")
 	require.Equal(t, 1, writes, "the next pass must not rewrite the adopted sandbox")

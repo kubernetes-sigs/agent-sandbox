@@ -26,7 +26,7 @@ test file that also wants a fresh module per test (its top level calls
 config.load_incluster_config()/load_kube_config() and reads
 os.environ["API_SERVER_KEY"], both of which would blow up or reach a real
 cluster), so each test loads its own copy by file path via the `gw`
-fixture, mirroring examples/hpa-swp-scaling/test_create_claim.py.
+fixture, mirroring examples/keda-scale-to-zero/test_create_claim.py.
 """
 
 import hashlib

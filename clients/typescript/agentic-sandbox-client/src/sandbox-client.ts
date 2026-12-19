@@ -38,13 +38,16 @@ import {
   SandboxWarmPoolNotFoundError,
 } from "./exceptions.js";
 import { resolveLogger } from "./logger.js";
+import { MetricsManager } from "./metrics.js";
 import type { ResolvedSandboxdOptions, SandboxInit } from "./sandbox.js";
 import {
   findReadyCondition,
+  isWatchCleanClose,
   normalizeSandboxdOptions,
   raceWithTimeout,
   readConditions,
   Sandbox,
+  watchSandboxOnce,
 } from "./sandbox.js";
 import type { Tracer } from "./trace-manager.js";
 import {
@@ -427,35 +430,12 @@ function readSandbox(
 }
 
 /**
- * True when a Watch `done(err)` signals the stream ended without a real
- * failure, so the caller should re-GET and restart the watch from a fresh
- * resourceVersion rather than surface the error:
- *  - `done(null)`: the server closed the long-poll connection normally;
- *  - AbortError: our own AbortController firing (deadline or success);
- *  - TimeoutError: @kubernetes/client-node 2.x aborts every watch after its
- *    30s request timeout — far shorter than the public ready-wait budget;
- *  - 410 Gone: the supplied resourceVersion has been compacted away.
- */
-function isWatchCleanClose(err: unknown): boolean {
-  if (!err) return true;
-  if (
-    err instanceof Error &&
-    (err.name === "AbortError" || err.name === "TimeoutError")
-  ) {
-    return true;
-  }
-  const code =
-    (err as { statusCode?: number; code?: number }).statusCode ??
-    (err as { statusCode?: number; code?: number }).code;
-  return code === 410;
-}
-
-/**
  * Loads the ambient Kubernetes configuration, failing fast when there is none:
  * loadFromDefault() otherwise falls back to http://localhost:8080 and every
  * later call would fail with a connection error instead of a clear message.
+ * @internal Shared with the GKE snapshots extension; not part of the public API.
  */
-function loadDefaultKubeConfig(): k8s.KubeConfig {
+export function loadDefaultKubeConfig(): k8s.KubeConfig {
   const kubeConfig = new k8s.KubeConfig();
   kubeConfig.loadFromDefault();
 
@@ -487,6 +467,7 @@ export class SandboxClient {
 
   private tracerInitialized = false;
   private autoCleanupActive = false;
+  private metricsManagerPromise: Promise<MetricsManager> | null = null;
 
   protected readonly kubeConfig: k8s.KubeConfig;
   protected readonly customObjectsApi: k8s.CustomObjectsApi;
@@ -744,7 +725,13 @@ export class SandboxClient {
       throw err;
     }
 
-    const init = this.sandboxInit(claimName, ns, ready, sandboxTracingManager);
+    const init = this.sandboxInit(
+      claimName,
+      ns,
+      ready,
+      sandboxTracingManager,
+      await this.ensureMetrics(),
+    );
 
     // A repeated create of a named claim finds its handle already registered.
     // Keep it, so its connections survive, unless the claim now has a new Sandbox.
@@ -956,7 +943,13 @@ export class SandboxClient {
     }
 
     const sandbox = new Sandbox(
-      this.sandboxInit(claimName, ns, ready, sandboxTracingManager),
+      this.sandboxInit(
+        claimName,
+        ns,
+        ready,
+        sandboxTracingManager,
+        await this.ensureMetrics(),
+      ),
     );
 
     this.registry.set(key, sandbox);
@@ -1020,7 +1013,15 @@ export class SandboxClient {
       throw err;
     }
 
-    return new Sandbox(this.sandboxInit("", ns, ready, sandboxTracingManager));
+    return new Sandbox(
+      this.sandboxInit(
+        "",
+        ns,
+        ready,
+        sandboxTracingManager,
+        await this.ensureMetrics(),
+      ),
+    );
   }
 
   /**
@@ -1117,6 +1118,11 @@ export class SandboxClient {
    * Closes the sandbox handle (if tracked) and deletes the Kubernetes resources.
    */
   async deleteSandbox(claimName: string, namespace?: string): Promise<void> {
+    // An empty or "." name would DELETE the collection URL and remove every
+    // claim in the namespace. Handles from getSandboxByName() have claimName "".
+    if (!claimName || !isValidDNSSubdomain(claimName)) {
+      return;
+    }
     const ns = namespace || this.defaultNamespace;
     const key = `${ns}/${claimName}`;
 
@@ -1310,9 +1316,15 @@ export class SandboxClient {
       for (const client of clients) {
         client.autoCleanupActive = false;
       }
-      void Promise.allSettled(
-        clients.map((client) => client.releaseOnExit()),
-      ).finally(() => {
+      void (async () => {
+        // Participants (snapshot trigger cleanup) run before core release so
+        // triggers are deleted while handles are still alive; a rejecting
+        // participant must not skip core release.
+        await SandboxClient.runShutdownParticipants();
+        await Promise.allSettled(
+          clients.map((client) => client.releaseOnExit()),
+        );
+      })().finally(() => {
         // Re-raise so the default handler terminates the process, now that
         // every client is done deleting.
         process.kill(process.pid, sig);
@@ -1336,12 +1348,57 @@ export class SandboxClient {
     SandboxClient.autoCleanupHandlers = null;
   }
 
+  private static readonly participantRuns = new Map<
+    () => Promise<void>,
+    Promise<void>
+  >();
+
+  /**
+   * Awaits an in-flight participant run instead of invoking it twice; once
+   * settled, a later shutdown may re-invoke it (participants gate themselves
+   * on new work, so a failed batch does not retry on every idle event).
+   */
+  private static async runShutdownParticipants(): Promise<void> {
+    const runs = [...SandboxClient.shutdownParticipants].map((fn) => {
+      const existing = SandboxClient.participantRuns.get(fn);
+      if (existing) return existing;
+      const run = fn().finally(() => {
+        SandboxClient.participantRuns.delete(fn);
+      });
+      SandboxClient.participantRuns.set(fn, run);
+      return run;
+    });
+    await Promise.allSettled(runs);
+  }
+
   private static async cleanupAllClients(): Promise<void> {
-    await Promise.allSettled(
-      [...SandboxClient.autoCleanupClients].map((client) =>
-        client.releaseOnExit(),
-      ),
-    );
+    // Capture the cohort before awaiting: clients registered during the
+    // participant phase belong to a subsequent pass, not this one.
+    const clients = [...SandboxClient.autoCleanupClients];
+    await SandboxClient.runShutdownParticipants();
+    await Promise.allSettled(clients.map((client) => client.releaseOnExit()));
+  }
+
+  /**
+   * Extra async cleanup the shared shutdown handlers await before re-raising
+   * the signal, so extensions can coordinate with core auto-cleanup.
+   * @internal Not part of the public API.
+   */
+  private static readonly shutdownParticipants = new Set<() => Promise<void>>();
+
+  /**
+   * Registers a process-shutdown cleanup participant; returns its unregister
+   * function. The shared signal handler awaits it before re-raising.
+   * @internal Not part of the public API.
+   */
+  static registerShutdownParticipant(fn: () => Promise<void>): () => void {
+    SandboxClient.shutdownParticipants.add(fn);
+    let removed = false;
+    return () => {
+      if (removed) return;
+      removed = true;
+      SandboxClient.shutdownParticipants.delete(fn);
+    };
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -1356,6 +1413,22 @@ export class SandboxClient {
     if (this.tracerInitialized || !this.enableTracing) return;
     await initializeTracer(this.traceServiceName, this.logger);
     this.tracerInitialized = true;
+  }
+
+  /**
+   * Returns the client-wide MetricsManager, loading the global OpenTelemetry
+   * metrics API once. Unlike tracing, metrics need no opt-in: without
+   * `@opentelemetry/api` or a registered MeterProvider the histograms are
+   * no-ops.
+   */
+  private ensureMetrics(): Promise<MetricsManager> {
+    if (!this.metricsManagerPromise) {
+      this.metricsManagerPromise = MetricsManager.create(
+        this.traceServiceName,
+        this.logger,
+      );
+    }
+    return this.metricsManagerPromise;
   }
 
   /**
@@ -1384,6 +1457,7 @@ export class SandboxClient {
     namespace: string,
     ready: ReadySandbox,
     tracingManager: TracerManager | null,
+    metricsManager: MetricsManager,
   ): SandboxInit {
     return {
       claimName,
@@ -1397,6 +1471,7 @@ export class SandboxClient {
       sandboxdOptions: this.sandboxdOptions,
       tracingManager,
       traceServiceName: this.traceServiceName,
+      metricsManager,
       logger: this.logger,
     };
   }
@@ -1721,99 +1796,43 @@ export class SandboxClient {
     remainingMs: number,
     resourceVersion?: string,
   ): Promise<WatchPassResult<ReadySandbox>> {
-    return new Promise((resolve) => {
-      const watcher = new k8s.Watch(this.kubeConfig);
-      let abortController: AbortController | undefined;
-      let settled = false;
-
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          try {
-            abortController?.abort();
-          } catch {
-            // ignore
+    return watchSandboxOnce<WatchPassResult<ReadySandbox>>({
+      kubeConfig: this.kubeConfig,
+      namespace,
+      sandboxName,
+      // Start from the resourceVersion the preceding GET observed so a
+      // readiness transition between that GET and the watch is not missed.
+      resourceVersion,
+      remainingMs,
+      // A clean close: the outer loop re-GETs and re-watches until the deadline.
+      closed: { type: "closed" },
+      failed: (error) => ({ type: "error", error }),
+      onEvent: (type, obj) => {
+        if (type === "ADDED" || type === "MODIFIED") {
+          const ready = readReadySandbox(obj);
+          if (ready === "unnamed") {
+            return {
+              type: "error",
+              error: new SandboxMetadataError(
+                "Could not determine sandbox name from sandbox object.",
+              ),
+            };
           }
-          resolve({ type: "closed" });
-        }
-      }, remainingMs);
-
-      const settle = (result: WatchPassResult<ReadySandbox>) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        try {
-          abortController?.abort();
-        } catch {
-          // ignore
-        }
-        resolve(result);
-      };
-
-      watcher
-        .watch(
-          `/apis/${SANDBOX_API_GROUP}/${SANDBOX_API_VERSION}/namespaces/${namespace}/${SANDBOX_PLURAL_NAME}`,
-          // Start from the resourceVersion the preceding GET observed so a
-          // readiness transition between that GET and the watch is not missed.
-          { fieldSelector: `metadata.name=${sandboxName}`, resourceVersion },
-          (type: string, obj: Record<string, unknown>) => {
-            if (type === "ERROR") {
-              // Stale/compacted resourceVersion (typically 410 Gone) → clean
-              // close so the caller re-GETs and restarts from a fresh version.
-              settle({ type: "closed" });
-              return;
-            }
-            if (type === "ADDED" || type === "MODIFIED") {
-              const ready = readReadySandbox(obj);
-              if (ready === "unnamed") {
-                settle({
-                  type: "error",
-                  error: new SandboxMetadataError(
-                    "Could not determine sandbox name from sandbox object.",
-                  ),
-                });
-                return;
-              }
-              if (ready) {
-                this.logger.info(`Sandbox ${ready.sandboxName} is ready.`);
-                this.logPodNameSource(ready);
-                settle({ type: "resolved", value: ready });
-              }
-            } else if (type === "DELETED") {
-              settle({
-                type: "error",
-                error: new SandboxNotFoundError(
-                  `Sandbox '${sandboxName}' was deleted while waiting for it to become ready.`,
-                ),
-              });
-            }
-          },
-          (err) => {
-            if (isWatchCleanClose(err)) {
-              // Clean close (done(null) / AbortError / 30s TimeoutError / 410
-              // Gone): the outer loop re-GETs and re-watches until the deadline.
-              settle({ type: "closed" });
-            } else {
-              settle({
-                type: "error",
-                error: err instanceof Error ? err : new Error(String(err)),
-              });
-            }
-          },
-        )
-        .then((ac) => {
-          if (settled) {
-            ac.abort();
-          } else {
-            abortController = ac;
+          if (ready) {
+            this.logger.info(`Sandbox ${ready.sandboxName} is ready.`);
+            this.logPodNameSource(ready);
+            return { type: "resolved", value: ready };
           }
-        })
-        .catch((err: unknown) => {
-          settle({
+        } else if (type === "DELETED") {
+          return {
             type: "error",
-            error: err instanceof Error ? err : new Error(String(err)),
-          });
-        });
+            error: new SandboxNotFoundError(
+              `Sandbox '${sandboxName}' was deleted while waiting for it to become ready.`,
+            ),
+          };
+        }
+        return undefined;
+      },
     });
   }
 

@@ -281,6 +281,42 @@ func TestExecuteCwdIsRegularFile(t *testing.T) {
 	require.Equal(t, codes.InvalidArgument, status.Code(err), err)
 }
 
+// longPath returns a path longer than PATH_MAX made of missing short
+// components, so it passes the symlink lookup and fails the stat after it.
+func longPath() string {
+	return strings.Repeat(strings.Repeat("a", 200)+"/", 25)
+}
+
+func TestExecuteCwdInvalidPath(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Symlink("loop", filepath.Join(root, "loop")))
+	client := newProcessClient(t, root)
+
+	for _, cwd := range []string{"loop", "a\x00b", longPath()} {
+		_, err := client.Execute(testCtx(t), &processv1.ExecuteRequest{
+			Config: &processv1.ProcessConfig{Command: []string{"true"}, Cwd: &cwd},
+		})
+		require.Equal(t, codes.InvalidArgument, status.Code(err), err)
+	}
+}
+
+func TestExecuteCwdPermissionDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	require.NoError(t, os.Mkdir(locked, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	client := newProcessClient(t, root)
+
+	cwd := "locked/sub"
+	_, err := client.Execute(testCtx(t), &processv1.ExecuteRequest{
+		Config: &processv1.ProcessConfig{Command: []string{"true"}, Cwd: &cwd},
+	})
+	require.Equal(t, codes.PermissionDenied, status.Code(err), err)
+}
+
 func TestExecuteCommandPathUnderRegularFile(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(root, "f.txt"), []byte("x"), 0o644))

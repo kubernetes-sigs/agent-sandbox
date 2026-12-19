@@ -304,7 +304,7 @@ reporting the binding bottleneck (see the README "Capacity-aware planning" secti
 
 ## 7. Measured findings
 
-From the live SWE-bench runs (full reports + numbers consolidated in the private
+From the live SWE-bench runs (full reports + numbers consolidated in
 `performance_reports/` — format documented in
 [`../performance_reports/README.md`](../performance_reports/README.md)):
 

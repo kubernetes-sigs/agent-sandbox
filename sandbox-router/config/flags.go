@@ -41,6 +41,11 @@ const (
 
 	EnvTLSMinVersion   = "TLS_MIN_VERSION"
 	EnvTLSCipherSuites = "TLS_CIPHER_SUITES"
+
+	// EnvAuthToken is the shared token the Python router enforced. The Go
+	// router never reads its value; Validate refuses to start while it is
+	// set without an authorizer that rejects tokenless requests.
+	EnvAuthToken = "ROUTER_AUTH_TOKEN"
 )
 
 // LookupEnvFunc matches the signature of os.LookupEnv. Tests inject a fake.
@@ -351,6 +356,9 @@ func applyEnvDefaults(c *Config, lookup LookupEnvFunc) {
 	}
 	if v, ok := lookup(EnvKubeconfig); ok && v != "" {
 		c.Kubeconfig = v
+	}
+	if v, ok := lookup(EnvAuthToken); ok && v != "" {
+		c.legacyAuthTokenSet = true
 	}
 	if v, ok := lookup(EnvTLSMinVersion); ok && v != "" {
 		c.TLSMinVersion = v

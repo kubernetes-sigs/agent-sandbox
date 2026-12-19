@@ -125,6 +125,7 @@ async function indexMetricsStream(stream, startMs, onProgress) {
     // Scrape timestamps repeat for every metric of one scrape pass, so
     // memoize the string -> epoch-ms parse.
     const tsCache = new Map();
+    let minMs = Infinity, maxMs = -Infinity;   // range of the parsed timestamps, for tMin/tMax
     let samples = 0;
 
     let bytes = 0;
@@ -143,6 +144,8 @@ async function indexMetricsStream(stream, startMs, onProgress) {
         if (tMs === undefined) {
             tMs = Date.parse(rec.ts);
             tsCache.set(rec.ts, tMs);
+            if (tMs < minMs) minMs = tMs;
+            if (tMs > maxMs) maxMs = tMs;
         }
         addSample(series, byKey, rec, (tMs - startMs) / 1000);
         samples++;
@@ -193,7 +196,7 @@ async function indexMetricsStream(stream, startMs, onProgress) {
     }
 
     progress('done', `${samples.toLocaleString()} samples, ${series.length.toLocaleString()} series`);
-    return { series, families, samples };
+    return { series, families, samples, tMin: (minMs - startMs) / 1000, tMax: (maxMs - startMs) / 1000 };
 }
 
 function addSample(series, byKey, rec, tSec) {
@@ -236,7 +239,7 @@ function rateSeries(s) {
     const t = [], v = [];
     for (let i = 1; i < s.t.length; i++) {
         const dt = s.t[i] - s.t[i - 1];
-        if (dt <= 0) continue;
+        if (!(dt > 0)) continue;
         const dv = s.v[i] - s.v[i - 1];
         t.push((s.t[i] + s.t[i - 1]) / 2);
         v.push(dv < 0 ? null : dv / dt);
@@ -322,13 +325,18 @@ function matchesSeries(s, terms) {
 
 // lockTerms builds the query that pins exactly one series: its metric,
 // source, instance and every label, all as exact matches.
+// A value holding whitespace cannot be written as one term, so lockTerms leaves that field out.
+// The lock then also matches series that differ only there, which beats matching nothing.
 function lockTerms(s) {
     const terms = [`metric:=${s.metric}`];
-    if (s.source) terms.push(`source:=${s.source}`);
-    if (s.instance) terms.push(`instance:=${s.instance}`);
+    const add = (key, value) => {
+        if (value && !/\s/.test(value)) terms.push(`${key}:=${value}`);
+    };
+    add('source', s.source);
+    add('instance', s.instance);
     if (s.labels) {
         for (const k of Object.keys(s.labels).sort()) {
-            terms.push(`${k}:=${s.labels[k]}`);
+            add(k, String(s.labels[k]));
         }
     }
     return terms.join(' ');

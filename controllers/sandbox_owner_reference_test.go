@@ -113,7 +113,7 @@ func TestReconcileRefreshesV1alpha1OwnerReferences(t *testing.T) {
 
 	_, _, err := r.reconcilePod(ctx, sandbox.DeepCopy(), nameHash, nil)
 	require.NoError(t, err)
-	_, err = r.reconcileService(ctx, sandbox.DeepCopy(), nameHash)
+	_, err = r.reconcileService(ctx, sandbox.DeepCopy(), nameHash, true)
 	require.NoError(t, err)
 	require.NoError(t, r.reconcilePVCs(ctx, sandbox.DeepCopy(), nameHash))
 
@@ -192,7 +192,7 @@ func TestOwnerRefreshPreservesConcurrentDependentOwner(t *testing.T) {
 					_, _, err := r.reconcilePod(ctx, sandbox.DeepCopy(), "hash", nil)
 					return err
 				case "Service":
-					_, err := r.reconcileService(ctx, sandbox.DeepCopy(), "hash")
+					_, err := r.reconcileService(ctx, sandbox.DeepCopy(), "hash", true)
 					return err
 				default:
 					return r.reconcilePVCs(ctx, sandbox.DeepCopy(), "hash")

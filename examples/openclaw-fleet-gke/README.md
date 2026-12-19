@@ -201,6 +201,15 @@ gateway origin to `controlUi.allowedOrigins` in
 [`00-prereqs.yaml`](00-prereqs.yaml) first). For percentiles across a batch:
 `PORTAL_URL=http://$GW tools/measure-claim-latency.sh 20`.
 
+The UI asks for a gateway token. Each employee's gateway generates its own
+token on first start and keeps it in the employee's workspace, so the token
+survives suspend, wake, and rebuild. Retrieve alice's token from her Pod:
+
+```bash
+POD=$(kubectl -n openclaw-fleet get sandboxclaim oc-alice -o jsonpath='{.status.sandbox.name}')
+kubectl -n openclaw-fleet exec "$POD" -c openclaw -- cat /workspace/.openclaw/gateway-token
+```
+
 ### 5. Sleep, wake, update, delete
 
 ```sh
@@ -366,7 +375,7 @@ storage: an employee active 8h/day costs ~1/3 of always-on. The portal's
 idle sweeper (`IDLE_TIMEOUT`) automates this; Pod Snapshots
 ([`60-snapshots/`](60-snapshots/)) make the wake seamless for in-flight
 sessions. Warm pools can follow the daily curve with HPA/KEDA
-([hpa-swp-scaling](../hpa-swp-scaling/), [keda-scale-to-zero](../keda-scale-to-zero/)).
+([keda-scale-to-zero](../keda-scale-to-zero/)).
 
 ## Known gaps
 

@@ -92,6 +92,16 @@ func TestApplyEnvDefaults(t *testing.T) {
 			want: func(c *Config) bool { return c.TLSMinVersion == "" },
 		},
 		{
+			name: "auth token from env",
+			env:  map[string]string{EnvAuthToken: "secret"},
+			want: func(c *Config) bool { return c.legacyAuthTokenSet },
+		},
+		{
+			name: "empty auth token keeps default",
+			env:  map[string]string{EnvAuthToken: ""},
+			want: func(c *Config) bool { return !c.legacyAuthTokenSet },
+		},
+		{
 			name: "no env keeps defaults",
 			env:  map[string]string{},
 			want: func(c *Config) bool {
@@ -255,6 +265,35 @@ func TestValidate(t *testing.T) {
 			name:    "defaults validate",
 			mut:     func(_ *Config) {},
 			wantErr: "",
+		},
+		{
+			name:    "auth token with allow-all",
+			mut:     func(c *Config) { c.legacyAuthTokenSet = true },
+			wantErr: "ROUTER_AUTH_TOKEN is set",
+		},
+		{
+			name: "auth token with tokenreview not requiring a token",
+			mut: func(c *Config) {
+				c.legacyAuthTokenSet = true
+				c.AuthzMode = AuthzTokenReview
+			},
+			wantErr: "ROUTER_AUTH_TOKEN is set",
+		},
+		{
+			name: "auth token with tokenreview requiring a token",
+			mut: func(c *Config) {
+				c.legacyAuthTokenSet = true
+				c.AuthzMode = AuthzTokenReview
+				c.AuthzTokenReviewRequireToken = true
+			},
+		},
+		{
+			name: "auth token with scoped-token",
+			mut: func(c *Config) {
+				c.legacyAuthTokenSet = true
+				c.AuthzMode = AuthzScopedToken
+				c.AuthzScopedTokenSecretFile = "/s"
+			},
 		},
 		{
 			name:    "both addrs empty",

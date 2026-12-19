@@ -63,7 +63,7 @@ REGION="${ZONE%-*}"  # us-central1-a → us-central1
 NS="multi-cluster-fleet"
 
 POC_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-REPO_ROOT="$(cd "$POC_ROOT/.." && pwd)"
+REPO_ROOT="$(cd "$POC_ROOT/../.." && pwd)"
 
 GSA_NAME="fleet-agent"
 GSA_EMAIL="${GSA_NAME}@${PROJECT}.iam.gserviceaccount.com"

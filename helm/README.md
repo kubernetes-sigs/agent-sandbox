@@ -56,6 +56,8 @@ helm uninstall agent-sandbox --namespace agent-sandbox-system
 >
 > Warning: This will delete **all** `Sandbox`, `SandboxWarmPool`, `SandboxTemplate`, and `SandboxClaim` objects across all namespaces.
 
+If you installed from source or from an earlier release without a published OCI chart, see [Uninstalling a source install](#uninstalling-a-source-install).
+
 ## Installing from source
 
 For local development, or to install a chart version that has not been released yet, install directly from this checkout instead of the published OCI chart. Unlike the published chart, `Chart.yaml` does not set `appVersion`, so `image.tag` must always be set explicitly.

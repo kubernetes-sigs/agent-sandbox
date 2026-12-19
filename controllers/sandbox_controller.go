@@ -65,6 +65,11 @@ const (
 	// patches always flush within min(window, 1s).
 	podMetadataFlushBound = time.Second
 
+	// unownedPVCTerminatingRequeue is how often the controller checks whether
+	// a terminating PVC it does not own is gone, so that it can create the
+	// Pod. Owns(PersistentVolumeClaim) does not fire for such a PVC.
+	unownedPVCTerminatingRequeue = 5 * time.Second
+
 	// recreateBackoffBase / recreateBackoffMax are Job-style intervals used by
 	// Deployment-pattern in-memory backoff for failedPodPolicy=Recreate.
 	recreateBackoffBase = 5 * time.Second
@@ -569,9 +574,11 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	}
 
 	// Reconcile PVCs from volumeClaimTemplates
-	recordChildErr(r.reconcilePVCs(ctx, sandbox, nameHash))
+	terminating, pvcErr := r.reconcilePVCs(ctx, sandbox, nameHash)
+	recordChildErr(pvcErr)
+	terminating.incomplete = pvcErr != nil
 
-	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, wd)
+	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, wd, terminating)
 	if isMultipleSandboxPodsError(podErr) {
 		conditionErrors = errors.Join(conditionErrors, podErr)
 		r.recordMultiplePodsEvent(sandbox, podErr)
@@ -608,7 +615,7 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	}
 
 	// compute and set overall conditions
-	for _, condition := range r.computeConditions(sandbox, conditionErrors, svc, pod, podErr) {
+	for _, condition := range r.computeConditions(sandbox, conditionErrors, svc, pod, podErr, terminating.names) {
 		meta.SetStatusCondition(&sandbox.Status.Conditions, condition)
 	}
 
@@ -626,7 +633,7 @@ func (r *SandboxReconciler) recordMultiplePodsEvent(sandbox *sandboxv1beta1.Sand
 	r.Recorder.Eventf(sandbox, nil, corev1.EventTypeWarning, sandboxv1beta1.SandboxReasonMultiplePods, "Reconciling", "%s", err.Error())
 }
 
-func (r *SandboxReconciler) computeConditions(sandbox *sandboxv1beta1.Sandbox, err error, svc *corev1.Service, pod *corev1.Pod, podErr error) []metav1.Condition {
+func (r *SandboxReconciler) computeConditions(sandbox *sandboxv1beta1.Sandbox, err error, svc *corev1.Service, pod *corev1.Pod, podErr error, terminatingPVCs []string) []metav1.Condition {
 	var conditions []metav1.Condition
 
 	conditions = append(conditions, r.computeSuspendedCondition(sandbox, pod, podErr))
@@ -637,7 +644,7 @@ func (r *SandboxReconciler) computeConditions(sandbox *sandboxv1beta1.Sandbox, e
 
 	conditions = append(conditions, r.computePodScheduledCondition(sandbox, pod, podErr))
 
-	conditions = append(conditions, r.computeReadyCondition(sandbox, err, svc, pod))
+	conditions = append(conditions, r.computeReadyCondition(sandbox, err, svc, pod, terminatingPVCs))
 
 	return conditions
 }
@@ -748,7 +755,9 @@ func (r *SandboxReconciler) computeSuspendedCondition(sandbox *sandboxv1beta1.Sa
 	return suspended
 }
 
-func (r *SandboxReconciler) computeReadyCondition(sandbox *sandboxv1beta1.Sandbox, err error, svc *corev1.Service, pod *corev1.Pod) metav1.Condition {
+// computeReadyCondition computes the Ready condition. terminatingPVCs names the
+// PVCs from volumeClaimTemplates that have a deletion timestamp.
+func (r *SandboxReconciler) computeReadyCondition(sandbox *sandboxv1beta1.Sandbox, err error, svc *corev1.Service, pod *corev1.Pod, terminatingPVCs []string) metav1.Condition {
 	readyCondition := metav1.Condition{
 		Type:               string(sandboxv1beta1.SandboxConditionReady),
 		ObservedGeneration: sandbox.Generation,
@@ -784,6 +793,19 @@ func (r *SandboxReconciler) computeReadyCondition(sandbox *sandboxv1beta1.Sandbo
 		} else {
 			readyCondition.Message = "Sandbox is suspended"
 		}
+		return readyCondition
+	}
+
+	// The kubernetes.io/pvc-protection finalizer keeps a deleted PVC while the
+	// Pod uses it, so the Pod can stay Running and Ready on a disk that is
+	// removed once the Pod ends. A replacement Pod would get a new, empty PVC,
+	// so this outranks PodTerminating. Only an unclaimed warm-pool member
+	// reports it, so that a SandboxClaim skips the member and the pool replaces
+	// it. A claimed or standalone Sandbox keeps reporting its Pod's readiness,
+	// because its Pod still serves.
+	if len(terminatingPVCs) > 0 && isUnclaimedWarmPoolMember(sandbox) {
+		readyCondition.Reason = sandboxv1beta1.SandboxReasonPVCTerminating
+		readyCondition.Message = "PVC is terminating: " + strings.Join(terminatingPVCs, ", ")
 		return readyCondition
 	}
 
@@ -832,6 +854,9 @@ func (r *SandboxReconciler) computeReadyCondition(sandbox *sandboxv1beta1.Sandbo
 		}
 	} else {
 		message = "Pod does not exist"
+		if len(terminatingPVCs) > 0 {
+			message += "; waiting for terminating PVC to be removed: " + strings.Join(terminatingPVCs, ", ")
+		}
 	}
 	if pod != nil && !podReady && isOwnedBySandbox(pod, sandbox) {
 		if issue := podContainerIssue(pod); issue != "" {
@@ -1362,6 +1387,14 @@ var extensionPodAnnotationKeys = []string{
 	extensionsv1beta1.SandboxClaimNameAnnotation,
 }
 
+// isUnclaimedWarmPoolMember reports whether a SandboxWarmPool controls the
+// Sandbox. A SandboxClaim replaces that controller reference when it adopts
+// the Sandbox, so this is false for a claimed Sandbox.
+func isUnclaimedWarmPoolMember(sandbox *sandboxv1beta1.Sandbox) bool {
+	_, kind := extensionOwner(sandbox)
+	return kind == extensionsv1beta1.SandboxWarmPoolKind
+}
+
 // extensionOwner returns the controller owner reference of the Sandbox and its kind
 // when the Sandbox is owned by an extensions controller (SandboxClaim or
 // SandboxWarmPool). It returns a nil reference otherwise.
@@ -1796,7 +1829,9 @@ func (r *SandboxReconciler) recordRecreateBackoffEvent(sandbox *sandboxv1beta1.S
 		"Backing Pod %q failed; delaying replacement creation by %s", pod.Name, delay)
 }
 
-func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, wd *writeDeferral) (*corev1.Pod, time.Duration, error) {
+// reconcilePod reconciles the Sandbox's Pod. It does not create a new Pod
+// while a PVC from the Sandbox's volumeClaimTemplates is terminating.
+func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, wd *writeDeferral, terminating terminatingPVCs) (*corev1.Pod, time.Duration, error) {
 	logger := log.FromContext(ctx)
 
 	// Start a child span of ReconcileSandbox
@@ -2090,6 +2125,27 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 		}
 	}
 
+	// A new Pod would mount the terminating PVC. A Pod that sets nodeName skips
+	// the scheduler, which would otherwise hold it, and once it runs on a node
+	// the kubernetes.io/pvc-protection finalizer keeps the PVC for it. The
+	// Sandbox would then run on a disk that is removed when that Pod ends.
+	// Wait until the PVC is gone, then reconcilePVCs creates a new one.
+	// A scan that stopped at an error may not have reached a terminating
+	// template PVC, so it defers the create too; the recorded error requeues.
+	if terminating.incomplete {
+		logger.V(4).Info("Deferring Pod create until every template PVC is checked",
+			"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name)
+		return nil, 0, nil
+	}
+	if len(terminating.names) > 0 {
+		logger.V(4).Info("Deferring Pod create until terminating PVCs are removed",
+			"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name, "PVCs", terminating.names)
+		if terminating.unowned {
+			return nil, unownedPVCTerminatingRequeue, nil
+		}
+		return nil, 0, nil
+	}
+
 	// Create new Pod
 	logger.Info("Creating a new Pod", "Pod.Namespace", sandbox.Namespace, "Pod.Name", sandbox.Name)
 	podLabels := make(map[string]string, len(sandbox.Spec.PodTemplate.ObjectMeta.Labels)+1)
@@ -2344,7 +2400,23 @@ func (r *SandboxReconciler) updatePodMetadata(ctx context.Context, pod *corev1.P
 	return updated
 }
 
-func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) error {
+// terminatingPVCs lists the PVCs from a Sandbox's volumeClaimTemplates that
+// have a deletion timestamp.
+type terminatingPVCs struct {
+	names []string
+	// unowned is true when the Sandbox does not own one of them. The
+	// controller does not watch such a PVC, so it polls for its removal.
+	unowned bool
+	// incomplete is true when the scan stopped at an error before checking
+	// every template, so a template PVC not listed in names may be
+	// terminating too.
+	incomplete bool
+}
+
+// reconcilePVCs creates, adopts or releases the PVCs from the Sandbox's
+// volumeClaimTemplates. It returns the PVCs that have a deletion timestamp,
+// and leaves those PVCs alone: it neither adopts nor recreates them.
+func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) (terminatingPVCs, error) {
 	logger := log.FromContext(ctx)
 
 	// Start a child span of ReconcileSandbox
@@ -2352,6 +2424,7 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 	defer end()
 
 	retentionWhenDeleted := sandbox.Spec.PersistentVolumeClaimRetentionPolicy.EffectiveWhenDeleted()
+	var terminating terminatingPVCs
 
 	for _, pvcTemplate := range sandbox.Spec.VolumeClaimTemplates {
 		pvc := &corev1.PersistentVolumeClaim{}
@@ -2364,7 +2437,7 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 				logger.V(4).Info("Refusing to use PVC: PVC is owned by a different controller",
 					"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name,
 					"Owner.Kind", controllerRef.Kind, "Owner.Name", controllerRef.Name, "Owner.UID", controllerRef.UID)
-				return fmt.Errorf("PVC %q is owned by %s/%s (UID: %s), not by sandbox %q",
+				return terminating, fmt.Errorf("PVC %q is owned by %s/%s (UID: %s), not by sandbox %q",
 					pvcName, controllerRef.Kind, controllerRef.Name, controllerRef.UID, sandbox.Name)
 
 			case resourceUnowned:
@@ -2374,8 +2447,15 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 					logger.V(4).Info("Refusing to adopt unowned PVC: missing pool authorization label or sandbox tracking label",
 						"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name,
 						"RequiredLabel", sandboxv1beta1.SandboxAdoptableLabel, "TrackingLabel", sandboxv1beta1.SandboxNameHashLabel)
-					return fmt.Errorf("cannot adopt unowned PVC %q: missing required pool authorization label (%q) or sandbox tracking label (%q)",
+					return terminating, fmt.Errorf("cannot adopt unowned PVC %q: missing required pool authorization label (%q) or sandbox tracking label (%q)",
 						pvcName, sandboxv1beta1.SandboxAdoptableLabel, sandboxv1beta1.SandboxNameHashLabel)
+				}
+
+				if !pvc.DeletionTimestamp.IsZero() {
+					logger.V(4).Info("Not using unowned PVC: PVC is terminating", "PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
+					terminating.names = append(terminating.names, pvcName)
+					terminating.unowned = true
+					continue
 				}
 
 				if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
@@ -2383,14 +2463,14 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 					// A non-controller owner reference to this sandbox would still
 					// make the PVC a garbage-collection dependent; drop it too.
 					if err := r.releaseRetainedPVC(ctx, sandbox, pvc); err != nil {
-						return err
+						return terminating, err
 					}
 					continue
 				}
 
 				canAdopt, err := r.sandboxCanAdopt(ctx, sandbox)
 				if err != nil {
-					return err
+					return terminating, err
 				}
 				if !canAdopt {
 					logger.V(4).Info("Refusing to adopt unowned PVC: Sandbox is gone or being deleted",
@@ -2402,16 +2482,21 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 
 				patch := client.MergeFrom(pvc.DeepCopy())
 				if err := ctrl.SetControllerReference(sandbox, pvc, r.Scheme); err != nil {
-					return fmt.Errorf("SetControllerReference for PVC failed: %w", err)
+					return terminating, fmt.Errorf("SetControllerReference for PVC failed: %w", err)
 				}
 				if err := r.Patch(ctx, pvc, patch); err != nil {
-					return fmt.Errorf("failed to patch PVC with owner reference: %w", err)
+					return terminating, fmt.Errorf("failed to patch PVC with owner reference: %w", err)
 				}
 
 			case resourceOwnedBySandbox:
+				if !pvc.DeletionTimestamp.IsZero() {
+					logger.V(4).Info("PVC is terminating", "PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
+					terminating.names = append(terminating.names, pvcName)
+					continue
+				}
 				if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
 					if err := r.releaseRetainedPVC(ctx, sandbox, pvc); err != nil {
-						return err
+						return terminating, err
 					}
 				}
 			}
@@ -2420,7 +2505,7 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 
 		if !k8serrors.IsNotFound(err) {
 			logger.Error(err, "Failed to get PVC")
-			return fmt.Errorf("failed to get PVC: %w", err)
+			return terminating, fmt.Errorf("failed to get PVC: %w", err)
 		}
 
 		pvcLabels := maps.Clone(pvcTemplate.Labels)
@@ -2441,15 +2526,15 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 		}
 		if retentionWhenDeleted != sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
 			if err := ctrl.SetControllerReference(sandbox, pvc, r.Scheme); err != nil {
-				return fmt.Errorf("SetControllerReference for PVC failed: %w", err)
+				return terminating, fmt.Errorf("SetControllerReference for PVC failed: %w", err)
 			}
 		}
 		if err := r.Create(ctx, pvc, client.FieldOwner(sandboxControllerFieldOwner)); err != nil {
 			logger.Error(err, "Failed to create PVC", "PVC.Namespace", sandbox.Namespace, "PVC.Name", pvcName)
-			return err
+			return terminating, err
 		}
 	}
-	return nil
+	return terminating, nil
 }
 
 // handles sandbox expiry by deleting child resources and the sandbox itself if needed.
@@ -2613,6 +2698,12 @@ func (r *SandboxReconciler) SetupWithManager(mgr ctrl.Manager, concurrentWorkers
 		For(&sandboxv1beta1.Sandbox{}, builder.WithPredicates(r.sandboxCreationMetricsPredicate())).
 		Owns(&corev1.Pod{}, builder.WithPredicates(labelSelectorPredicate)).
 		Owns(&corev1.Service{}, builder.WithPredicates(labelSelectorPredicate)).
+		// A deletion timestamp on an owned PVC changes the Ready condition, and
+		// its removal lets a deferred Pod create go ahead. The controller already
+		// reads PVCs through the cache, so this watch adds no informer. It has
+		// no label predicate: a PVC adopted through the pool authorization
+		// label alone is owned but carries no tracking label.
+		Owns(&corev1.PersistentVolumeClaim{}).
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentWorkers}).
 		Complete(r)
 }

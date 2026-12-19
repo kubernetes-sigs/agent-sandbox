@@ -1357,6 +1357,19 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 			continue
 		}
 
+		// Never hand out a member whose data is going away, not even as the
+		// unready fallback. A member whose PVC is terminating still has a
+		// running Pod with PodIPs, so the checks below would accept it, and the
+		// claim would start on a disk that is removed once that Pod ends. Keep
+		// the member queued instead of dropping it, so that it is offered again
+		// if it recovers. The pool replaces it once it stays not Ready past the
+		// pool's readiness grace period.
+		if reason, ending := sandboxEndingReason(adopted); ending {
+			logger.V(4).Info("Skipping candidate whose data is going away", "sandbox", adopted.Name, "warmPool", claim.Spec.WarmPoolRef.Name, "reason", reason)
+			skipped = append(skipped, adoptedKey)
+			continue
+		}
+
 		// Enforce blueprint version consistency only under the Recreate strategy (issue #764).
 		recreate, expectedHash, expectedTemplate, err := resolveRecreate()
 		if err != nil {
@@ -1791,6 +1804,11 @@ func (r *SandboxClaimReconciler) resolveAdoptionCompletion(ctx context.Context, 
 		if err := verifySandboxCandidate(fresh, claim); err != nil {
 			return fmt.Errorf("%w: sandbox %s is no longer adoptable by claim %s: %s", errAdoptionConflict, sandboxName, claim.Name, err.Error())
 		}
+		// getCandidate checked this before the assignment was committed; the
+		// member may have reported it since.
+		if reason, ending := sandboxEndingReason(fresh); ending {
+			return fmt.Errorf("%w: sandbox %s is no longer adoptable by claim %s: Ready reason %s", errAdoptionConflict, sandboxName, claim.Name, reason)
+		}
 		// Still pool-owned and adoptable: re-patch on the fresh base; a
 		// further 409 re-runs this closure with another fresh read.
 		if err := r.completeAdoption(ctx, claim, fresh); err != nil {
@@ -1866,6 +1884,21 @@ func (r *SandboxClaimReconciler) removeAssignedSandboxReference(ctx context.Cont
 		return nil
 	}
 	return err
+}
+
+// sandboxEndingReason returns the Sandbox's Ready reason when that reason
+// says the Sandbox is about to lose what a claim would rely on, so a claim
+// must not adopt it.
+func sandboxEndingReason(sb *v1beta1.Sandbox) (string, bool) {
+	ready := meta.FindStatusCondition(sb.Status.Conditions, string(v1beta1.SandboxConditionReady))
+	if ready == nil || ready.Status == metav1.ConditionTrue {
+		return "", false
+	}
+	switch ready.Reason {
+	case v1beta1.SandboxReasonPVCTerminating:
+		return ready.Reason, true
+	}
+	return "", false
 }
 
 // isSandboxReady checks if a sandbox has Ready=True condition.
@@ -2422,7 +2455,15 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 			if utils.MatchesGroupKind(controllerRef, extensionsv1beta1.GroupVersion.Group, extensionsv1beta1.SandboxWarmPoolKind) {
 				// Still in warm pool. Try to complete adoption!
 				logger.Info("Sandbox found in claim metadata still in warm pool, trying to complete adoption", "sandbox", sbName, "claim", claim.Name)
-				if err := verifySandboxCandidate(sandbox, claim); err != nil {
+				err := verifySandboxCandidate(sandbox, claim)
+				if err == nil {
+					// The member may have reported this after the assignment
+					// was committed; it stays with the pool.
+					if reason, ending := sandboxEndingReason(sandbox); ending {
+						err = fmt.Errorf("ready reason %s", reason)
+					}
+				}
+				if err != nil {
 					logger.Info("Sandbox recorded in claim metadata cannot be adopted, removing stale reference", "sandboxName", sbName, "fromLabel", fromLabel, "claim", claim.Name, "reason", err.Error())
 					patch := client.MergeFrom(claim.DeepCopy())
 					if fromLabel {

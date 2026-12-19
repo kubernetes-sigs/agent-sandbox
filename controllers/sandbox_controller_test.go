@@ -1060,7 +1060,7 @@ func TestRoutingMigrationRejectsConcurrentOwnershipChange(t *testing.T) {
 			if kind == "service" {
 				_, err = r.reconcileService(t.Context(), sb, NameHash(sb.Name), true)
 			} else {
-				_, _, err = r.reconcilePod(t.Context(), sb, NameHash(sb.Name), nil)
+				_, _, err = r.reconcilePod(t.Context(), sb, NameHash(sb.Name), nil, terminatingPVCs{})
 			}
 			require.True(t, k8serrors.IsConflict(err), "stale routing write must conflict, got %v", err)
 			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(sb), pod))
@@ -1197,7 +1197,7 @@ func TestRoutingIdentitySurvivesReservedMetadataAndClaimAdoption(t *testing.T) {
 	// Reusing a name does not authorize relabeling a previous incarnation's Pod.
 	replacement := sb.DeepCopy()
 	replacement.UID = "replacement-uid"
-	_, _, err = r.reconcilePod(t.Context(), replacement, NameHash(sb.Name), nil)
+	_, _, err = r.reconcilePod(t.Context(), replacement, NameHash(sb.Name), nil, terminatingPVCs{})
 	require.ErrorContains(t, err, "owned by")
 	assert.Equal(t, string(sb.UID), getWbPod(t, cl).Labels[sandboxv1beta1.SandboxUIDLabel])
 	_, err = r.reconcileService(t.Context(), replacement, NameHash(sb.Name), true)
@@ -1209,7 +1209,7 @@ func TestRoutingRequiresPersistedSandboxUID(t *testing.T) {
 	sb.UID = ""
 	sb.Spec.Service = new(true)
 	r := newWbReconciler(t, newFakeClient(), 0)
-	_, _, podErr := r.reconcilePod(t.Context(), sb, NameHash(sb.Name), nil)
+	_, _, podErr := r.reconcilePod(t.Context(), sb, NameHash(sb.Name), nil, terminatingPVCs{})
 	_, serviceErr := r.reconcileService(t.Context(), sb, NameHash(sb.Name), true)
 	require.ErrorContains(t, podErr, "without a UID")
 	require.ErrorContains(t, serviceErr, "without a UID")
@@ -1955,7 +1955,7 @@ func TestComputeConditions(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			conditions := r.computeConditions(tc.sandbox, tc.err, tc.svc, tc.pod, tc.podErr)
+			conditions := r.computeConditions(tc.sandbox, tc.err, tc.svc, tc.pod, tc.podErr, nil)
 			opts := []cmp.Option{
 				cmpopts.IgnoreFields(metav1.Condition{}, "LastTransitionTime"),
 			}
@@ -5150,7 +5150,7 @@ func TestReconcilePod(t *testing.T) {
 				ClusterDomain: "cluster.local",
 			}
 
-			pod, _, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil)
+			pod, _, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil, terminatingPVCs{})
 			if tc.expectErr {
 				require.Error(t, err)
 				// Verify that any initially unowned Pod remains unowned (never adopted)
@@ -5260,7 +5260,7 @@ func TestReconcilePodRecoversOwnedPodWhenTrackedPodIsMissing(t *testing.T) {
 		ClusterDomain: "cluster.local",
 	}
 
-	pod, _, err := r.reconcilePod(t.Context(), sandbox.DeepCopy(), nameHash, nil)
+	pod, _, err := r.reconcilePod(t.Context(), sandbox.DeepCopy(), nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.NotNil(t, pod)
 	assert.Equal(t, survivor, pod.Name)
@@ -5326,7 +5326,7 @@ func TestReconcilePodPrefersOwnedPodOverStaleAdoptionTarget(t *testing.T) {
 		ClusterDomain: "cluster.local",
 	}
 
-	pod, _, err := r.reconcilePod(t.Context(), sandbox.DeepCopy(), nameHash, nil)
+	pod, _, err := r.reconcilePod(t.Context(), sandbox.DeepCopy(), nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.NotNil(t, pod)
 	assert.Equal(t, survivor, pod.Name)
@@ -5378,7 +5378,7 @@ func TestReconcilePodFailsClosedForMultipleOwnedPods(t *testing.T) {
 		ClusterDomain: "cluster.local",
 	}
 
-	pod, _, err := r.reconcilePod(t.Context(), sandbox.DeepCopy(), nameHash, nil)
+	pod, _, err := r.reconcilePod(t.Context(), sandbox.DeepCopy(), nameHash, nil, terminatingPVCs{})
 	require.Error(t, err)
 	assert.Nil(t, pod)
 	assert.Contains(t, err.Error(), "multiple Pods")
@@ -5518,7 +5518,7 @@ func TestReconcilePodWaitsForOwnedTerminatingPod(t *testing.T) {
 		ClusterDomain: "cluster.local",
 	}
 
-	pod, _, err := r.reconcilePod(t.Context(), sandbox.DeepCopy(), nameHash, nil)
+	pod, _, err := r.reconcilePod(t.Context(), sandbox.DeepCopy(), nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.NotNil(t, pod)
 	assert.Equal(t, terminatingPod.Name, pod.Name)
@@ -5607,7 +5607,7 @@ func TestReconcileFailedPodPolicyRetain(t *testing.T) {
 				ClusterDomain: "cluster.local",
 			}
 
-			pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, NameHash(sandbox.Name), nil)
+			pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, NameHash(sandbox.Name), nil, terminatingPVCs{})
 			require.NoError(t, err)
 			require.NotNil(t, pod)
 			require.Zero(t, requeueAfter)
@@ -5673,7 +5673,7 @@ func TestReconcileFailedPodPolicyRecreateCreatesReplacement(t *testing.T) {
 	}
 	r.recreateBackoff.now = func() time.Time { return now }
 
-	pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil)
+	pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.Nil(t, pod)
 	require.Equal(t, recreateBackoffBase, requeueAfter)
@@ -5698,14 +5698,14 @@ func TestReconcileFailedPodPolicyRecreateCreatesReplacement(t *testing.T) {
 	require.False(t, hasAnnotation)
 
 	// Create is gated by recreate backoff until the delay elapses.
-	replacement, requeueAfter, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	replacement, requeueAfter, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.Nil(t, replacement)
 	require.Equal(t, recreateBackoffBase, requeueAfter)
 	assertNoEvent(t, recorder)
 
 	now = now.Add(recreateBackoffBase)
-	replacement, requeueAfter, err = r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	replacement, requeueAfter, err = r.reconcilePod(t.Context(), liveSandbox, nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.Zero(t, requeueAfter)
 	require.NotNil(t, replacement)
@@ -5739,7 +5739,7 @@ func TestReconcileFailedPodPolicyRecreateDoesNotBumpOnDeleteNotFound(t *testing.
 	r.recreateBackoff.recordFailure(key, "previous-pod")
 	require.Equal(t, recreateBackoffBase, r.recreateBackoff.delay(key))
 
-	pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil)
+	pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.Nil(t, pod)
 	require.Equal(t, recreateBackoffBase, requeueAfter, "NotFound delete must not double-count the failure")
@@ -5762,7 +5762,7 @@ func TestReconcileFailedPodPolicyRecreateBackoffSurvivesBriefRunning(t *testing.
 	}
 	r.recreateBackoff.now = func() time.Time { return now }
 
-	pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil)
+	pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.Nil(t, pod)
 	require.Equal(t, recreateBackoffBase, requeueAfter)
@@ -5770,7 +5770,7 @@ func TestReconcileFailedPodPolicyRecreateBackoffSurvivesBriefRunning(t *testing.
 	liveSandbox := &sandboxv1beta1.Sandbox{}
 	require.NoError(t, r.Get(t.Context(), types.NamespacedName{Name: sandboxName, Namespace: sandboxNs}, liveSandbox))
 	now = now.Add(recreateBackoffBase)
-	replacement, requeueAfter, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	replacement, requeueAfter, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.Zero(t, requeueAfter)
 	require.NotNil(t, replacement)
@@ -5781,7 +5781,7 @@ func TestReconcileFailedPodPolicyRecreateBackoffSurvivesBriefRunning(t *testing.
 	running.Status.StartTime = &metav1.Time{Time: now.Add(-time.Hour)}
 	require.NoError(t, r.Status().Update(t.Context(), running))
 
-	observed, requeueAfter, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	observed, requeueAfter, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.NotNil(t, observed)
 	require.Equal(t, recreateBackoffResetAfter, requeueAfter, "brief Running must not reset; requeue until decay window")
@@ -5792,7 +5792,7 @@ func TestReconcileFailedPodPolicyRecreateBackoffSurvivesBriefRunning(t *testing.
 	failedAgain.Status.Phase = corev1.PodFailed
 	require.NoError(t, r.Status().Update(t.Context(), failedAgain))
 
-	pod, requeueAfter, err = r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	pod, requeueAfter, err = r.reconcilePod(t.Context(), liveSandbox, nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.Nil(t, pod)
 	require.Equal(t, 2*recreateBackoffBase, requeueAfter, "crash after brief Running must double backoff")
@@ -5814,12 +5814,12 @@ func TestReconcileFailedPodPolicyRecreateResetsAfterStableRunning(t *testing.T) 
 	}
 	r.recreateBackoff.now = func() time.Time { return now }
 
-	_, _, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil)
+	_, _, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	liveSandbox := &sandboxv1beta1.Sandbox{}
 	require.NoError(t, r.Get(t.Context(), types.NamespacedName{Name: sandboxName, Namespace: sandboxNs}, liveSandbox))
 	now = now.Add(recreateBackoffBase)
-	replacement, _, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	replacement, _, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.NotNil(t, replacement)
 
@@ -5828,7 +5828,7 @@ func TestReconcileFailedPodPolicyRecreateResetsAfterStableRunning(t *testing.T) 
 	running.Status.StartTime = &metav1.Time{Time: now.Add(-time.Hour)}
 	require.NoError(t, r.Status().Update(t.Context(), running))
 
-	observed, requeueAfter, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	observed, requeueAfter, err := r.reconcilePod(t.Context(), liveSandbox, nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.NotNil(t, observed)
 	require.Equal(t, recreateBackoffResetAfter, requeueAfter,
@@ -5836,7 +5836,7 @@ func TestReconcileFailedPodPolicyRecreateResetsAfterStableRunning(t *testing.T) 
 	require.True(t, r.recreateBackoff.has(key))
 
 	now = now.Add(recreateBackoffResetAfter)
-	observed, requeueAfter, err = r.reconcilePod(t.Context(), liveSandbox, nameHash, nil)
+	observed, requeueAfter, err = r.reconcilePod(t.Context(), liveSandbox, nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.NotNil(t, observed)
 	require.Zero(t, requeueAfter)
@@ -5865,7 +5865,7 @@ func TestReconcileFailedPodPolicyRecreateDecaysOnLongLivedFailedPod(t *testing.T
 	r.recreateBackoff.observeRunning(key, failedPod.UID)
 	now = now.Add(recreateBackoffResetAfter)
 
-	pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil)
+	pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.Nil(t, pod)
 	require.Equal(t, recreateBackoffBase, requeueAfter, "a Pod observed Running for the decay window starts a new incident")
@@ -5883,7 +5883,7 @@ func TestReconcileFailedPodPolicyRecreateClearsBackoffOnSucceeded(t *testing.T) 
 	}
 	r.recreateBackoff.recordFailure(key, "previous-pod")
 
-	observed, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, NameHash(sandbox.Name), nil)
+	observed, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, NameHash(sandbox.Name), nil, terminatingPVCs{})
 	require.NoError(t, err)
 	require.NotNil(t, observed)
 	require.Zero(t, requeueAfter)
@@ -6130,7 +6130,7 @@ func TestReconcileFailedPodPolicyRecreatePatchBehavior(t *testing.T) {
 				ClusterDomain: "cluster.local",
 			}
 
-			pod, _, err := r.reconcilePod(t.Context(), tc.sandbox, nameHash, nil)
+			pod, _, err := r.reconcilePod(t.Context(), tc.sandbox, nameHash, nil, terminatingPVCs{})
 			require.NoError(t, err)
 			require.Nil(t, pod)
 			require.Equal(t, tc.wantPodPatches, podPatches, tc.assertionReason)
@@ -7398,7 +7398,7 @@ func TestReconcilePVCs(t *testing.T) {
 				Tracer: asmetrics.NewNoOp(),
 			}
 
-			err := r.reconcilePVCs(t.Context(), sandbox, nameHash)
+			_, err := r.reconcilePVCs(t.Context(), sandbox, nameHash)
 			if tc.expectErr {
 				require.Error(t, err)
 				if tc.errContains != "" {
@@ -7564,7 +7564,7 @@ func TestReconcilePVCsReturnsErrorWhenSandboxReadFails(t *testing.T) {
 		Tracer: asmetrics.NewNoOp(),
 	}
 
-	err := r.reconcilePVCs(t.Context(), sandbox, nameHash)
+	_, err := r.reconcilePVCs(t.Context(), sandbox, nameHash)
 	require.ErrorContains(t, err, "apiserver unavailable")
 
 	livePVC := &corev1.PersistentVolumeClaim{}
@@ -7619,7 +7619,7 @@ func TestReconcilePVCsRetentionConflictPreservesConcurrentOwnerReference(t *test
 	})
 	r := SandboxReconciler{Client: fakeClient, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
 
-	err := r.reconcilePVCs(t.Context(), sandbox, NameHash(sandboxName))
+	_, err := r.reconcilePVCs(t.Context(), sandbox, NameHash(sandboxName))
 	require.Error(t, err)
 	require.True(t, k8serrors.IsConflict(err), "expected owner-ref removal to use an optimistic-lock patch")
 
@@ -7674,7 +7674,8 @@ func TestRetainedPVCReusedBySameNameSandbox(t *testing.T) {
 			r := SandboxReconciler{Client: c, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
 			pvcKey := types.NamespacedName{Name: pvcName, Namespace: sandboxNs}
 
-			require.NoError(t, r.reconcilePVCs(t.Context(), first, NameHash(sandboxName)))
+			_, err := r.reconcilePVCs(t.Context(), first, NameHash(sandboxName))
+			require.NoError(t, err)
 			retained := &corev1.PersistentVolumeClaim{}
 			require.NoError(t, c.Get(t.Context(), pvcKey, retained))
 			require.Empty(t, retained.OwnerReferences, "a Retain Sandbox should create its PVC without an owner")
@@ -7686,7 +7687,8 @@ func TestRetainedPVCReusedBySameNameSandbox(t *testing.T) {
 
 			second := newSandbox("second-uid", tc.policy)
 			require.NoError(t, c.Create(t.Context(), second))
-			require.NoError(t, r.reconcilePVCs(t.Context(), second, NameHash(sandboxName)))
+			_, err = r.reconcilePVCs(t.Context(), second, NameHash(sandboxName))
+			require.NoError(t, err)
 
 			reused := &corev1.PersistentVolumeClaim{}
 			require.NoError(t, c.Get(t.Context(), pvcKey, reused))
@@ -9988,6 +9990,465 @@ func TestExpiredSandboxAppliesPVCRetention(t *testing.T) {
 			} else {
 				require.True(t, k8serrors.IsNotFound(err), "expected the sandbox to be deleted, got %v", err)
 			}
+		})
+	}
+}
+
+// terminatingPVCSandboxOwner says which controller, if any, owns the Sandbox
+// in the terminating-PVC tests.
+type terminatingPVCSandboxOwner int
+
+const (
+	ownedByNothing terminatingPVCSandboxOwner = iota
+	ownedByWarmPool
+	ownedByClaim
+)
+
+// terminatingPVCFixture builds the objects for the terminating-PVC tests: a
+// Sandbox with two volumeClaimTemplates, its data PVC and its Pod.
+type terminatingPVCFixture struct {
+	sandboxName, sandboxNs, dataPVC, scratchPVC string
+	pvcSpec                                     corev1.PersistentVolumeClaimSpec
+}
+
+func newTerminatingPVCFixture() terminatingPVCFixture {
+	return terminatingPVCFixture{
+		sandboxName: "pvc-terminating",
+		sandboxNs:   "pvc-terminating-ns",
+		dataPVC:     "data-pvc-terminating",
+		scratchPVC:  "scratch-pvc-terminating",
+		pvcSpec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+				corev1.ResourceStorage: resource.MustParse("1Gi"),
+			}},
+		},
+	}
+}
+
+func (f terminatingPVCFixture) sandbox(owner terminatingPVCSandboxOwner, mode sandboxv1beta1.SandboxOperatingMode, retain bool) *sandboxv1beta1.Sandbox {
+	sb := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: f.sandboxName, Namespace: f.sandboxNs, UID: sandboxUID, Generation: 1},
+		Spec: sandboxv1beta1.SandboxSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+				PodTemplate: sandboxv1beta1.PodTemplate{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container"}}},
+				},
+				VolumeClaimTemplates: []sandboxv1beta1.PersistentVolumeClaimTemplate{
+					{EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "data"}, Spec: f.pvcSpec},
+					{EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "scratch"}, Spec: f.pvcSpec},
+				},
+			},
+			OperatingMode: mode,
+		},
+	}
+	switch owner {
+	case ownedByWarmPool:
+		sb.Labels = map[string]string{sandboxv1beta1.SandboxWarmPoolLabel: NameHash("pool")}
+		sb.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: extensionsv1beta1.GroupVersion.String(),
+			Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+			Name:       "pool",
+			UID:        "pool-uid",
+			Controller: new(true),
+		}}
+	case ownedByClaim:
+		sb.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: extensionsv1beta1.GroupVersion.String(),
+			Kind:       extensionsv1beta1.SandboxClaimKind,
+			Name:       "claim",
+			UID:        "claim-uid",
+			Controller: new(true),
+		}}
+	}
+	if retain {
+		sb.Spec.PersistentVolumeClaimRetentionPolicy = &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
+			WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
+		}
+	}
+	return sb
+}
+
+func (f terminatingPVCFixture) pvc(owned, terminating bool) *corev1.PersistentVolumeClaim {
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:       f.dataPVC,
+			Namespace:  f.sandboxNs,
+			Labels:     map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(f.sandboxName)},
+			Finalizers: []string{"kubernetes.io/pvc-protection"},
+		},
+		Spec: f.pvcSpec,
+	}
+	if owned {
+		pvc.OwnerReferences = []metav1.OwnerReference{sandboxControllerRef(f.sandboxName)}
+	}
+	if terminating {
+		pvc.DeletionTimestamp = new(metav1.Now())
+	}
+	return pvc
+}
+
+func (f terminatingPVCFixture) pod(terminating bool) *corev1.Pod {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            f.sandboxName,
+			Namespace:       f.sandboxNs,
+			Labels:          map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(f.sandboxName)},
+			OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(f.sandboxName)},
+		},
+		Spec: corev1.PodSpec{NodeName: "node-a", Containers: []corev1.Container{{Name: "test-container"}}},
+		Status: corev1.PodStatus{
+			Phase:  corev1.PodRunning,
+			PodIPs: []corev1.PodIP{{IP: "10.244.0.5"}},
+			Conditions: []corev1.PodCondition{
+				{Type: corev1.PodScheduled, Status: corev1.ConditionTrue},
+				{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+			},
+		},
+	}
+	if terminating {
+		pod.Finalizers = []string{"test/hold"}
+		pod.DeletionTimestamp = new(metav1.Now())
+	}
+	return pod
+}
+
+// A PVC from volumeClaimTemplates that is being deleted stays in place while
+// the Pod uses it, because the kubernetes.io/pvc-protection finalizer holds it.
+// The Pod keeps running and Ready, but the PVC and its data go away once the
+// Pod ends. An unclaimed warm-pool member must report that as Ready=False, so
+// that a SandboxClaim skips it. A claimed or standalone Sandbox keeps reporting
+// its Pod's readiness, because its Pod still serves. No Sandbox adopts or
+// recreates the terminating PVC, and every Sandbox still reconciles its other
+// PVCs.
+func TestReconcileChildResourcesReportsTerminatingPVC(t *testing.T) {
+	f := newTerminatingPVCFixture()
+	running := sandboxv1beta1.SandboxOperatingModeRunning
+
+	for _, tc := range []struct {
+		name           string
+		owner          terminatingPVCSandboxOwner
+		mode           sandboxv1beta1.SandboxOperatingMode
+		retain         bool
+		pvc            *corev1.PersistentVolumeClaim
+		pod            *corev1.Pod
+		wantStatus     metav1.ConditionStatus
+		wantReason     string
+		wantPVCOwnedBy bool
+	}{
+		{
+			// Control: the same objects without a deletion timestamp are Ready.
+			name:           "a pool member whose PVC is not terminating is Ready",
+			owner:          ownedByWarmPool,
+			mode:           running,
+			pvc:            f.pvc(true, false),
+			pod:            f.pod(false),
+			wantStatus:     metav1.ConditionTrue,
+			wantReason:     sandboxv1beta1.SandboxReasonDependenciesReady,
+			wantPVCOwnedBy: true,
+		},
+		{
+			name:           "a pool member with an owned terminating PVC is not Ready",
+			owner:          ownedByWarmPool,
+			mode:           running,
+			pvc:            f.pvc(true, true),
+			pod:            f.pod(false),
+			wantStatus:     metav1.ConditionFalse,
+			wantReason:     sandboxv1beta1.SandboxReasonPVCTerminating,
+			wantPVCOwnedBy: true,
+		},
+		{
+			// An unowned PVC with the tracking label is adopted under the
+			// default Delete policy, but not while it is terminating.
+			name:       "a pool member with an unowned terminating PVC is not Ready and does not adopt it",
+			owner:      ownedByWarmPool,
+			mode:       running,
+			pvc:        f.pvc(false, true),
+			pod:        f.pod(false),
+			wantStatus: metav1.ConditionFalse,
+			wantReason: sandboxv1beta1.SandboxReasonPVCTerminating,
+		},
+		{
+			name:           "for a pool member, a terminating PVC takes precedence over a terminating Pod",
+			owner:          ownedByWarmPool,
+			mode:           running,
+			pvc:            f.pvc(true, true),
+			pod:            f.pod(true),
+			wantStatus:     metav1.ConditionFalse,
+			wantReason:     sandboxv1beta1.SandboxReasonPVCTerminating,
+			wantPVCOwnedBy: true,
+		},
+		{
+			name:           "a claimed Sandbox whose Pod serves stays Ready while its PVC is terminating",
+			owner:          ownedByClaim,
+			mode:           running,
+			pvc:            f.pvc(true, true),
+			pod:            f.pod(false),
+			wantStatus:     metav1.ConditionTrue,
+			wantReason:     sandboxv1beta1.SandboxReasonDependenciesReady,
+			wantPVCOwnedBy: true,
+		},
+		{
+			name:           "a standalone Sandbox whose Pod serves stays Ready while its PVC is terminating",
+			owner:          ownedByNothing,
+			mode:           running,
+			pvc:            f.pvc(true, true),
+			pod:            f.pod(false),
+			wantStatus:     metav1.ConditionTrue,
+			wantReason:     sandboxv1beta1.SandboxReasonDependenciesReady,
+			wantPVCOwnedBy: true,
+		},
+		{
+			name:       "a claimed Sandbox does not adopt an unowned terminating PVC",
+			owner:      ownedByClaim,
+			mode:       running,
+			pvc:        f.pvc(false, true),
+			pod:        f.pod(false),
+			wantStatus: metav1.ConditionTrue,
+			wantReason: sandboxv1beta1.SandboxReasonDependenciesReady,
+		},
+		{
+			name:           "a claimed Sandbox with a terminating Pod reports PodTerminating",
+			owner:          ownedByClaim,
+			mode:           running,
+			pvc:            f.pvc(true, true),
+			pod:            f.pod(true),
+			wantStatus:     metav1.ConditionFalse,
+			wantReason:     sandboxv1beta1.SandboxReasonPodTerminating,
+			wantPVCOwnedBy: true,
+		},
+		{
+			// The PVC's deletion has already started, so releasing it for
+			// retention would not keep it. The controller leaves it as is.
+			name:           "under Retain, an owned terminating PVC is left as is",
+			owner:          ownedByClaim,
+			mode:           running,
+			retain:         true,
+			pvc:            f.pvc(true, true),
+			pod:            f.pod(false),
+			wantStatus:     metav1.ConditionTrue,
+			wantReason:     sandboxv1beta1.SandboxReasonDependenciesReady,
+			wantPVCOwnedBy: true,
+		},
+		{
+			name:       "under Retain, an unowned terminating PVC is left as is",
+			owner:      ownedByClaim,
+			mode:       running,
+			retain:     true,
+			pvc:        f.pvc(false, true),
+			pod:        f.pod(false),
+			wantStatus: metav1.ConditionTrue,
+			wantReason: sandboxv1beta1.SandboxReasonDependenciesReady,
+		},
+		{
+			name:           "a suspended pool member keeps reporting SandboxSuspended",
+			owner:          ownedByWarmPool,
+			mode:           sandboxv1beta1.SandboxOperatingModeSuspended,
+			pvc:            f.pvc(true, true),
+			wantStatus:     metav1.ConditionFalse,
+			wantReason:     sandboxv1beta1.SandboxReasonSuspended,
+			wantPVCOwnedBy: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sandbox := f.sandbox(tc.owner, tc.mode, tc.retain)
+			objs := []runtime.Object{sandbox, tc.pvc}
+			if tc.pod != nil {
+				objs = append(objs, tc.pod)
+			}
+			c := newFakeClient(objs...)
+			r := &SandboxReconciler{
+				Client:        c,
+				Scheme:        Scheme,
+				Tracer:        asmetrics.NewNoOp(),
+				ClusterDomain: "cluster.local",
+			}
+
+			_, err := r.reconcileChildResources(t.Context(), sandbox, nil)
+			require.NoError(t, err)
+
+			ready := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			assert.Equal(t, tc.wantStatus, ready.Status)
+			assert.Equal(t, tc.wantReason, ready.Reason)
+			if tc.wantReason == sandboxv1beta1.SandboxReasonPVCTerminating {
+				assert.Contains(t, ready.Message, f.dataPVC)
+			}
+
+			live := &corev1.PersistentVolumeClaim{}
+			require.NoError(t, c.Get(t.Context(), types.NamespacedName{Name: f.dataPVC, Namespace: f.sandboxNs}, live))
+			assert.Equal(t, tc.pvc.DeletionTimestamp.IsZero(), live.DeletionTimestamp.IsZero(), "the controller must not replace the PVC")
+			if tc.wantPVCOwnedBy {
+				assert.True(t, metav1.IsControlledBy(live, sandbox), "the PVC must keep its owner reference")
+			} else {
+				assert.Empty(t, live.OwnerReferences, "the controller must not adopt a terminating PVC")
+			}
+
+			// The other template's PVC is still created.
+			require.NoError(t, c.Get(t.Context(), types.NamespacedName{Name: f.scratchPVC, Namespace: f.sandboxNs}, &corev1.PersistentVolumeClaim{}))
+		})
+	}
+}
+
+// A new Pod would mount a terminating PVC. A Pod that sets nodeName skips the
+// scheduler, and once it runs the kubernetes.io/pvc-protection finalizer keeps
+// the PVC for it, so the Sandbox runs on a disk that is removed when that Pod
+// ends. The controller must not create a Pod until the terminating PVC is
+// gone. It must requeue for a PVC it does not own, because the PVC watch
+// fires only for owned PVCs. Once the PVC is gone, the controller creates a
+// new PVC and the Pod.
+func TestReconcileDefersPodCreateWhileAPVCIsTerminating(t *testing.T) {
+	f := newTerminatingPVCFixture()
+
+	for _, tc := range []struct {
+		name        string
+		owner       terminatingPVCSandboxOwner
+		retain      bool
+		ownedPVC    bool
+		wantRequeue time.Duration
+		wantReason  string
+	}{
+		{
+			name:       "standalone Sandbox, owned PVC",
+			owner:      ownedByNothing,
+			ownedPVC:   true,
+			wantReason: sandboxv1beta1.SandboxReasonDependenciesNotReady,
+		},
+		{
+			name:       "claimed Sandbox, owned PVC",
+			owner:      ownedByClaim,
+			ownedPVC:   true,
+			wantReason: sandboxv1beta1.SandboxReasonDependenciesNotReady,
+		},
+		{
+			name:        "claimed Sandbox under Retain, unowned PVC",
+			owner:       ownedByClaim,
+			retain:      true,
+			wantRequeue: unownedPVCTerminatingRequeue,
+			wantReason:  sandboxv1beta1.SandboxReasonDependenciesNotReady,
+		},
+		{
+			name:       "pool member, owned PVC",
+			owner:      ownedByWarmPool,
+			ownedPVC:   true,
+			wantReason: sandboxv1beta1.SandboxReasonPVCTerminating,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sandbox := f.sandbox(tc.owner, sandboxv1beta1.SandboxOperatingModeRunning, tc.retain)
+			c := newFakeClient(sandbox, f.pvc(tc.ownedPVC, true))
+			r := &SandboxReconciler{
+				Client:        c,
+				Scheme:        Scheme,
+				Tracer:        asmetrics.NewNoOp(),
+				ClusterDomain: "cluster.local",
+			}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sandbox)}
+			pvcKey := types.NamespacedName{Name: f.dataPVC, Namespace: f.sandboxNs}
+			podKey := types.NamespacedName{Name: f.sandboxName, Namespace: f.sandboxNs}
+
+			result, err := r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantRequeue, result.RequeueAfter)
+			err = c.Get(t.Context(), podKey, &corev1.Pod{})
+			require.True(t, k8serrors.IsNotFound(err), "no Pod may be created while its PVC is terminating, got %v", err)
+
+			live := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, c.Get(t.Context(), req.NamespacedName, live))
+			ready := meta.FindStatusCondition(live.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			assert.Equal(t, metav1.ConditionFalse, ready.Status)
+			assert.Equal(t, tc.wantReason, ready.Reason)
+			assert.Contains(t, ready.Message, f.dataPVC)
+
+			// The pvc-protection controller removes its finalizer once no Pod
+			// uses the PVC, and the PVC is gone.
+			pvc := &corev1.PersistentVolumeClaim{}
+			require.NoError(t, c.Get(t.Context(), pvcKey, pvc))
+			pvc.Finalizers = nil
+			require.NoError(t, c.Update(t.Context(), pvc))
+			require.True(t, k8serrors.IsNotFound(c.Get(t.Context(), pvcKey, &corev1.PersistentVolumeClaim{})))
+
+			result, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			assert.Zero(t, result.RequeueAfter)
+			require.NoError(t, c.Get(t.Context(), pvcKey, pvc), "the controller must create a new PVC")
+			assert.True(t, pvc.DeletionTimestamp.IsZero())
+			require.NoError(t, c.Get(t.Context(), podKey, &corev1.Pod{}), "the controller must create the Pod once the PVC is gone")
+		})
+	}
+}
+
+// reconcilePVCs stops at the first template it cannot use. A later template's
+// PVC may be terminating, and the scan never reached it, so the controller
+// must not create a Pod that would mount it by name.
+func TestReconcileDefersPodCreateWhenThePVCScanStopsEarly(t *testing.T) {
+	f := newTerminatingPVCFixture()
+	sandbox := f.sandbox(ownedByNothing, sandboxv1beta1.SandboxOperatingModeRunning, false)
+	scratch := f.pvc(true, true)
+	scratch.Name = f.scratchPVC
+	dataKey := types.NamespacedName{Name: f.dataPVC, Namespace: f.sandboxNs}
+	podKey := types.NamespacedName{Name: f.sandboxName, Namespace: f.sandboxNs}
+
+	for _, tc := range []struct {
+		name string
+		data *corev1.PersistentVolumeClaim
+		get  func(client.ObjectKey) error
+	}{
+		{
+			name: "the first template's PVC lookup fails",
+			get: func(key client.ObjectKey) error {
+				if key == dataKey {
+					return k8serrors.NewServiceUnavailable("etcd is unavailable")
+				}
+				return nil
+			},
+		},
+		{
+			name: "the first template's PVC is owned by another controller",
+			data: func() *corev1.PersistentVolumeClaim {
+				pvc := f.pvc(false, false)
+				pvc.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "StatefulSet", Name: "other", UID: "other-uid", Controller: new(true),
+				}}
+				return pvc
+			}(),
+		},
+		{
+			name: "the first template's PVC is unowned and not adoptable",
+			data: func() *corev1.PersistentVolumeClaim {
+				pvc := f.pvc(false, false)
+				pvc.Labels = nil
+				return pvc
+			}(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := []runtime.Object{sandbox.DeepCopy(), scratch.DeepCopy()}
+			if tc.data != nil {
+				objs = append(objs, tc.data)
+			}
+			c := newFakeClientWithInterceptor(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && tc.get != nil {
+						if err := tc.get(key); err != nil {
+							return err
+						}
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			}, objs...)
+			r := &SandboxReconciler{
+				Client:        c,
+				Scheme:        Scheme,
+				Tracer:        asmetrics.NewNoOp(),
+				ClusterDomain: "cluster.local",
+			}
+
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sandbox)})
+			require.Error(t, err, "the scan error must requeue")
+			err = c.Get(t.Context(), podKey, &corev1.Pod{})
+			require.True(t, k8serrors.IsNotFound(err), "no Pod may be created while a template PVC is unchecked, got %v", err)
 		})
 	}
 }

@@ -15,6 +15,7 @@
 """Tests for resources rendered by the controller Helm chart."""
 
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -26,14 +27,18 @@ REPO_ROOT = Path(utils.get_repo_root())
 
 
 class HelmChartTest(unittest.TestCase):
-    def test_deployment_labels_render_only_on_deployment_metadata(self):
-        helm_binary = subprocess.run(
+    @staticmethod
+    def _helm_binary():
+        return subprocess.run(
             utils.go_tool_args("-n", "helm"),
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
             check=True,
         ).stdout.strip()
+
+    def test_deployment_labels_render_only_on_deployment_metadata(self):
+        helm_binary = self._helm_binary()
         result = subprocess.run(
             [
                 helm_binary,
@@ -60,6 +65,61 @@ class HelmChartTest(unittest.TestCase):
         self.assertEqual(deployment["metadata"]["labels"]["team"], "platform")
         self.assertNotIn(
             "team", deployment["spec"]["template"]["metadata"]["labels"]
+        )
+
+    def test_source_chart_requires_image_tag(self):
+        helm_binary = self._helm_binary()
+        result = subprocess.run(
+            [helm_binary, "template", "agent-sandbox", str(REPO_ROOT / "helm")],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("image.tag is required", result.stderr)
+
+    def test_packaged_chart_defaults_image_tag_to_app_version(self):
+        helm_binary = self._helm_binary()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            subprocess.run(
+                [
+                    helm_binary,
+                    "package",
+                    str(REPO_ROOT / "helm"),
+                    "--destination",
+                    tmp_dir,
+                    "--version",
+                    "1.2.3",
+                    "--app-version",
+                    "v1.2.3",
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            tgz = str(Path(tmp_dir) / "agent-sandbox-1.2.3.tgz")
+            result = subprocess.run(
+                [helm_binary, "template", "agent-sandbox", tgz],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+
+        documents = list(yaml.safe_load_all(result.stdout))
+        deployment = next(
+            document
+            for document in documents
+            if document and document["kind"] == "Deployment"
+        )
+        self.assertEqual(
+            deployment["metadata"]["labels"]["app.kubernetes.io/version"],
+            "v1.2.3",
+        )
+        self.assertEqual(
+            deployment["spec"]["template"]["spec"]["containers"][0]["image"],
+            "registry.k8s.io/agent-sandbox/agent-sandbox-controller:v1.2.3",
         )
 
 

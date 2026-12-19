@@ -1208,9 +1208,9 @@ describe("SandboxClient (registry)", () => {
 
     it("returns the registered handle when the same claim is created again", async () => {
       mockCreateNamespacedCustomObject
-        .mockResolvedValueOnce({})
+        .mockResolvedValueOnce(claim())
         .mockRejectedValueOnce(conflict());
-      mockSandboxReadyFlow("sb");
+      mockSandboxReadyFlow("sb", undefined, {}, { uid: "uid-1" });
       mockSandboxReadyFlow("sb", undefined, {}, { uid: "uid-1" });
 
       const client = new SandboxClient();
@@ -1294,6 +1294,159 @@ describe("SandboxClient (registry)", () => {
   });
 
   // ===== getSandbox =====
+
+  describe("waitForTermination client option", () => {
+    it.each([
+      "deleteSandbox",
+      "deleteAll",
+    ])("%s deletes in the foreground and waits for the claim", async (method) => {
+      let deleted = false;
+      mockCreateNamespacedCustomObject.mockResolvedValueOnce({
+        metadata: { uid: "claim-uid" },
+      });
+      mockDeleteNamespacedCustomObject.mockImplementation(async () => {
+        deleted = true;
+        return {};
+      });
+      mockGetNamespacedCustomObject.mockImplementation(async ({ plural }) => {
+        if (plural !== CLAIM_PLURAL_NAME) {
+          return {
+            metadata: { name: "sb", uid: "sandbox-uid" },
+            status: { conditions: [{ type: "Ready", status: "True" }] },
+          };
+        }
+        if (deleted) {
+          throw Object.assign(new Error("Not Found"), { code: 404 });
+        }
+        return {
+          metadata: { uid: "claim-uid" },
+          status: { sandbox: { name: "sb" } },
+        };
+      });
+
+      const client = new SandboxClient({ waitForTermination: true });
+      const sandbox = await client.createSandbox("tpl", "default", {
+        claimName: "my-claim",
+      });
+      mockGetNamespacedCustomObject.mockClear();
+
+      if (method === "deleteSandbox") {
+        await client.deleteSandbox("my-claim");
+      } else {
+        await client.deleteAll();
+      }
+
+      expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          name: "my-claim",
+          body: {
+            propagationPolicy: "Foreground",
+            preconditions: { uid: "claim-uid" },
+          },
+        }),
+      );
+      // The claim was read back after the delete to confirm it is gone.
+      expect(mockGetNamespacedCustomObject).toHaveBeenCalledWith(
+        expect.objectContaining({
+          plural: CLAIM_PLURAL_NAME,
+          name: "my-claim",
+        }),
+      );
+      expect(sandbox.isActive).toBe(false);
+    });
+
+    it("resumes the UID-pinned close when deleteSandbox is retried after a timeout", async () => {
+      let claimGone = false;
+      mockCreateNamespacedCustomObject.mockResolvedValueOnce({
+        metadata: { uid: "claim-uid" },
+      });
+      mockDeleteNamespacedCustomObject.mockResolvedValue({});
+      mockGetNamespacedCustomObject.mockImplementation(async ({ plural }) => {
+        if (plural !== CLAIM_PLURAL_NAME) {
+          return {
+            metadata: { name: "sb", uid: "sandbox-uid" },
+            status: { conditions: [{ type: "Ready", status: "True" }] },
+          };
+        }
+        if (claimGone) {
+          throw Object.assign(new Error("Not Found"), { code: 404 });
+        }
+        return {
+          metadata: { uid: "claim-uid" },
+          status: { sandbox: { name: "sb" } },
+        };
+      });
+
+      const client = new SandboxClient({
+        waitForTermination: true,
+        terminationTimeoutMs: 50,
+      });
+      await client.createSandbox("tpl", "default", { claimName: "my-claim" });
+      await expect(client.deleteSandbox("my-claim")).rejects.toBeInstanceOf(
+        SandboxTimeoutError,
+      );
+
+      claimGone = true;
+      await client.deleteSandbox("my-claim");
+      // The retry waited on the original close instead of deleting by name.
+      expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
+    });
+
+    it("rejects an invalid terminationTimeoutMs", () => {
+      for (const terminationTimeoutMs of [0, -1, 1.5, Number.NaN]) {
+        expect(() => new SandboxClient({ terminationTimeoutMs })).toThrow(
+          SandboxError,
+        );
+      }
+    });
+  });
+
+  describe("cached resource identity", () => {
+    it.each([
+      ["createSandbox", "claim"],
+      ["createSandbox", "sandbox"],
+      ["getSandbox", "claim"],
+      ["getSandbox", "sandbox"],
+    ])("%s refreshes an active handle when the %s UID changes", async (method, resource) => {
+      let claimUid = "claim-original";
+      let sandboxUid = "sandbox-original";
+      const claim = () => ({
+        metadata: { uid: claimUid },
+        spec: { warmPoolRef: { name: "tpl" } },
+        status: { sandbox: { name: "sb" } },
+      });
+      mockCreateNamespacedCustomObject
+        .mockImplementationOnce(async () => claim())
+        .mockRejectedValue(
+          Object.assign(new Error("AlreadyExists"), { code: 409 }),
+        );
+      mockGetNamespacedCustomObject.mockImplementation(async ({ plural }) =>
+        plural === CLAIM_PLURAL_NAME
+          ? claim()
+          : {
+              metadata: { name: "sb", uid: sandboxUid },
+              status: { conditions: [{ type: "Ready", status: "True" }] },
+            },
+      );
+
+      const client = new SandboxClient();
+      const options = { claimName: "my-claim", adoptExisting: true };
+      const original = await client.createSandbox("tpl", "default", options);
+      const attach = () =>
+        method === "createSandbox"
+          ? client.createSandbox("tpl", "default", options)
+          : client.getSandbox(options.claimName);
+      expect(await attach()).toBe(original);
+      if (resource === "claim") claimUid = "claim-replacement";
+      else sandboxUid = "sandbox-replacement";
+      const replacement = await attach();
+
+      expect(replacement).not.toBe(original);
+      expect(replacement.isActive).toBe(true);
+      expect(original.isActive).toBe(false);
+      expect(mockDeleteNamespacedCustomObject).not.toHaveBeenCalled();
+    });
+  });
 
   describe("getSandbox()", () => {
     it("returns cached handle when still active", async () => {

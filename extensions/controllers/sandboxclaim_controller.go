@@ -1804,6 +1804,11 @@ func (r *SandboxClaimReconciler) resolveAdoptionCompletion(ctx context.Context, 
 		if err := verifySandboxCandidate(fresh, claim); err != nil {
 			return fmt.Errorf("%w: sandbox %s is no longer adoptable by claim %s: %s", errAdoptionConflict, sandboxName, claim.Name, err.Error())
 		}
+		// getCandidate checked this before the assignment was committed; the
+		// member may have reported it since.
+		if reason, ending := sandboxEndingReason(fresh); ending {
+			return fmt.Errorf("%w: sandbox %s is no longer adoptable by claim %s: Ready reason %s", errAdoptionConflict, sandboxName, claim.Name, reason)
+		}
 		// Still pool-owned and adoptable: re-patch on the fresh base; a
 		// further 409 re-runs this closure with another fresh read.
 		if err := r.completeAdoption(ctx, claim, fresh); err != nil {
@@ -2450,7 +2455,15 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 			if utils.MatchesGroupKind(controllerRef, extensionsv1beta1.GroupVersion.Group, extensionsv1beta1.SandboxWarmPoolKind) {
 				// Still in warm pool. Try to complete adoption!
 				logger.Info("Sandbox found in claim metadata still in warm pool, trying to complete adoption", "sandbox", sbName, "claim", claim.Name)
-				if err := verifySandboxCandidate(sandbox, claim); err != nil {
+				err := verifySandboxCandidate(sandbox, claim)
+				if err == nil {
+					// The member may have reported this after the assignment
+					// was committed; it stays with the pool.
+					if reason, ending := sandboxEndingReason(sandbox); ending {
+						err = fmt.Errorf("ready reason %s", reason)
+					}
+				}
+				if err != nil {
 					logger.Info("Sandbox recorded in claim metadata cannot be adopted, removing stale reference", "sandboxName", sbName, "fromLabel", fromLabel, "claim", claim.Name, "reason", err.Error())
 					patch := client.MergeFrom(claim.DeepCopy())
 					if fromLabel {

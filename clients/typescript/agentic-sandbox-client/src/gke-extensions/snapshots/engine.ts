@@ -313,16 +313,23 @@ export class SnapshotEngine {
       // widen the filter (or a bulk deletion) later.
       const afterMs = filter?.createdAfter?.getTime();
       const beforeMs = filter?.createdBefore?.getTime();
-      checkBudget(budget.deadline, budget.signal, "List snapshots timed out.");
-      const hash = await resolveNameHash(
-        this.api,
-        this.namespace,
-        this.sandboxName,
-      );
-      checkBudget(budget.deadline, budget.signal, "List snapshots timed out.");
+      const { deadline, signal } = budget;
+      checkBudget(deadline, signal, "List snapshots timed out.");
+      // Both reads share one timeout. Disposing the budget also aborts the
+      // signal, so the listener never outlives this call.
+      const aborted = new Promise<never>((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      });
+      const hash = await Promise.race([
+        resolveNameHash(this.api, this.namespace, this.sandboxName),
+        aborted,
+      ]);
+      checkBudget(deadline, signal, "List snapshots timed out.");
       let items: Array<Record<string, unknown>>;
       try {
-        const res = (await raceWithTimeout(
+        const res = (await Promise.race([
           this.api.listNamespacedCustomObject({
             group: PODSNAPSHOT_API_GROUP,
             version: PODSNAPSHOT_API_VERSION,
@@ -330,17 +337,15 @@ export class SnapshotEngine {
             plural: PODSNAPSHOT_PLURAL,
             labelSelector: `${SANDBOX_NAME_HASH_LABEL}=${hash}`,
           }),
-          remainingMs(budget.deadline),
-          () => {
-            throw new SandboxTimeoutError("List snapshots timed out.");
-          },
-        )) as Record<string, unknown>;
+          aborted,
+        ])) as Record<string, unknown>;
         items = (res.items as Array<Record<string, unknown>>) ?? [];
       } catch (err) {
+        if (signal.aborted) throw signal.reason;
         if (err instanceof SandboxTimeoutError) throw err;
         throw new SandboxError("Failed to list PodSnapshots.", { cause: err });
       }
-      checkBudget(budget.deadline, budget.signal, "List snapshots timed out.");
+      checkBudget(deadline, signal, "List snapshots timed out.");
       const out: Snapshot[] = [];
       for (const obj of items) {
         const ready = findReadyCondition(obj)?.status === "True";
@@ -368,6 +373,7 @@ export class SnapshotEngine {
       // Stable sort keeps API-server order for equal timestamps; resume
       // picks the first element.
       out.sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+      checkBudget(deadline, signal, "List snapshots timed out.");
       return out;
     } finally {
       budget.dispose();

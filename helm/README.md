@@ -28,6 +28,8 @@ helm upgrade agent-sandbox \
   --reset-then-reuse-values
 ```
 
+`--reset-then-reuse-values` needs Helm 3.14 or later. It applies the new chart's defaults and then the values you set on the release.
+
 If you previously pinned `image.tag` explicitly (for example, on a release installed from source), pass `--set image.tag=""` (with `--reset-then-reuse-values`) to clear the pin so `.Chart.AppVersion` takes over on this and future upgrades, or pass `--set image.tag=v<new-chart-version>`.
 
 > **Note**: Helm does not upgrade CRDs automatically. To update CRDs manually after a chart version bump, apply them from the chart directly:

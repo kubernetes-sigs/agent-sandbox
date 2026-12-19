@@ -50,6 +50,7 @@ import (
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	sandboxcontrollers "sigs.k8s.io/agent-sandbox/controllers"
 	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
+	asmetrics "sigs.k8s.io/agent-sandbox/internal/metrics"
 )
 
 const (
@@ -1619,6 +1620,11 @@ func (r *SandboxWarmPoolReconciler) SetupWithManager(mgr ctrl.Manager, concurren
 			&extensionsv1beta1.SandboxWarmPool{}, handler.OnlyControllerOwner()),
 		expectations: r.exp(),
 	}
+
+	// The expectations tracker is controller-internal state, so its metrics
+	// collector registers here rather than in main.go. Non-leader replicas
+	// never reconcile, so their tracker stays empty and exports no series.
+	asmetrics.RegisterWarmPoolExpectationsCollector(r.exp(), mgr.GetLogger().WithName("warmpool-expectations-collector"))
 
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&extensionsv1beta1.SandboxWarmPool{}).

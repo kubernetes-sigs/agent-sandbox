@@ -1,0 +1,7 @@
+# Namespaced mode with the controller namespace and one other namespace in the
+# watch list, so lint renders namespaced-rbac.yaml, leader-election-rbac.yaml,
+# and the cross-namespace RBAC block in NOTES.txt, including the extensions
+# rules.
+controller:
+  extensions: true
+  watchNamespace: "agent-sandbox-system,team-a"

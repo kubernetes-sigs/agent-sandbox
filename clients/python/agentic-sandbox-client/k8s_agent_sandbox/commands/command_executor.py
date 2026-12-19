@@ -14,7 +14,7 @@
 
 import threading
 from datetime import timedelta
-from typing import Any, cast
+from typing import Any, Literal, cast
 from k8s_agent_sandbox.commands._process_handle import ProcessHandle
 from k8s_agent_sandbox.connector import SandboxConnector
 from k8s_agent_sandbox.models import ExecutionResult, LegacyExecuteRequest, PtySize
@@ -55,9 +55,16 @@ def _check_process_options(
             )
 
 
-def _check_stdout_limit(stdout_limit_bytes: int | None, sandboxd: bool) -> None:
+StdoutRetention = Literal["head", "tail", "head_and_tail"]
+
+
+def _check_stdout_limit(
+    stdout_limit_bytes: int | None, stdout_retention: StdoutRetention, sandboxd: bool
+) -> None:
     """Rejects a stdout limit the runtime cannot enforce."""
     if stdout_limit_bytes is None:
+        if stdout_retention != "head":
+            raise ValueError("stdout_retention requires stdout_limit_bytes")
         return
     if not sandboxd:
         raise NotImplementedError(
@@ -66,6 +73,8 @@ def _check_stdout_limit(stdout_limit_bytes: int | None, sandboxd: bool) -> None:
         )
     if stdout_limit_bytes <= 0:
         raise ValueError("stdout_limit_bytes must be positive")
+    if stdout_retention not in ("head", "tail", "head_and_tail"):
+        raise ValueError(f"invalid stdout_retention: {stdout_retention!r}")
 
 
 def _process_config(
@@ -82,11 +91,15 @@ def _limits_request(
     config: Any,
     command_timeout: float | None,
     stdout_limit_bytes: int | None,
+    stdout_retention: StdoutRetention,
 ) -> Any:
     """Builds the ExecuteWithLimits request, leaving unset limits to sandboxd."""
     return process_pb2.ExecuteWithLimitsRequest(
         config=config,
         stdout_limit_bytes=stdout_limit_bytes,
+        output_retention=getattr(
+            process_pb2, f"OUTPUT_RETENTION_{stdout_retention.upper()}"
+        ),
         time_limit=(
             None if command_timeout is None else timedelta(seconds=command_timeout)
         ),
@@ -121,8 +134,17 @@ def _limited_execution_result(
     response: Any,
     command_timeout: float | None,
     stdout_limited: bool = False,
+    stdout_retention: StdoutRetention = "head",
 ) -> ExecutionResult:
     """Maps an ExecuteWithLimits response onto the run() result."""
+    if (
+        stdout_retention != "head"
+        and response.output_retention == process_pb2.OUTPUT_RETENTION_UNSPECIFIED
+    ):
+        # Older sandboxd versions ignore the field and would return the head.
+        raise NotImplementedError(
+            "this sandboxd version does not support stdout_retention"
+        )
     stdout = response.stdout.decode("utf-8", errors="replace")
     stderr = response.stderr.decode("utf-8", errors="replace")
     if response.termination_reason != (
@@ -190,6 +212,7 @@ class CommandExecutor:
         env: dict[str, str] | None = None,
         cwd: str | None = None,
         stdout_limit_bytes: int | None = None,
+        stdout_retention: StdoutRetention = "head",
     ) -> ExecutionResult:
         """Run a shell command and return its output and exit code.
 
@@ -215,15 +238,19 @@ class CommandExecutor:
             cwd: Working directory for the command, confined to the sandbox
                 root. Only the sandboxd runtime supports it; the legacy
                 runtime raises NotImplementedError.
-            stdout_limit_bytes: Optional cap on the stdout bytes returned. The
-                result keeps the first ``stdout_limit_bytes`` bytes and sets
-                ``stdout_truncated``. Only sandboxd versions with
-                ExecuteWithLimits support it; the legacy runtime and older
-                sandboxd versions raise NotImplementedError.
+            stdout_limit_bytes: Optional cap on the stdout bytes returned.
+                ``stdout_retention`` picks which bytes are kept, and
+                ``stdout_truncated`` is set when output was dropped. Only
+                sandboxd versions with ExecuteWithLimits support it; the legacy
+                runtime and older sandboxd versions raise NotImplementedError.
+            stdout_retention: Which stdout bytes to keep past the limit: the
+                first (``"head"``), the last (``"tail"``), or half of each end
+                (``"head_and_tail"``). Needs ``stdout_limit_bytes``; older
+                sandboxd versions raise NotImplementedError for the last two.
         """
         sandboxd = self.connector.is_sandboxd()
         _check_process_options(env, cwd, sandboxd)
-        _check_stdout_limit(stdout_limit_bytes, sandboxd)
+        _check_stdout_limit(stdout_limit_bytes, stdout_retention, sandboxd)
         span = trace.get_current_span()
         if span.is_recording():
             executable = _extract_executable(command)
@@ -232,7 +259,8 @@ class CommandExecutor:
         if sandboxd:
             result = self._run_sandboxd(
                 command, timeout, command_timeout, env=env, cwd=cwd,
-                stdout_limit_bytes=stdout_limit_bytes)
+                stdout_limit_bytes=stdout_limit_bytes,
+                stdout_retention=stdout_retention)
             if span.is_recording():
                 span.set_attribute("sandbox.exit_code", result.exit_code)
             return result
@@ -357,6 +385,7 @@ class CommandExecutor:
         env: dict[str, str] | None = None,
         cwd: str | None = None,
         stdout_limit_bytes: int | None = None,
+        stdout_retention: StdoutRetention = "head",
     ) -> ExecutionResult:
         """Execute via sandboxd's gRPC ProcessService.
 
@@ -392,7 +421,8 @@ class CommandExecutor:
                 try:
                     response = stub.ExecuteWithLimits(
                         _limits_request(
-                            process_pb2, config, command_timeout, stdout_limit_bytes),
+                            process_pb2, config, command_timeout,
+                            stdout_limit_bytes, stdout_retention),
                         timeout=(
                             timeout if command_timeout is None
                             else command_timeout + _COMMAND_TIMEOUT_MARGIN_SECONDS
@@ -400,7 +430,8 @@ class CommandExecutor:
                     )
                     return _limited_execution_result(
                         process_pb2, response, command_timeout,
-                        stdout_limited=stdout_limit_bytes is not None)
+                        stdout_limited=stdout_limit_bytes is not None,
+                        stdout_retention=stdout_retention)
                 except grpc.RpcError as e:
                     if not _falls_back_to_execute(
                             grpc, cast("grpc.Call", e).code(), stdout_limit_bytes):

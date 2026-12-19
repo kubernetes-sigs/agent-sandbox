@@ -55,7 +55,9 @@ class DeadlineRpcError(FakeRpcError):
 TIME_LIMIT_EXCEEDED = 2
 
 
-def _limited_response(stdout=b"", stderr=b"", exit_code=0, reason=1, truncated=False):
+def _limited_response(
+    stdout=b"", stderr=b"", exit_code=0, reason=1, truncated=False, retention=1
+):
     return SimpleNamespace(
         stdout=stdout,
         stderr=stderr,
@@ -63,6 +65,7 @@ def _limited_response(stdout=b"", stderr=b"", exit_code=0, reason=1, truncated=F
         termination_reason=reason,
         stdout_truncated=truncated,
         stderr_truncated=False,
+        output_retention=retention,
     )
 
 
@@ -83,6 +86,10 @@ def _grpc_modules(stub):
                 ExecuteRequest=MagicMock(),
                 ExecuteWithLimitsRequest=MagicMock(),
                 EXECUTE_TERMINATION_REASON_TIME_LIMIT_EXCEEDED=TIME_LIMIT_EXCEEDED,
+                OUTPUT_RETENTION_UNSPECIFIED=0,
+                OUTPUT_RETENTION_HEAD=1,
+                OUTPUT_RETENTION_TAIL=2,
+                OUTPUT_RETENTION_HEAD_AND_TAIL=3,
             ),
             process_pb2_grpc=stub,
         ),
@@ -183,7 +190,8 @@ class TestCommandExecutor(unittest.TestCase):
             executor.run("echo hello", timeout=60, command_timeout=5)
 
         run_sandboxd.assert_called_once_with(
-            "echo hello", 60, 5, env=None, cwd=None, stdout_limit_bytes=None)
+            "echo hello", 60, 5, env=None, cwd=None,
+            stdout_limit_bytes=None, stdout_retention="head")
 
     def test_sync_sandboxd_time_limit_returns_retained_output(self):
         stub = MagicMock()
@@ -200,6 +208,7 @@ class TestCommandExecutor(unittest.TestCase):
         process_pb2.ExecuteWithLimitsRequest.assert_called_once_with(
             config=process_pb2.ProcessConfig.return_value,
             stdout_limit_bytes=None,
+            output_retention=process_pb2.OUTPUT_RETENTION_HEAD,
             time_limit=timedelta(seconds=1))
         self.assertEqual(rpc.call_args.kwargs["timeout"], 11)
         self.assertEqual(result, ExecutionResult(
@@ -253,10 +262,41 @@ class TestCommandExecutor(unittest.TestCase):
         process_pb2.ExecuteWithLimitsRequest.assert_called_once_with(
             config=process_pb2.ProcessConfig.return_value,
             stdout_limit_bytes=4,
+            output_retention=process_pb2.OUTPUT_RETENTION_HEAD,
             time_limit=None)
         self.assertEqual(rpc.call_args.kwargs["timeout"], 30)
         self.assertEqual(result, ExecutionResult(
             stdout="abcd", exit_code=0, stdout_truncated=True))
+
+    def test_sync_sandboxd_stdout_retention_tail_is_sent(self):
+        stub = MagicMock()
+        rpc = stub.ProcessServiceStub.return_value.ExecuteWithLimits
+        rpc.return_value = _limited_response(stdout=b"wxyz", truncated=True, retention=2)
+        modules = _grpc_modules(stub)
+        process_pb2 = modules["k8s_agent_sandbox.commands._process_stubs"].process_pb2
+        with patch.dict(sys.modules, modules):
+            executor = CommandExecutor(MagicMock(), MagicMock(), "sandbox-client")
+            result = executor._run_sandboxd(
+                "make", 30, stdout_limit_bytes=4, stdout_retention="tail")
+
+        process_pb2.ExecuteWithLimitsRequest.assert_called_once_with(
+            config=process_pb2.ProcessConfig.return_value,
+            stdout_limit_bytes=4,
+            output_retention=process_pb2.OUTPUT_RETENTION_TAIL,
+            time_limit=None)
+        self.assertEqual(result.stdout, "wxyz")
+        self.assertTrue(result.stdout_truncated)
+
+    def test_sync_sandboxd_without_retention_support_raises(self):
+        stub = MagicMock()
+        stub.ProcessServiceStub.return_value.ExecuteWithLimits.return_value = (
+            _limited_response(stdout=b"abcd", truncated=True, retention=0))
+        modules = _grpc_modules(stub)
+        with patch.dict(sys.modules, modules):
+            executor = CommandExecutor(MagicMock(), MagicMock(), "sandbox-client")
+            with self.assertRaisesRegex(NotImplementedError, "stdout_retention"):
+                executor._run_sandboxd(
+                    "make", 30, stdout_limit_bytes=4, stdout_retention="tail")
 
     def test_sync_sandboxd_stdout_limit_rejected_does_not_fall_back(self):
         cases = (("UNIMPLEMENTED", NotImplementedError), ("INVALID_ARGUMENT", RuntimeError))
@@ -286,6 +326,18 @@ class TestCommandExecutor(unittest.TestCase):
                     executor.run("true", stdout_limit_bytes=limit)
 
                 connector.send_request.assert_not_called()
+                connector.connect.assert_not_called()
+
+    def test_stdout_retention_is_checked_before_dialing(self):
+        for limit, retention in ((None, "tail"), (4, "bogus")):
+            with self.subTest(limit=limit, retention=retention):
+                connector = MagicMock()
+                connector.is_sandboxd.return_value = True
+                executor = CommandExecutor(connector, MagicMock(), "sandbox-client")
+                with self.assertRaises(ValueError):
+                    executor.run(
+                        "true", stdout_limit_bytes=limit, stdout_retention=retention)
+
                 connector.connect.assert_not_called()
 
     def test_sync_sandboxd_truncated_output_raises(self):
@@ -497,7 +549,8 @@ class TestAsyncCommandExecutor(unittest.IsolatedAsyncioTestCase):
             await executor.run("echo hello", timeout=60, command_timeout=5)
 
         run_sandboxd.assert_awaited_once_with(
-            "echo hello", 60, 5, env=None, cwd=None, stdout_limit_bytes=None)
+            "echo hello", 60, 5, env=None, cwd=None,
+            stdout_limit_bytes=None, stdout_retention="head")
 
     def _async_connector(self):
         connector = MagicMock()
@@ -522,6 +575,7 @@ class TestAsyncCommandExecutor(unittest.IsolatedAsyncioTestCase):
         process_pb2.ExecuteWithLimitsRequest.assert_called_once_with(
             config=process_pb2.ProcessConfig.return_value,
             stdout_limit_bytes=None,
+            output_retention=process_pb2.OUTPUT_RETENTION_HEAD,
             time_limit=timedelta(seconds=1.5))
         self.assertEqual(rpc.call_args.kwargs["timeout"], 11.5)
         self.assertEqual(result, ExecutionResult(
@@ -563,10 +617,43 @@ class TestAsyncCommandExecutor(unittest.IsolatedAsyncioTestCase):
         process_pb2.ExecuteWithLimitsRequest.assert_called_once_with(
             config=process_pb2.ProcessConfig.return_value,
             stdout_limit_bytes=4,
+            output_retention=process_pb2.OUTPUT_RETENTION_HEAD,
             time_limit=None)
         self.assertEqual(rpc.call_args.kwargs["timeout"], 30)
         self.assertEqual(result, ExecutionResult(
             stdout="abcd", exit_code=0, stdout_truncated=True))
+
+    async def test_async_sandboxd_stdout_retention_tail_is_sent(self):
+        stub = MagicMock()
+        rpc = AsyncMock(
+            return_value=_limited_response(stdout=b"wxyz", truncated=True, retention=2))
+        stub.ProcessServiceStub.return_value.ExecuteWithLimits = rpc
+        modules = _grpc_modules(stub)
+        process_pb2 = modules["k8s_agent_sandbox.commands._process_stubs"].process_pb2
+        with patch.dict(sys.modules, modules):
+            executor = AsyncCommandExecutor(
+                self._async_connector(), MagicMock(), "sandbox-client")
+            result = await executor._run_sandboxd(
+                "make", 30, stdout_limit_bytes=4, stdout_retention="tail")
+
+        process_pb2.ExecuteWithLimitsRequest.assert_called_once_with(
+            config=process_pb2.ProcessConfig.return_value,
+            stdout_limit_bytes=4,
+            output_retention=process_pb2.OUTPUT_RETENTION_TAIL,
+            time_limit=None)
+        self.assertEqual(result.stdout, "wxyz")
+
+    async def test_async_sandboxd_without_retention_support_raises(self):
+        stub = MagicMock()
+        stub.ProcessServiceStub.return_value.ExecuteWithLimits = AsyncMock(
+            return_value=_limited_response(stdout=b"abcd", truncated=True, retention=0))
+        modules = _grpc_modules(stub)
+        with patch.dict(sys.modules, modules):
+            executor = AsyncCommandExecutor(
+                self._async_connector(), MagicMock(), "sandbox-client")
+            with self.assertRaisesRegex(NotImplementedError, "stdout_retention"):
+                await executor._run_sandboxd(
+                    "make", 30, stdout_limit_bytes=4, stdout_retention="tail")
 
     async def test_async_sandboxd_stdout_limit_rejected_does_not_fall_back(self):
         cases = (("UNIMPLEMENTED", NotImplementedError), ("INVALID_ARGUMENT", RuntimeError))

@@ -318,7 +318,7 @@ True if the runtime killed the command for exceeding its time limit.
 
 #### stdout\_truncated
 
-True if stdout was cut at the stdout\_limit\_bytes passed to run().
+True if sandboxd dropped part of stdout to enforce a size limit.
 
 <a id="k8s_agent_sandbox.models.LegacyExecuteRequest"></a>
 

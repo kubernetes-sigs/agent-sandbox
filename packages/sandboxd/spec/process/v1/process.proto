@@ -113,6 +113,17 @@ message ExecuteWithLimitsRequest {
   optional uint64 stderr_limit_bytes = 3;
   // Independent of the RPC deadline. Includes launch and output collection.
   google.protobuf.Duration time_limit = 4;
+  // Which part of an over-limit stream is kept. Unspecified keeps the head.
+  OutputRetention output_retention = 5;
+}
+
+// OutputRetention selects the bytes kept from a stream that exceeds its limit.
+enum OutputRetention {
+  OUTPUT_RETENTION_UNSPECIFIED = 0;
+  OUTPUT_RETENTION_HEAD = 1;
+  OUTPUT_RETENTION_TAIL = 2;
+  // Half the limit from the start and half from the end.
+  OUTPUT_RETENTION_HEAD_AND_TAIL = 3;
 }
 
 enum ExecuteTerminationReason {
@@ -124,7 +135,7 @@ enum ExecuteTerminationReason {
 
 message ExecuteWithLimitsResponse {
   int32 exit_code = 1;
-  // Each stream retains its prefix. Additional output is drained and discarded.
+  // Each stream retains the bytes selected by output_retention. Other output is drained and discarded.
   bytes stdout = 2;
   bytes stderr = 3;
   ExecuteTerminationReason termination_reason = 4;
@@ -132,6 +143,8 @@ message ExecuteWithLimitsResponse {
   google.protobuf.Duration elapsed_duration = 5;
   bool stdout_truncated = 6;
   bool stderr_truncated = 7;
+  // The retention applied. Servers that predate the field leave it unspecified.
+  OutputRetention output_retention = 8;
 }
 
 message WriteStdinRequest {

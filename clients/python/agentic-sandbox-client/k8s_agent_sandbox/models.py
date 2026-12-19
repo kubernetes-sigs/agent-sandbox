@@ -61,7 +61,7 @@ class ExecutionResult(BaseModel):
     stderr: str = ""  # Standard error from the command.
     exit_code: int = -1  # Exit code of the command.
     timed_out: bool = False  # True if the runtime killed the command for exceeding its time limit.
-    stdout_truncated: bool = False  # True if stdout was cut at the stdout_limit_bytes passed to run().
+    stdout_truncated: bool = False  # True if sandboxd dropped part of stdout to enforce a size limit.
 
 class LegacyExecuteRequest(BaseModel):
     """Request body for the legacy python-runtime /execute endpoint."""

@@ -183,7 +183,7 @@ class TestCommandExecutor(unittest.TestCase):
             executor.run("echo hello", timeout=60, command_timeout=5)
 
         run_sandboxd.assert_called_once_with(
-            "echo hello", 60, 5, env=None, cwd=None)
+            "echo hello", 60, 5, env=None, cwd=None, stdout_limit_bytes=None)
 
     def test_sync_sandboxd_time_limit_returns_retained_output(self):
         stub = MagicMock()
@@ -199,6 +199,7 @@ class TestCommandExecutor(unittest.TestCase):
 
         process_pb2.ExecuteWithLimitsRequest.assert_called_once_with(
             config=process_pb2.ProcessConfig.return_value,
+            stdout_limit_bytes=None,
             time_limit=timedelta(seconds=1))
         self.assertEqual(rpc.call_args.kwargs["timeout"], 11)
         self.assertEqual(result, ExecutionResult(
@@ -237,6 +238,55 @@ class TestCommandExecutor(unittest.TestCase):
                 service.Execute.assert_called_once()
                 self.assertEqual(service.Execute.call_args.kwargs["timeout"], 5)
                 self.assertEqual(result, ExecutionResult(stdout="ok", exit_code=0))
+
+    def test_sync_sandboxd_stdout_limit_returns_prefix(self):
+        stub = MagicMock()
+        rpc = stub.ProcessServiceStub.return_value.ExecuteWithLimits
+        rpc.return_value = _limited_response(stdout=b"abcd", truncated=True)
+        modules = _grpc_modules(stub)
+        process_pb2 = modules["k8s_agent_sandbox.commands._process_stubs"].process_pb2
+        with patch.dict(sys.modules, modules):
+            executor = CommandExecutor(MagicMock(), MagicMock(), "sandbox-client")
+            result = executor._run_sandboxd(
+                "git log", 30, stdout_limit_bytes=4)
+
+        process_pb2.ExecuteWithLimitsRequest.assert_called_once_with(
+            config=process_pb2.ProcessConfig.return_value,
+            stdout_limit_bytes=4,
+            time_limit=None)
+        self.assertEqual(rpc.call_args.kwargs["timeout"], 30)
+        self.assertEqual(result, ExecutionResult(
+            stdout="abcd", exit_code=0, stdout_truncated=True))
+
+    def test_sync_sandboxd_stdout_limit_rejected_does_not_fall_back(self):
+        cases = (("UNIMPLEMENTED", NotImplementedError), ("INVALID_ARGUMENT", RuntimeError))
+        for code, error in cases:
+            with self.subTest(code=code):
+                stub = MagicMock()
+                service = stub.ProcessServiceStub.return_value
+                service.ExecuteWithLimits.side_effect = FakeRpcError(code)
+                with patch.dict(sys.modules, _grpc_modules(stub)):
+                    executor = CommandExecutor(MagicMock(), MagicMock(), "sandbox-client")
+                    with self.assertRaises(error):
+                        executor._run_sandboxd("yes", 60, stdout_limit_bytes=4)
+
+                service.Execute.assert_not_called()
+
+    def test_stdout_limit_is_checked_before_dialing(self):
+        for sandboxd, limit, error in (
+            (False, 4, NotImplementedError),
+            (True, 0, ValueError),
+            (True, -1, ValueError),
+        ):
+            with self.subTest(sandboxd=sandboxd, limit=limit):
+                connector = MagicMock()
+                connector.is_sandboxd.return_value = sandboxd
+                executor = CommandExecutor(connector, MagicMock(), "sandbox-client")
+                with self.assertRaises(error):
+                    executor.run("true", stdout_limit_bytes=limit)
+
+                connector.send_request.assert_not_called()
+                connector.connect.assert_not_called()
 
     def test_sync_sandboxd_truncated_output_raises(self):
         stub = MagicMock()
@@ -434,7 +484,7 @@ class TestAsyncCommandExecutor(unittest.IsolatedAsyncioTestCase):
             await executor.run("echo hello", timeout=60, command_timeout=5)
 
         run_sandboxd.assert_awaited_once_with(
-            "echo hello", 60, 5, env=None, cwd=None)
+            "echo hello", 60, 5, env=None, cwd=None, stdout_limit_bytes=None)
 
     def _async_connector(self):
         connector = MagicMock()
@@ -458,6 +508,7 @@ class TestAsyncCommandExecutor(unittest.IsolatedAsyncioTestCase):
 
         process_pb2.ExecuteWithLimitsRequest.assert_called_once_with(
             config=process_pb2.ProcessConfig.return_value,
+            stdout_limit_bytes=None,
             time_limit=timedelta(seconds=1.5))
         self.assertEqual(rpc.call_args.kwargs["timeout"], 11.5)
         self.assertEqual(result, ExecutionResult(
@@ -483,6 +534,58 @@ class TestAsyncCommandExecutor(unittest.IsolatedAsyncioTestCase):
         service.Execute.assert_awaited_once()
         self.assertEqual(service.Execute.call_args.kwargs["timeout"], 5)
         self.assertEqual(result, ExecutionResult(stdout="ok", exit_code=0))
+
+    async def test_async_sandboxd_stdout_limit_returns_prefix(self):
+        stub = MagicMock()
+        rpc = AsyncMock(return_value=_limited_response(stdout=b"abcd", truncated=True))
+        stub.ProcessServiceStub.return_value.ExecuteWithLimits = rpc
+        modules = _grpc_modules(stub)
+        process_pb2 = modules["k8s_agent_sandbox.commands._process_stubs"].process_pb2
+        with patch.dict(sys.modules, modules):
+            executor = AsyncCommandExecutor(
+                self._async_connector(), MagicMock(), "sandbox-client")
+            result = await executor._run_sandboxd(
+                "git log", 30, stdout_limit_bytes=4)
+
+        process_pb2.ExecuteWithLimitsRequest.assert_called_once_with(
+            config=process_pb2.ProcessConfig.return_value,
+            stdout_limit_bytes=4,
+            time_limit=None)
+        self.assertEqual(rpc.call_args.kwargs["timeout"], 30)
+        self.assertEqual(result, ExecutionResult(
+            stdout="abcd", exit_code=0, stdout_truncated=True))
+
+    async def test_async_sandboxd_stdout_limit_rejected_does_not_fall_back(self):
+        cases = (("UNIMPLEMENTED", NotImplementedError), ("INVALID_ARGUMENT", RuntimeError))
+        for code, error in cases:
+            with self.subTest(code=code):
+                stub = MagicMock()
+                service = stub.ProcessServiceStub.return_value
+                service.ExecuteWithLimits = AsyncMock(side_effect=FakeRpcError(code))
+                service.Execute = AsyncMock()
+                with patch.dict(sys.modules, _grpc_modules(stub)):
+                    executor = AsyncCommandExecutor(
+                        self._async_connector(), MagicMock(), "sandbox-client")
+                    with self.assertRaises(error):
+                        await executor._run_sandboxd("yes", 60, stdout_limit_bytes=4)
+
+                service.Execute.assert_not_awaited()
+
+    async def test_async_stdout_limit_is_checked_before_dialing(self):
+        for sandboxd, limit, error in (
+            (False, 4, NotImplementedError),
+            (True, 0, ValueError),
+        ):
+            with self.subTest(sandboxd=sandboxd, limit=limit):
+                connector = self._async_connector()
+                connector.is_sandboxd.return_value = sandboxd
+                connector.send_request = AsyncMock()
+                executor = AsyncCommandExecutor(connector, MagicMock(), "sandbox-client")
+                with self.assertRaises(error):
+                    await executor.run("true", stdout_limit_bytes=limit)
+
+                connector.send_request.assert_not_awaited()
+                connector.connect.assert_not_awaited()
 
     async def test_async_sandboxd_executor_uses_grpc(self):
         mock_connector = MagicMock()

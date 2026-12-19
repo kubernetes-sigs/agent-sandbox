@@ -28,10 +28,10 @@ For continuous collection with the Prometheus Operator:
 
 ## Availability
 
-Three of the families above are available in every install; the rest depend on how the controller is run.
+Not every family above is exported in every install.
 
-- **Available in every install.** `agent_sandboxes`, recomputed on each scrape by a collector that lists every `Sandbox`; `agent_sandbox_build_info`, a constant gauge present for the whole life of the process; and `agent_sandbox_creation_latency_ms`, emitted after an eligible Sandbox first reaches Ready.
-- **Require `--extensions`.** Every `SandboxClaim` family (`agent_sandbox_claim_*`) is recorded by the SandboxClaim controller, which the manager only starts when it is run with `--extensions`. Without that flag they are absent entirely, not zero.
+- **Available in every install.** `agent_sandboxes`, recomputed on each scrape by a collector that lists every `Sandbox`; `agent_sandbox_build_info`, a constant gauge present for the whole life of the process; `agent_sandbox_creation_latency_ms`, emitted after an eligible Sandbox first reaches Ready; and the Sandbox lifecycle families (`agent_sandbox_suspend_*`, `agent_sandbox_resume_*`, `agent_sandbox_finished_total`, `agent_sandbox_expired_total`), which the core Sandbox controller records.
+- **Require `--extensions`.** Every `SandboxClaim` family (`agent_sandbox_claim_*`) is recorded by the SandboxClaim controller, and `agent_sandbox_warmpool_size` is computed on each scrape by the warm pool collector. The manager only starts that controller and registers that collector when it is run with `--extensions`. Without that flag those families are absent entirely, not zero.
 - **Require a timestamp the controller does not write.** The end-to-end latency families measure from an annotation stamped by something upstream, and are not recorded when it is missing. `agent_sandbox_client_claim_startup_latency_ms` needs `agents.x-k8s.io/client-first-requested-at`, which the Go and Python SDKs stamp and hand-written manifests do not; a missing annotation is skipped silently, and only an unparseable one is logged, at `-v=1`. `agent_sandbox_claim_startup_latency_ms` needs `agents.x-k8s.io/webhook-first-observed-at` from the optional [timestamp-injection webhook](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/dev/load-test/webhook-inject-timestamp/testing_webhook_guide.md), and does log the skip at `-v=1` when it is absent.
 
 Those last two measure across a process boundary and inherit any clock skew between the client or webhook and the controller; `agent_sandbox_claim_controller_startup_latency_ms` does not.
@@ -40,16 +40,20 @@ Those last two measure across a process boundary and inherit any clock skew betw
 
 | Label | Values |
 | --- | --- |
-| `namespace` | Namespace of the `Sandbox` or `SandboxClaim`. |
+| `namespace` | Namespace of the `Sandbox`, `SandboxClaim` or `SandboxWarmPool`. |
 | `launch_type` | `warm` when the Sandbox came from a `SandboxWarmPool`, `cold` otherwise. The claim latency histograms additionally report `unknown` when no Sandbox was resolved; `agent_sandboxes` never does, and reports a Sandbox carrying no launch-type label as `cold`. |
-| `sandbox_template` | Name of the `SandboxTemplate` resolved for the object. When none can be resolved the value is `unknown` on `agent_sandboxes` and `__unknown__` on the claim families and `agent_sandbox_creation_latency_ms`. |
+| `sandbox_template` | Name of the `SandboxTemplate` resolved for the object. When none can be resolved, `agent_sandboxes` and the lifecycle families report `unknown`, and the claim families and `agent_sandbox_creation_latency_ms` report `__unknown__`. The lifecycle families also report `unknown` whenever `owned_by` is `None`. `agent_sandbox_warmpool_size` has no `unknown` fallback. It counts a pool member without the `agents.x-k8s.io/sandbox-template-ref` annotation under the pool's `spec.sandboxTemplateRef.name`. |
 | `created_by` | Component that created the object, normalized to `go-client`, `python-client`, `controller`, or `unknown`. |
 | `owned_by` | `SandboxClaim` or `SandboxWarmPool` when one of those controls the `Sandbox`; `None` for any other controller, or for none at all. |
 | `ready_condition` | `true` or `false`, from the `Ready` condition of the `Sandbox`. |
 | `expired` | `true` when the `Ready` condition reason is `SandboxExpired`, otherwise `false`. |
 | `operating_mode` | `Running` or `Suspended`, from `spec.operatingMode`. A Sandbox in `Suspended` mode frees its node capacity only once its `Suspended` condition is `True`. |
 | `pod_condition` | `ready` when the adopted Sandbox was already Ready at adoption, `not_ready` otherwise. Despite the name this reads the Sandbox's `Ready` condition rather than the Pod's, and cold launches are always recorded as `not_ready`. |
-| `warmpool_name` | The claim's `spec.warmPoolRef.name`. On a warm launch the adopted Sandbox's owning `SandboxWarmPool` is guaranteed to match it, since `verifySandboxCandidate` rejects a candidate owned by any other pool. |
+| `warmpool_name` | The claim's `spec.warmPoolRef.name`. On a warm launch the adopted Sandbox's owning `SandboxWarmPool` is guaranteed to match it, since `verifySandboxCandidate` rejects a candidate owned by any other pool. On `agent_sandbox_warmpool_size`, the name of the `SandboxWarmPool`. |
+| `result` | `requested`, `pod_terminated` or `error` on `agent_sandbox_suspend_total`. `requested`, `ready` or `error` on `agent_sandbox_resume_total`. |
+| `reason` | `PodSucceeded` or `PodFailed`, the reason on the Sandbox's `Finished` condition. |
+| `shutdown_policy` | `Retain` or `Delete`, from `spec.shutdownPolicy`. `Retain` is the default. |
+| `sandbox_status` | `succeeded` or `failed` when the Sandbox's `Finished` condition is `True` (reason `PodSucceeded` or `PodFailed`), otherwise `ready` when its `Ready` condition is `True`, otherwise `pending`. |
 | `git_version`, `git_commit`, `build_date`, `go_version`, `compiler`, `platform` | Build metadata baked into the controller binary. Constant for the lifetime of a process. |
 
 `agent_sandbox_claim_creation_total` is incremented once per Sandbox the controller creates or adopts for a claim, not once per claim reaching Ready. Claim latency histograms use the `agents.x-k8s.io/claim-first-ready-at` annotation to record only the first time a claim goes Ready.

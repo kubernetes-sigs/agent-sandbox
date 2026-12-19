@@ -1351,8 +1351,7 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
             "k8s_agent_sandbox.async_connector.ssl.create_default_context",
             return_value=context,
         ) as create_context, patch(
-            "k8s_agent_sandbox.async_connector.httpx.AsyncHTTPTransport",
-            wraps=httpx.AsyncHTTPTransport,
+            "httpx.AsyncHTTPTransport", wraps=httpx.AsyncHTTPTransport
         ) as transport:
             connector = AsyncSandboxConnector(
                 sandbox_id="my-sandbox",
@@ -1392,8 +1391,7 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
 
     async def test_default_context_verifies_certificates_and_hostnames(self):
         with patch(
-            "k8s_agent_sandbox.async_connector.httpx.AsyncHTTPTransport",
-            wraps=httpx.AsyncHTTPTransport,
+            "httpx.AsyncHTTPTransport", wraps=httpx.AsyncHTTPTransport
         ) as transport:
             connector = AsyncSandboxConnector(
                 sandbox_id="my-sandbox",
@@ -1825,10 +1823,7 @@ class TestAsyncConnectorHTTP(unittest.IsolatedAsyncioTestCase):
             self.assertIs(result, response)
             connector.client.build_request.assert_called_once()
             connector.client.send.assert_awaited_once_with(
-                request,
-                auth=httpx.USE_CLIENT_DEFAULT,
-                follow_redirects=False,
-                stream=True,
+                request, follow_redirects=False, stream=True
             )
             response.aclose.assert_not_awaited()
         finally:

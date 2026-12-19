@@ -32,8 +32,6 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any, cast
 
 import certifi
-import httpx
-
 
 from ._async_http import backend_for_client, load_http_backend
 from .async_k8s_helper import AsyncK8sHelper
@@ -57,7 +55,9 @@ from .metrics import record_discovery_latency
 from .utils import async_kubectl_kubeconfig_args, merge_headers, sandboxd_auth_headers
 
 if TYPE_CHECKING:
-    from ._async_http import AsyncHTTPClient
+    import httpx
+
+    from ._async_http import AsyncHTTPClient, HTTPTimeout
 
 logger = logging.getLogger(__name__)
 
@@ -94,14 +94,16 @@ async def _capture_streamed_error_body(response: httpx.Response) -> None:
         logger.debug("Unable to capture streamed error response body", exc_info=True)
 
 
-def _router_timeout_header_value(timeout: Any) -> str | None:
+def _router_timeout_header_value(
+    timeout: Any, timeout_type: type[HTTPTimeout]
+) -> str | None:
     """Return a positive read timeout suitable for the router header."""
     value = None
     if isinstance(timeout, bool):
         return None
     if isinstance(timeout, (int, float)):
         value = timeout
-    elif isinstance(timeout, httpx.Timeout):
+    elif isinstance(timeout, timeout_type):
         value = timeout.read
     else:
         return None
@@ -436,6 +438,9 @@ class AsyncSandboxConnector:
             base_url = await self._resolve_base_url()
             transport_token = self._incluster_transport_token
         url = f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
+        http_client, backend = self._ensure_http()
+        # preserve existing httpx types while httpx2 is in preview
+        client = cast("httpx.AsyncClient", http_client)
 
         allowed_statuses = kwargs.pop("allowed_statuses", None)
         disable_retries = kwargs.pop("_disable_retries", False)
@@ -470,7 +475,9 @@ class AsyncSandboxConnector:
                     else self.connection_config.server_port
                 ),
             }
-            timeout_header = _router_timeout_header_value(kwargs.get("timeout"))
+            timeout_header = _router_timeout_header_value(
+                kwargs.get("timeout"), backend.Timeout
+            )
             if timeout_header is not None:
                 router_headers["X-Sandbox-Timeout"] = timeout_header
             pod_ip = await self._routing_pod_ip(self._get_pod_ip)
@@ -478,25 +485,23 @@ class AsyncSandboxConnector:
                 router_headers["X-Sandbox-Pod-IP"] = pod_ip
             headers = merge_headers(headers, router_headers)
 
-        stream_auth = (
-            kwargs.pop("auth", httpx.USE_CLIENT_DEFAULT)
-            if stream
-            else httpx.USE_CLIENT_DEFAULT
-        )
+        stream_kwargs = {}
+        if stream and "auth" in kwargs:
+            stream_kwargs["auth"] = kwargs.pop("auth")
+
         last_response: httpx.Response | None = None
         max_retries = 0 if disable_retries else MAX_RETRIES
         for attempt in range(max_retries + 1):
             try:
-                client = self._ensure_client()
                 if stream:
                     request = client.build_request(
                         method, url, headers=headers, **kwargs
                     )
                     response = await client.send(
                         request,
-                        auth=stream_auth,
                         follow_redirects=False,
                         stream=True,
+                        **stream_kwargs,
                     )
                 else:
                     response = await client.request(
@@ -518,7 +523,7 @@ class AsyncSandboxConnector:
                     await asyncio.sleep(delay)
                     continue
                 if response.is_redirect:
-                    raise httpx.HTTPStatusError(
+                    raise backend.HTTPStatusError(
                         f"Redirection is not allowed (status code {response.status_code}).",
                         request=response.request,
                         response=response,
@@ -531,7 +536,7 @@ class AsyncSandboxConnector:
                 if stream and self.is_sandboxd():
                     response.extensions["sandboxd_transport_token"] = transport_token
                 return response
-            except httpx.HTTPStatusError as e:
+            except backend.HTTPStatusError as e:
                 if stream:
                     try:
                         await _capture_streamed_error_body(e.response)
@@ -550,9 +555,9 @@ class AsyncSandboxConnector:
                     status_code=e.response.status_code,
                     response=e.response,
                 ) from e
-            except httpx.HTTPError as e:
+            except backend.HTTPError as e:
                 if attempt < max_retries and (
-                    isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout))
+                    isinstance(e, (backend.ConnectError, backend.ConnectTimeout))
                     or method.upper() in RETRYABLE_METHODS
                 ):
                     delay = BACKOFF_FACTOR * (2 ** attempt)

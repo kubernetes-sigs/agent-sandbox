@@ -11,6 +11,7 @@ if TYPE_CHECKING:
     import httpx2
 
     AsyncHTTPClient: TypeAlias = httpx.AsyncClient | httpx2.AsyncClient
+    HTTPTimeout: TypeAlias = httpx.Timeout | httpx2.Timeout
 
 _BACKENDS = ("httpx", "httpx2")
 _BACKEND_ENVVAR_NAME = "K8S_AGENT_SANDBOX_HTTP_BACKEND"

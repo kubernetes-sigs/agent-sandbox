@@ -203,7 +203,7 @@ class TestAsyncSandboxdConnector(unittest.IsolatedAsyncioTestCase):
         connector._sandboxd_strategy.close.assert_awaited_once()
         self.assertFalse(connector._close_complete)
 
-    @patch("k8s_agent_sandbox.async_connector.httpx.AsyncClient", wraps=httpx.AsyncClient)
+    @patch("httpx.AsyncClient", wraps=httpx.AsyncClient)
     async def test_concurrent_grpc_channel_creates_one_channel(self, http_client):
         connector = self._build()
         connector._sandboxd_strategy.connect = AsyncMock(

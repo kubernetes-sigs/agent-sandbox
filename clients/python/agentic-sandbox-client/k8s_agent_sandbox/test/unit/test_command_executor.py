@@ -309,6 +309,19 @@ class TestCommandExecutor(unittest.TestCase):
         self.assertTrue(result.timed_out)
         self.assertEqual(result.exit_code, 124)
 
+    def test_sync_sandboxd_default_time_limit_without_command_timeout(self):
+        stub = MagicMock()
+        stub.ProcessServiceStub.return_value.ExecuteWithLimits.return_value = (
+            _limited_response(stdout=b"before", exit_code=137,
+                              reason=TIME_LIMIT_EXCEEDED))
+        with patch.dict(sys.modules, _grpc_modules(stub)):
+            executor = CommandExecutor(MagicMock(), MagicMock(), "sandbox-client")
+            result = executor._run_sandboxd("sleep 5", 60, None, stdout_limit_bytes=4)
+
+        self.assertTrue(result.timed_out)
+        self.assertEqual(result.stdout, "before")
+        self.assertEqual(result.stderr, "Command timed out")
+
     def test_sync_sandboxd_unavailable_invalidates_without_replaying(self):
         class UnavailableRpcError(Exception):
             def code(self):

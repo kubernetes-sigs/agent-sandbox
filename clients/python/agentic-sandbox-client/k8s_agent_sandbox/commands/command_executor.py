@@ -145,11 +145,12 @@ def _limited_execution_result(
         )
     if stderr and not stderr.endswith("\n"):
         stderr += "\n"
+    after = "" if command_timeout is None else f" after {command_timeout:g} seconds"
     # sandboxd reports the killed command's real status (usually 137); the
     # legacy runtime reports a timeout as 124, like GNU timeout.
     return ExecutionResult(
         stdout=stdout,
-        stderr=f"{stderr}Command timed out after {command_timeout:g} seconds",
+        stderr=f"{stderr}Command timed out{after}",
         exit_code=124,
         timed_out=True,
         stdout_truncated=response.stdout_truncated,

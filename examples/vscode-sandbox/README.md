@@ -286,7 +286,7 @@ bearer token header when it opens a page, so also set up
 The Gateway terminates TLS, so add `https://<your-hostname>` to
 `--authz-cookie-allowed-origins`.
 
-With path routing on, open
+With [path routing](#option-b-access-through-the-sandbox-router) on, open
 `https://<your-hostname>/sandboxes/default/sandbox-example/13337/?<query-param>=<token>`
 and sign in.
 

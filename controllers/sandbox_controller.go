@@ -576,6 +576,7 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	// Reconcile PVCs from volumeClaimTemplates
 	terminating, pvcErr := r.reconcilePVCs(ctx, sandbox, nameHash)
 	recordChildErr(pvcErr)
+	terminating.incomplete = pvcErr != nil
 
 	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, wd, terminating)
 	if isMultipleSandboxPodsError(podErr) {
@@ -2129,6 +2130,13 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 	// the kubernetes.io/pvc-protection finalizer keeps the PVC for it. The
 	// Sandbox would then run on a disk that is removed when that Pod ends.
 	// Wait until the PVC is gone, then reconcilePVCs creates a new one.
+	// A scan that stopped at an error may not have reached a terminating
+	// template PVC, so it defers the create too; the recorded error requeues.
+	if terminating.incomplete {
+		logger.V(4).Info("Deferring Pod create until every template PVC is checked",
+			"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name)
+		return nil, 0, nil
+	}
 	if len(terminating.names) > 0 {
 		logger.V(4).Info("Deferring Pod create until terminating PVCs are removed",
 			"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name, "PVCs", terminating.names)
@@ -2399,6 +2407,10 @@ type terminatingPVCs struct {
 	// unowned is true when the Sandbox does not own one of them. The
 	// controller does not watch such a PVC, so it polls for its removal.
 	unowned bool
+	// incomplete is true when the scan stopped at an error before checking
+	// every template, so a template PVC not listed in names may be
+	// terminating too.
+	incomplete bool
 }
 
 // reconcilePVCs creates, adopts or releases the PVCs from the Sandbox's
@@ -2686,10 +2698,12 @@ func (r *SandboxReconciler) SetupWithManager(mgr ctrl.Manager, concurrentWorkers
 		For(&sandboxv1beta1.Sandbox{}, builder.WithPredicates(r.sandboxCreationMetricsPredicate())).
 		Owns(&corev1.Pod{}, builder.WithPredicates(labelSelectorPredicate)).
 		Owns(&corev1.Service{}, builder.WithPredicates(labelSelectorPredicate)).
-		// A deletion timestamp on an owned PVC changes the Ready condition. The
-		// controller already reads PVCs through the cache, so this watch adds
-		// no informer.
-		Owns(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(labelSelectorPredicate)).
+		// A deletion timestamp on an owned PVC changes the Ready condition, and
+		// its removal lets a deferred Pod create go ahead. The controller already
+		// reads PVCs through the cache, so this watch adds no informer. It has
+		// no label predicate: a PVC adopted through the pool authorization
+		// label alone is owned but carries no tracking label.
+		Owns(&corev1.PersistentVolumeClaim{}).
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentWorkers}).
 		Complete(r)
 }

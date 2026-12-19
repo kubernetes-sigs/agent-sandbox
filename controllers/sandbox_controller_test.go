@@ -10378,3 +10378,77 @@ func TestReconcileDefersPodCreateWhileAPVCIsTerminating(t *testing.T) {
 		})
 	}
 }
+
+// reconcilePVCs stops at the first template it cannot use. A later template's
+// PVC may be terminating, and the scan never reached it, so the controller
+// must not create a Pod that would mount it by name.
+func TestReconcileDefersPodCreateWhenThePVCScanStopsEarly(t *testing.T) {
+	f := newTerminatingPVCFixture()
+	sandbox := f.sandbox(ownedByNothing, sandboxv1beta1.SandboxOperatingModeRunning, false)
+	scratch := f.pvc(true, true)
+	scratch.Name = f.scratchPVC
+	dataKey := types.NamespacedName{Name: f.dataPVC, Namespace: f.sandboxNs}
+	podKey := types.NamespacedName{Name: f.sandboxName, Namespace: f.sandboxNs}
+
+	for _, tc := range []struct {
+		name string
+		data *corev1.PersistentVolumeClaim
+		get  func(client.ObjectKey) error
+	}{
+		{
+			name: "the first template's PVC lookup fails",
+			get: func(key client.ObjectKey) error {
+				if key == dataKey {
+					return k8serrors.NewServiceUnavailable("etcd is unavailable")
+				}
+				return nil
+			},
+		},
+		{
+			name: "the first template's PVC is owned by another controller",
+			data: func() *corev1.PersistentVolumeClaim {
+				pvc := f.pvc(false, false)
+				pvc.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: "apps/v1", Kind: "StatefulSet", Name: "other", UID: "other-uid", Controller: new(true),
+				}}
+				return pvc
+			}(),
+		},
+		{
+			name: "the first template's PVC is unowned and not adoptable",
+			data: func() *corev1.PersistentVolumeClaim {
+				pvc := f.pvc(false, false)
+				pvc.Labels = nil
+				return pvc
+			}(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := []runtime.Object{sandbox.DeepCopy(), scratch.DeepCopy()}
+			if tc.data != nil {
+				objs = append(objs, tc.data)
+			}
+			c := newFakeClientWithInterceptor(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && tc.get != nil {
+						if err := tc.get(key); err != nil {
+							return err
+						}
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			}, objs...)
+			r := &SandboxReconciler{
+				Client:        c,
+				Scheme:        Scheme,
+				Tracer:        asmetrics.NewNoOp(),
+				ClusterDomain: "cluster.local",
+			}
+
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sandbox)})
+			require.Error(t, err, "the scan error must requeue")
+			err = c.Get(t.Context(), podKey, &corev1.Pod{})
+			require.True(t, k8serrors.IsNotFound(err), "no Pod may be created while a template PVC is unchecked, got %v", err)
+		})
+	}
+}

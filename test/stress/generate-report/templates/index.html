@@ -68,6 +68,12 @@
 
 <div class="card">
     <div class="card-title">Test Run Phases</div>
+    {% if summary.phases | selectattr('kind', 'equalto', 'claims-warm') | list %}
+    <div class="card-desc">
+        For warm-pool bursts, the test measures time to all claims Ready from the first create request
+        until it observes the last claim become Ready. This excludes pool setup and cleanup.
+    </div>
+    {% endif %}
     <div class="table-container">
         <table id="phases-table"></table>
     </div>
@@ -81,21 +87,36 @@
 </div>
 
 <script>
+    const isWarmBurst = p => p.kind === 'claims-warm';
     const phaseRows = {{ summary.phases | tojson }}.map(p => ({
         ...p,
+        all_ready_s: isWarmBurst(p) && p.ready === p.requested ? (p.timeToAllReadySeconds ?? null) : null,
         create_rate: p.createThroughput ? p.createThroughput.overallPerSecond : null,
         ready_rate: p.readyThroughput ? p.readyThroughput.overallPerSecond : null
     }));
-    renderTable('#phases-table', [
+    const phaseColumns = [
         {key: 'name', label: 'Phase Name', render: v => `<strong>${escapeHtml(v)}</strong>`},
         {key: 'requested', label: 'Requested'},
         {key: 'created', label: 'Created'},
         {key: 'ready', label: 'Ready'},
         {key: 'failed', label: 'Failed'},
         {key: 'durationSeconds', label: 'Duration (s)', render: v => v.toFixed(2)},
+    ];
+    if (phaseRows.some(isWarmBurst)) {
+        phaseColumns.push({
+            key: 'all_ready_s', label: 'Time to all claims Ready (s)',
+            render: (value, row) => {
+                if (!isWarmBurst(row)) return '-';
+                if (row.ready !== row.requested) return 'Incomplete';
+                return value == null ? 'N/A' : value.toFixed(2);
+            }
+        });
+    }
+    phaseColumns.push(
         {key: 'create_rate', label: 'Create Rate (ops/s)', render: v => v == null ? '-' : v.toFixed(2)},
         {key: 'ready_rate', label: 'Ready Rate (ops/s)', render: v => v == null ? '-' : v.toFixed(2)}
-    ], phaseRows);
+    );
+    renderTable('#phases-table', phaseColumns, phaseRows);
 
     // Latency percentile cells: raw values are milliseconds; short stages are
     // displayed in ms, longer stages in seconds.

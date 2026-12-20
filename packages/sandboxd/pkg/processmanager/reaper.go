@@ -43,6 +43,9 @@ func (r *ProcessRegistry) StartChild(cmd *exec.Cmd, start func() error) error {
 	if err := start(); err != nil {
 		return err
 	}
+	if len(r.children) == 0 {
+		r.childrenDone = make(chan struct{})
+	}
 	r.children[cmd.Process.Pid]++
 	return nil
 }
@@ -57,6 +60,9 @@ func (r *ProcessRegistry) WaitChild(cmd *exec.Cmd) error {
 		r.children[pid]--
 	} else {
 		delete(r.children, pid)
+	}
+	if len(r.children) == 0 {
+		close(r.childrenDone)
 	}
 	return err
 }

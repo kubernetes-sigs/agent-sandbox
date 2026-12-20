@@ -206,7 +206,6 @@ func TestShutdownProcessesTerminatesChildren(t *testing.T) {
 	msg, err := stream.Recv()
 	require.NoError(t, err)
 	require.NotNil(t, msg.GetInit())
-
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	srv.ShutdownProcesses(shutdownCtx)
@@ -221,6 +220,62 @@ func TestShutdownProcessesTerminatesChildren(t *testing.T) {
 		if exit := msg.GetExit(); exit != nil {
 			sawExit = true
 			require.NotEqual(t, int32(0), exit.GetExitCode())
+		}
+	}
+	require.True(t, sawExit, "expected an ExitEvent after shutdown")
+
+	require.NoError(t, conn.Close())
+	grpcServer.GracefulStop()
+	_ = lis.Close()
+}
+
+func TestShutdownProcessesStopsWaitingWhenChildrenExit(t *testing.T) {
+	root := t.TempDir()
+	srv, err := New(Options{RootDir: root, MetadataEnvPrefix: "SANDBOX_", Log: logr.Discard()})
+	require.NoError(t, err)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	grpcServer := grpc.NewServer()
+	srv.RegisterGRPC(grpcServer)
+	go func() { _ = grpcServer.Serve(lis) }()
+
+	conn, err := grpc.NewClient(lis.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	client := processv1.NewProcessServiceClient(conn)
+
+	stream, err := client.Start(testCtx(t), &processv1.StartRequest{
+		Config: &processv1.ProcessConfig{Command: []string{"sh", "-c", "trap 'exit 7' TERM; echo READY; while true; do :; done"}},
+	})
+	require.NoError(t, err)
+	msg, err := stream.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, msg.GetInit())
+	for {
+		msg, err = stream.Recv()
+		require.NoError(t, err)
+		if event := msg.GetEvent(); event != nil {
+			if stdout, ok := event.(*processv1.StartResponse_Stdout); ok {
+				require.Contains(t, string(stdout.Stdout), "READY")
+				break
+			}
+		}
+	}
+
+	started := time.Now()
+	srv.ShutdownProcesses(context.Background())
+	require.Less(t, time.Since(started), processShutdownGrace)
+
+	sawExit := false
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			break
+		}
+		if exit := msg.GetExit(); exit != nil {
+			sawExit = true
+			require.Equal(t, int32(7), exit.GetExitCode())
 		}
 	}
 	require.True(t, sawExit, "expected an ExitEvent after shutdown")

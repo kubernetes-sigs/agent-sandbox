@@ -15,10 +15,12 @@
 package processmanager
 
 import (
+	"context"
 	"os/exec"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -95,6 +97,17 @@ func TestSignalAllSignalsRecordedChildren(t *testing.T) {
 	require.ErrorAs(t, r.WaitChild(cmd), &exitErr)
 	require.Equal(t, syscall.SIGTERM, exitErr.Sys().(syscall.WaitStatus).Signal())
 	require.False(t, r.BeginShutdown())
+}
+
+func TestWaitForChildrenReturnsAfterChildExit(t *testing.T) {
+	r := NewProcessRegistry()
+	cmd := exec.Command("sh", "-c", "sleep 0.05")
+	require.NoError(t, r.StartChild(cmd, cmd.Start))
+
+	go func() { _ = r.WaitChild(cmd) }()
+	started := time.Now()
+	require.True(t, r.WaitForChildren(context.Background()))
+	require.Less(t, time.Since(started), 2*time.Second)
 }
 
 func TestExitCodeRoundTrip(t *testing.T) {

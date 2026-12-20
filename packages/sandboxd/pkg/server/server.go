@@ -153,11 +153,11 @@ func (s *Server) ShutdownProcesses(ctx context.Context) {
 	}
 	s.registry.SignalAll(syscall.SIGTERM)
 
-	select {
-	case <-time.After(processShutdownGrace):
-	case <-ctx.Done():
+	graceCtx, cancel := context.WithTimeout(ctx, processShutdownGrace)
+	defer cancel()
+	if !s.registry.WaitForChildren(graceCtx) {
+		s.registry.SignalAll(syscall.SIGKILL)
 	}
-	s.registry.SignalAll(syscall.SIGKILL)
 }
 
 // RunReaper collects orphaned grandchildren until ctx is done. Run it only when

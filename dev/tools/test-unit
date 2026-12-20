@@ -24,6 +24,9 @@ from shared.node import ensure_node
 # Suites that install this editable first test against the in-repo SDK, not the
 # PyPI release that the package's own pin would otherwise resolve to.
 PYTHON_SDK_DIR = os.path.join("clients", "python", "agentic-sandbox-client")
+PYTHON_SDK_INSTALL_TEST_DIR = os.path.join(
+    PYTHON_SDK_DIR, "k8s_agent_sandbox", "test", "installation"
+)
 
 PYTHON_TEST_SUITES = [
     {
@@ -40,6 +43,24 @@ PYTHON_TEST_SUITES = [
         "name": "k8s-agent-sandbox",
         "dir": os.path.join("clients", "python", "agentic-sandbox-client", "k8s_agent_sandbox"),
         "requirements": "requirements.txt",
+    },
+    {
+        "name": "k8s-agent-sandbox-base",
+        "dir": PYTHON_SDK_INSTALL_TEST_DIR,
+        "editable_installs": [(PYTHON_SDK_DIR, "")],
+        "env": {"EXPECTED_HTTP_BACKEND": "none"},
+    },
+    {
+        "name": "k8s-agent-sandbox-async",
+        "dir": PYTHON_SDK_INSTALL_TEST_DIR,
+        "editable_installs": [(PYTHON_SDK_DIR, "[async]")],
+        "env": {"EXPECTED_HTTP_BACKEND": "httpx"},
+    },
+    {
+        "name": "k8s-agent-sandbox-async-next",
+        "dir": PYTHON_SDK_INSTALL_TEST_DIR,
+        "editable_installs": [(PYTHON_SDK_DIR, "[async-next]")],
+        "env": {"EXPECTED_HTTP_BACKEND": "httpx2"},
     },
     {
         "name": "dev-tools-shared",
@@ -409,7 +430,7 @@ def run_python_tests(repo_root, artifact_dir):
             test_dir,
             f"--junitxml={junit_file}",
             "-v",
-        ], cwd=test_dir)
+        ], cwd=test_dir, env={**os.environ, **suite.get("env", {})})
 
         if result.returncode != 0:
             returncode = result.returncode

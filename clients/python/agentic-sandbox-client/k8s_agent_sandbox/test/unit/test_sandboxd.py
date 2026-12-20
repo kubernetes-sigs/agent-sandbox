@@ -216,7 +216,11 @@ class TestSandboxdFilesystem(unittest.TestCase):
              "v1/files/notes?type=directory&recursive=true"),
             ({"recursive": True, "max_depth": 2},
              "v1/files/notes?type=directory&recursive=true&max_depth=2"),
-            # max_depth has no effect without recursive.
+            ({"recursive": True, "exclude": [".*", "*.pyc"]},
+             "v1/files/notes?type=directory&recursive=true"
+             "&exclude=.%2A&exclude=%2A.pyc"),
+            # max_depth and exclude have no effect without recursive.
+            ({"exclude": [".*"]}, "v1/files/notes?type=directory"),
             ({"max_depth": 2}, "v1/files/notes?type=directory"),
         ):
             with self.subTest(kwargs=kwargs):

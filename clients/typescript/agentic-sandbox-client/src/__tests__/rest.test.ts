@@ -1614,6 +1614,10 @@ describe("SandboxdRestClient.list", () => {
       opts: { recursive: true, maxDepth: 3 },
       query: "?recursive=true&max_depth=3",
     },
+    {
+      opts: { recursive: true, exclude: [".*", "node_modules"] },
+      query: "?recursive=true&exclude=.*&exclude=node_modules",
+    },
     { opts: { maxDepth: 2 }, query: "?max_depth=2" },
     {
       opts: { recursive: false, maxDepth: 2 },

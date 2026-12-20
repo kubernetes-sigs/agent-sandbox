@@ -280,6 +280,13 @@ export interface ListOptions extends RuntimeCallOptions {
    * when recursive is false or omitted.
    */
   maxDepth?: number;
+  /**
+   * Glob patterns matched against entry base names. Matching entries are left
+   * out, and matching directories are not descended into. Use ".*" to skip
+   * hidden entries. Patterns must not contain "/". Applies when recursive is
+   * true.
+   */
+  exclude?: string[];
 }
 
 export interface DeleteOptions extends RuntimeCallOptions {

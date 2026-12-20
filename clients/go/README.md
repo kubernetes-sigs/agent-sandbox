@@ -118,7 +118,7 @@ if err != nil { log.Fatal(err) }
 fmt.Println(entries)
 ```
 
-With `Runtime: sandbox.RuntimeSandboxd` in `sandbox.Options`, `sb.List(ctx, ".", sandbox.WithRecursive(), sandbox.WithMaxDepth(2))` also lists nested entries. The default legacy runtime returns `ErrUnsupportedByRuntime`.
+With `Runtime: sandbox.RuntimeSandboxd` in `sandbox.Options`, `sb.List(ctx, ".", sandbox.WithRecursive(), sandbox.WithMaxDepth(2), sandbox.WithExclude(".*"))` also lists nested entries and skips hidden ones. The default legacy runtime returns `ErrUnsupportedByRuntime`.
 
 ### 4. Custom Ports
 

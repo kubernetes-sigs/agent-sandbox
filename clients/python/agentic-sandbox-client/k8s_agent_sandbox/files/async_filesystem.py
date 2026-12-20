@@ -324,19 +324,25 @@ class AsyncFilesystem:
         timeout: int = 60,
         recursive: bool = False,
         max_depth: int | None = None,
+        exclude: list[str] | None = None,
     ) -> list[FileEntry]:
         """List files and directories at a sandbox-relative path.
 
         With ``recursive=True`` the listing includes nested entries, and entry
         names are paths relative to ``path``. ``max_depth`` limits how many
         levels it descends, where 1 lists only the directory's own entries.
+        ``exclude`` is a list of glob patterns, such as ``[".*", "node_modules"]``,
+        matched against entry base names. Matching entries are left out and
+        matching directories are not descended into.
         ``recursive=True`` needs the sandboxd runtime; the legacy python-runtime
         raises NotImplementedError.
         """
         span = trace.get_current_span()
         if span.is_recording():
             span.set_attribute("sandbox.file.path", path)
-        endpoint = _list_endpoint(self.connector, path, recursive, max_depth)
+        endpoint = _list_endpoint(
+            self.connector, path, recursive, max_depth, exclude
+        )
         # sandboxd wraps directory entries in a DirectoryListing envelope;
         # the legacy runtime returns the entry list directly.
         if self.connector.is_sandboxd():

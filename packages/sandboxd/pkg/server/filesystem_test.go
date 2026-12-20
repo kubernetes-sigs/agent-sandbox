@@ -644,6 +644,42 @@ func TestGetRecursiveListing(t *testing.T) {
 	}
 }
 
+func TestGetListingExclude(t *testing.T) {
+	_, handler, root := newRESTFixture(t)
+	require.NoError(t, os.MkdirAll(filepath.Join(root, ".git", "objects"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "src", "node_modules"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".git", "objects", "o"), []byte("o"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "src", "node_modules", "m.js"), []byte("m"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "src", "main.go"), []byte("g"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "src", "main.pyc"), []byte("c"), 0o644))
+
+	tests := []struct {
+		name  string
+		query string
+		want  []string
+	}{
+		{"hidden entries", "recursive=true&exclude=.*", []string{"src", "src/main.go", "src/main.pyc", "src/node_modules", "src/node_modules/m.js"}},
+		{"directory is not entered", "recursive=true&exclude=node_modules", []string{".git", ".git/objects", ".git/objects/o", "src", "src/main.go", "src/main.pyc"}},
+		{"repeated patterns", "recursive=true&exclude=.*&exclude=node_modules&exclude=*.pyc", []string{"src", "src/main.go"}},
+		{"flat listing", "exclude=.*", []string{"src"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doRequest(handler, http.MethodGet, "/v1/files/?"+tc.query, nil, nil)
+			require.Equal(t, tc.want, listingNames(t, rec))
+		})
+	}
+}
+
+func TestGetListingExcludeInvalid(t *testing.T) {
+	_, handler, _ := newRESTFixture(t)
+	for _, pattern := range []string{"", "a/b", "[", "*/x"} {
+		rec := doRequest(handler, http.MethodGet, "/v1/files/?recursive=true&exclude="+url.QueryEscape(pattern), nil, nil)
+		require.Equal(t, http.StatusBadRequest, rec.Code, pattern)
+		require.Equal(t, "INVALID_ARGUMENT", decodeError(t, rec).Code)
+	}
+}
+
 func TestGetRecursiveListingEntryCap(t *testing.T) {
 	s, handler, root := newRESTFixture(t)
 	s.maxListEntries = 5

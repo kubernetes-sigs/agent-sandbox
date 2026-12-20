@@ -249,7 +249,11 @@ def _check_write_options(
 
 
 def _list_endpoint(
-    connector: _RuntimeProbe, path: str, recursive: bool, max_depth: int | None
+    connector: _RuntimeProbe,
+    path: str,
+    recursive: bool,
+    max_depth: int | None,
+    exclude: list[str] | None = None,
 ) -> str:
     """Return the sandboxd endpoint for a directory listing.
 
@@ -267,11 +271,12 @@ def _list_endpoint(
         )
     # type=directory makes sandboxd answer 409 for a file instead of
     # returning its contents.
-    query = {"type": "directory"}
+    query = [("type", "directory")]
     if recursive:
-        query["recursive"] = "true"
+        query.append(("recursive", "true"))
         if max_depth is not None:
-            query["max_depth"] = str(max_depth)
+            query.append(("max_depth", str(max_depth)))
+        query.extend(("exclude", pattern) for pattern in exclude or [])
     return _sandboxd_files_endpoint(path) + "?" + urllib.parse.urlencode(query)
 
 
@@ -640,12 +645,16 @@ class Filesystem:
         timeout: int = 60,
         recursive: bool = False,
         max_depth: int | None = None,
+        exclude: list[str] | None = None,
     ) -> List[FileEntry]:
         """List files and directories at a sandbox-relative path.
 
         With ``recursive=True`` the listing includes nested entries, and entry
         names are paths relative to ``path``. ``max_depth`` limits how many
         levels it descends, where 1 lists only the directory's own entries.
+        ``exclude`` is a list of glob patterns, such as ``[".*", "node_modules"]``,
+        matched against entry base names. Matching entries are left out and
+        matching directories are not descended into.
         ``recursive=True`` needs the sandboxd runtime; the legacy python-runtime
         raises NotImplementedError.
         """
@@ -653,7 +662,9 @@ class Filesystem:
         if span.is_recording():
             span.set_attribute("sandbox.file.path", path)
         encoded_path = urllib.parse.quote(path, safe='')
-        endpoint = _list_endpoint(self.connector, path, recursive, max_depth)
+        endpoint = _list_endpoint(
+            self.connector, path, recursive, max_depth, exclude
+        )
 
         if self.connector.is_sandboxd():
             response = self.connector.send_request(

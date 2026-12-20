@@ -573,8 +573,8 @@ func isNilWriter(writer io.Writer) bool {
 }
 
 // List returns the contents of a directory in the sandbox. WithRecursive
-// includes nested entries, and WithMaxDepth limits how deep it goes. Both
-// need the sandboxd runtime.
+// includes nested entries, WithMaxDepth limits how deep it goes, and
+// WithExclude skips entries by name. All need the sandboxd runtime.
 func (f *Files) List(ctx context.Context, path string, opts ...CallOption) ([]FileEntry, error) {
 	defer f.trackOp()()
 	co := resolveCallOpts(opts)
@@ -602,6 +602,7 @@ func (f *Files) List(ctx context.Context, path string, opts ...CallOption) ([]Fi
 			if co.maxDepth > 0 {
 				query.Set("max_depth", strconv.Itoa(co.maxDepth))
 			}
+			query["exclude"] = co.exclude
 			endpoint += "?" + query.Encode()
 		}
 	} else if co.recursive {

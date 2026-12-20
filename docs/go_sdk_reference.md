@@ -14,6 +14,7 @@ import "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
   - [func WithAppend\(\) CallOption](<#WithAppend>)
   - [func WithCreateOnly\(\) CallOption](<#WithCreateOnly>)
   - [func WithEnv\(env map\[string\]string\) CallOption](<#WithEnv>)
+  - [func WithExclude\(patterns ...string\) CallOption](<#WithExclude>)
   - [func WithMaxAttempts\(n int\) CallOption](<#WithMaxAttempts>)
   - [func WithMaxDepth\(n int\) CallOption](<#WithMaxDepth>)
   - [func WithPTY\(cols, rows uint32\) CallOption](<#WithPTY>)
@@ -238,6 +239,15 @@ WithEnv sets environment variables for a single Run or Commands.Start, merged ov
 ```
 result, err := client.Run(ctx, "echo $GREETING", sandbox.WithEnv(map[string]string{"GREETING": "hi"}))
 ```
+
+<a name="WithExclude"></a>
+#### func [WithExclude](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/types.go>)
+
+```go
+func WithExclude(patterns ...string) CallOption
+```
+
+WithExclude leaves out entries of a recursive Files.List whose base name matches one of the glob patterns, and does not descend into matching directories. Use ".\*" to skip hidden entries. Patterns must not contain "/". It has no effect without WithRecursive.
 
 <a name="WithMaxAttempts"></a>
 #### func [WithMaxAttempts](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/types.go>)
@@ -796,7 +806,7 @@ Only supported by the sandboxd runtime.
 func (f *Files) List(ctx context.Context, path string, opts ...CallOption) ([]FileEntry, error)
 ```
 
-List returns the contents of a directory in the sandbox. WithRecursive includes nested entries, and WithMaxDepth limits how deep it goes. Both need the sandboxd runtime.
+List returns the contents of a directory in the sandbox. WithRecursive includes nested entries, WithMaxDepth limits how deep it goes, and WithExclude skips entries by name. All need the sandboxd runtime.
 
 <a name="Files.Mkdir"></a>
 #### func \(\*Files\) [Mkdir](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/files.go>)

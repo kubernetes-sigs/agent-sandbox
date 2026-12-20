@@ -532,7 +532,10 @@ function normalizeApiCode(
 export class SandboxdRestClient {
   constructor(private readonly opts: SandboxdRestClientOptions) {}
 
-  private url(path: string, query?: Record<string, string>): string {
+  private url(
+    path: string,
+    query?: Record<string, string> | URLSearchParams,
+  ): string {
     const qs = query ? `?${new URLSearchParams(query).toString()}` : "";
     return `${this.opts.baseUrl}${path}${qs}`;
   }
@@ -546,7 +549,7 @@ export class SandboxdRestClient {
     method: string,
     path: string,
     init: {
-      query?: Record<string, string>;
+      query?: Record<string, string> | URLSearchParams;
       body?: BodyInit;
       headers?: Record<string, string>;
       signal: AbortSignal;
@@ -1048,17 +1051,19 @@ export class SandboxdRestClient {
 
   async list(
     path: string,
-    opts: { recursive?: boolean; maxDepth?: number },
+    opts: { recursive?: boolean; maxDepth?: number; exclude?: string[] },
     signal: AbortSignal,
   ): Promise<DirectoryListing> {
     const encoded = resolveSandboxPath(path, "list");
     const reqPath = `/v1/files/${encoded}`;
-    const query: Record<string, string> = {};
-    if (opts.recursive) query.recursive = "true";
-    if (opts.maxDepth !== undefined) query.max_depth = String(opts.maxDepth);
+    const query = new URLSearchParams();
+    if (opts.recursive) query.append("recursive", "true");
+    if (opts.maxDepth !== undefined)
+      query.append("max_depth", String(opts.maxDepth));
+    for (const pattern of opts.exclude ?? []) query.append("exclude", pattern);
     const { response, controller } = await this.request("GET", reqPath, {
       signal,
-      query: Object.keys(query).length > 0 ? query : undefined,
+      query: query.size > 0 ? query : undefined,
     });
     if (response.status !== 200) {
       throw await this.buildApiError(

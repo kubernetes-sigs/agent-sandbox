@@ -288,6 +288,10 @@ func (s *RESTServer) handleGetFile(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	exclude, ok := s.excludeQuery(w, r)
+	if !ok {
+		return
+	}
 
 	target, ok := s.resolvePath(w, r)
 	if !ok {
@@ -315,7 +319,7 @@ func (s *RESTServer) handleGetFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if info.IsDir() {
-		s.serveDirectoryListing(w, r, target, maxDepth)
+		s.serveDirectoryListing(w, r, target, maxDepth, exclude)
 		return
 	}
 
@@ -373,9 +377,37 @@ func (s *RESTServer) listDepth(w http.ResponseWriter, r *http.Request) (depth in
 	return depth, true
 }
 
-// serveDirectoryListing lists target up to maxDepth levels deep. Entry names
-// are paths relative to target, so a flat listing yields plain names.
-func (s *RESTServer) serveDirectoryListing(w http.ResponseWriter, r *http.Request, target string, maxDepth int) {
+// excludeQuery returns the "exclude" glob patterns, which a listing matches
+// against entry base names. It writes a 400 and returns ok=false on a pattern
+// that is empty, contains "/", or is malformed.
+func (s *RESTServer) excludeQuery(w http.ResponseWriter, r *http.Request) (patterns []string, ok bool) {
+	for _, pattern := range r.URL.Query()["exclude"] {
+		_, err := filepath.Match(pattern, "")
+		if pattern == "" || strings.Contains(pattern, "/") || err != nil {
+			s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT",
+				fmt.Sprintf("exclude %q must be a glob without \"/\"", pattern))
+			return nil, false
+		}
+		patterns = append(patterns, pattern)
+	}
+	return patterns, true
+}
+
+// excluded reports whether name matches any of the glob patterns.
+func excluded(patterns []string, name string) bool {
+	for _, pattern := range patterns {
+		if match, _ := filepath.Match(pattern, name); match {
+			return true
+		}
+	}
+	return false
+}
+
+// serveDirectoryListing lists target up to maxDepth levels deep, leaving out
+// entries whose base name matches an exclude pattern and not descending into
+// excluded directories. Entry names are paths relative to target, so a flat
+// listing yields plain names.
+func (s *RESTServer) serveDirectoryListing(w http.ResponseWriter, r *http.Request, target string, maxDepth int, exclude []string) {
 	requestPath := r.PathValue("path")
 	entries := []FileEntry{}
 	// WalkDir visits each directory's entries in name order and does not
@@ -386,6 +418,12 @@ func (s *RESTServer) serveDirectoryListing(w http.ResponseWriter, r *http.Reques
 		}
 		if p == target {
 			return walkErr
+		}
+		if excluded(exclude, d.Name()) {
+			if d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil
 		}
 		if walkErr != nil {
 			return nil // Unreadable subdirectory: keep it listed, without contents.

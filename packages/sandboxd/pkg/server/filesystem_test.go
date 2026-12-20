@@ -662,6 +662,7 @@ func TestGetListingExclude(t *testing.T) {
 		{"directory is not entered", "recursive=true&exclude=node_modules", []string{".git", ".git/objects", ".git/objects/o", "src", "src/main.go", "src/main.pyc"}},
 		{"repeated patterns", "recursive=true&exclude=.*&exclude=node_modules&exclude=*.pyc", []string{"src", "src/main.go"}},
 		{"flat listing", "exclude=.*", []string{"src"}},
+		{"bracket class", "recursive=true&exclude=[m]ain.*&exclude=n*s", []string{".git", ".git/objects", ".git/objects/o", "src"}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -673,7 +674,7 @@ func TestGetListingExclude(t *testing.T) {
 
 func TestGetListingExcludeInvalid(t *testing.T) {
 	_, handler, _ := newRESTFixture(t)
-	for _, pattern := range []string{"", "a/b", "[", "*/x"} {
+	for _, pattern := range []string{"", "a/b", "[", "*/x", "a*[", "a*[b", `a\`, "[]a", "[a-]"} {
 		rec := doRequest(handler, http.MethodGet, "/v1/files/?recursive=true&exclude="+url.QueryEscape(pattern), nil, nil)
 		require.Equal(t, http.StatusBadRequest, rec.Code, pattern)
 		require.Equal(t, "INVALID_ARGUMENT", decodeError(t, rec).Code)

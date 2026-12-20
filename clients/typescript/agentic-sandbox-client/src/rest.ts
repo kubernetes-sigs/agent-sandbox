@@ -1060,7 +1060,10 @@ export class SandboxdRestClient {
     if (opts.recursive) query.append("recursive", "true");
     if (opts.maxDepth !== undefined)
       query.append("max_depth", String(opts.maxDepth));
-    for (const pattern of opts.exclude ?? []) query.append("exclude", pattern);
+    if (opts.recursive) {
+      for (const pattern of opts.exclude ?? [])
+        query.append("exclude", pattern);
+    }
     const { response, controller } = await this.request("GET", reqPath, {
       signal,
       query: query.size > 0 ? query : undefined,

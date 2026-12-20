@@ -653,8 +653,9 @@ class Filesystem:
         names are paths relative to ``path``. ``max_depth`` limits how many
         levels it descends, where 1 lists only the directory's own entries.
         ``exclude`` is a list of glob patterns, such as ``[".*", "node_modules"]``,
-        matched against entry base names. Matching entries are left out and
-        matching directories are not descended into.
+        matched against entry base names. Only used with ``recursive=True``,
+        where matching entries are left out and matching directories are not
+        descended into.
         ``recursive=True`` needs the sandboxd runtime; the legacy python-runtime
         raises NotImplementedError.
         """

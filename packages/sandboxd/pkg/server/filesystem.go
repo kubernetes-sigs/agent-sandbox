@@ -382,8 +382,7 @@ func (s *RESTServer) listDepth(w http.ResponseWriter, r *http.Request) (depth in
 // that is empty, contains "/", or is malformed.
 func (s *RESTServer) excludeQuery(w http.ResponseWriter, r *http.Request) (patterns []string, ok bool) {
 	for _, pattern := range r.URL.Query()["exclude"] {
-		_, err := filepath.Match(pattern, "")
-		if pattern == "" || strings.Contains(pattern, "/") || err != nil {
+		if pattern == "" || strings.Contains(pattern, "/") || !validGlob(pattern) {
 			s.writeError(w, http.StatusBadRequest, "INVALID_ARGUMENT",
 				fmt.Sprintf("exclude %q must be a glob without \"/\"", pattern))
 			return nil, false
@@ -391,6 +390,54 @@ func (s *RESTServer) excludeQuery(w http.ResponseWriter, r *http.Request) (patte
 		patterns = append(patterns, pattern)
 	}
 	return patterns, true
+}
+
+// validGlob reports whether pattern is well-formed. filepath.Match stops
+// checking at the first mismatch, so it cannot validate the whole pattern.
+func validGlob(pattern string) bool {
+	for i := 0; i < len(pattern); i++ {
+		switch pattern[i] {
+		case '\\':
+			i++
+			if i == len(pattern) {
+				return false
+			}
+		case '[':
+			i++
+			if i < len(pattern) && pattern[i] == '^' {
+				i++
+			}
+			for n := 0; ; n++ {
+				if n > 0 && i < len(pattern) && pattern[i] == ']' {
+					break
+				}
+				var ok bool
+				if i, ok = classChar(pattern, i); !ok {
+					return false
+				}
+				if i < len(pattern) && pattern[i] == '-' {
+					if i, ok = classChar(pattern, i+1); !ok {
+						return false
+					}
+				}
+			}
+		}
+	}
+	return true
+}
+
+// classChar consumes one character of a bracket class at pattern[i].
+func classChar(pattern string, i int) (int, bool) {
+	if i >= len(pattern) || pattern[i] == '-' || pattern[i] == ']' {
+		return i, false
+	}
+	if pattern[i] == '\\' {
+		i++
+		if i == len(pattern) {
+			return i, false
+		}
+	}
+	return i + 1, true
 }
 
 // excluded reports whether name matches any of the glob patterns.

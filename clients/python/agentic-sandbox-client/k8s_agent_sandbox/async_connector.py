@@ -157,7 +157,7 @@ class _DefaultSSLContext:
         try:
             info = os.stat(cafile)
         except OSError:
-            # Let HTTPX report inaccessible trust stores through its normal path.
+            # Let ssl report the underlying trust store error.
             return ssl.create_default_context(cafile=cafile)
         key = (cafile, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         if self._context is None or key != self._key:

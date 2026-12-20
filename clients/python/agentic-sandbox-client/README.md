@@ -374,35 +374,19 @@ both optional extras: `pip install 'k8s-agent-sandbox[async,grpc]'`.
 
 #### Preview the httpx2 backend
 
-To try `httpx2` instead of `httpx`, install the `async-next` extra in a fresh
-virtual environment. The examples below work with either backend.
+Install `async-next` instead of `async`:
 
 ```bash
 pip install "k8s-agent-sandbox[async-next]"
 ```
 
-If another dependency installs `httpx` too, the SDK prefers `httpx`. To select
-`httpx2` explicitly, set this variable before constructing `AsyncSandboxClient`:
+If both backends are installed, `AsyncSandboxClient` defaults to `httpx`.
+To override it, set `K8S_AGENT_SANDBOX_HTTP_BACKEND=httpx2` before creating the client.
 
-```bash
-export K8S_AGENT_SANDBOX_HTTP_BACKEND=httpx2
-```
-
-Set the variable to `httpx` to select the original backend, or unset it to
-restore automatic selection. Each SDK client keeps its selection for its
-lifetime. If you explicitly select a missing backend, construction raises
-`ImportError`. The SDK never switches backends to retry a failed request.
-
-If you supply your own `AsyncClient` through `sandbox.connector.client`, that
-connector uses the supplied client's backend. Suspending the sandbox closes
-the supplied client. After resume, the new connector uses the SDK client's
-original selection.
-
-The preview keeps the `httpx` type annotations for `connector.client` and
-`send_request()`. At runtime, the client and responses come from the active
-backend. If you handle raw exceptions, including errors while reading a
-streamed response or the cause of a `SandboxRequestError`, use the matching
-backend's exception classes.
+- Raw clients, responses and HTTP exceptions come from the active backend.
+  Type annotations still use `httpx` during the preview.
+- If you set `sandbox.connector.client`, the connector uses that client's backend.
+  Suspend closes the supplied client. Resume restores the SDK client's original backend.
 
 #### Async examples
 

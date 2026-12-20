@@ -64,8 +64,8 @@ class SandboxRequestError(SandboxError):
 
     Attributes:
         status_code: The HTTP status code, if available.
-        response: The raw response object (``requests.Response`` or
-            ``httpx.Response``), if available.
+        response: The raw response object (``requests.Response``,
+            ``httpx.Response`` or ``httpx2.Response``), if available.
     """
 
     def __init__(

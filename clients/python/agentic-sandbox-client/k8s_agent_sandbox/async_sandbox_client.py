@@ -14,9 +14,8 @@
 """
 Async version of :class:`SandboxClient` for use in async applications.
 
-Requires the ``async`` optional dependencies::
-
-    pip install k8s-agent-sandbox[async]
+Install ``k8s-agent-sandbox[async]`` for httpx or
+``k8s-agent-sandbox[async-next]`` for the httpx2 preview.
 """
 
 import atexit

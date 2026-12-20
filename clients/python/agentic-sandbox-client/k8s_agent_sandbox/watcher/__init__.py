@@ -24,10 +24,8 @@ Requires the ``grpc`` extra::
     pip install k8s-agent-sandbox[grpc]
 """
 
-# This package intentionally has no top-level imports. The async module
-# pulls in httpx (via async_connector), which is only installed with the
-# ``async`` extra. Eagerly importing AsyncFileWatcher here would break
-# base installs that only need the synchronous FileWatcher — sandbox.py
-# and async_sandbox.py import the submodules directly to stay lazy.
+# Importing AsyncFileWatcher here would require the optional async
+# dependencies even for callers that only use FileWatcher. The sandbox
+# modules import their respective watchers directly instead.
 
 __all__ = []

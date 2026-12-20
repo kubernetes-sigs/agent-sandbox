@@ -14,7 +14,7 @@
 
 """Async HTTP and sandboxd transports used by the Python SDK.
 
-Router-based connections share an ``httpx`` client. The sandboxd runtime uses
+Each connector reuses its own async HTTP client. The sandboxd runtime uses
 either a direct in-cluster address or one ``kubectl port-forward`` to a Pod or
 router. The connector owns both REST and gRPC transports.
 """
@@ -127,7 +127,7 @@ def _create_default_ssl_context() -> ssl.SSLContext:
 
 
 def _build_ssl_context(config: SandboxDirectConnectionConfig) -> ssl.SSLContext:
-    """Build the TLS context (httpx deprecates verify/cert paths)."""
+    """Build a per-handle TLS context for an explicit CA or client certificate."""
     if config.ca_cert:
         context = ssl.create_default_context(cafile=config.ca_cert)
     else:
@@ -149,10 +149,8 @@ class _DefaultSSLContext:
         self._key: tuple[str, int, int, int, int, int] | None = None
 
     def __call__(self) -> ssl.SSLContext:
-        # Match HTTPX 0.28.1's trust selection.
-        # test_httpx_default_trust_selection_contract fails if that selection
-        # changes. Directory trust stores can change below the directory itself. Leave
-        # those, and contexts with key logging, to HTTPX's normal loading path.
+        # A directory's metadata may not reflect changes to individual certificates.
+        # Load a fresh context for directory trust stores and key logging.
         cafile, capath = _default_verify_locations()
         if cafile is None or os.getenv("SSLKEYLOGFILE"):
             return ssl.create_default_context(cafile=cafile, capath=capath)
@@ -171,7 +169,7 @@ class _DefaultSSLContext:
 
 class AsyncSandboxConnector:
     """
-    Async connector for communicating with a Sandbox over HTTP using httpx.
+    Communicate with a Sandbox over HTTP using httpx or httpx2.
 
     Supports DirectConnection, GatewayConnection, InCluster, and sandboxd
     modes, including Pod and router tunnels. The legacy LocalTunnel mode
@@ -277,7 +275,7 @@ class AsyncSandboxConnector:
                 self._ssl_context = _build_ssl_context(connection_config)
 
     def transfer_state_from(self, other: AsyncSandboxConnector) -> None:
-        """Carry the default SSL-context provider when the handle replaces a closed connector."""
+        """Keep the SDK client's HTTP backend and TLS settings across connector replacements."""
         self._default_http_backend = other._default_http_backend
         self._default_ssl_context = other._default_ssl_context
 
@@ -301,7 +299,7 @@ class AsyncSandboxConnector:
 
     @property
     def client(self) -> httpx.AsyncClient:
-        """Return the HTTP client, creating it on first access."""
+        """Return the active backend's AsyncClient, creating it on first access."""
         return self._ensure_client()
 
     @client.setter
@@ -410,28 +408,21 @@ class AsyncSandboxConnector:
             endpoint: The API endpoint path.
             stream: Return the response without buffering its body. The caller
                 must close streaming responses with ``aclose()``.
-            **kwargs: Extra keyword arguments passed directly to the underlying
-                `httpx.AsyncClient.request` invocation. Note that 'follow_redirects'
-                is explicitly popped and overridden. `allowed_statuses` may be
-                supplied as a set of status codes that should be returned without
-                raising an HTTP status error.
+            **kwargs: Pass extra arguments to the active HTTP client. The connector
+                ignores `follow_redirects`. Use `allowed_statuses` to specify status
+                codes that the connector should return without raising an error.
 
         Returns:
-            The `httpx.Response` object representing the response from the sandbox.
+            The active backend's `httpx.Response` or `httpx2.Response` object.
 
         Raises:
             SandboxRequestError: If a connection/HTTP status error occurs, or if a redirect is
                 returned (status codes 301, 302, 303, 307, 308).
 
         Note on Redirect Handling:
-            Automatic redirection (SSRF risk mitigation) is explicitly disabled in the
-            HTTP client. If a redirect status code recognized by httpx (301, 302,
-            303, 307, 308) is returned, a SandboxRequestError wrapping HTTPStatusError is
-            raised. Non-redirect 3xx status codes, such as 300 (Multiple Choices), 304
-            (Not Modified), 305 (Use Proxy), and 306 (Switch Proxy), do not trigger
-            automatic client redirection or raise redirect errors; they are returned
-            directly to the caller because httpx does not consider them redirects
-            and raise_for_status only raises for status codes 400 and above.
+            The connector disables automatic redirects to prevent requests to
+            unintended destinations. It checks for redirects before applying
+            `allowed_statuses`.
         """
         async with self._lifecycle_lock:
             self._ensure_open()
@@ -439,7 +430,7 @@ class AsyncSandboxConnector:
             transport_token = self._incluster_transport_token
         url = f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
         http_client, backend = self._ensure_http()
-        # preserve existing httpx types while httpx2 is in preview
+        # Preserve the existing httpx types during the httpx2 preview.
         client = cast("httpx.AsyncClient", http_client)
 
         allowed_statuses = kwargs.pop("allowed_statuses", None)
@@ -451,7 +442,7 @@ class AsyncSandboxConnector:
         # For security and SSRF mitigation, the SDK explicitly mandates blocking all HTTP redirects
         # to the internal sandbox endpoints. Any user-provided redirect settings are overridden and
         # ignored. We pop 'follow_redirects' here to prevent a TypeError due to duplicate keyword
-        # arguments when calling httpx.AsyncClient.request.
+        # arguments when calling the HTTP client.
         kwargs.pop("follow_redirects", None)
 
         if self._inject_router_headers:

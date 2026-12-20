@@ -1643,17 +1643,25 @@ class TestAsyncTLSContextReuse(unittest.IsolatedAsyncioTestCase):
         return server.sockets[0].getsockname()[1]
 
     async def test_real_tls_verification_rotation_and_handle_isolation(self):
+        for backend in ("httpx", "httpx2"):
+            with self.subTest(backend=backend), patch.dict(
+                os.environ, {"K8S_AGENT_SANDBOX_HTTP_BACKEND": backend}
+            ):
+                await self._check_real_tls_verification_rotation_and_handle_isolation()
+
+    async def _check_real_tls_verification_rotation_and_handle_isolation(self):
         (cert, key), (untrusted, _) = self._tls_certificates()
         port = await self._tls_server(cert, key)
         url = f"https://localhost:{port}"
-        self.client.connection_config.api_url = url
+        client = self._make_client(SandboxDirectConnectionConfig(api_url=url))
+        self.addAsyncCleanup(client.close)
         ca = cert.parent / "trust.pem"
         ca.write_bytes(Path(certifi.where()).read_bytes() + b"\n" + cert.read_bytes())
         os.environ["SSL_CERT_FILE"] = str(ca)
 
         with patch("ssl.create_default_context", wraps=ssl.create_default_context) as create:
-            first = await self.client.create_sandbox("pool")
-            second = await self.client.create_sandbox("pool")
+            first = await client.create_sandbox("pool")
+            second = await client.create_sandbox("pool")
             for handle in (first, second):
                 response = await handle.connector.send_request("GET", "health", _disable_retries=True)
                 self.assertEqual(response.text, "ok")
@@ -1674,7 +1682,7 @@ class TestAsyncTLSContextReuse(unittest.IsolatedAsyncioTestCase):
         replacement = ca.with_suffix(".replacement")
         replacement.write_bytes(untrusted.read_bytes())
         replacement.replace(ca)
-        handle = await self.client.create_sandbox("pool")
+        handle = await client.create_sandbox("pool")
         with self.assertRaises(SandboxRequestError) as error:
             await handle.connector.send_request("GET", "health", _disable_retries=True)
         self.assertIn("CERTIFICATE_VERIFY_FAILED", str(error.exception.__cause__))
@@ -1683,6 +1691,13 @@ class TestAsyncTLSContextReuse(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.text, "ok")
 
     async def test_real_mtls_keeps_client_identities_separate(self):
+        for backend in ("httpx", "httpx2"):
+            with self.subTest(backend=backend), patch.dict(
+                os.environ, {"K8S_AGENT_SANDBOX_HTTP_BACKEND": backend}
+            ):
+                await self._check_real_mtls_keeps_client_identities_separate()
+
+    async def _check_real_mtls_keeps_client_identities_separate(self):
         (cert, key), (other_cert, other_key) = self._tls_certificates()
         port = await self._tls_server(cert, key, require_client_cert=True)
         for identity, succeeds in ((None, False), ((cert, key), True), ((other_cert, other_key), False)):

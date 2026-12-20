@@ -38,6 +38,7 @@ import pytest
 import certifi
 
 httpx = pytest.importorskip("httpx")
+httpx2 = pytest.importorskip("httpx2")
 pytest.importorskip("kubernetes_asyncio")
 
 from kubernetes import client as sync_client
@@ -1435,6 +1436,38 @@ class TestAsyncTLSContextReuse(unittest.IsolatedAsyncioTestCase):
         helper.get_sandbox = AsyncMock(return_value={"metadata": {"name": "sandbox"}})
         return client
 
+    async def test_resume_restores_default_http_backend(self):
+        with patch.dict(os.environ, {"K8S_AGENT_SANDBOX_HTTP_BACKEND": "httpx"}):
+            client = self._make_client()
+            self.addAsyncCleanup(client.close)
+
+        with patch.dict(os.environ, {"K8S_AGENT_SANDBOX_HTTP_BACKEND": "httpx2"}):
+            handle = await client.create_sandbox("pool")
+            injected = httpx2.AsyncClient()
+            handle.connector.client = injected
+
+            running = {"metadata": {"uid": "u", "generation": 1}}
+            suspended = {
+                "metadata": {"uid": "u", "generation": 2},
+                "spec": {"operatingMode": "Suspended"},
+            }
+            resumed = {"metadata": {"uid": "u", "generation": 3}}
+
+            helper = client.k8s_helper
+            helper.get_sandbox.side_effect = [
+                running, suspended, suspended, resumed
+            ]
+            helper.patch_sandbox_operating_mode = AsyncMock(
+                side_effect=[suspended, resumed]
+            )
+            helper.wait_for_sandbox_ready = AsyncMock()
+
+            await handle.suspend()
+            self.assertTrue(injected.is_closed)
+
+            await handle.resume()
+            self.assertIsInstance(handle.connector.client, httpx.AsyncClient)
+
     async def test_unused_handles_and_cleanup_do_not_load_certificates(self):
         with patch("ssl.create_default_context", wraps=ssl.create_default_context) as create:
             for _ in range(5):
@@ -1903,6 +1936,25 @@ class TestAsyncConnectorHTTP(unittest.IsolatedAsyncioTestCase):
                 connector.client.send.await_args_list[1].kwargs["auth"], auth
             )
             mock_sleep.assert_awaited_once()
+        finally:
+            await connector.close()
+
+    async def test_streaming_request_uses_injected_client_backend(self):
+        connector = self._make_connector()
+        connector._default_http_backend = httpx
+        transport = httpx2.MockTransport(
+            lambda request: httpx2.Response(404, content=b"missing")
+        )
+        connector.client = httpx2.AsyncClient(transport=transport)
+
+        try:
+            with self.assertRaises(SandboxRequestError) as raised:
+                await connector.send_request(
+                    "GET", "missing", stream=True, timeout=httpx2.Timeout(0.7)
+                )
+
+            self.assertEqual(raised.exception.status_code, 404)
+            self.assertIsInstance(raised.exception.__cause__, httpx2.HTTPStatusError)
         finally:
             await connector.close()
 

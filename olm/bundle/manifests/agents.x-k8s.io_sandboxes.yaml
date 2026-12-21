@@ -8,6 +8,8 @@ metadata:
 spec:
   group: agents.x-k8s.io
   names:
+    categories:
+    - agent-sandbox
     kind: Sandbox
     listKind: SandboxList
     plural: sandboxes

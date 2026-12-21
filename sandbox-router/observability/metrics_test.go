@@ -231,10 +231,11 @@ func TestMiddleware_RequestBodyCounting(t *testing.T) {
 	}
 }
 
-// TestMiddleware_RecordsAbortedStream checks that a request is still recorded
-// when the handler panics with http.ErrAbortHandler after sending part of the
-// body, as ReverseProxy does when a stream breaks.
-func TestMiddleware_RecordsAbortedStream(t *testing.T) {
+// TestMiddleware_AbortedStreamRecordsBytesOnly checks that when the handler
+// panics with http.ErrAbortHandler after sending part of the body, as
+// ReverseProxy does when a stream breaks, the bytes are still recorded but
+// the request is not counted under the status already sent.
+func TestMiddleware_AbortedStreamRecordsBytesOnly(t *testing.T) {
 	m := NewMetrics(prometheus.NewRegistry())
 
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -254,17 +255,23 @@ func TestMiddleware_RecordsAbortedStream(t *testing.T) {
 		m.Middleware(inner).ServeHTTP(httptest.NewRecorder(), req)
 	}()
 
-	if got := collectCounterValue(t, m.RequestsTotal, http.MethodPost, "200", "test-ns"); got != 1 {
-		t.Errorf("RequestsTotal: got %v, want 1", got)
-	}
-	if got := collectHistogramCount(t, m.RequestDurationSeconds, http.MethodPost, "200", "test-ns"); got != 1 {
-		t.Errorf("RequestDurationSeconds count: got %v, want 1", got)
-	}
 	if got := collectCounterValue(t, m.ClientRxBytesTotal, "test-ns"); got != 5 {
 		t.Errorf("ClientRxBytesTotal: got %v, want 5", got)
 	}
 	if got := collectCounterValue(t, m.ClientTxBytesTotal, "test-ns"); got != 7 {
 		t.Errorf("ClientTxBytesTotal: got %v, want 7", got)
+	}
+	if got := collectHistogramCount(t, m.RequestSizeBytes, "test-ns"); got != 1 {
+		t.Errorf("RequestSizeBytes count: got %v, want 1", got)
+	}
+	if got := collectHistogramCount(t, m.ResponseSizeBytes, "test-ns"); got != 1 {
+		t.Errorf("ResponseSizeBytes count: got %v, want 1", got)
+	}
+	if got := collectCounterValue(t, m.RequestsTotal, http.MethodPost, "200", "test-ns"); got != 0 {
+		t.Errorf("RequestsTotal: got %v, want 0", got)
+	}
+	if got := collectHistogramCount(t, m.RequestDurationSeconds, http.MethodPost, "200", "test-ns"); got != 0 {
+		t.Errorf("RequestDurationSeconds count: got %v, want 0", got)
 	}
 }
 

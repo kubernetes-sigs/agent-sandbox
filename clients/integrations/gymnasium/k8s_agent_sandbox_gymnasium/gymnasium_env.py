@@ -139,7 +139,11 @@ class SandboxEnv(gym.Env):
         t0 = time.monotonic()
 
         try:
-            result     = self._sandbox.commands.run(action, timeout=self._step_timeout_seconds)
+            result     = self._sandbox.commands.run(
+                action,
+                timeout=self._step_timeout_seconds,
+                command_timeout=self._step_timeout_seconds,
+            )
             stdout     = result.stdout or ""
             stderr     = result.stderr or ""
             exit_code  = result.exit_code

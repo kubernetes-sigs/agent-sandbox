@@ -54,15 +54,23 @@ class FakeCommands:
     def __init__(self, sandbox: "FakeAsyncSandbox") -> None:
         self._sandbox = sandbox
 
-    async def run(self, command: str, timeout: int = 60) -> ExecutionResult:
+    async def run(
+        self, command: str, timeout: int = 60, command_timeout: float | None = None
+    ) -> ExecutionResult:
         self._sandbox.assert_live()
         self._sandbox.commands_run.append(command)
         self._sandbox.commands_timeouts.append(timeout)
+        self._sandbox.commands_command_timeouts.append(command_timeout)
 
         if self._sandbox.fail_commands_matching is not None and (
             self._sandbox.fail_commands_matching in command
         ):
             return ExecutionResult(stdout="", stderr="injected command failure", exit_code=1)
+
+        if self._sandbox.time_out_commands_matching is not None and (
+            self._sandbox.time_out_commands_matching in command
+        ):
+            return ExecutionResult(stdout="", stderr="", exit_code=124, timed_out=True)
 
         # The in-pod server splits the command string and execs the argv directly.
         argv = shlex.split(command)
@@ -136,6 +144,7 @@ class FakeAsyncSandbox:
 
         self.commands_run: list[str] = []
         self.commands_timeouts: list[int] = []
+        self.commands_command_timeouts: list[float | None] = []
         self.files_read: list[str] = []
         self.files_written: list[str] = []
 
@@ -150,6 +159,7 @@ class FakeAsyncSandbox:
         self.fail_file_writes: BaseException | None = None
 
         self.fail_commands_matching: str | None = None
+        self.time_out_commands_matching: str | None = None
         """Substring; matching commands report exit 1 instead of running.
 
         A command that the pod runs but that fails — `rm` on a read-only mount, say — is

@@ -204,7 +204,9 @@ class K8sAgentSandbox(BaseSandbox):
 
         effective_timeout = timeout or self._default_timeout_seconds
 
-        result = self._sandbox.commands.run(wrapped, timeout=effective_timeout)
+        result = self._sandbox.commands.run(
+            wrapped, timeout=effective_timeout, command_timeout=effective_timeout
+        )
         combined = result.stdout
         if result.stderr:
             combined = f"{combined}\n<stderr>\n{result.stderr}\n</stderr>" if combined else result.stderr

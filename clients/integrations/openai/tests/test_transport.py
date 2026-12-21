@@ -104,10 +104,12 @@ async def test_unbounded_timeout_becomes_the_configured_default(
     async with session:
         sandbox = await fake_client.get_sandbox(session.state.claim_name, namespace=NAMESPACE)
         sandbox.commands_timeouts.clear()
+        sandbox.commands_command_timeouts.clear()
 
         await session.exec("true", timeout=None)
 
         assert sandbox.commands_timeouts == [42]
+        assert sandbox.commands_command_timeouts == [42]
 
     await client.delete(session)
 
@@ -304,6 +306,27 @@ async def test_timeout_error_marks_the_budget_as_client_side(
             await session.exec("sleep 5", timeout=1)
 
         assert excinfo.value.context["enforced_by"] == "client"
+
+    await client.delete(session)
+
+
+async def test_server_side_timeout_is_mapped_to_a_timeout_error(
+    client: K8sSandboxClient, fake_client: FakeAsyncSandboxClient, workspace: Path
+) -> None:
+    """A command the runtime stopped for exceeding its limit is a timeout, not an exit code."""
+
+    session = await client.create(
+        manifest=Manifest(root=str(workspace)), options=make_options()
+    )
+
+    async with session:
+        sandbox = await fake_client.get_sandbox(session.state.claim_name, namespace=NAMESPACE)
+        sandbox.time_out_commands_matching = "sleep 5"
+
+        with pytest.raises(ExecTimeoutError) as excinfo:
+            await session.exec("sleep 5", timeout=1)
+
+        assert excinfo.value.context["enforced_by"] == "server"
 
     await client.delete(session)
 

@@ -50,7 +50,14 @@ func TestExtractSupportedDeclarations(t *testing.T) {
 	}{
 		{
 			name: "histogram vector ignores buckets",
-			declarations: `var Latency = prometheus.NewHistogramVec(
+			declarations: `// Latency measures latency.
+// Labels:
+//   - launch_type: "warm" | "cold", with text
+//     on a second line.
+//   - sandbox_template: the template: "unknown" when absent.
+//
+// Prose after the list is not part of it.
+var Latency = prometheus.NewHistogramVec(
 	prometheus.HistogramOpts{
 		Name:    "sandbox_latency_ms",
 		Help:    "Latency in milliseconds.",
@@ -63,11 +70,17 @@ func TestExtractSupportedDeclarations(t *testing.T) {
 				Type:   typeHistogram,
 				Help:   "Latency in milliseconds.",
 				Labels: []string{"launch_type", "sandbox_template"},
+				LabelDocs: map[string]string{
+					"launch_type":      `"warm" | "cold", with text on a second line.`,
+					"sandbox_template": `the template: "unknown" when absent.`,
+				},
 			}},
 		},
 		{
 			name: "concatenated help string is joined",
-			declarations: `var Latency = prometheus.NewHistogramVec(
+			declarations: `// Labels:
+// - launch_type: the type.
+var Latency = prometheus.NewHistogramVec(
 	prometheus.HistogramOpts{
 		Name: "sandbox_latency_ms",
 		Help: "First part. " +
@@ -77,15 +90,18 @@ func TestExtractSupportedDeclarations(t *testing.T) {
 	[]string{"launch_type"},
 )`,
 			want: []family{{
-				Name:   "sandbox_latency_ms",
-				Type:   typeHistogram,
-				Help:   "First part. Second part. Third part.",
-				Labels: []string{"launch_type"},
+				Name:      "sandbox_latency_ms",
+				Type:      typeHistogram,
+				Help:      "First part. Second part. Third part.",
+				Labels:    []string{"launch_type"},
+				LabelDocs: map[string]string{"launch_type": "the type."},
 			}},
 		},
 		{
 			name: "namespace and subsystem build the full name",
-			declarations: `var Gauge = prometheus.NewGaugeVec(
+			declarations: `// Labels:
+// - namespace: the namespace.
+var Gauge = prometheus.NewGaugeVec(
 	prometheus.GaugeOpts{
 		Namespace: "agent",
 		Subsystem: "sandbox",
@@ -95,10 +111,11 @@ func TestExtractSupportedDeclarations(t *testing.T) {
 	[]string{"namespace"},
 )`,
 			want: []family{{
-				Name:   "agent_sandbox_active",
-				Type:   typeGauge,
-				Help:   "Active sandboxes.",
-				Labels: []string{"namespace"},
+				Name:      "agent_sandbox_active",
+				Type:      typeGauge,
+				Help:      "Active sandboxes.",
+				Labels:    []string{"namespace"},
+				LabelDocs: map[string]string{"namespace": "the namespace."},
 			}},
 		},
 	}

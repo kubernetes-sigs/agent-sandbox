@@ -221,6 +221,15 @@ describe("PodSnapshotSandboxClient CRD validation", () => {
 });
 
 describe("PodSnapshotSandboxClient handles", () => {
+  it("forwards every public core client member (compile-time guard)", () => {
+    type NoMissing =
+      Exclude<keyof SandboxClient, keyof PodSnapshotSandboxClient> extends never
+        ? true
+        : false;
+    const guard: NoMissing = true;
+    expect(guard).toBe(true);
+  });
+
   it("createSandbox returns a snapshot-aware handle", async () => {
     const client = new PodSnapshotSandboxClient();
     const sb = await client.createSandbox("tpl");

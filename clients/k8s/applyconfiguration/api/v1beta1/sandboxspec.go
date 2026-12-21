@@ -98,6 +98,14 @@ func (b *SandboxSpecApplyConfiguration) WithFailedPodPolicy(value apiv1beta1.Fai
 	return b
 }
 
+// WithDeletedPodPolicy sets the DeletedPodPolicy field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the DeletedPodPolicy field is set to the value of the last call.
+func (b *SandboxSpecApplyConfiguration) WithDeletedPodPolicy(value apiv1beta1.DeletedPodPolicy) *SandboxSpecApplyConfiguration {
+	b.SandboxBlueprintApplyConfiguration.DeletedPodPolicy = &value
+	return b
+}
+
 // WithShutdownTime sets the ShutdownTime field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the ShutdownTime field is set to the value of the last call.

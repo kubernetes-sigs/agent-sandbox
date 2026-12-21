@@ -25,6 +25,11 @@ import (
 //
 // SandboxStatus defines the observed state of Sandbox.
 type SandboxStatusApplyConfiguration struct {
+	// boundPodName records the Pod bound during the current run under
+	// deletedPodPolicy Finish. It survives deletion until suspension or a
+	// change back to Recreate so the controller can distinguish a lost Pod
+	// from initial creation.
+	BoundPodName *string `json:"boundPodName,omitempty"`
 	// serviceFQDN that is valid for default cluster settings
 	// The domain defaults to cluster.local but is configurable via the controller's --cluster-domain flag.
 	ServiceFQDN *string `json:"serviceFQDN,omitempty"`
@@ -52,6 +57,14 @@ type SandboxStatusApplyConfiguration struct {
 // apply.
 func SandboxStatus() *SandboxStatusApplyConfiguration {
 	return &SandboxStatusApplyConfiguration{}
+}
+
+// WithBoundPodName sets the BoundPodName field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the BoundPodName field is set to the value of the last call.
+func (b *SandboxStatusApplyConfiguration) WithBoundPodName(value string) *SandboxStatusApplyConfiguration {
+	b.BoundPodName = &value
+	return b
 }
 
 // WithServiceFQDN sets the ServiceFQDN field in the declarative configuration to the given value

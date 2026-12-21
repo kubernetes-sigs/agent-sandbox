@@ -607,6 +607,15 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		sandbox.Status.NodeName = ""
 	}
 
+	// Keep the binding across deletion and read failures. Suspension ends
+	// the run, so a subsequent resume can start with a new Pod.
+	if sandbox.Spec.DeletedPodPolicy != sandboxv1beta1.DeletedPodPolicyFinish ||
+		(sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended && podErr == nil) {
+		sandbox.Status.BoundPodName = ""
+	} else if isOwnedBySandbox(pod, sandbox) {
+		sandbox.Status.BoundPodName = pod.Name
+	}
+
 	// compute and set overall conditions
 	for _, condition := range r.computeConditions(sandbox, conditionErrors, svc, pod, podErr) {
 		meta.SetStatusCondition(&sandbox.Status.Conditions, condition)
@@ -787,6 +796,12 @@ func (r *SandboxReconciler) computeReadyCondition(sandbox *sandboxv1beta1.Sandbo
 		return readyCondition
 	}
 
+	if pod == nil && finishOnPodDeletion(sandbox) {
+		readyCondition.Reason = sandboxv1beta1.SandboxReasonPodDeleted
+		readyCondition.Message = "The backing Pod was deleted"
+		return readyCondition
+	}
+
 	// A terminating Pod stays Running and Ready until its containers exit, and
 	// the kubelet then sets Failed or Succeeded before removing it. Report the
 	// whole window as not ready, including those terminal phases.
@@ -905,6 +920,12 @@ func containerIssue(kind string, statuses []corev1.ContainerStatus) string {
 	return ""
 }
 
+func finishOnPodDeletion(sb *sandboxv1beta1.Sandbox) bool {
+	return sb.Spec.DeletedPodPolicy == sandboxv1beta1.DeletedPodPolicyFinish &&
+		sb.Spec.OperatingMode != sandboxv1beta1.SandboxOperatingModeSuspended &&
+		sb.Status.BoundPodName != ""
+}
+
 func (r *SandboxReconciler) computeFinishedCondition(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod, podErr error) *metav1.Condition {
 	existing := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
 	suspended := sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended
@@ -918,7 +939,8 @@ func (r *SandboxReconciler) computeFinishedCondition(sandbox *sandboxv1beta1.San
 	// failed read proves nothing. Changing the status would move
 	// lastTransitionTime, which restarts a SandboxClaim's ttlSecondsAfterFinished
 	// and counts the finish again in agent_sandbox_finished_total.
-	if suspended || terminating || lookupFailed {
+	deleted := pod == nil && finishOnPodDeletion(sandbox)
+	if suspended || terminating || lookupFailed || (deleted && existing != nil && existing.Status == metav1.ConditionTrue) {
 		if existing == nil {
 			return nil
 		}
@@ -933,6 +955,13 @@ func (r *SandboxReconciler) computeFinishedCondition(sandbox *sandboxv1beta1.San
 		ObservedGeneration: sandbox.Generation,
 		Reason:             sandboxv1beta1.SandboxReasonNotFinished,
 		Message:            "Sandbox has no backing Pod",
+	}
+
+	if deleted {
+		condition.Status = metav1.ConditionTrue
+		condition.Reason = sandboxv1beta1.SandboxReasonPodDeleted
+		condition.Message = "The backing Pod was deleted"
+		return condition
 	}
 
 	// Only a Pod this Sandbox owns may drive its Finished condition
@@ -1831,7 +1860,14 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 	}
 
 	pod := &corev1.Pod{}
-	err := r.Get(ctx, types.NamespacedName{Name: podName, Namespace: sandbox.Namespace}, pod)
+	key := types.NamespacedName{Name: podName, Namespace: sandbox.Namespace}
+	err := r.Get(ctx, key, pod)
+	// A stale informer miss must not start the claim's TTL. Check the
+	// binding directly, including adopted Pods with a different name.
+	if k8serrors.IsNotFound(err) && finishOnPodDeletion(sandbox) && r.APIReader != nil {
+		key.Name = sandbox.Status.BoundPodName
+		err = r.APIReader.Get(ctx, key, pod)
+	}
 	if err != nil {
 		if !k8serrors.IsNotFound(err) {
 			logger.Error(err, "Failed to get Pod")
@@ -2078,6 +2114,10 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 	// 2. PATH: Existing Pod found (e.g., adopted from WarmPool or already exists)
 	if pod != nil {
 		return reconcileExistingPod(pod)
+	}
+
+	if finishOnPodDeletion(sandbox) {
+		return nil, 0, nil
 	}
 
 	// Deployment-style recreate backoff: Owns(Pod) watches are not workqueue

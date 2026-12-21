@@ -548,9 +548,11 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	var nextGraceDeadline time.Duration
 	graceWindow := r.readinessGracePeriod(warmPool)
 	for _, sb := range activeSandboxes {
-		if !isSandboxReady(&sb) && !sb.CreationTimestamp.IsZero() {
+		// Terminal runs cannot become ready by waiting for scheduling.
+		finished := meta.IsStatusConditionTrue(sb.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
+		if finished || (!isSandboxReady(&sb) && !sb.CreationTimestamp.IsZero()) {
 			age := now.Sub(readinessGraceStart(&sb))
-			if age <= graceWindow {
+			if !finished && age <= graceWindow {
 				// Not Ready but still within the grace period. In a quiet
 				// cluster nothing else touches the Sandbox objects of a pool
 				// that settles at Ready=False (pod FailedScheduling events do
@@ -572,7 +574,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 			// loop (#1215). Hold the sandbox and retry on a rate-limited
 			// requeue instead; the scheduler will place it when capacity
 			// frees up.
-			if isSandboxPodUnschedulable(&sb) {
+			if !finished && isSandboxPodUnschedulable(&sb) {
 				unschedulableReplicas++
 				healthySandboxes = append(healthySandboxes, sb)
 				continue
@@ -580,7 +582,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 			// Likewise a gated Pod waits for the controller that owns its
 			// scheduling gates (e.g. Kueue admission) to remove them; a
 			// replacement would be gated again at the back of its queue.
-			if isSandboxPodSchedulingGated(&sb) {
+			if !finished && isSandboxPodSchedulingGated(&sb) {
 				gatedReplicas++
 				healthySandboxes = append(healthySandboxes, sb)
 				continue
@@ -1526,7 +1528,15 @@ func compareSandboxBlueprint(template *extensionsv1beta1.SandboxTemplate, actual
 		compareVolumeClaimTemplates(template, actualSandboxSpec.VolumeClaimTemplates) &&
 		equality.Semantic.DeepEqual(template.Spec.Service, actualSandboxSpec.Service) &&
 		normalizeFailedPodPolicy(template.Spec.FailedPodPolicy) ==
-			normalizeFailedPodPolicy(actualSandboxSpec.FailedPodPolicy)
+			normalizeFailedPodPolicy(actualSandboxSpec.FailedPodPolicy) &&
+		normalizeDeletedPodPolicy(template.Spec.DeletedPodPolicy) == normalizeDeletedPodPolicy(actualSandboxSpec.DeletedPodPolicy)
+}
+
+func normalizeDeletedPodPolicy(policy sandboxv1beta1.DeletedPodPolicy) sandboxv1beta1.DeletedPodPolicy {
+	if policy == "" {
+		return sandboxv1beta1.DeletedPodPolicyRecreate
+	}
+	return policy
 }
 
 func normalizeFailedPodPolicy(policy sandboxv1beta1.FailedPodPolicy) sandboxv1beta1.FailedPodPolicy {

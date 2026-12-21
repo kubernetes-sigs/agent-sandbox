@@ -50,6 +50,12 @@ spec:
             type: object
           spec:
             properties:
+              deletedPodPolicy:
+                default: Recreate
+                enum:
+                - Recreate
+                - Finish
+                type: string
               failedPodPolicy:
                 default: Retain
                 enum:
@@ -4127,8 +4133,14 @@ spec:
               rule: has(self.volumeClaimTemplates) == has(oldSelf.volumeClaimTemplates)
                 && (!has(self.volumeClaimTemplates) || self.volumeClaimTemplates ==
                 oldSelf.volumeClaimTemplates)
+            - message: deletedPodPolicy Finish is incompatible with failedPodPolicy
+                Recreate
+              rule: '!has(self.deletedPodPolicy) || self.deletedPodPolicy != ''Finish''
+                || !has(self.failedPodPolicy) || self.failedPodPolicy != ''Recreate'''
           status:
             properties:
+              boundPodName:
+                type: string
               conditions:
                 items:
                   properties:

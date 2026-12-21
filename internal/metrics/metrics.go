@@ -222,16 +222,16 @@ var (
 		[]string{"namespace", "sandbox_template", "owned_by"},
 	)
 
-	// SandboxFinishedTotal counts Sandboxes whose backing Pod reached a terminal phase (Finished=True).
+	// SandboxFinishedTotal counts transitions to Finished=True.
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
 	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
-	// - reason: "PodSucceeded" | "PodFailed".
+	// - reason: "PodSucceeded" | "PodFailed" | "PodDeleted".
 	SandboxFinishedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "agent_sandbox_finished_total",
-			Help: "Total number of Sandboxes whose backing Pod reached a terminal phase (Finished=True).",
+			Help: "Total number of Sandbox finishes (Finished=True) by reason.",
 		},
 		[]string{"namespace", "sandbox_template", "owned_by", "reason"},
 	)

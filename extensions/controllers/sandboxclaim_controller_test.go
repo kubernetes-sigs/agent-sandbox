@@ -1715,6 +1715,12 @@ func TestSandboxClaimExpiredCleanupFailureBacksOff(t *testing.T) {
 }
 
 func TestSandboxClaimMirrorsFinishedConditionAndSchedulesTTL(t *testing.T) {
+	for _, reason := range []string{sandboxv1beta1.SandboxReasonPodSucceeded, sandboxv1beta1.SandboxReasonPodDeleted} {
+		t.Run(reason, func(t *testing.T) { testClaimFinishedTTL(t, reason) })
+	}
+}
+
+func testClaimFinishedTTL(t *testing.T, reason string) {
 	scheme := newScheme(t)
 	ttl := int32(120)
 	finishedAt := metav1.NewTime(time.Now().Add(-30 * time.Second))
@@ -1754,7 +1760,7 @@ func TestSandboxClaimMirrorsFinishedConditionAndSchedulesTTL(t *testing.T) {
 		Status: sandboxv1beta1.SandboxStatus{Conditions: []metav1.Condition{{
 			Type:               string(sandboxv1beta1.SandboxConditionFinished),
 			Status:             metav1.ConditionTrue,
-			Reason:             sandboxv1beta1.SandboxReasonPodSucceeded,
+			Reason:             reason,
 			LastTransitionTime: finishedAt,
 		}}},
 	}
@@ -1781,7 +1787,7 @@ func TestSandboxClaimMirrorsFinishedConditionAndSchedulesTTL(t *testing.T) {
 	require.NoError(t, client.Get(context.Background(), req.NamespacedName, updatedClaim))
 	finishedCondition := meta.FindStatusCondition(updatedClaim.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
 	require.NotNil(t, finishedCondition)
-	require.Equal(t, sandboxv1beta1.SandboxReasonPodSucceeded, finishedCondition.Reason)
+	require.Equal(t, reason, finishedCondition.Reason)
 	readyCondition := meta.FindStatusCondition(updatedClaim.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
 	require.NotNil(t, readyCondition)
 	require.Equal(t, "SandboxNotReady", readyCondition.Reason)

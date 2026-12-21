@@ -2694,6 +2694,9 @@ var schemaYAML = typed.YAMLObject(`types:
 - name: io.k8s.sigs.agent-sandbox.extensions.api.v1beta1.SandboxTemplateSpec
   map:
     fields:
+    - name: deletedPodPolicy
+      type:
+        scalar: string
     - name: envVarsInjectionPolicy
       type:
         scalar: string

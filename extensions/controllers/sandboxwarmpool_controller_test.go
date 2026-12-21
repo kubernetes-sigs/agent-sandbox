@@ -1381,6 +1381,18 @@ func TestReconcilePoolGCStuckSandboxes(t *testing.T) {
 		require.Equal(t, replicas, poolCount)
 	})
 
+	t.Run("replaces finished sandbox within grace period", func(t *testing.T) {
+		sb := createSandboxWithAge("-finished", metav1.ConditionFalse, time.Minute)
+		sb.Status.Conditions = append(sb.Status.Conditions, metav1.Condition{Type: string(sandboxv1beta1.SandboxConditionFinished), Status: metav1.ConditionTrue, Reason: sandboxv1beta1.SandboxReasonPodDeleted})
+		r := SandboxWarmPoolReconciler{Client: newFakeClient(scheme, template, sb, createSandboxWithAge("-healthy", metav1.ConditionTrue, time.Minute)), Scheme: scheme, MaxBatchSize: sandboxCreateDeleteMaxBatchSize}
+		_, err := r.reconcilePool(t.Context(), warmPool)
+		require.NoError(t, err)
+		list := &sandboxv1beta1.SandboxList{}
+		require.NoError(t, r.List(t.Context(), list))
+		require.Len(t, list.Items, 1)
+		require.NotEqual(t, sb.Name, list.Items[0].Name)
+	})
+
 	t.Run("keeps non-ready sandbox within grace period", func(t *testing.T) {
 		r := SandboxWarmPoolReconciler{
 			Client: newFakeClient(scheme,
@@ -2877,6 +2889,18 @@ func TestCompareSandboxBlueprint(t *testing.T) {
 			expectedResult: false,
 		},
 		{
+			name:                     "Deleted Pod policy drift should not match",
+			templateSandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: basePodTemplate, DeletedPodPolicy: sandboxv1beta1.DeletedPodPolicyFinish},
+			actualSandboxBlueprint:   sandboxv1beta1.SandboxBlueprint{PodTemplate: basePodTemplate},
+			expectedResult:           false,
+		},
+		{
+			name:                     "Deleted Pod policy Recreate and omitted policy should match",
+			templateSandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: basePodTemplate, DeletedPodPolicy: sandboxv1beta1.DeletedPodPolicyRecreate},
+			actualSandboxBlueprint:   sandboxv1beta1.SandboxBlueprint{PodTemplate: basePodTemplate},
+			expectedResult:           true,
+		},
+		{
 			name: "Failed Pod policy drift should NOT match",
 			templateSandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
 				PodTemplate:     basePodTemplate,
@@ -2946,7 +2970,7 @@ func TestCompareSandboxBlueprint(t *testing.T) {
 // PersistentVolumeClaimRetentionPolicy is listed but deliberately not compared:
 // a pool member doesn't carry it, and the claim controller applies it at handover.
 func TestSandboxBlueprintFieldsAreCompared(t *testing.T) {
-	expectedFields := []string{"PodTemplate", "VolumeClaimTemplates", "PersistentVolumeClaimRetentionPolicy", "Service", "FailedPodPolicy"}
+	expectedFields := []string{"PodTemplate", "VolumeClaimTemplates", "PersistentVolumeClaimRetentionPolicy", "Service", "FailedPodPolicy", "DeletedPodPolicy"}
 
 	var actualFields []string
 	blueprintType := reflect.TypeFor[sandboxv1beta1.SandboxBlueprint]()

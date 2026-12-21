@@ -212,28 +212,32 @@ func (m *Metrics) Middleware(next http.Handler) http.Handler {
 		}
 
 		start := time.Now()
+		// ReverseProxy aborts incomplete streams with ErrAbortHandler.
+		// Deferred recording must still run while that panic propagates.
+		defer func() {
+			dur := time.Since(start).Seconds()
+
+			ns := labels.SandboxNamespace
+			if ns == "" {
+				ns = "-"
+			}
+			code := strconv.Itoa(ww.status)
+			m.RequestsTotal.WithLabelValues(r.Method, code, ns).Inc()
+			m.RequestDurationSeconds.WithLabelValues(r.Method, code, ns).Observe(dur)
+
+			// Record client byte-transfer metrics. The request-body counter
+			// is nil when the inbound request had no body (e.g. GET); in that
+			// case there's nothing to observe for the rx / size metrics.
+			if reqBodyCounter != nil {
+				rxBytes := float64(reqBodyCounter.bytes.Load())
+				m.ClientRxBytesTotal.WithLabelValues(ns).Add(rxBytes)
+				m.RequestSizeBytes.WithLabelValues(ns).Observe(rxBytes)
+			}
+			txBytes := float64(ww.bytesWritten)
+			m.ClientTxBytesTotal.WithLabelValues(ns).Add(txBytes)
+			m.ResponseSizeBytes.WithLabelValues(ns).Observe(txBytes)
+		}()
 		next.ServeHTTP(ww, r.WithContext(ctx))
-		dur := time.Since(start).Seconds()
-
-		ns := labels.SandboxNamespace
-		if ns == "" {
-			ns = "-"
-		}
-		code := strconv.Itoa(ww.status)
-		m.RequestsTotal.WithLabelValues(r.Method, code, ns).Inc()
-		m.RequestDurationSeconds.WithLabelValues(r.Method, code, ns).Observe(dur)
-
-		// Record client byte-transfer metrics. The request-body counter
-		// is nil when the inbound request had no body (e.g. GET); in that
-		// case there's nothing to observe for the rx / size metrics.
-		if reqBodyCounter != nil {
-			rxBytes := float64(reqBodyCounter.bytes.Load())
-			m.ClientRxBytesTotal.WithLabelValues(ns).Add(rxBytes)
-			m.RequestSizeBytes.WithLabelValues(ns).Observe(rxBytes)
-		}
-		txBytes := float64(ww.bytesWritten)
-		m.ClientTxBytesTotal.WithLabelValues(ns).Add(txBytes)
-		m.ResponseSizeBytes.WithLabelValues(ns).Observe(txBytes)
 	})
 }
 

@@ -231,6 +231,43 @@ func TestMiddleware_RequestBodyCounting(t *testing.T) {
 	}
 }
 
+// TestMiddleware_RecordsAbortedStream checks that a request is still recorded
+// when the handler panics with http.ErrAbortHandler after sending part of the
+// body, as ReverseProxy does when a stream breaks.
+func TestMiddleware_RecordsAbortedStream(t *testing.T) {
+	m := NewMetrics(prometheus.NewRegistry())
+
+	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = w.Write([]byte("partial"))
+		panic(http.ErrAbortHandler)
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("hello"))
+	req = req.WithContext(WithLabels(req.Context(), &Labels{SandboxNamespace: "test-ns"}))
+	func() {
+		defer func() {
+			if p := recover(); p != http.ErrAbortHandler {
+				t.Fatalf("recovered %v, want http.ErrAbortHandler", p)
+			}
+		}()
+		m.Middleware(inner).ServeHTTP(httptest.NewRecorder(), req)
+	}()
+
+	if got := collectCounterValue(t, m.RequestsTotal, http.MethodPost, "200", "test-ns"); got != 1 {
+		t.Errorf("RequestsTotal: got %v, want 1", got)
+	}
+	if got := collectHistogramCount(t, m.RequestDurationSeconds, http.MethodPost, "200", "test-ns"); got != 1 {
+		t.Errorf("RequestDurationSeconds count: got %v, want 1", got)
+	}
+	if got := collectCounterValue(t, m.ClientRxBytesTotal, "test-ns"); got != 5 {
+		t.Errorf("ClientRxBytesTotal: got %v, want 5", got)
+	}
+	if got := collectCounterValue(t, m.ClientTxBytesTotal, "test-ns"); got != 7 {
+		t.Errorf("ClientTxBytesTotal: got %v, want 7", got)
+	}
+}
+
 // TestMiddleware_NoBodySkipsMetrics verifies that requests with no body
 // (GET/HEAD) do not record zero-byte observations for request metrics.
 func TestMiddleware_NoBodySkipsMetrics(t *testing.T) {

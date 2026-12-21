@@ -84,7 +84,10 @@ class _Budget:
             yield
         except urllib3.exceptions.HTTPError as e:
             reason = getattr(e, "reason", e)
-            if time.monotonic() >= self._deadline or isinstance(reason, urllib3.exceptions.TimeoutError):
+            # NewConnectionError subclasses ConnectTimeoutError, but a refused connection is not a timeout.
+            stalled = isinstance(reason, urllib3.exceptions.TimeoutError) and not isinstance(
+                reason, urllib3.exceptions.NewConnectionError)
+            if time.monotonic() >= self._deadline or stalled:
                 raise TimeoutError(f"SandboxClaim '{self._name}' was not deleted before the timeout.") from e
             raise
 

@@ -579,6 +579,12 @@ class TestK8sHelperDeleteSandboxClaimAndWait(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             helper.get_sandbox_claim_uid("claim", "default", 5)
 
+    def test_refused_connection_before_the_deadline_is_not_a_timeout(self, mock_config, mock_api_cls, mock_core_cls, mock_sleep):
+        refused = urllib3.exceptions.NewConnectionError(None, "connection refused")
+        helper, _ = self._helper(mock_api_cls, urllib3.exceptions.MaxRetryError(None, "", refused))
+        with self.assertRaises(urllib3.exceptions.MaxRetryError):
+            helper.get_sandbox_claim_uid("claim", "default", 5)
+
 
 @patch("k8s_agent_sandbox.k8s_helper.client.CoreV1Api")
 @patch("k8s_agent_sandbox.k8s_helper.client.CustomObjectsApi")

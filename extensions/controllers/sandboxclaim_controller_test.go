@@ -2657,19 +2657,21 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 	onReplenishStrategy := &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{Type: extensionsv1beta1.OnReplenishSandboxWarmPoolUpdateStrategyType}
 
 	testCases := []struct {
-		name                    string
-		existingObjects         []client.Object
-		warmPoolStrategy        *extensionsv1beta1.SandboxWarmPoolUpdateStrategy
-		warmPoolPriorityClass   string
-		expectedPriorityClass   string
-		expectSandboxAdoption   bool
-		expectedAdoptedSandbox  string
-		expectedAnnotations     map[string]string
-		expectedPodAnnotations  map[string]string
-		expectedLabels          map[string]string
-		expectedPodLabels       map[string]string
-		expectNewSandboxCreated bool
-		simulateConflicts       int
+		name                     string
+		existingObjects          []client.Object
+		warmPoolStrategy         *extensionsv1beta1.SandboxWarmPoolUpdateStrategy
+		warmPoolPriorityClass    string
+		expectedPriorityClass    string
+		expectedPriority         *int32
+		expectedPreemptionPolicy *corev1.PreemptionPolicy
+		expectSandboxAdoption    bool
+		expectedAdoptedSandbox   string
+		expectedAnnotations      map[string]string
+		expectedPodAnnotations   map[string]string
+		expectedLabels           map[string]string
+		expectedPodLabels        map[string]string
+		expectNewSandboxCreated  bool
+		simulateConflicts        int
 	}{
 		{
 			name: "adopts oldest ready sandbox from warm pool",
@@ -3037,10 +3039,12 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 				claim,
 				withPoolPriority(withBlueprintHash(createWarmPoolSandbox("stale-priority", metav1.Now(), true), "stale-hash")),
 			},
-			expectSandboxAdoption:   true,
-			expectedAdoptedSandbox:  "stale-priority",
-			expectedPriorityClass:   "warm-low",
-			expectNewSandboxCreated: false,
+			expectSandboxAdoption:    true,
+			expectedAdoptedSandbox:   "stale-priority",
+			expectedPriorityClass:    "warm-low",
+			expectedPriority:         new(int32(-10)),
+			expectedPreemptionPolicy: new(corev1.PreemptNever),
+			expectNewSandboxCreated:  false,
 		},
 		{
 			name:             "adopts stale candidate when warm pool strategy unset (defaults to OnReplenish)",
@@ -3160,6 +3164,8 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 				// A pool priorityClassName is for idle Pods, so adoption swaps in the
 				// template's priority. Without one, the candidate keeps its own.
 				require.Equal(t, tc.expectedPriorityClass, adoptedSandbox.Spec.PodTemplate.Spec.PriorityClassName)
+				require.Equal(t, tc.expectedPriority, adoptedSandbox.Spec.PodTemplate.Spec.Priority)
+				require.Equal(t, tc.expectedPreemptionPolicy, adoptedSandbox.Spec.PodTemplate.Spec.PreemptionPolicy)
 
 				// 2. Verify SandboxID label was added to pod template
 				expectedUID := string(types.UID("claim-uid"))

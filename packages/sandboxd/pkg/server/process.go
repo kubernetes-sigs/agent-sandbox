@@ -296,11 +296,23 @@ func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.Proc
 	var streamWg sync.WaitGroup
 	var sendMu sync.Mutex
 	lastSend := time.Now()
-	send := func(event *processv1.StartResponse) error {
+	// sendAfterQuiet sends event unless something was sent within quiet. It
+	// records the time after Send returns, so flow control does not eat into
+	// the next quiet period.
+	sendAfterQuiet := func(event *processv1.StartResponse, quiet time.Duration) error {
 		sendMu.Lock()
 		defer sendMu.Unlock()
+		if time.Since(lastSend) < quiet {
+			return nil
+		}
+		if err := stream.Send(event); err != nil {
+			return err
+		}
 		lastSend = time.Now()
-		return stream.Send(event)
+		return nil
+	}
+	send := func(event *processv1.StartResponse) error {
+		return sendAfterQuiet(event, 0)
 	}
 	stopKeepAlive := func() {}
 	if keepAlive > 0 {
@@ -309,13 +321,7 @@ func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.Proc
 			defer sendMu.Unlock()
 			return time.Since(lastSend)
 		}, func() error {
-			sendMu.Lock()
-			defer sendMu.Unlock()
-			if time.Since(lastSend) < keepAlive {
-				return nil
-			}
-			lastSend = time.Now()
-			return stream.Send(&processv1.StartResponse{Event: &processv1.StartResponse_Keepalive{Keepalive: &processv1.KeepAlive{}}})
+			return sendAfterQuiet(&processv1.StartResponse{Event: &processv1.StartResponse_Keepalive{Keepalive: &processv1.KeepAlive{}}}, keepAlive)
 		})
 	}
 

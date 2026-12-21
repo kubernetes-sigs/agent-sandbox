@@ -245,7 +245,7 @@ def main():
     if args.json_out:
         # Prow sets these on every job. PULL_PULL_SHA exists only on presubmits,
         # so periodic runs fall back to the base commit.
-        write_json(args.json_out, {
+        record = {
             "status": "passed" if all_passed else "failed",
             "error": error,
             "claim_adoption_latency": claim_summary,
@@ -254,7 +254,13 @@ def main():
                 "build_id": os.environ.get("BUILD_ID"),
                 "commit": os.environ.get("PULL_PULL_SHA") or os.environ.get("PULL_BASE_SHA"),
             },
-        })
+        }
+        # The record is an extra output, so failing to write it must not change
+        # the exit status that the latency gate below decides.
+        try:
+            write_json(args.json_out, record)
+        except OSError as e:
+            print(f"  Warning: Could not write JSON output: {e}")
 
     if not all_passed:
         sys.exit(1)

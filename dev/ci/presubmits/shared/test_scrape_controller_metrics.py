@@ -293,6 +293,18 @@ class TestMainCLI(unittest.TestCase):
             with open(json_path) as f:
                 self.assertEqual(json.load(f)["job"]["commit"], "def456")
 
+    def test_json_out_write_failure_keeps_exit_status(self):
+        with tempfile.TemporaryDirectory() as d:
+            blocker = os.path.join(d, "not-a-directory")
+            open(blocker, "w").close()
+            json_path = os.path.join(blocker, "controller-metrics.json")
+            passing = self.run_main(self.serve(self.PASSING), os.path.join(d, "junit.xml"),
+                                    ["--json-out", json_path])
+            violating = self.run_main(self.serve(self.VIOLATING), os.path.join(d, "junit.xml"),
+                                      ["--json-out", json_path])
+            self.assertEqual(passing, 0)
+            self.assertEqual(violating, 1)
+
     def test_json_out_written_when_metrics_unavailable(self):
         with tempfile.TemporaryDirectory() as d:
             json_path = os.path.join(d, "controller-metrics.json")

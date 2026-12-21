@@ -89,10 +89,13 @@ class SandboxClient(Generic[T]):
             wait_for_termination: If True, deleting a sandbox waits until its claim
                 is gone: delete_sandbox(), delete_all(), context-manager exit,
                 atexit or SIGTERM cleanup and every handle's terminate() use a
-                foreground delete and wait. Claims named through
-                create_sandbox() are closed locally on exit, not deleted. If a
-                claim outlasts the timeout, these calls log the ``TimeoutError``
-                and return, and the claim stays tracked for a retry.
+                foreground delete and wait. Only tracked sandboxes wait: an
+                untracked delete_sandbox() and pending-claim cleanup do not.
+                Claims named through create_sandbox() are closed locally on
+                exit, not deleted. If a claim outlasts the timeout,
+                terminate() and delete_sandbox() raise ``TimeoutError``, while
+                delete_all(), exit and atexit cleanup log it and continue. The
+                claim stays tracked for a retry.
                 Needs ``get`` on SandboxClaims.
             termination_timeout: Seconds to wait for each claim.
         """

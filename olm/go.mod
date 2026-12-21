@@ -2,7 +2,7 @@ module sigs.k8s.io/agent-sandbox/olm
 
 go 1.26.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/onsi/ginkgo/v2 v2.34.0

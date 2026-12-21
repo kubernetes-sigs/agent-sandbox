@@ -2,7 +2,7 @@ module sigs.k8s.io/agent-sandbox/examples/sandboxed-tools
 
 go 1.26.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 // This example is its own module so that its dependencies stay out of the
 // root module. It builds against the in-repo API and generated clients via

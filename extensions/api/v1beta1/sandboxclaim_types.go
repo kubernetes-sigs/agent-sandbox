@@ -150,8 +150,12 @@ type SandboxClaimSpec struct {
 // SandboxClaimStatus defines the observed state of Sandbox.
 type SandboxClaimStatus struct {
 	// conditions represent the latest available observations of a Sandbox's current state.
+	// +listType=map
+	// +listMapKey=type
+	// +patchStrategy=merge
+	// +patchMergeKey=type
 	// +optional
-	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
 
 	// sandbox defines the state of Sandbox
 	// +optional
@@ -168,6 +172,7 @@ type SandboxStatus struct {
 	// This is populated only while the backing Sandbox has a running pod with assigned
 	// IPs; it is cleared whenever the pod is absent (e.g. before the pod has been
 	// created or while the Sandbox is suspended).
+	// +listType=atomic
 	// +optional
 	PodIPs []string `json:"podIPs,omitempty"`
 

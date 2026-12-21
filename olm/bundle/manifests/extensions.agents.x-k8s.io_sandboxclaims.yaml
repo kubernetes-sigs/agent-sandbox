@@ -256,6 +256,9 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               sandbox:
                 properties:
                   name:
@@ -264,6 +267,7 @@ spec:
                     items:
                       type: string
                     type: array
+                    x-kubernetes-list-type: atomic
                   serviceFQDN:
                     type: string
                 type: object

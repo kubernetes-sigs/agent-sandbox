@@ -481,6 +481,14 @@ type Lifecycle struct {
 
 // SandboxStatus defines the observed state of Sandbox.
 type SandboxStatus struct {
+	// conditions defines the status conditions array
+	// +listType=map
+	// +listMapKey=type
+	// +patchStrategy=merge
+	// +patchMergeKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
+
 	// serviceFQDN that is valid for default cluster settings
 	// The domain defaults to cluster.local but is configurable via the controller's --cluster-domain flag.
 	// +optional
@@ -493,10 +501,6 @@ type SandboxStatus struct {
 	// +optional
 	Service string `json:"service,omitempty"`
 
-	// conditions defines the status conditions array
-	// +optional
-	Conditions []metav1.Condition `json:"conditions,omitempty"`
-
 	// selector is the label selector for pods.
 	// +optional
 	LabelSelector string `json:"selector,omitempty"`
@@ -506,6 +510,7 @@ type SandboxStatus struct {
 	// This field is populated only while a backing pod exists. It is cleared whenever
 	// the pod is absent, for example when the Sandbox is suspended
 	// (operatingMode: Suspended) or before the pod has been created.
+	// +listType=atomic
 	// +optional
 	PodIPs []string `json:"podIPs,omitempty"`
 

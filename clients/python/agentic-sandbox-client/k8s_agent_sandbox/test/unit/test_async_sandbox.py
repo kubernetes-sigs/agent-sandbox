@@ -14,6 +14,7 @@
 
 """Unit tests for the async Sandbox connection lifecycle."""
 
+import asyncio
 import gc
 import unittest
 import weakref
@@ -684,6 +685,32 @@ class TestAsyncSandboxTerminateIdempotent(unittest.IsolatedAsyncioTestCase):
         await sandbox.terminate()
 
         self.assertEqual(helper.get_sandbox_claim.await_count, 1)
+        self.assertEqual(
+            [c.args[3] for c in helper.delete_sandbox_claim_and_wait.await_args_list], ["u1", "u1"])
+
+    async def test_overlapping_terminates_keep_the_first_claim_uid(self):
+        sandbox, helper = self._build_sandbox(wait_for_termination=True, termination_timeout=10)
+        release_second = asyncio.Event()
+        gets = []
+
+        async def get_claim(*_):
+            gets.append(None)
+            if len(gets) == 1:
+                await asyncio.sleep(0)
+                return {"metadata": {"uid": "u1"}}
+            await release_second.wait()
+            return {"metadata": {"uid": "u2"}}
+
+        helper.get_sandbox_claim = get_claim
+        helper.delete_sandbox_claim_and_wait = AsyncMock(side_effect=[TimeoutError("still there"), None])
+
+        first = asyncio.create_task(sandbox.terminate())
+        second = asyncio.create_task(sandbox.terminate())
+        with self.assertRaises(TimeoutError):
+            await first
+        release_second.set()
+        await second
+
         self.assertEqual(
             [c.args[3] for c in helper.delete_sandbox_claim_and_wait.await_args_list], ["u1", "u1"])
 

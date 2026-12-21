@@ -389,7 +389,9 @@ class AsyncSandbox:
             if self._claim_uid_to_delete is None:
                 async with asyncio.timeout(timeout):
                     claim = await self.k8s_helper.get_sandbox_claim(self.claim_name, self.namespace)
-                self._claim_uid_to_delete = claim_uid(claim)
+                # An overlapping terminate() may have pinned the UID first.
+                if self._claim_uid_to_delete is None:
+                    self._claim_uid_to_delete = claim_uid(claim)
             if self._claim_uid_to_delete is not None:
                 await self.k8s_helper.delete_sandbox_claim_and_wait(
                     self.claim_name, self.namespace, max(deadline - time.monotonic(), 0),

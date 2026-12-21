@@ -17,10 +17,12 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -154,12 +156,6 @@ func TestClient_DeleteAll(t *testing.T) {
 	start := time.Now()
 	c.DeleteAll(context.Background())
 
-	c.mu.Lock()
-	remaining := len(c.registry)
-	c.mu.Unlock()
-	if remaining != 0 {
-		t.Errorf("expected empty registry after DeleteAll, got %d", remaining)
-	}
 	got := deletes()
 	if len(got) != len(names) {
 		t.Fatalf("expected %d deletes, got %d", len(names), len(got))
@@ -186,6 +182,7 @@ func trackConnectedHandle(c *Client, claimName string) *Sandbox {
 		},
 		inflightOps:  &sync.WaitGroup{},
 		lifecycleSem: make(chan struct{}, 1),
+		owner:        c,
 	}
 	sb.connector.baseURL = "http://fake"
 	sb.claimName = claimName
@@ -194,6 +191,40 @@ func trackConnectedHandle(c *Client, claimName string) *Sandbox {
 	c.registry[Key{Namespace: "default", ClaimName: claimName}] = sb
 	c.mu.Unlock()
 	return sb
+}
+
+// stubClaimCreate gives each created claim a UID and a Sandbox of the same
+// name. A non-empty name replaces the requested or generated name.
+func stubClaimCreate(cs *fakeextensions.Clientset, name string) {
+	cs.PrependReactor("create", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+		claim := action.(ktesting.CreateAction).GetObject().(*extv1beta1.SandboxClaim)
+		if name != "" {
+			claim.Name = name
+		}
+		claim.UID = testClaimUID(claim.Name)
+		claim.Status.SandboxStatus.Name = claim.Name
+		return false, nil, nil
+	})
+}
+
+// blockSandboxWatch makes Sandbox watches return w. The returned channel is
+// closed once the first watch starts, that is, once Open waits for the
+// sandbox to become ready.
+func blockSandboxWatch(cs *fakeagents.Clientset, w watch.Interface) <-chan struct{} {
+	var once sync.Once
+	waiting := make(chan struct{})
+	cs.PrependWatchReactor("sandboxes", func(ktesting.Action) (bool, watch.Interface, error) {
+		once.Do(func() { close(waiting) })
+		return true, w, nil
+	})
+	return waiting
+}
+
+func requireClaimGone(t *testing.T, cs *fakeextensions.Clientset, name string) {
+	t.Helper()
+	if _, err := cs.Tracker().Get(claimGVR, "default", name); !k8serrors.IsNotFound(err) {
+		t.Errorf("claim %s still exists: %v", name, err)
+	}
 }
 
 func TestClient_DeleteAllAfterPortForwardDied(t *testing.T) {
@@ -249,6 +280,334 @@ func TestClient_DisconnectedHandleStaysPrunedAfterLateTunnelDeath(t *testing.T) 
 
 	if got := deletes(); len(got) != 0 {
 		t.Fatalf("DeleteAll sent %d claim deletes, want none", len(got))
+	}
+}
+
+var claimGVR = extv1beta1.SchemeGroupVersion.WithResource("sandboxclaims")
+
+// A cleanup whose claim delete fails must leave the handle tracked, so a later
+// DeleteAll deletes the claim.
+func TestClient_FailedCleanupKeepsHandleTracked(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cleanup func(*testing.T, *Client, *Sandbox)
+	}{
+		{"DeleteAll", func(_ *testing.T, c *Client, _ *Sandbox) { c.DeleteAll(context.Background()) }},
+		// Close overrides an earlier Disconnect.
+		{"DisconnectCloseThenListActiveSandboxes", func(t *testing.T, c *Client, sb *Sandbox) {
+			if err := sb.Disconnect(context.Background()); err != nil {
+				t.Fatalf("Disconnect: %v", err)
+			}
+			if err := sb.Close(context.Background()); err == nil {
+				t.Fatal("Close succeeded, want the delete error")
+			}
+			c.ListActiveSandboxes()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, extensionsCS := newTestClient(t, &extv1beta1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "sandbox-claim-abc", Namespace: "default"},
+			})
+			var calls atomic.Int32
+			extensionsCS.PrependReactor("delete", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+				if calls.Add(1) == 1 {
+					return true, nil, k8serrors.NewInternalError(errors.New("etcd unavailable"))
+				}
+				return false, nil, nil
+			})
+			sb := trackConnectedHandle(c, "sandbox-claim-abc")
+
+			tc.cleanup(t, c, sb)
+			c.DeleteAll(context.Background())
+
+			requireClaimGone(t, extensionsCS, "sandbox-claim-abc")
+		})
+	}
+}
+
+// Re-attaching a handle whose port-forward died can fail. While the claim
+// may still exist, the Client must keep the handle so DeleteAll deletes the
+// claim. Once another actor has replaced the claim, DeleteAll must leave the
+// replacement alone.
+func TestClient_GetSandboxFailedReattach(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		getClaim    ktesting.ReactionFunc
+		wantDeletes int
+	}{
+		{"ClaimUnavailable", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, nil, k8serrors.NewServiceUnavailable("apiserver down")
+		}, 1},
+		{"ClaimReplaced", func(ktesting.Action) (bool, runtime.Object, error) {
+			return true, &extv1beta1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "dead-claim", Namespace: "default", UID: "replacement-uid"},
+				Status:     extv1beta1.SandboxClaimStatus{SandboxStatus: extv1beta1.SandboxStatus{Name: "dead-claim"}},
+			}, nil
+		}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, extensionsCS := newTestClient(t)
+			deletes := recordClaimDeletes(extensionsCS)
+			extensionsCS.PrependReactor("get", "sandboxclaims", tc.getClaim)
+			sb := trackConnectedHandle(c, "dead-claim")
+			sb.claimUID = testClaimUID("dead-claim")
+			sb.connector.SetLastError(ErrPortForwardDied)
+
+			if _, err := c.GetSandbox(context.Background(), "dead-claim", "default"); err == nil {
+				t.Fatal("GetSandbox succeeded, want an error")
+			}
+			c.DeleteAll(context.Background())
+
+			if got := len(deletes()); got != tc.wantDeletes {
+				t.Fatalf("DeleteAll sent %d claim deletes, want %d", got, tc.wantDeletes)
+			}
+		})
+	}
+}
+
+// A DeleteAll that closes the handle after Open returns but before
+// CreateSandbox tracks it must not leave the closed handle in the registry.
+func TestClient_TrackOrAdoptRaceSkipsClosedHandle(t *testing.T) {
+	c, _ := newTestClient(t, &extv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "sandbox-claim-abc", Namespace: "default"},
+	})
+	sb := trackConnectedHandle(c, "sandbox-claim-abc")
+	if err := sb.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	c.trackOrAdoptRace(Key{Namespace: "default", ClaimName: sb.ClaimName()}, sb)
+	if len(c.registry) != 0 {
+		t.Errorf("registry = %v, want the closed handle left out", c.registry)
+	}
+}
+
+// DeleteAll that runs while CreateSandbox waits for the sandbox to become
+// ready must delete the claim CreateSandbox created, and CreateSandbox must
+// fail.
+func TestClient_DeleteAllDuringCreateSandbox(t *testing.T) {
+	c, extensionsCS := newTestClient(t)
+	agentsCS := fakeagents.NewClientset()
+	c.k8s.AgentsClient = agentsCS.AgentsV1beta1()
+	const claimName = "sandbox-claim-abc"
+	stubClaimCreate(extensionsCS, claimName)
+	waiting := blockSandboxWatch(agentsCS, watch.NewFake())
+
+	createErr := make(chan error, 1)
+	go func() {
+		_, err := c.CreateSandbox(context.Background(), "test-warmpool", "default")
+		createErr <- err
+	}()
+	<-waiting
+	c.DeleteAll(context.Background())
+
+	requireClaimGone(t, extensionsCS, claimName)
+	if err := <-createErr; err == nil {
+		t.Error("CreateSandbox succeeded after DeleteAll deleted its claim")
+	}
+	if n := len(c.registry); n != 0 {
+		t.Errorf("registry has %d handles after the rolled-back create, want 0", n)
+	}
+}
+
+// The Client tracks a named claim only once Open succeeds, because a failed
+// Open leaves the claim in place. DeleteSandbox while a named CreateSandbox
+// waits for the sandbox must therefore delete the claim by name.
+func TestClient_DeleteSandboxDuringNamedCreate(t *testing.T) {
+	ctx := context.Background()
+	const claimName = "named-x"
+	c, extensionsCS := newTestClient(t)
+	agentsCS := fakeagents.NewClientset()
+	c.k8s.AgentsClient = agentsCS.AgentsV1beta1()
+	stubClaimCreate(extensionsCS, "")
+	fw := watch.NewRaceFreeFake()
+	waiting := blockSandboxWatch(agentsCS, fw)
+	createErr := make(chan error, 1)
+	go func() {
+		_, err := c.CreateSandbox(ctx, "test-warmpool", "default", WithClaimName(claimName))
+		createErr <- err
+	}()
+	<-waiting
+
+	if err := c.DeleteSandbox(ctx, claimName, "default"); err != nil {
+		t.Fatalf("DeleteSandbox: %v", err)
+	}
+	fw.Delete(readySandbox(claimName))
+	if err := <-createErr; err == nil {
+		t.Error("CreateSandbox succeeded after DeleteSandbox deleted its claim")
+	}
+	requireClaimGone(t, extensionsCS, claimName)
+}
+
+// When Open fails and its rollback cannot delete the generated claim,
+// CreateSandbox must leave the claim tracked so DeleteAll deletes it.
+func TestClient_CreateSandboxFailedRollbackTracksClaim(t *testing.T) {
+	c, extensionsCS := newTestClient(t)
+	agentsCS := fakeagents.NewClientset()
+	c.k8s.AgentsClient = agentsCS.AgentsV1beta1()
+	const claimName = "sandbox-claim-abc"
+	stubClaimCreate(extensionsCS, claimName)
+	failed := readySandbox(claimName)
+	failed.Status.Conditions = []metav1.Condition{{
+		Type:   string(sandboxv1beta1.SandboxConditionReady),
+		Status: metav1.ConditionFalse,
+		Reason: sandboxv1beta1.SandboxReasonPodFailed,
+	}}
+	agentsCS.PrependReactor("list", "sandboxes", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, &sandboxv1beta1.SandboxList{Items: []sandboxv1beta1.Sandbox{*failed}}, nil
+	})
+	var calls atomic.Int32
+	extensionsCS.PrependReactor("delete", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		if calls.Add(1) == 1 {
+			return true, nil, k8serrors.NewInternalError(errors.New("etcd unavailable"))
+		}
+		return false, nil, nil
+	})
+
+	if _, err := c.CreateSandbox(context.Background(), "test-warmpool", "default"); !errors.Is(err, ErrClaimFailed) {
+		t.Fatalf("CreateSandbox: got %v, want ErrClaimFailed", err)
+	}
+	c.DeleteAll(context.Background())
+
+	requireClaimGone(t, extensionsCS, claimName)
+}
+
+// Reconnecting with Open after Disconnect takes the handle back, even if
+// ListActiveSandboxes stopped tracking it in between. The Client must track
+// it again so DeleteAll deletes its claim.
+func TestClient_ReopenAfterDisconnectTracksHandle(t *testing.T) {
+	ctx := context.Background()
+	c, extensionsCS := newTestClient(t)
+	agentsCS := fakeagents.NewClientset()
+	c.k8s.AgentsClient = agentsCS.AgentsV1beta1()
+	setupWatchWithReactor(agentsCS, extensionsCS, readySandbox("placeholder"))
+	const claimName = "sandbox-claim-abc"
+	stubClaimCreate(extensionsCS, claimName)
+	agentsCS.PrependReactor("get", "sandboxes", func(action ktesting.Action) (bool, runtime.Object, error) {
+		return true, readySandbox(action.(ktesting.GetAction).GetName()), nil
+	})
+	sb, err := c.CreateSandbox(ctx, "test-warmpool", "default")
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	if !sb.IsReady() {
+		t.Fatal("CreateSandbox returned a handle that is not ready")
+	}
+
+	if err := sb.Disconnect(ctx); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	if got := c.ListActiveSandboxes(); len(got) != 0 {
+		t.Fatalf("ListActiveSandboxes = %v, want the disconnected handle left out", got)
+	}
+	if err := sb.Open(ctx); err != nil {
+		t.Fatalf("reconnect Open: %v", err)
+	}
+
+	if got, want := c.ListActiveSandboxes(), []Key{{Namespace: "default", ClaimName: claimName}}; !reflect.DeepEqual(got, want) {
+		t.Errorf("ListActiveSandboxes = %v, want %v", got, want)
+	}
+	c.DeleteAll(ctx)
+	requireClaimGone(t, extensionsCS, claimName)
+}
+
+// After its claim is gone, Open on a handle creates another claim, as in the
+// README's Port-Forward Recovery. The Client must track the handle under the
+// new claim's name, and DeleteSandbox on the old name must leave it alone.
+func TestClient_HandleReopenedOnNewClaim(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		release func(*testing.T, *Sandbox, *fakeextensions.Clientset)
+	}{
+		{"Close", func(t *testing.T, sb *Sandbox, _ *fakeextensions.Clientset) {
+			if err := sb.Close(ctx); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+		}},
+		{"ClaimDeletedOnReconnect", func(t *testing.T, sb *Sandbox, extensionsCS *fakeextensions.Clientset) {
+			if err := extensionsCS.Tracker().Delete(claimGVR, "default", sb.ClaimName()); err != nil {
+				t.Fatal(err)
+			}
+			sb.connector.SetLastError(ErrPortForwardDied)
+			if err := sb.Open(ctx); !errors.Is(err, ErrSandboxDeleted) {
+				t.Fatalf("reconnect Open: got %v, want ErrSandboxDeleted", err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, extensionsCS := newTestClient(t)
+			agentsCS := fakeagents.NewClientset()
+			c.k8s.AgentsClient = agentsCS.AgentsV1beta1()
+			setupWatchWithReactor(agentsCS, extensionsCS, readySandbox("placeholder"))
+			var created atomic.Int32
+			extensionsCS.PrependReactor("create", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+				claim := action.(ktesting.CreateAction).GetObject().(*extv1beta1.SandboxClaim)
+				claim.Name = fmt.Sprintf("sandbox-claim-%d", created.Add(1))
+				claim.UID = testClaimUID(claim.Name)
+				claim.Status.SandboxStatus.Name = claim.Name
+				return false, nil, nil
+			})
+			sb, err := c.CreateSandbox(ctx, "test-warmpool", "default")
+			if err != nil {
+				t.Fatalf("CreateSandbox: %v", err)
+			}
+
+			tc.release(t, sb, extensionsCS)
+			if err := sb.Open(ctx); err != nil {
+				t.Fatalf("Open on a new claim: %v", err)
+			}
+
+			if got, want := c.ListActiveSandboxes(), []Key{{Namespace: "default", ClaimName: "sandbox-claim-2"}}; !reflect.DeepEqual(got, want) {
+				t.Errorf("ListActiveSandboxes = %v, want %v", got, want)
+			}
+			if err := c.DeleteSandbox(ctx, "sandbox-claim-1", "default"); err != nil {
+				t.Fatalf("DeleteSandbox(sandbox-claim-1): %v", err)
+			}
+			if !sb.IsReady() {
+				t.Fatal("DeleteSandbox(sandbox-claim-1) closed the handle that holds sandbox-claim-2")
+			}
+			c.DeleteAll(ctx)
+			requireClaimGone(t, extensionsCS, "sandbox-claim-2")
+		})
+	}
+}
+
+// DeleteSandbox closes the tracked handle only if the handle still holds the
+// claim once DeleteSandbox has the lifecycle lock. Lifecycle calls queued
+// ahead of it on the same handle can close that claim and open a new one.
+func TestClient_DeleteSandboxSkipsHandleThatMovedOn(t *testing.T) {
+	ctx := context.Background()
+	c, extensionsCS := newTestClient(t)
+	deletes := recordClaimDeletes(extensionsCS)
+	sb := trackConnectedHandle(c, "claim-a")
+
+	// The caller's own lifecycle calls hold the lock. DeleteSandbox
+	// interrupts them before it waits for the lock.
+	sb.lifecycleSem <- struct{}{}
+	interrupted := make(chan struct{})
+	defer sb.registerLifecycleCancel(func() { close(interrupted) })()
+	done := make(chan error, 1)
+	go func() { done <- c.DeleteSandbox(ctx, "claim-a", "default") }()
+	<-interrupted
+
+	// While DeleteSandbox waits, the handle lets go of claim-a, as a
+	// successful Close does, and an Open takes claim-c.
+	sb.mu.Lock()
+	sb.claimName = ""
+	sb.mu.Unlock()
+	sb.notifyOwner("claim-a")
+	sb.setClaim(&extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "claim-c"}})
+	<-sb.lifecycleSem
+
+	if err := <-done; err != nil {
+		t.Fatalf("DeleteSandbox: %v", err)
+	}
+	if got := deletes(); len(got) != 0 {
+		t.Fatalf("DeleteSandbox(claim-a) sent deletes %+v, want none", got)
+	}
+	if !sb.IsReady() {
+		t.Error("DeleteSandbox(claim-a) closed the handle that holds claim-c")
 	}
 }
 
@@ -638,6 +997,12 @@ func TestClient_GetSandbox_Reattach_WithoutClientWarmPoolName(t *testing.T) {
 	if sb.claimUID != testClaimUID(claimName) {
 		t.Errorf("expected claim UID %q, got %q", testClaimUID(claimName), sb.claimUID)
 	}
+	if err := sb.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if n := len(c.registry); n != 0 {
+		t.Errorf("registry has %d handles after Close, want 0", n)
+	}
 }
 
 func TestClient_GetSandbox_TerminatingClaim(t *testing.T) {
@@ -816,6 +1181,7 @@ func TestClient_DeleteSandbox_Tracked(t *testing.T) {
 		},
 		inflightOps:  &sync.WaitGroup{},
 		lifecycleSem: make(chan struct{}, 1),
+		owner:        c,
 	}
 	sb.mu.Lock()
 	sb.claimName = "tracked-claim"
@@ -837,6 +1203,46 @@ func TestClient_DeleteSandbox_Tracked(t *testing.T) {
 	if remaining != 0 {
 		t.Errorf("expected empty registry after DeleteSandbox of tracked sandbox, got %d", remaining)
 	}
+}
+
+// Retrying DeleteSandbox after a WaitForTermination timeout must resume the
+// handle's foreground Close, rather than delete the claim by name without
+// waiting.
+func TestClient_DeleteSandbox_RetryResumesFailedClose(t *testing.T) {
+	c, extensionsCS := newTestClient(t)
+	c.opts.WaitForTermination = true
+	c.opts.CleanupTimeout = 5 * time.Second
+	const claimName = "tracked-claim"
+
+	var gone atomic.Bool
+	extensionsCS.PrependReactor("get", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		if gone.Load() {
+			return true, nil, k8serrors.NewNotFound(schema.GroupResource{Resource: "sandboxclaims"}, claimName)
+		}
+		return true, &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default", UID: testClaimUID(claimName)}}, nil
+	})
+	// Accept deletes without removing the claim. The GETs above decide when
+	// it is gone.
+	extensionsCS.PrependReactor("delete", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, nil
+	})
+	deletes := recordClaimDeletes(extensionsCS)
+	trackConnectedHandle(c, claimName).claimUID = testClaimUID(claimName)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := c.DeleteSandbox(ctx, claimName, "default"); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("first DeleteSandbox: got %v, want ErrTimeout", err)
+	}
+
+	gone.Store(true)
+	if err := c.DeleteSandbox(context.Background(), claimName, "default"); err != nil {
+		t.Fatalf("retried DeleteSandbox: %v", err)
+	}
+	if got := len(deletes()); got != 2 {
+		t.Fatalf("claim deletes = %d, want 2", got)
+	}
+	requireForegroundDeletes(t, deletes())
 }
 
 // TestClient_CreateSandbox_RedundantHandleKeepsSharedClaim guards the registry
@@ -1066,6 +1472,7 @@ func TestClient_SignalCleanup_KeepsNamedClaims(t *testing.T) {
 			},
 			inflightOps:  &sync.WaitGroup{},
 			lifecycleSem: make(chan struct{}, 1),
+			owner:        c,
 		}
 		sb.connector.baseURL = "http://fake"
 		sb.claimName = name
@@ -1085,6 +1492,34 @@ func TestClient_SignalCleanup_KeepsNamedClaims(t *testing.T) {
 	}
 	if len(c.registry) != 0 {
 		t.Errorf("expected empty registry, got %d entries", len(c.registry))
+	}
+}
+
+// A handle created with WithClaimName that opens again after DeleteSandbox
+// holds a caller-named claim again, so signal cleanup must keep the claim.
+func TestClient_SignalCleanup_KeepsReopenedNamedClaim(t *testing.T) {
+	ctx := context.Background()
+	const claimName = "named-x"
+	c, extensionsCS := newTestClient(t)
+	agentsCS := fakeagents.NewClientset()
+	c.k8s.AgentsClient = agentsCS.AgentsV1beta1()
+	setupWatchWithReactor(agentsCS, extensionsCS, readySandbox("placeholder"))
+	stubClaimCreate(extensionsCS, "")
+	sb, err := c.CreateSandbox(ctx, "test-warmpool", "default", WithClaimName(claimName))
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	if err := c.DeleteSandbox(ctx, claimName, "default"); err != nil {
+		t.Fatalf("DeleteSandbox: %v", err)
+	}
+	if err := sb.Open(ctx); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	c.closeTracked(ctx, true)
+
+	if _, err := extensionsCS.Tracker().Get(claimGVR, "default", claimName); err != nil {
+		t.Errorf("signal cleanup deleted the named claim: %v", err)
 	}
 }
 

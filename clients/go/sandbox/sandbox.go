@@ -49,7 +49,7 @@ type Sandbox struct {
 	sandboxName string
 	sandboxUID  k8stypes.UID
 	suspended   bool // set by Suspend or by Open on a suspended sandbox, cleared by Resume, a successful Open, and Close
-	released    bool // set by Disconnect and Close, cleared by a successful Open or Resume
+	released    bool // set by Disconnect, cleared by Close, a new claim, and a successful Open or Resume
 	podName     string
 	podIP       string
 	serviceFQDN string
@@ -58,6 +58,10 @@ type Sandbox struct {
 	// terminatingClaim is a claim that rollbackOpen deleted in the foreground
 	// and that Close still waits for.
 	terminatingClaim claimRef
+
+	// owner is the managed Client that tracks this handle's claim. It is set
+	// before the handle is shared and is told whenever claimName changes.
+	owner *Client
 
 	lifecycleSem chan struct{}
 	mu           sync.Mutex
@@ -367,7 +371,7 @@ func (s *Sandbox) Open(ctx context.Context) (retErr error) {
 		return s.rollbackOpen(err)
 	}
 	s.setSuspendedLocally(false)
-	s.setReleased(false)
+	s.trackClaim()
 
 	return nil
 }
@@ -418,6 +422,7 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 			s.serviceFQDN = ""
 			s.annotations = nil
 			s.mu.Unlock()
+			s.notifyOwner(claimName)
 			retErr := fmt.Errorf("%w: %w", ErrSandboxDeleted, err)
 			recordError(span, retErr)
 			return retErr
@@ -449,6 +454,7 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 			s.annotations = nil
 			s.suspended = false
 			s.mu.Unlock()
+			s.notifyOwner(claimName)
 		}
 		recordError(span, failure)
 		return failure
@@ -509,7 +515,7 @@ func (s *Sandbox) reconnect(ctx context.Context) error {
 	// Client.GetSandbox hand out this handle after a later Disconnect
 	// instead of re-attaching it.
 	s.setSuspendedLocally(false)
-	s.setReleased(false)
+	s.trackClaim()
 	return nil
 }
 
@@ -545,6 +551,7 @@ func (s *Sandbox) rollbackOpen(originalErr error) error {
 		}
 	}
 	s.mu.Unlock()
+	s.notifyOwner(name)
 
 	if cleanupErr != nil {
 		s.log.Error(cleanupErr, "orphaned claim during Open rollback, could not delete", "claim", name)
@@ -570,6 +577,13 @@ func (s *Sandbox) deleteClaim(ctx context.Context, name string, uid k8stypes.UID
 
 // Close deletes the SandboxClaim and cleans up resources.
 func (s *Sandbox) Close(ctx context.Context) error {
+	return s.close(ctx, "")
+}
+
+// close implements Close. With a non-empty claimName, close does nothing if
+// the handle holds another claim once close has the lifecycle lock. An Open
+// queued on the lock ahead of close can move the handle to a new claim.
+func (s *Sandbox) close(ctx context.Context, claimName string) error {
 	s.interruptLifecycle()
 
 	// Allow up to 2x CleanupTimeout for semaphore acquisition so Close can
@@ -591,7 +605,12 @@ func (s *Sandbox) Close(ctx context.Context) error {
 		}
 	}
 
-	s.setReleased(true)
+	if held := s.ClaimName(); claimName != "" && held != "" && held != claimName {
+		return nil
+	}
+
+	// If the delete fails, the managed Client must keep tracking the handle.
+	s.setReleased(false)
 
 	// Single deadline for all remaining cleanup (drain + delete).
 	closeDeadline := time.Now().Add(s.opts.CleanupTimeout)
@@ -681,6 +700,7 @@ func (s *Sandbox) Close(ctx context.Context) error {
 		s.terminatingClaim = claimRef{}
 	}
 	s.mu.Unlock()
+	s.notifyOwner(name)
 
 	// End lifecycle span.
 	s.mu.Lock()
@@ -745,17 +765,26 @@ func (s *Sandbox) IsReady() bool {
 }
 
 // setReleased records whether the caller let go of this handle with
-// Disconnect or Close and no Open or Resume has succeeded since. The managed
-// Client stops tracking only such a handle. A handle that lost its transport
-// any other way still owns its claim.
+// Disconnect. Close, a new claim, and a successful Open or Resume clear it.
+// The managed Client stops tracking only such a handle. A handle that lost
+// its transport any other way still owns its claim.
 func (s *Sandbox) setReleased(v bool) {
 	s.mu.Lock()
 	s.released = v
 	s.mu.Unlock()
 }
 
-// releasedByCaller reports the flag set by Disconnect and Close and cleared
-// by a successful Open or Resume.
+// trackClaim clears the released flag and has the managed Client track the
+// claim the handle holds. ListActiveSandboxes may have stopped tracking the
+// handle after a Disconnect, and the Client learns of a named claim only when
+// Open succeeds.
+func (s *Sandbox) trackClaim() {
+	s.setReleased(false)
+	s.notifyOwner("")
+}
+
+// releasedByCaller reports the flag set by Disconnect and cleared by Close, a
+// new claim, and a successful Open or Resume.
 func (s *Sandbox) releasedByCaller() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -987,9 +1016,25 @@ func (s *Sandbox) trackOp() func() {
 
 func (s *Sandbox) setClaim(claim *extv1beta1.SandboxClaim) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	oldName := s.claimName
 	s.claimName = claim.Name
 	s.claimUID = claim.UID
+	s.released = false
+	s.mu.Unlock()
+	// A failed Open leaves a named claim in place, so the owner learns of a
+	// named claim only when Open succeeds.
+	if s.opts.ClaimName == "" {
+		s.notifyOwner(oldName)
+	}
+}
+
+// notifyOwner tells the managed Client which claim the handle holds and that
+// it no longer holds oldName.
+// The caller must not hold s.mu: Client methods take Client.mu before s.mu.
+func (s *Sandbox) notifyOwner(oldName string) {
+	if newName := s.ClaimName(); s.owner != nil && newName != oldName {
+		s.owner.claimChanged(s, oldName, newName)
+	}
 }
 
 func (s *Sandbox) setState(state *sandboxState) {

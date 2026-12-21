@@ -324,7 +324,7 @@ NewClient creates a Client with shared configuration.
 func (c *Client) CreateSandbox(ctx context.Context, warmPoolName, namespace string, opts ...CreateOption) (*Sandbox, error)
 ```
 
-CreateSandbox provisions a new sandbox and returns a managed handle. Optional CreateOption values override or merge onto the Client's base Options for this call. On failure, a claim with a generated name is cleaned up; a claim named with WithClaimName is left in place.
+CreateSandbox provisions a new sandbox and returns a managed handle. Optional CreateOption values override or merge onto the Client's base Options for this call. On failure, a claim with a generated name is cleaned up, and the Client keeps tracking it if that delete fails. A claim named with WithClaimName is left in place, and the Client tracks it only once CreateSandbox succeeds. DeleteAll and auto\-cleanup also delete a claim with a generated name while CreateSandbox waits for its sandbox, and CreateSandbox then returns an error.
 
 <a name="Client.DeleteAll"></a>
 #### func \(\*Client\) [DeleteAll](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)
@@ -333,7 +333,7 @@ CreateSandbox provisions a new sandbox and returns a managed handle. Optional Cr
 func (c *Client) DeleteAll(ctx context.Context)
 ```
 
-DeleteAll closes and deletes all tracked sandboxes. Best\-effort.
+DeleteAll closes every tracked handle, which deletes its claim. Best\-effort: the Client keeps tracking a handle whose Close fails, so a later DeleteAll retries it.
 
 <a name="Client.DeleteSandbox"></a>
 #### func \(\*Client\) [DeleteSandbox](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)
@@ -342,7 +342,7 @@ DeleteAll closes and deletes all tracked sandboxes. Best\-effort.
 func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string) error
 ```
 
-DeleteSandbox closes the handle \(if tracked\) and deletes the claim.
+DeleteSandbox closes the handle tracked for the claim, which deletes the claim. If Close fails, the Client keeps tracking the handle, so calling DeleteSandbox again retries it. A claim the Client does not track is deleted by name. If the tracked handle holds another claim by the time DeleteSandbox gets to it, DeleteSandbox leaves the handle alone.
 
 <a name="Client.EnableAutoCleanup"></a>
 #### func \(\*Client\) [EnableAutoCleanup](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)
@@ -360,7 +360,7 @@ EnableAutoCleanup deletes tracked sandboxes on SIGINT/SIGTERM. Claims created wi
 func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*Sandbox, error)
 ```
 
-GetSandbox retrieves an existing sandbox by claim name. Returns the cached handle if connected, otherwise re\-attaches. Re\-attaching returns ErrSandboxDeleted if the claim is being deleted or was replaced. A suspended sandbox returns a handle that is not ready; call Resume on it.
+GetSandbox retrieves an existing sandbox by claim name. Returns the cached handle if connected, otherwise re\-attaches. Re\-attaching returns ErrSandboxDeleted if the claim is being deleted or was replaced. A suspended sandbox returns a handle that is not ready; call Resume on it. If re\-attaching fails, the Client keeps tracking the previous handle so that DeleteAll still deletes its claim. It stops tracking that handle if the claim is gone or was replaced.
 
 <a name="Client.ListActiveSandboxes"></a>
 #### func \(\*Client\) [ListActiveSandboxes](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)
@@ -369,7 +369,7 @@ GetSandbox retrieves an existing sandbox by claim name. Returns the cached handl
 func (c *Client) ListActiveSandboxes() []Key
 ```
 
-ListActiveSandboxes returns the connected and suspended handles, and stops tracking the other handles the caller disconnected or closed.
+ListActiveSandboxes returns the connected and suspended handles, and stops tracking the other handles the caller disconnected.
 
 <a name="Client.ListAllSandboxes"></a>
 #### func \(\*Client\) [ListAllSandboxes](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)

@@ -16,8 +16,8 @@ A `Sandbox` reports its observed state in `status.conditions`. This page maps co
 | Is the sandbox ready to use? | `Ready=True` | `kubectl wait sandbox/<name> --for=condition=Ready --timeout=2m` |
 | Why isn't it ready? | `Ready` reason and message, plus `PodScheduled` (for example `Unschedulable`) | `kubectl get sandbox <name> -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'` |
 | Has suspension finished? | `Suspended=True` | `kubectl wait sandbox/<name> --for=condition=Suspended --timeout=2m` |
-| Did the workload exit? | `Finished=True`, reason `PodSucceeded` or `PodFailed` | `kubectl get sandbox <name> -o jsonpath='{.status.conditions[?(@.type=="Finished")].reason}'` |
-| Has it expired? | `Ready=False` with reason `SandboxExpired` | `kubectl get sandbox <name> -o jsonpath='{.status.conditions[?(@.type=="Ready")].reason}'` |
+| Did the workload exit? | `Finished=True`, reason `PodSucceeded` or `PodFailed` | `kubectl wait sandbox/<name> --for=condition=Finished --timeout=2m`, then `kubectl get sandbox <name> -o jsonpath='{.status.conditions[?(@.type=="Finished")].reason}'` for the reason |
+| Has it expired? | `Ready=False` with reason `SandboxExpired`, visible with the default `shutdownPolicy: Retain`. With `Delete`, the Sandbox is deleted on expiry and `kubectl get` returns `NotFound`. | `kubectl get sandbox <name> -o jsonpath='{.status.conditions[?(@.type=="Ready")].reason}'` |
 | Is this status current? | the condition's `observedGeneration` equals `metadata.generation` | `kubectl get sandbox <name> -o jsonpath='{.metadata.generation} {.status.conditions[?(@.type=="Ready")].observedGeneration}'` |
 
 ## Reference

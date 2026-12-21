@@ -399,6 +399,25 @@ console.log((await sandbox.commands.run("cat", ["/workspace/note.txt"])).stdout)
 
 Data on a persistent volume survives. Processes, memory, and `emptyDir` volumes do not. Both methods reject on failure and take `timeoutMs` (180000 by default) and `signal`. A call that times out or is aborted stops waiting at once, but a Kubernetes request already sent is not cancelled, so a late `patch` can still take effect. The next call waits for that `patch` to settle before it reads the Sandbox. `suspend()` and `resume()` watch the Sandbox and need `get`, `patch`, and `watch` on `sandboxes`.
 
+### GKE Pod Snapshots
+
+The opt-in [`gke-extensions/snapshots`](src/gke-extensions/snapshots/) module adds GKE Pod Snapshot support: snapshot a running sandbox, suspend with a snapshot, resume from the latest snapshot, or restore a specific one. It requires the GKE Pod Snapshot Controller; see the module README for setup.
+
+```ts
+import { PodSnapshotSandboxClient } from "agentic-sandbox-client";
+
+const client = new PodSnapshotSandboxClient({ namespace: "sandbox-test" });
+const sandbox = await client.createSandbox("python-counter-pool");
+try {
+  const snap = await sandbox.snapshots.create("my-first-snapshot");
+  await sandbox.suspend(); // snapshots first, then suspends
+  const result = await sandbox.resume(); // restores from the latest snapshot
+  console.log(result.restoredFromSnapshot, result.snapshotUID);
+} finally {
+  await sandbox.close(); // cleans up manual triggers, then deletes the claim
+}
+```
+
 ### Metrics
 
 The client records three OpenTelemetry histograms, in seconds:

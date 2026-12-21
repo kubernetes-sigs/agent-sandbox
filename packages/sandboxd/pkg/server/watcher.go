@@ -146,6 +146,9 @@ func (s *FileWatcherServer) WatchDir(req *watcherv1.WatchDirRequest, stream watc
 	watchPath := req.GetPath()
 
 	// Step 1: confine the requested path to the sandbox root.
+	if strings.ContainsRune(watchPath, 0) {
+		return status.Error(codes.InvalidArgument, "watch path contains a NUL byte")
+	}
 	absWatch, err := pathutil.SanitizePath(s.rootDir, watchPath)
 	if err != nil {
 		if errors.Is(err, pathutil.ErrPathEscapes) {
@@ -154,7 +157,7 @@ func (s *FileWatcherServer) WatchDir(req *watcherv1.WatchDirRequest, stream watc
 		if errors.Is(err, syscall.ENOTDIR) {
 			return status.Errorf(codes.NotFound, "watch path does not exist: %s", watchPath)
 		}
-		return status.Errorf(codes.Internal, "watch path: %v", err)
+		return status.Errorf(pathCode(err), "watch path: %v", err)
 	}
 
 	// Stat the resolved path. SanitizePath's "nearest existing ancestor"
@@ -166,7 +169,7 @@ func (s *FileWatcherServer) WatchDir(req *watcherv1.WatchDirRequest, stream watc
 		if errors.Is(err, os.ErrNotExist) {
 			return status.Errorf(codes.NotFound, "watch path does not exist: %s", watchPath)
 		}
-		return status.Errorf(codes.Internal, "stat watch path: %v", err)
+		return status.Errorf(pathCode(err), "stat watch path: %v", err)
 	}
 	if !info.IsDir() {
 		return status.Errorf(codes.InvalidArgument, "watch path is not a directory: %s", watchPath)
@@ -193,7 +196,7 @@ func (s *FileWatcherServer) WatchDir(req *watcherv1.WatchDirRequest, stream watc
 	defer func() { _ = watcher.Close() }()
 
 	if err := watcher.Add(absWatch); err != nil {
-		return status.Errorf(codes.Internal, "watch %s: %v", watchPath, err)
+		return status.Errorf(pathCode(err), "watch %s: %v", watchPath, err)
 	}
 
 	// Also watch the parent directory so we can detect when the root watch

@@ -841,6 +841,229 @@ class CheckEnvironmentTest(_FakeCliTestCase):
         self.assertEqual(cm.exception.code, 1)
 
 
+class UpdateImagesYamlChartTest(unittest.TestCase):
+    """Tests the charts/agent-sandbox multi-tag promotion path."""
+
+    def setUp(self):
+        self._temp_files = []
+
+    def tearDown(self):
+        for f in self._temp_files:
+            if os.path.exists(f):
+                os.unlink(f)
+
+    def _write_temp_yaml(self, content):
+        tmp = tempfile.NamedTemporaryFile(mode="w", suffix=".yaml", delete=False)
+        tmp.write(textwrap.dedent(content))
+        tmp.close()
+        self._temp_files.append(tmp.name)
+        return tmp.name
+
+    def test_chart_block_added_with_both_destination_tags(self):
+        sample_yaml = """
+        images:
+          - name: agent-sandbox-controller
+            dmap:
+              "sha256:old1": ["v1.2.2"]
+        """
+        yaml_path = self._write_temp_yaml(sample_yaml)
+        collected_digests = {
+            "agent-sandbox-controller": "sha256:new1",
+            "charts/agent-sandbox": ("sha256:chart1", ["1.2.3"]),
+        }
+
+        tag_promote.update_images_yaml(yaml_path, "v1.2.3", collected_digests)
+
+        with open(yaml_path) as f:
+            parsed = yaml.safe_load(f)
+        by_name = {b["name"]: b for b in parsed["images"]}
+
+        self.assertEqual(
+            by_name["agent-sandbox-controller"]["dmap"],
+            {"sha256:new1": ["v1.2.3"], "sha256:old1": ["v1.2.2"]},
+        )
+        self.assertEqual(
+            by_name["charts/agent-sandbox"]["dmap"],
+            {"sha256:chart1": ["v1.2.3", "1.2.3"]},
+        )
+
+    def test_chart_rerun_is_idempotent(self):
+        sample_yaml = """
+        images:
+          - name: charts/agent-sandbox
+            dmap:
+              "sha256:chart1": ["v1.2.3", "1.2.3"]
+        """
+        yaml_path = self._write_temp_yaml(sample_yaml)
+        collected_digests = {"charts/agent-sandbox": ("sha256:chart1", ["1.2.3"])}
+
+        tag_promote.update_images_yaml(yaml_path, "v1.2.3", collected_digests)
+
+        with open(yaml_path) as f:
+            content = f.read()
+        self.assertEqual(content.count("charts/agent-sandbox"), 1)
+        self.assertEqual(content.count("sha256:chart1"), 1)
+        parsed = yaml.safe_load(content)
+        chart_block = next(b for b in parsed["images"] if b["name"] == "charts/agent-sandbox")
+        self.assertEqual(chart_block["dmap"], {"sha256:chart1": ["v1.2.3", "1.2.3"]})
+
+    def test_chart_rerun_with_changed_digest_replaces_old_entry(self):
+        sample_yaml = """
+        images:
+          - name: charts/agent-sandbox
+            dmap:
+              "sha256:chart_old": ["v1.2.3", "1.2.3"]
+        """
+        yaml_path = self._write_temp_yaml(sample_yaml)
+        collected_digests = {"charts/agent-sandbox": ("sha256:chart_new", ["1.2.3"])}
+
+        tag_promote.update_images_yaml(yaml_path, "v1.2.3", collected_digests)
+
+        with open(yaml_path) as f:
+            content = f.read()
+        self.assertNotIn("sha256:chart_old", content)
+        parsed = yaml.safe_load(content)
+        chart_block = next(b for b in parsed["images"] if b["name"] == "charts/agent-sandbox")
+        self.assertEqual(chart_block["dmap"], {"sha256:chart_new": ["v1.2.3", "1.2.3"]})
+
+    def test_mixed_images_and_chart_preserve_history(self):
+        sample_yaml = """
+        images:
+          - name: agent-sandbox-controller
+            dmap:
+              "sha256:old1": ["v1.2.2"]
+          - name: charts/agent-sandbox
+            dmap:
+              "sha256:old_chart": ["v1.2.2", "1.2.2"]
+        """
+        yaml_path = self._write_temp_yaml(sample_yaml)
+        collected_digests = {
+            "agent-sandbox-controller": "sha256:new1",
+            "charts/agent-sandbox": ("sha256:new_chart", ["1.2.3"]),
+        }
+
+        tag_promote.update_images_yaml(yaml_path, "v1.2.3", collected_digests)
+
+        with open(yaml_path) as f:
+            content = f.read()
+        parsed = yaml.safe_load(content)
+        by_name = {b["name"]: b for b in parsed["images"]}
+
+        self.assertEqual(by_name["agent-sandbox-controller"]["dmap"]["sha256:new1"], ["v1.2.3"])
+        self.assertEqual(by_name["charts/agent-sandbox"]["dmap"]["sha256:new_chart"], ["v1.2.3", "1.2.3"])
+        self.assertIn('"sha256:old1": ["v1.2.2"]', content)
+        self.assertIn('"sha256:old_chart": ["v1.2.2", "1.2.2"]', content)
+
+
+class GetChartDigestTest(_FakeCliTestCase):
+    """Tests polling the staging OCI chart repo with crane."""
+
+    def _chart_digest_cmd(self, version):
+        return ("crane", "digest", f"{tag_promote.STAGING_CHART_REPO}:{version}")
+
+    def test_returns_digest_on_first_successful_poll(self):
+        cmd = self._chart_digest_cmd("1.2.3")
+        self.cli.script({cmd: [_ok(_DIGEST + "\n")]})
+
+        digest = tag_promote.get_chart_digest("1.2.3")
+
+        self.assertEqual(digest, _DIGEST)
+        self.assertEqual(self.cli.commands, [cmd])
+        self.assertEqual(self.cli.programs(), {"crane"})
+        self.sleep.assert_not_called()
+
+    def test_retries_until_chart_appears(self):
+        cmd = self._chart_digest_cmd("1.2.3")
+        self.cli.script({
+            cmd: [
+                _fail("MANIFEST_UNKNOWN: manifest unknown"),
+                _ok("not-a-digest\n"),
+                _ok(_DIGEST + "\n"),
+            ]
+        })
+
+        digest = tag_promote.get_chart_digest("1.2.3")
+
+        self.assertEqual(digest, _DIGEST)
+        self.assertEqual(self.sleep.call_args_list, [mock.call(60), mock.call(60)])
+
+    def test_returns_none_after_timeout(self):
+        cmd = self._chart_digest_cmd("1.2.3")
+        self.cli.script({cmd: [_fail("MANIFEST_UNKNOWN")] * 90})
+
+        digest = tag_promote.get_chart_digest("1.2.3")
+
+        self.assertIsNone(digest)
+        self.assertEqual(self.sleep.call_count, 90)
+
+
+class IsStableReleaseTagTest(unittest.TestCase):
+    """Tests shared.git_ops.is_stable_release_tag used by chart promotion."""
+
+    def test_stable_tags_are_accepted(self):
+        for tag in ("v1.0.0", "v0.1.0", "v10.20.30"):
+            self.assertTrue(tag_promote.is_stable_release_tag(tag), tag)
+
+    def test_prerelease_and_malformed_tags_are_rejected(self):
+        for tag in ("v1.0.0-rc1", "v1.0.0rc1", "v1.0.0.post1", "1.0.0", "v1.0",
+                    "v1.0.0\n", "v1.0.1\u0661", "v01.0.0", "v1.00.0"):
+            self.assertFalse(tag_promote.is_stable_release_tag(tag), tag)
+
+
+class MainChartPromotionTest(unittest.TestCase):
+
+    def setUp(self):
+        targets = {
+            "check_environment": None,
+            "get_gh_username": "release-user",
+            "get_remote_name": "upstream",
+            "check_local_repo_state": None,
+            "check_tag_exists": None,
+            "create_and_push_tag": None,
+            "get_latest_digest": "sha256:image",
+            "get_chart_digest": "sha256:chart",
+            "update_images_yaml": None,
+            "run_command": "",
+        }
+        self.mocks = {}
+        for name, result in targets.items():
+            patcher = mock.patch.object(tag_promote, name, return_value=result)
+            self.mocks[name] = patcher.start()
+            self.addCleanup(patcher.stop)
+        for target, kwargs in (
+            ("builtins.open", {"new_callable": mock.mock_open}),
+            ("builtins.print", {}),
+            ("os.path.isdir", {"return_value": True}),
+        ):
+            patcher = mock.patch(target, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_stable_release_promotes_chart_alongside_all_images(self):
+        with mock.patch.object(sys, "argv", ["tag-promote-images", "--tag", "v1.2.3"]):
+            tag_promote.main()
+        self.mocks["get_chart_digest"].assert_called_once_with("1.2.3")
+        collected = self.mocks["update_images_yaml"].call_args.args[2]
+        self.assertEqual(set(collected), set(tag_promote.IMAGES_TO_PROMOTE) | {"charts/agent-sandbox"})
+        self.assertEqual(collected["charts/agent-sandbox"], ("sha256:chart", ["1.2.3"]))
+
+    def test_prerelease_does_not_wait_for_chart(self):
+        with mock.patch.object(sys, "argv", ["tag-promote-images", "--tag", "v1.2.3rc1"]):
+            tag_promote.main()
+        self.mocks["get_chart_digest"].assert_not_called()
+        collected = self.mocks["update_images_yaml"].call_args.args[2]
+        self.assertEqual(set(collected), set(tag_promote.IMAGES_TO_PROMOTE))
+
+    def test_chart_timeout_aborts_before_modifying_k8s_io(self):
+        self.mocks["get_chart_digest"].return_value = None
+        with mock.patch.object(sys, "argv", ["tag-promote-images", "--tag", "v1.2.3"]):
+            with self.assertRaises(SystemExit) as cm:
+                tag_promote.main()
+        self.assertEqual(cm.exception.code, 1)
+        self.mocks["update_images_yaml"].assert_not_called()
+        self.mocks["run_command"].assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -5,12 +5,68 @@ CRDs are bundled in the `crds/` directory and are installed automatically by Hel
 
 ## Installation
 
+Starting with the first stable release containing this change, stable releases publish an OCI Helm chart to `registry.k8s.io`. Earlier releases are not backfilled; install from source until a chart version is published.
+
+```bash
+helm install agent-sandbox \
+  oci://registry.k8s.io/agent-sandbox/charts/agent-sandbox \
+  --version <chart-version> \
+  --namespace agent-sandbox-system \
+  --create-namespace \
+  --set namespace.create=false
+```
+
+`<chart-version>` is the release version without a leading `v` (for example, `1.0.0`). Published charts set `appVersion` to the matching `agent-sandbox-controller` release tag (`vX.Y.Z`), which `image.tag` defaults to when unset — pick the controller version by installing the matching chart `--version`. Add `--set controller.extensions=true` to enable `SandboxWarmPool`, `SandboxTemplate`, and `SandboxClaim` support. To install into an existing namespace, omit `--create-namespace` and pass `--namespace my-namespace --set namespace.name=my-namespace`.
+
+### Upgrading
+
+```bash
+helm upgrade agent-sandbox \
+  oci://registry.k8s.io/agent-sandbox/charts/agent-sandbox \
+  --version <new-chart-version> \
+  --namespace agent-sandbox-system \
+  --reset-then-reuse-values
+```
+
+If you previously pinned `image.tag` explicitly (for example, on a release installed from source), pass `--set image.tag=""` (with `--reset-then-reuse-values`) to clear the pin so `.Chart.AppVersion` takes over on this and future upgrades, or pass `--set image.tag=v<new-chart-version>`.
+
+> **Note**: Helm does not upgrade CRDs automatically. To update CRDs manually after a chart version bump, apply them from the chart directly:
+>
+> ```bash
+> helm show crds oci://registry.k8s.io/agent-sandbox/charts/agent-sandbox \
+>   --version <new-chart-version> | kubectl apply -f -
+> ```
+
+### Upgrading from v1alpha1
+
+Support for the `v1alpha1` API has been removed. If you are upgrading from an older release that uses `v1alpha1`, you must upgrade to a `v0.5.x` release and run the storage migration first. Note that this upgrade inverts the general order above: you must apply the `v1beta1` CRDs **before** running `helm upgrade` to prevent conversion errors during webhook service teardown. See the [Helm Upgrade Ordering section in `docs/api-migration-guide.md`](../docs/api-migration-guide.md#helm-upgrade-ordering) for the full sequence.
+
+### Uninstallation
+
+```bash
+helm uninstall agent-sandbox --namespace agent-sandbox-system
+```
+
+> **Note**: Helm does not delete CRDs on uninstall. To remove all CRDs and their associated custom resources:
+>
+> ```bash
+> helm show crds oci://registry.k8s.io/agent-sandbox/charts/agent-sandbox \
+>   --version <chart-version> | kubectl delete -f -
+> ```
+>
+> Warning: This will delete **all** `Sandbox`, `SandboxWarmPool`, `SandboxTemplate`, and `SandboxClaim` objects across all namespaces.
+
+## Installing from source
+
+For local development, or to install a chart version that has not been released yet, install directly from this checkout instead of the published OCI chart. Unlike the published chart, `Chart.yaml` does not set `appVersion`, so `image.tag` must always be set explicitly.
+
 ### Basic install
 
 ```bash
 helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
   --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version>
 ```
 
@@ -22,6 +78,7 @@ Extensions add support for `SandboxWarmPool`, `SandboxTemplate`, and `SandboxCla
 helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
   --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version> \
   --set controller.extensions=true
 ```
@@ -36,7 +93,7 @@ helm install agent-sandbox ./helm/ \
   --set namespace.name=my-namespace
 ```
 
-## Upgrading
+### Upgrading from source
 
 ```bash
 helm upgrade agent-sandbox ./helm/ \
@@ -51,11 +108,7 @@ helm upgrade agent-sandbox ./helm/ \
 > kubectl apply -f helm/crds/
 > ```
 
-### Upgrading from v1alpha1
-
-Support for the `v1alpha1` API has been removed. If you are upgrading from an older release that uses `v1alpha1`, you must upgrade to a `v0.5.x` release and run the storage migration first. Note that this upgrade inverts the general order above: you must apply the `v1beta1` CRDs **before** running `helm upgrade` to prevent conversion errors during webhook service teardown. See the [Helm Upgrade Ordering section in `docs/api-migration-guide.md`](../docs/api-migration-guide.md#helm-upgrade-ordering) for the full sequence.
-
-## Uninstallation
+### Uninstalling a source install
 
 ```bash
 helm uninstall agent-sandbox --namespace agent-sandbox-system
@@ -75,7 +128,7 @@ The following table lists the configurable parameters and their defaults. For fl
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `image.tag` | Controller image tag — **required** | `""` |
+| `image.tag` | Controller image tag (defaults to `.Chart.AppVersion` when packaged; **required** when installing from source) | `""` |
 | `image.repository` | Controller image repository | `registry.k8s.io/agent-sandbox/agent-sandbox-controller` |
 | `image.pullPolicy` | Image pull policy | `IfNotPresent` |
 | `imagePullSecrets` | List of image pull secrets (e.g. `[{name: my-secret}]`) to add to the Deployment | `[]` |
@@ -157,9 +210,25 @@ topologySpreadConstraints:
         app.kubernetes.io/instance: agent-sandbox  # your Helm release name
 ```
 
+For an existing release, use the release namespace shown by `helm list -A`. If you change `namespace.create` from `true` to `false`, Helm deletes the namespace and everything in it.
+
 ```bash
-helm upgrade --install agent-sandbox ./helm/ \
+helm upgrade agent-sandbox ./helm/ \
+  --namespace <release namespace> \
+  --reset-then-reuse-values \
+  --set image.tag=<version> \
+  -f ha-values.yaml
+```
+
+`--reset-then-reuse-values` needs Helm 3.14 or later. It applies the new chart defaults and then reuses the release's custom values.
+
+For a new release, run the following command.
+
+```bash
+helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
+  --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version> \
   -f ha-values.yaml
 ```
@@ -174,6 +243,7 @@ To let the Prometheus Operator both scrape the controller and load the chart's s
 helm install agent-sandbox ./helm/ \
   --namespace agent-sandbox-system \
   --create-namespace \
+  --set namespace.create=false \
   --set image.tag=<version> \
   --set metrics.serviceMonitor.enabled=true \
   --set metrics.prometheusRule.enabled=true \
@@ -187,7 +257,7 @@ helm install agent-sandbox ./helm/ \
 
 ## Development
 
-The chart embeds content generated by the `//go:generate` directives in [`codegen.go`](../codegen.go): the CRDs in `crds/`, and the controller-gen RBAC rules in `templates/rbac.generated.yaml` and `templates/extensions-rbac.generated.yaml`. Regenerate them with `make fix-go-generate`.
+The chart embeds content generated by the `//go:generate` directives in [`codegen.go`](../codegen.go): the CRDs in `crds/`, and the controller-gen RBAC rules in `files/rbac.generated.yaml` and `files/extensions-rbac.generated.yaml`. Regenerate them with `make fix-go-generate`.
 
 That content is versioned by `Chart.yaml` rather than by its own contents, so **any change to it requires a chart version bump** — otherwise two charts with different contents claim the same version. This is enforced in presubmit by `dev/tools/verify-chart-version`.
 
@@ -197,3 +267,5 @@ make bump-chart-version     # increment the patch version (bump minor/major by h
 ```
 
 `make lint-helm` lints the chart with [chart-testing](https://github.com/helm/chart-testing), running `helm lint` once per `ci/*-values.yaml` file. Add a values file there when adding a template that is only rendered under non-default values.
+
+The committed `Chart.yaml` continues to follow the source-chart versioning policy above. Published OCI release artifacts (starting with the first stable release containing chart publishing — see [Installation](#installation)) are packaged with `helm package --version X.Y.Z --app-version vX.Y.Z` without rewriting the committed `Chart.yaml`. See [`docs/release.md`](../docs/release.md#helm-chart-staging-and-promotion) for the staging and promotion flow.

@@ -16,6 +16,7 @@
 
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 import _thread
 import functools
@@ -72,28 +73,42 @@ P = ParamSpec("P")
 R = TypeVar("R")
 
 
+_skip_latency_metric_var: ContextVar[bool] = ContextVar(
+    "skip_latency_metric", default=False
+)
+
+
+def skip_latency_metric() -> None:
+    """Suppress the latency sample of the current record_latency invocation only."""
+    _skip_latency_metric_var.set(True)
+
+
 def record_latency(metric: Any) -> Callable[[Callable[P, R]], Callable[P, R]]:
     """Decorator to measure and record execution latency to a Prometheus metric.
 
-    Does not record metrics if self._skip_latency_metric is set to True during execution.
+    Does not record metrics if skip_latency_metric() is called during execution.
+    Suppression is local to the invocation, so a concurrent call cannot suppress
+    another call's sample.
     """
     def decorator(func: Callable[P, R]) -> Callable[P, R]:
         @functools.wraps(func)
         def wrapper(self: Any, *args: P.args, **kwargs: P.kwargs) -> R:
-            self._skip_latency_metric = False
+            token = _skip_latency_metric_var.set(False)
             start_time = time.perf_counter()
             response = None
             try:
                 response = func(self, *args, **kwargs)
                 return response
             except Exception as e:
-                if not getattr(self, "_skip_latency_metric", False):
+                if not _skip_latency_metric_var.get():
                     status = "failure"
                     duration = (time.perf_counter() - start_time) * 1000.0
                     metric.labels(status=status).observe(duration)
                 raise
             finally:
-                if response is not None and not getattr(self, "_skip_latency_metric", False):
+                skip = _skip_latency_metric_var.get()
+                _skip_latency_metric_var.reset(token)
+                if response is not None and not skip:
                     duration = (time.perf_counter() - start_time) * 1000.0
                     status = "success" if getattr(response, "success", False) else "failure"
                     metric.labels(status=status).observe(duration)

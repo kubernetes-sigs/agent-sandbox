@@ -339,6 +339,39 @@ func TestWatchDirPathUnderRegularFile(t *testing.T) {
 	require.Equal(t, codes.NotFound, st.Code(), err)
 }
 
+func TestWatchDirInvalidPath(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Symlink("loop", filepath.Join(root, "loop")))
+	client := newWatcherClient(t, root)
+
+	for _, path := range []string{"loop", "a\x00b", longPath()} {
+		stream, err := client.WatchDir(t.Context(), &watcherv1.WatchDirRequest{Path: path})
+		require.NoError(t, err)
+		_, err = stream.Recv()
+		require.Equal(t, codes.InvalidArgument, status.Code(err), err)
+	}
+}
+
+func TestWatchDirPermissionDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	root := t.TempDir()
+	locked := filepath.Join(root, "locked")
+	require.NoError(t, os.Mkdir(locked, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o755) })
+	client := newWatcherClient(t, root)
+
+	// "locked/sub" fails the path lookup; "locked" itself fails the
+	// inotify watch, which needs read access to the directory.
+	for _, path := range []string{"locked/sub", "locked"} {
+		stream, err := client.WatchDir(t.Context(), &watcherv1.WatchDirRequest{Path: path})
+		require.NoError(t, err)
+		_, err = stream.Recv()
+		require.Equal(t, codes.PermissionDenied, status.Code(err), "%s: %v", path, err)
+	}
+}
+
 func TestWatchDirRecursive(t *testing.T) {
 	root := t.TempDir()
 	subdir := filepath.Join(root, "subdir")

@@ -1059,6 +1059,8 @@ func TestPathUnderRegularFileNotFound(t *testing.T) {
 		{http.MethodDelete, "/v1/files/f.txt/child"},
 		{http.MethodPut, "/v1/files/f.txt/child"},
 		{http.MethodGet, "/v1/files/f.txt/a/b"},
+		{http.MethodPost, "/v1/files/f.txt/child:move?destination=moved.txt"},
+		{http.MethodPost, "/v1/files/f.txt:copy?destination=f.txt/child"},
 	} {
 		rec := doRequest(handler, tc.method, tc.path, []byte("y"), nil)
 		require.Equal(t, http.StatusNotFound, rec.Code, "%s %s: %s", tc.method, tc.path, rec.Body.String())
@@ -1079,14 +1081,52 @@ func TestFilePathPermissionDenied(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(root, "source.txt"), []byte("source"), 0o644))
 
 	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/files/locked"},
 		{http.MethodGet, "/v1/files/locked/sub/f.txt"},
 		{http.MethodDelete, "/v1/files/locked/sub/f.txt"},
+		{http.MethodDelete, "/v1/files/locked/sub"},
 		{http.MethodPost, "/v1/files/locked/sub/f.txt:move?destination=moved.txt"},
 		{http.MethodPost, "/v1/files/source.txt:copy?destination=locked/sub/copy.txt"},
 	} {
 		rec := doRequest(handler, tc.method, tc.path, nil, nil)
 		require.Equal(t, http.StatusForbidden, rec.Code, "%s %s: %s", tc.method, tc.path, rec.Body.String())
 		require.Equal(t, "PERMISSION_DENIED", decodeError(t, rec).Code)
+	}
+}
+
+func TestDeleteRootPermissionDenied(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses directory permissions")
+	}
+	_, handler, root := newRESTFixture(t)
+	readOnly := filepath.Join(root, "ro")
+	require.NoError(t, os.Mkdir(readOnly, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(readOnly, "f.txt"), []byte("x"), 0o644))
+	require.NoError(t, os.Chmod(readOnly, 0o500))
+	t.Cleanup(func() { _ = os.Chmod(readOnly, 0o755) })
+
+	rec := doRequest(handler, http.MethodDelete, "/v1/files/?recursive=true", nil, nil)
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	require.Equal(t, "PERMISSION_DENIED", decodeError(t, rec).Code)
+}
+
+func TestPutUnderDanglingSymlinkIsConflict(t *testing.T) {
+	_, handler, root := newRESTFixture(t)
+	require.NoError(t, os.Symlink("missing", filepath.Join(root, "dangling")))
+
+	rec := doRequest(handler, http.MethodPut, "/v1/files/dangling/f.txt", []byte("y"), nil)
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	require.Equal(t, "CONFLICT", decodeError(t, rec).Code)
+}
+
+func TestUnresolvablePathIsInvalidArgument(t *testing.T) {
+	_, handler, root := newRESTFixture(t)
+	require.NoError(t, os.Symlink("loop", filepath.Join(root, "loop")))
+
+	for _, path := range []string{"/v1/files/loop/new.txt", "/v1/files/a%00b"} {
+		rec := doRequest(handler, http.MethodPut, path, []byte("y"), nil)
+		require.Equal(t, http.StatusBadRequest, rec.Code, "%s: %s", path, rec.Body.String())
+		require.Equal(t, "INVALID_ARGUMENT", decodeError(t, rec).Code)
 	}
 }
 
@@ -1106,9 +1146,10 @@ func TestPathComponentTooLongIsInvalidArgument(t *testing.T) {
 	}
 }
 
-// A full disk cannot be produced in a portable unit test, so this checks the
+// A full disk, a file size limit, a read-only or busy mount, or a running
+// executable cannot be produced in a portable unit test, so this checks the
 // mapping on the wrapped errors the filesystem calls return.
-func TestUnexpectedFSErrorCodes(t *testing.T) {
+func TestFSErrorCodes(t *testing.T) {
 	s, _, _ := newRESTFixture(t)
 	for _, tc := range []struct {
 		name   string
@@ -1118,11 +1159,16 @@ func TestUnexpectedFSErrorCodes(t *testing.T) {
 	}{
 		{"disk full", &os.PathError{Op: "write", Path: "/workspace/.sandboxd-tmp-1", Err: syscall.ENOSPC}, http.StatusInsufficientStorage, "RESOURCE_EXHAUSTED"},
 		{"quota exceeded", fmt.Errorf("failed to write file contents: %w", &os.PathError{Op: "write", Path: "x", Err: syscall.EDQUOT}), http.StatusInsufficientStorage, "RESOURCE_EXHAUSTED"},
+		{"file size limit", &os.PathError{Op: "write", Path: "x", Err: syscall.EFBIG}, http.StatusInsufficientStorage, "RESOURCE_EXHAUSTED"},
+		{"read-only filesystem", &os.PathError{Op: "open", Path: "x", Err: syscall.EROFS}, http.StatusForbidden, "PERMISSION_DENIED"},
+		{"busy mount point", &os.PathError{Op: "unlinkat", Path: "x", Err: syscall.EBUSY}, http.StatusConflict, "CONFLICT"},
+		{"running executable", &os.PathError{Op: "open", Path: "x", Err: syscall.ETXTBSY}, http.StatusConflict, "CONFLICT"},
+		{"too many open files", &os.PathError{Op: "open", Path: "x", Err: syscall.EMFILE}, http.StatusInternalServerError, "INTERNAL"},
 		{"anything else", &os.PathError{Op: "read", Path: "x", Err: syscall.EIO}, http.StatusInternalServerError, "INTERNAL"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			s.writeUnexpectedFSError(rec, tc.err)
+			s.writeFSError(rec, tc.err)
 			require.Equal(t, tc.status, rec.Code)
 			require.Equal(t, tc.code, decodeError(t, rec).Code)
 		})

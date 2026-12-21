@@ -693,6 +693,9 @@ a new client retains its existing cleanup behavior.
 Random-name creation retains its existing cleanup behavior, including rollback
 when the create response is lost. Rollback uses a UID precondition when the
 response provided a UID; without one it retains the existing name-based delete.
+`delete_all()` and automatic cleanup also delete a generated Claim that
+`create_sandbox()` is still waiting for or failed to roll back. A
+`create_sandbox()` call still waiting then fails.
 A `409` does not trigger rollback of the conflicting Claim. This feature does
 not add thread-safety guarantees or UID tracking to returned handles.
 

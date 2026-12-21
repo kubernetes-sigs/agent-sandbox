@@ -32,7 +32,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}"
 
 KIND_CLUSTER_NAME="${KIND_CLUSTER_NAME:-recall-memory}"
-AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v1.0.9}"
+AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v1.0.14}"
 KUBECTL="kubectl --context kind-${KIND_CLUSTER_NAME}"
 
 now() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
@@ -79,7 +79,9 @@ kind get clusters | grep -qx "${KIND_CLUSTER_NAME}" || kind create cluster --nam
 
 step "agent-sandbox ${AGENT_SANDBOX_VERSION}"
 ${KUBECTL} apply -f "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/sandbox-with-extensions.yaml" >/dev/null
-${KUBECTL} -n agent-sandbox-system wait --for=condition=Available deployment --all --timeout=180s
+# On a reused cluster the apply can replace an older controller. The old Pod
+# stays Available during that rollout, so wait for the rollout itself.
+${KUBECTL} -n agent-sandbox-system rollout status deployment/agent-sandbox-controller --timeout=180s
 
 step "recall and polign_db"
 ${KUBECTL} apply -f namespace.yaml -f serviceaccount.yaml

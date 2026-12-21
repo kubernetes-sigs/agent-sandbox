@@ -351,8 +351,10 @@ type SandboxBlueprint struct {
 	//     Sandbox is resumed.
 	//   - On a SandboxTemplate, pod spec changes do not update existing Sandboxes directly.
 	//     A SandboxWarmPool using Recreate deletes stale, unclaimed Sandboxes and creates
-	//     replacements from the updated template. OnReplenish leaves stale, unclaimed
-	//     Sandboxes in place. Claimed Sandboxes are never replaced.
+	//     replacements from the updated template. The pool also applies label and annotation
+	//     changes in podTemplate.metadata to its unclaimed Sandboxes in place, and the Sandbox
+	//     controller propagates them to the existing Pods. OnReplenish leaves unclaimed
+	//     Sandboxes unchanged, even when they are stale. Claimed Sandboxes are never replaced.
 	// +required
 	PodTemplate PodTemplate `json:"podTemplate"`
 
@@ -520,6 +522,9 @@ type SandboxStatus struct {
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
 // +kubebuilder:printcolumn:name="Reason",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].reason"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
+// +kubebuilder:printcolumn:name="IP",type="string",JSONPath=".status.podIPs[0]",priority=1
+// +kubebuilder:printcolumn:name="Node",type="string",JSONPath=".status.nodeName",priority=1
+// +kubebuilder:printcolumn:name="Controller",type="string",JSONPath=".metadata.ownerReferences[?(@.controller==true)].kind",priority=1
 // +kubebuilder:storageversion
 // +kubebuilder:validation:XValidation:rule="!has(self.spec.service) || !self.spec.service || size(self.metadata.name) <= 63",message="metadata.name must not exceed 63 characters when spec.service is true"
 // Sandbox is the Schema for the sandboxes API.

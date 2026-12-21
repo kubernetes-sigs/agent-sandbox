@@ -98,15 +98,18 @@ paths:
         "400":
           description: >
             The type, stat, recursive, or max_depth query is invalid, or a recursive listing
-            exceeds 10000 entries, or the path is a special file such as a named pipe
+            exceeds 10000 entries, or the path is a special file such as a named pipe, or the
+            path contains a NUL byte, is too long, or loops through symbolic links
         "403":
-          description: Path escapes sandbox root, or permission is denied during path lookup or file open
+          description: >
+            Path escapes sandbox root, or permission is denied during path lookup, file open,
+            or directory read
         "404":
           description: Path does not exist within the sandbox
         "409":
           description: Path exists but is not of the kind requested by the type query
         "500":
-          description: Permission is denied while reading a directory, or another internal filesystem error
+          description: Internal filesystem error
 
     put:
       summary: Write or overwrite a file, or create a directory (Idempotent unless append=true)
@@ -537,7 +540,7 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
     Forbidden:
-      description: Path escapes sandbox root or permission denied
+      description: Path escapes sandbox root, permission is denied, or the path is on a read-only filesystem
       content:
         application/json:
           schema:
@@ -552,13 +555,16 @@ components:
       description: >
         The path's current state conflicts with the request, for example a directory
         that is not empty when recursive=false, a path that is not of the kind
-        requested by the type query, or a file at the path when type=directory
+        requested by the type query, a file at the path when type=directory, or
+        a path that is in use, such as a mount point or a running executable
       content:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
     InsufficientStorage:
-      description: The sandbox filesystem is full or its quota is exhausted (code RESOURCE_EXHAUSTED)
+      description: >
+        The sandbox filesystem is full, its quota is exhausted, or a file would exceed the
+        maximum file size (code RESOURCE_EXHAUSTED)
       content:
         application/json:
           schema:

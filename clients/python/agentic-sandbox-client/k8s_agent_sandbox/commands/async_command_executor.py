@@ -87,8 +87,10 @@ class AsyncCommandExecutor:
                 runtime and older sandboxd versions raise NotImplementedError.
             stdout_retention: Which stdout bytes to keep past the limit: the
                 first (``"head"``), the last (``"tail"``), or half of each end
-                (``"head_and_tail"``). Needs ``stdout_limit_bytes``; older
-                sandboxd versions raise NotImplementedError for the last two.
+                (``"head_and_tail"``). sandboxd applies the same retention to
+                stderr under its deployment stderr cap. Needs
+                ``stdout_limit_bytes``. Older sandboxd versions raise
+                NotImplementedError for the last two, after the command ran.
         """
         sandboxd = self.connector.is_sandboxd()
         _check_process_options(env, cwd, sandboxd)

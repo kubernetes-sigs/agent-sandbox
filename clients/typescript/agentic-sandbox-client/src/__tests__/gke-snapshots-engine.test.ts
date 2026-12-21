@@ -433,6 +433,7 @@ describe("SnapshotEngine.list", () => {
         {
           ...snapshot,
           get metadata() {
+            // Simulate slow filtering without running the timeout callback.
             vi.setSystemTime(Date.now() + 150);
             return snapshot.metadata;
           },

@@ -342,7 +342,6 @@ export class SnapshotEngine {
         items = (res.items as Array<Record<string, unknown>>) ?? [];
       } catch (err) {
         if (signal.aborted) throw signal.reason;
-        if (err instanceof SandboxTimeoutError) throw err;
         throw new SandboxError("Failed to list PodSnapshots.", { cause: err });
       }
       checkBudget(deadline, signal, "List snapshots timed out.");

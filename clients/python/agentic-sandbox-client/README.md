@@ -132,6 +132,12 @@ finally:
     sandbox.terminate()
 ```
 
+For a Gateway with an HTTPS listener on port 443, set `scheme="https"`.
+The Gateway certificate must match the hostname or IP published in its status.
+Both `SandboxClient` and `AsyncSandboxClient` use the default trust store unless
+you supply a PEM CA bundle path as `ca_cert`. If the Gateway requires mutual TLS,
+add `client_cert=("/path/to/client.crt", "/path/to/client.key")`.
+
 ### 2. Tunnel Mode (Local Port-Forward)
 
 Use this for local development or CI. The client automatically opens a secure tunnel to the

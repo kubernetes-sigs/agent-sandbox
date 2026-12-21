@@ -247,11 +247,24 @@ class SandboxDirectConnectionConfig(BaseModel):
         return self
 
 class SandboxGatewayConnectionConfig(BaseModel):
-    """Configuration for connecting via Kubernetes Gateway API."""
+    """Configuration for connecting via Kubernetes Gateway API.
+
+    Set `scheme` to `"https"` to verify the certificate against the discovered
+    Gateway address. When provided, `ca_cert` replaces the default CA bundle.
+    """
     gateway_name: str  # Name of the Gateway resource.
     gateway_namespace: str = "default"  # Namespace where the Gateway resource resides.
     gateway_ready_timeout: int = 180  # Timeout in seconds to wait for Gateway IP.
     server_port: int = 8888  # Port the sandbox container listens on.
+    scheme: Literal["http", "https"] = "http"
+    client_cert: tuple[str, str] | None = None  # (certificate path, private key path) for mTLS.
+    ca_cert: str | None = None  # CA bundle path used to verify the Gateway.
+
+    @model_validator(mode="after")
+    def validate_tls_requires_https(self) -> "SandboxGatewayConnectionConfig":
+        if (self.client_cert or self.ca_cert) and self.scheme != "https":
+            raise ValueError("client_cert and ca_cert require scheme='https'")
+        return self
 
 class SandboxLocalTunnelConnectionConfig(BaseModel):
     """Configuration for connecting via kubectl port-forward."""

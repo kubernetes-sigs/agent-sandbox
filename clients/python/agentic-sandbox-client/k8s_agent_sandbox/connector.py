@@ -203,7 +203,7 @@ class GatewayConnectionStrategy(ConnectionStrategy):
                 self.config.gateway_ready_timeout
             )
             host = f"[{ip_address}]" if ":" in ip_address else ip_address
-            self.base_url = f"http://{host}"
+            self.base_url = f"{self.config.scheme}://{host}"
             return self.base_url
         except Exception:
             status = "failure"
@@ -756,6 +756,7 @@ class SandboxConnector:
         self._tls_kwargs: dict[str, Any] = {}
         if isinstance(connection_config, SandboxDirectConnectionConfig):
             self._extra_headers = connection_config.extra_headers
+        if isinstance(connection_config, (SandboxDirectConnectionConfig, SandboxGatewayConnectionConfig)):
             if connection_config.ca_cert:
                 self._tls_kwargs["verify"] = connection_config.ca_cert
             if connection_config.client_cert:

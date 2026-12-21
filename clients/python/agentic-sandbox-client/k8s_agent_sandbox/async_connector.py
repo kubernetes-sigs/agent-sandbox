@@ -105,7 +105,9 @@ def _router_timeout_header_value(timeout: Any) -> str | None:
     return str(value)
 
 
-def _build_ssl_context(config: SandboxDirectConnectionConfig) -> ssl.SSLContext:
+def _build_ssl_context(
+    config: SandboxDirectConnectionConfig | SandboxGatewayConnectionConfig,
+) -> ssl.SSLContext:
     """Build the TLS context (httpx deprecates verify/cert paths)."""
     if config.ca_cert:
         context = ssl.create_default_context(cafile=config.ca_cert)
@@ -250,6 +252,7 @@ class AsyncSandboxConnector:
         self._client: httpx.AsyncClient | None = None
         if isinstance(connection_config, SandboxDirectConnectionConfig):
             self._extra_headers = connection_config.extra_headers
+        if isinstance(connection_config, (SandboxDirectConnectionConfig, SandboxGatewayConnectionConfig)):
             if connection_config.ca_cert or connection_config.client_cert:
                 # Load explicit certificates per handle so new handles observe
                 # rotations. Report invalid paths during handle construction.
@@ -334,7 +337,7 @@ class AsyncSandboxConnector:
                     self.connection_config.gateway_ready_timeout,
                 )
             host = f"[{ip_address}]" if ":" in ip_address else ip_address
-            self._base_url = f"http://{host}"
+            self._base_url = f"{self.connection_config.scheme}://{host}"
         else:
             raise ValueError(
                 f"AsyncSandboxConnector does not support {type(self.connection_config).__name__}."

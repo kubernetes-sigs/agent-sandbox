@@ -101,7 +101,11 @@ func TestExecuteWithLimitsOutputRetention(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.want, string(resp.GetStdout()))
 			require.True(t, resp.GetStdoutTruncated())
-			require.NotEqual(t, processv1.OutputRetention_OUTPUT_RETENTION_UNSPECIFIED, resp.GetOutputRetention())
+			applied := tc.retention
+			if applied == processv1.OutputRetention_OUTPUT_RETENTION_UNSPECIFIED {
+				applied = processv1.OutputRetention_OUTPUT_RETENTION_HEAD
+			}
+			require.Equal(t, applied, resp.GetOutputRetention())
 		})
 	}
 }

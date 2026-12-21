@@ -15,6 +15,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -73,6 +74,8 @@ func (s *PortServer) Connect(stream portv1.PortService_ConnectServer) error {
 		return status.Errorf(codes.Unavailable, "connect to port %d: %v", port, err)
 	}
 	defer func() { _ = conn.Close() }()
+	// Unblock reads on cancel or shutdown, even after the client half-closed.
+	defer context.AfterFunc(stream.Context(), func() { _ = conn.Close() })()
 
 	recvErr := make(chan error, 1)
 	go func() {
@@ -140,7 +143,8 @@ func relayFromConn(stream portv1.PortService_ConnectServer, conn net.Conn) error
 	for {
 		n, err := conn.Read(buf)
 		if n > 0 {
-			if serr := stream.Send(&portv1.ConnectResponse{Data: buf[:n]}); serr != nil {
+			// Send may read the message lazily, so don't reuse buf.
+			if serr := stream.Send(&portv1.ConnectResponse{Data: bytes.Clone(buf[:n])}); serr != nil {
 				return serr
 			}
 		}
@@ -148,6 +152,9 @@ func relayFromConn(stream portv1.PortService_ConnectServer, conn net.Conn) error
 			return nil
 		}
 		if err != nil {
+			if cerr := stream.Context().Err(); cerr != nil {
+				return status.FromContextError(cerr).Err()
+			}
 			return status.Errorf(codes.Unavailable, "read from port: %v", err)
 		}
 	}

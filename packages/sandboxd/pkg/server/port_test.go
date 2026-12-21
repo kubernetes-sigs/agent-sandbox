@@ -35,8 +35,14 @@ import (
 // newPortClient hosts a PortServer on an in-memory gRPC server.
 func newPortClient(t *testing.T) portv1.PortServiceClient {
 	t.Helper()
+	client, _ := newPortClientServer(t)
+	return client
+}
+
+func newPortClientServer(t *testing.T, opts ...grpc.ServerOption) (portv1.PortServiceClient, *grpc.Server) {
+	t.Helper()
 	lis := bufconn.Listen(1024 * 1024)
-	grpcServer := grpc.NewServer()
+	grpcServer := grpc.NewServer(opts...)
 	portv1.RegisterPortServiceServer(grpcServer, NewPortServer(logr.Discard()))
 	go func() { _ = grpcServer.Serve(lis) }()
 
@@ -51,7 +57,7 @@ func newPortClient(t *testing.T) portv1.PortServiceClient {
 		grpcServer.GracefulStop()
 		_ = lis.Close()
 	})
-	return portv1.NewPortServiceClient(conn)
+	return portv1.NewPortServiceClient(conn), grpcServer
 }
 
 func portRequest(port uint32) *portv1.ConnectRequest {
@@ -110,6 +116,42 @@ func TestPortConnectRelaysBothWays(t *testing.T) {
 
 	require.Equal(t, "pong:ping", recvAll(t, stream))
 	require.Equal(t, "ping", <-served)
+}
+
+// TestPortConnectCancelAfterHalfClose checks that cancelling a half-closed
+// call against a silent peer ends the handler.
+func TestPortConnectCancelAfterHalfClose(t *testing.T) {
+	lis := listenLoopback(t)
+	accepted := make(chan struct{})
+	go func() {
+		conn, err := lis.Accept()
+		if err != nil {
+			return
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		close(accepted)
+	}()
+
+	handlerDone := make(chan struct{})
+	client, _ := newPortClientServer(t, grpc.StreamInterceptor(
+		func(srv any, ss grpc.ServerStream, _ *grpc.StreamServerInfo, h grpc.StreamHandler) error {
+			defer close(handlerDone)
+			return h(srv, ss)
+		}))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream, err := client.Connect(ctx)
+	require.NoError(t, err)
+	require.NoError(t, stream.Send(portRequest(uint32(lis.Addr().(*net.TCPAddr).Port))))
+	require.NoError(t, stream.CloseSend())
+	<-accepted
+	cancel()
+
+	select {
+	case <-handlerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler still running after the call was cancelled")
+	}
 }
 
 func TestPortConnectRejectsBadRequests(t *testing.T) {

@@ -59,6 +59,8 @@ This is designed for running untrusted code safely:
 
   - The Cloud Provider Metadata Server (`169.254.0.0/16`).
 
+  - Special-purpose IPv4 ranges that clusters can number pods, nodes or Services with and that IANA marks not globally reachable: shared address space (`100.64.0.0/10`), benchmarking (`198.18.0.0/15`), reserved (`240.0.0.0/4`) and the documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`). A cluster that numbers pods, nodes or Services with any other address, such as privately used public addresses, is not covered; give such a template its own `networkPolicy`.
+
   - Internal IPv6 Unique Local Addresses (`fc00::/7`).
 
   - IPv6 Link-Local (`fe80::/10`).
@@ -297,6 +299,12 @@ spec:
               - 172.16.0.0/12
               - 192.168.0.0/16
               - 169.254.0.0/16
+              - 100.64.0.0/10
+              - 192.0.2.0/24
+              - 198.18.0.0/15
+              - 198.51.100.0/24
+              - 203.0.113.0/24
+              - 240.0.0.0/4
         - ipBlock:
             cidr: "::/0"
             except:
@@ -315,7 +323,7 @@ spec:
 
 - Port 8080 in rule 2: a `NetworkPolicyPort` is a port on the destination pod, not on the Service, so the rule needs the container port. Port 80 here would block every request. This holds for plugins that apply egress policy after the Service address is translated (GKE Dataplane V2, Calico, Cilium). A plugin that applies it before translation would need the Service port; check yours.
 
-- Selectors instead of IPs: rule 2 keeps matching when `memory-service` pods are rescheduled. Every other pod in the cluster stays blocked only if the cluster's pod and Service CIDRs fall inside the excepts in rule 3. If they do not (for example, a pod range in `100.64.0.0/10`), add those CIDRs to the `except` lists.
+- Selectors instead of IPs: rule 2 keeps matching when `memory-service` pods are rescheduled. Every other pod in the cluster stays blocked only if the cluster's pod and Service CIDRs fall inside the excepts in rule 3. If they do not (for example, a pod range of privately used public addresses), add those CIDRs to the `except` lists.
 
 - NodeLocal DNSCache: pods send DNS to `169.254.20.10` instead of to CoreDNS, so rule 1 does not match. Add an `ipBlock` rule for `169.254.20.10/32` on port 53.
 

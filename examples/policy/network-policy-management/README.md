@@ -155,6 +155,12 @@ spec:
               - 172.16.0.0/12
               - 192.168.0.0/16
               - 169.254.0.0/16
+              - 100.64.0.0/10
+              - 192.0.2.0/24
+              - 198.18.0.0/15
+              - 198.51.100.0/24
+              - 203.0.113.0/24
+              - 240.0.0.0/4
         - ipBlock:
             cidr: "::/0"
             except:
@@ -200,7 +206,7 @@ spec:
             matchLabels:
               app: sandbox-router
     egress:
-      # 1. Allow outbound IPv4 to the public internet (excluding private subnets and link-local)
+      # 1. Allow outbound IPv4 to the public internet (excluding private subnets, link-local and special-purpose ranges)
       - to:
         - ipBlock:
             cidr: 0.0.0.0/0
@@ -209,6 +215,12 @@ spec:
               - 172.16.0.0/12
               - 192.168.0.0/16
               - 169.254.0.0/16
+              - 100.64.0.0/10
+              - 192.0.2.0/24
+              - 198.18.0.0/15
+              - 198.51.100.0/24
+              - 203.0.113.0/24
+              - 240.0.0.0/4
 
       # 2. Allow outbound IPv6
       - to:

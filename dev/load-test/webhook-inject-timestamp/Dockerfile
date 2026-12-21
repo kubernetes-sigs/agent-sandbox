@@ -3,7 +3,7 @@
 # docker push us-docker.pkg.dev/<project-id>/<repo-name>/webhook-image:latest
 
 # Build go binary
-FROM golang:1.27.4 AS builder
+FROM golang:1.27.5 AS builder
 
 WORKDIR /workspace
 

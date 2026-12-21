@@ -13,7 +13,7 @@ spec:
     plural: sandboxclaims
     shortNames:
     - sandboxclaim
-    - sbc
+    - sbxc
     singular: sandboxclaim
   scope: Namespaced
   versions:

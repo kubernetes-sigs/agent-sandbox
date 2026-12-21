@@ -2,6 +2,8 @@ module sigs.k8s.io/agent-sandbox/examples/managed-agents/openai-managed-agents
 
 go 1.26.0
 
+toolchain go1.27.5
+
 // Own module so the OpenAI SDK stays out of the root module; builds against
 // the in-repo Go SDK via the replace.
 replace sigs.k8s.io/agent-sandbox => ../../..

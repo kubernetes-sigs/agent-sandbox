@@ -38,7 +38,7 @@ const (
 	WarmPoolRefField = ".spec.warmPoolRef.name"
 )
 
-// ShutdownPolicy describes the policy for shutting down the underlying Sandbox when the SandboxClaim expires.
+// ShutdownPolicy controls whether the controller keeps or deletes the SandboxClaim when it expires.
 // +kubebuilder:validation:Enum=Delete;DeleteForeground;Retain
 type ShutdownPolicy string
 

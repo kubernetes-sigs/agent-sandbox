@@ -10121,3 +10121,51 @@ func TestExpiredSandboxAppliesPVCRetention(t *testing.T) {
 		})
 	}
 }
+
+// TestExpiredSandboxLeavesAnotherSandboxPVC checks that the expiry path leaves
+// alone a PVC that belongs to another Sandbox. PVC names can collide. For
+// example, the volumeClaimTemplates entry "a" of Sandbox "b-c" and the entry
+// "a-b" of Sandbox "c" both map to the PVC "a-b-c".
+func TestExpiredSandboxLeavesAnotherSandboxPVC(t *testing.T) {
+	shutdownTime := metav1.NewTime(time.Now().Add(-time.Hour))
+	shutdownPolicy := sandboxv1beta1.ShutdownPolicyRetain
+	sandbox := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "b-c", Namespace: "default", UID: sandboxUID, Generation: 1},
+		Spec: sandboxv1beta1.SandboxSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+				PodTemplate: sandboxv1beta1.PodTemplate{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container"}}}},
+				VolumeClaimTemplates: []sandboxv1beta1.PersistentVolumeClaimTemplate{{
+					EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "a"},
+					Spec: corev1.PersistentVolumeClaimSpec{
+						AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+						Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{
+							corev1.ResourceStorage: resource.MustParse("1Gi"),
+						}},
+					},
+				}},
+				PersistentVolumeClaimRetentionPolicy: &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
+					WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
+				},
+			},
+			Lifecycle: sandboxv1beta1.Lifecycle{ShutdownTime: &shutdownTime, ShutdownPolicy: &shutdownPolicy},
+		},
+	}
+	// Sandbox "c" retained this PVC.
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: "a-b-c", Namespace: "default",
+		Annotations: map[string]string{sandboxv1beta1.SandboxRetainedNameHashAnnotation: NameHash("c")},
+	}}
+	r := &SandboxReconciler{Client: newFakeClient(sandbox, pvc), Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "b-c", Namespace: "default"}}
+
+	for range 3 {
+		_, err := r.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+	}
+
+	livePVC := &corev1.PersistentVolumeClaim{}
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pvc), livePVC))
+	require.Equal(t, NameHash("c"), livePVC.Annotations[sandboxv1beta1.SandboxRetainedNameHashAnnotation], "the PVC must stay retained for Sandbox c")
+	require.NotContains(t, livePVC.Labels, sandboxv1beta1.SandboxNameHashLabel)
+	require.Empty(t, livePVC.OwnerReferences)
+}

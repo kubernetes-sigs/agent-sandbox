@@ -1330,11 +1330,28 @@ func (r *SandboxReconciler) retainExistingPVCs(ctx context.Context, sandbox *san
 			}
 			return fmt.Errorf("failed to get PVC: %w", err)
 		}
+		// PVC names can collide across Sandboxes, so the name alone does not
+		// prove that this PVC belongs to this sandbox.
+		if !pvcBelongsToSandbox(pvc, sandbox, nameHash) {
+			continue
+		}
 		if err := r.releaseRetainedPVC(ctx, sandbox, pvc, nameHash); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// pvcBelongsToSandbox reports whether pvc carries an owner reference to
+// sandbox, its tracking label, or its retained annotation.
+func pvcBelongsToSandbox(pvc *corev1.PersistentVolumeClaim, sandbox *sandboxv1beta1.Sandbox, nameHash string) bool {
+	for _, ref := range pvc.OwnerReferences {
+		if ref.UID == sandbox.UID {
+			return true
+		}
+	}
+	return pvc.Labels[sandboxv1beta1.SandboxNameHashLabel] == nameHash ||
+		pvc.Annotations[sandboxv1beta1.SandboxRetainedNameHashAnnotation] == nameHash
 }
 
 // removeSandboxOwnerReferences drops every owner reference to sandbox from

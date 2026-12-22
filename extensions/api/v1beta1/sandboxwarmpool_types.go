@@ -155,7 +155,7 @@ type RollingUpdateSandboxWarmPool struct {
 	// Defaults to 25%.
 	// +optional
 	// +kubebuilder:validation:XIntOrString
-	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self >= 0 : self.matches('^(0|[1-9][0-9]*)%$')",message="maxSurge must be a non-negative integer or a non-negative percentage"
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self >= 0 : self.matches('^(0|[1-9][0-9]{0,8})%$')",message="maxSurge must be a non-negative integer or a non-negative percentage up to 999999999%"
 	MaxSurge *intstr.IntOrString `json:"maxSurge,omitempty"`
 }
 

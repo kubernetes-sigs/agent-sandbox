@@ -26,6 +26,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -107,11 +108,40 @@ func TestResolveRollingUpdateBounds(t *testing.T) {
 				Type:          extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType,
 				RollingUpdate: tc.rollingUpdate,
 			}
-			gotSurge, gotUnavail := resolveRollingUpdateBounds(pool, tc.desired)
+			gotSurge, gotUnavail, err := resolveRollingUpdateBounds(pool, tc.desired)
+			require.NoError(t, err)
 			require.Equal(t, tc.wantSurge, gotSurge)
 			require.Equal(t, tc.wantUnavail, gotUnavail)
 		})
 	}
+
+	t.Run("unscalable maxSurge percentage returns error instead of substituting 0", func(t *testing.T) {
+		pool := newTestPool("p", "t", 4)
+		pool.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
+			Type: extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType,
+			RollingUpdate: &extensionsv1beta1.RollingUpdateSandboxWarmPool{
+				MaxSurge:       new(intstr.FromString("99999999999999999999999%")),
+				MaxUnavailable: new(intstr.FromInt32(0)),
+			},
+		}
+		_, _, err := resolveRollingUpdateBounds(pool, 4)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "maxSurge")
+	})
+
+	t.Run("negative maxUnavailable returns error", func(t *testing.T) {
+		pool := newTestPool("p", "t", 4)
+		pool.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
+			Type: extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType,
+			RollingUpdate: &extensionsv1beta1.RollingUpdateSandboxWarmPool{
+				MaxSurge:       new(intstr.FromInt32(1)),
+				MaxUnavailable: new(intstr.FromInt32(-1)),
+			},
+		}
+		_, _, err := resolveRollingUpdateBounds(pool, 4)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "maxUnavailable")
+	})
 }
 
 type rollingTestHarness struct {
@@ -1337,4 +1367,213 @@ func TestReconcilePool_UpdatedReplicas_OrderIndependentAcrossSharedRawHash(t *te
 			require.Equal(t, int32(1), *got.Status.UpdatedReadyReplicas)
 		})
 	}
+}
+
+func TestReconcilePool_RollingUpdate_NetworkPolicyChangeReplacesWithoutMetadataEdit(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	scheme := newTestScheme()
+	const ns, poolName = "default", "rolling-netpol-pool"
+	poolNameHash := sandboxcontrollers.NameHash(poolName)
+
+	// Template starts with implicit secure-by-default DNS (NetworkPolicy == nil).
+	tmplImplicitDNS := createTemplate(ns)
+	// Change spec.networkPolicy from nil to {} WITHOUT any metadata edit: raw
+	// SandboxBlueprint hash stays identical, but ApplySandboxSecureDefaults DNS
+	// settings change.
+	tmplExplicitNP := tmplImplicitDNS.DeepCopy()
+	tmplExplicitNP.Spec.NetworkPolicy = &extensionsv1beta1.NetworkPolicySpec{}
+
+	rawOld, err := computeSandboxBlueprintHash(tmplImplicitDNS)
+	require.NoError(t, err)
+	rawNew, err := computeSandboxBlueprintHash(tmplExplicitNP)
+	require.NoError(t, err)
+	require.Equal(t, rawOld, rawNew, "precondition: raw SandboxBlueprint hash is unchanged")
+
+	wp := newTestPool(poolName, tmplExplicitNP.Name, 2)
+	wp.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
+		Type: extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType,
+		RollingUpdate: &extensionsv1beta1.RollingUpdateSandboxWarmPool{
+			MaxSurge:       new(intstr.FromInt32(1)),
+			MaxUnavailable: new(intstr.FromInt32(0)),
+		},
+	}
+
+	objs := []runtime.Object{wp, tmplExplicitNP}
+	for i := range 2 {
+		sb := createPoolSandbox(poolName, ns, poolNameHash, tmplImplicitDNS, fmt.Sprintf("-old-%d", i))
+		sb.UID = types.UID(fmt.Sprintf("uid-old-%d", i))
+		sb.Labels[sandboxv1beta1.SandboxLaunchTypeLabel] = sandboxv1beta1.SandboxLaunchTypeWarm
+		sb.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: extensionsv1beta1.GroupVersion.String(),
+			Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+			Name:       poolName,
+			UID:        wp.UID,
+			Controller: new(true),
+		}}
+		sb.Status.Conditions = []metav1.Condition{{
+			Type:               string(sandboxv1beta1.SandboxConditionReady),
+			Status:             metav1.ConditionTrue,
+			LastTransitionTime: metav1.Time{Time: now.Add(-5 * time.Minute)},
+		}}
+		objs = append(objs, sb)
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&extensionsv1beta1.SandboxWarmPool{}, &sandboxv1beta1.Sandbox{}).
+		WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
+		WithRuntimeObjects(objs...).Build()
+	poolKey := types.NamespacedName{Namespace: ns, Name: poolName}
+	r := &SandboxWarmPoolReconciler{
+		Client:       c,
+		Scheme:       scheme,
+		MaxBatchSize: 300,
+		now:          func() time.Time { return now },
+	}
+
+	// Pass 1: both old-DNS members must be classified stale (UpdatedReplicas=0)
+	// and RollingUpdate must surge 1 fresh member with the new effective DNS.
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: poolKey})
+	require.NoError(t, err)
+	r.exp().Forget(poolKey)
+
+	got := &extensionsv1beta1.SandboxWarmPool{}
+	require.NoError(t, c.Get(ctx, poolKey, got))
+	require.NotNil(t, got.Status.UpdatedReplicas)
+	require.NotNil(t, got.Status.UpdatedReadyReplicas)
+	require.Equal(t, int32(0), *got.Status.UpdatedReplicas)
+	require.Equal(t, int32(0), *got.Status.UpdatedReadyReplicas)
+
+	list := &sandboxv1beta1.SandboxList{}
+	require.NoError(t, c.List(ctx, list, client.InNamespace(ns)))
+	require.Len(t, list.Items, 3, "RollingUpdate should surge a fresh member despite matching raw hash")
+
+	// Mark the new member Ready and reconcile: one stale member should be deleted.
+	for i := range list.Items {
+		if !isSandboxReady(&list.Items[i]) {
+			require.Empty(t, list.Items[i].Spec.PodTemplate.Spec.DNSPolicy)
+			list.Items[i].Status.Conditions = []metav1.Condition{{
+				Type:               string(sandboxv1beta1.SandboxConditionReady),
+				Status:             metav1.ConditionTrue,
+				LastTransitionTime: metav1.Time{Time: now},
+			}}
+			require.NoError(t, c.Status().Update(ctx, &list.Items[i]))
+		}
+	}
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: poolKey})
+	require.NoError(t, err)
+	r.exp().Forget(poolKey)
+
+	require.NoError(t, c.Get(ctx, poolKey, got))
+	require.Equal(t, int32(1), *got.Status.UpdatedReplicas)
+	require.Equal(t, int32(1), *got.Status.UpdatedReadyReplicas)
+	list = &sandboxv1beta1.SandboxList{}
+	require.NoError(t, c.List(ctx, list, client.InNamespace(ns)))
+	require.Len(t, list.Items, 2, "one stale member should be replaced after fresh surge is Ready")
+}
+
+func TestReconcilePool_RollingUpdate_InvalidBoundsPausesAndEmitsWarning(t *testing.T) {
+	ctx := context.Background()
+	h := newRollingTestHarness(t, 3, &extensionsv1beta1.RollingUpdateSandboxWarmPool{
+		MaxSurge:       new(intstr.FromString("99999999999999999999999%")),
+		MaxUnavailable: new(intstr.FromInt32(0)),
+	}, nil)
+	recorder := events.NewFakeRecorder(10)
+	h.r.Recorder = recorder
+
+	// Must NOT silently substitute maxSurge=0 -> deadlock-guard maxUnavailable=1
+	// and delete a Ready stale member; must pause rollout and emit a Warning event.
+	h.step(ctx)
+	require.Len(t, h.list(ctx), 3, "invalid maxSurge must not delete Ready stale members")
+
+	select {
+	case ev := <-recorder.Events:
+		require.Contains(t, ev, "Warning")
+		require.Contains(t, ev, reasonInvalidRollingUpdate)
+	default:
+		t.Fatal("expected InvalidRollingUpdate Warning event to be recorded")
+	}
+}
+
+func TestSandboxClaim_RollingUpdate_MutatedRepresentativeDoesNotPoisonCache(t *testing.T) {
+	ctx := context.Background()
+	scheme := newTestScheme()
+	const ns, poolName = "default", "rolling-rep-mutated-pool"
+	poolNameHash := sandboxcontrollers.NameHash(poolName)
+
+	v1 := createTemplate(ns)
+	v1.UID = "tmpl-uid-rep-mutate"
+	v2 := v1.DeepCopy()
+	v2.ResourceVersion = "20"
+	v2.Spec.PodTemplate.Spec.Containers[0].Image = "test-image-v2"
+
+	wp := newTestPool(poolName, v2.Name, 3)
+	wp.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
+		Type: extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType,
+	}
+
+	makeSB := func(name string, tmpl *extensionsv1beta1.SandboxTemplate, node, rv string) *sandboxv1beta1.Sandbox {
+		sb := createPoolSandbox(poolName, ns, poolNameHash, tmpl, "-"+name)
+		sb.Name = name
+		sb.UID = types.UID("uid-" + name)
+		sb.ResourceVersion = rv
+		ApplySandboxSecureDefaults(tmpl, &sb.Spec.PodTemplate.Spec)
+		sb.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: extensionsv1beta1.GroupVersion.String(),
+			Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+			Name:       poolName,
+			UID:        wp.UID,
+			Controller: new(true),
+		}}
+		sb.Status.NodeName = node
+		sb.Status.PodIPs = []string{"10.0.0.1"}
+		sb.Status.Conditions = []metav1.Condition{{
+			Type:   string(sandboxv1beta1.SandboxConditionReady),
+			Status: metav1.ConditionTrue,
+		}}
+		return sb
+	}
+
+	// Ready members A and B are both queued with stale v1 blueprint hash H.
+	// Before the representative Get returns for A, A's live blueprint in the
+	// cluster has already mutated to v2 (fresh).
+	sbA := makeSB("a-mutated", v1, "node-a", "10")
+	sbB := makeSB("b-still-stale", v1, "node-b", "11")
+	sbC := makeSB("c-fresh", v2, "node-c", "12")
+
+	sq := queue.NewSimpleSandboxQueue()
+	h := &sandboxEventHandler{sandboxQueue: sq}
+	h.Create(ctx, event.CreateEvent{Object: sbA}, nil)
+	h.Create(ctx, event.CreateEvent{Object: sbB}, nil)
+
+	// Now mutate A in the API server to match v2 WITHOUT firing a watch update
+	// yet, so its queue snapshot still carries stale hash H.
+	sbALive := sbA.DeepCopy()
+	sbALive.ResourceVersion = "15"
+	sbALive.Spec.PodTemplate.Spec.Containers[0].Image = "test-image-v2"
+
+	claim1 := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: ns, UID: "claim-uid-1"},
+		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: poolName}},
+	}
+	claim2 := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "claim-2", Namespace: ns, UID: "claim-uid-2"},
+		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: poolName}},
+	}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).
+		WithObjects(wp, v2, sbALive, sbB, sbC, claim1, claim2).Build()
+	r := &SandboxClaimReconciler{Client: c, Scheme: scheme, WarmSandboxQueue: sq}
+
+	// Claim 1 picks A (now refreshed as fresh) and must NOT cache true under old stale hash H.
+	cand1, _, _, err := r.getCandidate(ctx, claim1)
+	require.NoError(t, err)
+	require.Equal(t, "a-mutated", cand1.Name)
+
+	// Now fresh C joins behind stale B in FIFO order. Because stale hash H was
+	// not poisoned with true, Claim 2 must pick fresh C ahead of stale B.
+	h.Create(ctx, event.CreateEvent{Object: sbC}, nil)
+	cand2, _, _, err := r.getCandidate(ctx, claim2)
+	require.NoError(t, err)
+	require.Equal(t, "c-fresh", cand2.Name)
 }

@@ -10238,22 +10238,48 @@ func TestExpiredSandboxLeavesAnotherSandboxPVC(t *testing.T) {
 			Lifecycle: sandboxv1beta1.Lifecycle{ShutdownTime: &shutdownTime, ShutdownPolicy: &shutdownPolicy},
 		},
 	}
-	// Sandbox "c" retained this PVC.
-	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
-		Name: "a-b-c", Namespace: "default",
-		Annotations: map[string]string{sandboxv1beta1.SandboxRetainedNameHashAnnotation: NameHash("c")},
-	}}
-	r := &SandboxReconciler{Client: newFakeClient(sandbox, pvc), Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
-	req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "b-c", Namespace: "default"}}
+	cRef := sandboxControllerRef("c")
+	cRef.UID = types.UID("sandbox-c-uid")
+	for _, tc := range []struct {
+		name string
+		meta metav1.ObjectMeta
+	}{
+		{
+			name: "retained by Sandbox c",
+			meta: metav1.ObjectMeta{
+				Name: "a-b-c", Namespace: "default",
+				Annotations: map[string]string{sandboxv1beta1.SandboxRetainedNameHashAnnotation: NameHash("c")},
+			},
+		},
+		{
+			// Adopting the PVC through the adoptable label kept the tracking
+			// label of Sandbox b-c.
+			name: "controlled by Sandbox c with the tracking label of Sandbox b-c",
+			meta: metav1.ObjectMeta{
+				Name: "a-b-c", Namespace: "default",
+				Labels: map[string]string{
+					sandboxv1beta1.SandboxAdoptableLabel: "true",
+					sandboxv1beta1.SandboxNameHashLabel:  NameHash("b-c"),
+				},
+				OwnerReferences: []metav1.OwnerReference{cRef},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: tc.meta}
+			r := &SandboxReconciler{Client: newFakeClient(sandbox.DeepCopy(), pvc.DeepCopy()), Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+			req := ctrl.Request{NamespacedName: types.NamespacedName{Name: "b-c", Namespace: "default"}}
 
-	for range 3 {
-		_, err := r.Reconcile(t.Context(), req)
-		require.NoError(t, err)
+			for range 3 {
+				_, err := r.Reconcile(t.Context(), req)
+				require.NoError(t, err)
+			}
+
+			livePVC := &corev1.PersistentVolumeClaim{}
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pvc), livePVC))
+			require.Equal(t, tc.meta.Labels, livePVC.Labels, "the expiry path must not change the labels of another Sandbox's PVC")
+			require.Equal(t, tc.meta.Annotations, livePVC.Annotations, "the expiry path must not change the annotations of another Sandbox's PVC")
+			require.Equal(t, tc.meta.OwnerReferences, livePVC.OwnerReferences)
+		})
 	}
-
-	livePVC := &corev1.PersistentVolumeClaim{}
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pvc), livePVC))
-	require.Equal(t, NameHash("c"), livePVC.Annotations[sandboxv1beta1.SandboxRetainedNameHashAnnotation], "the PVC must stay retained for Sandbox c")
-	require.NotContains(t, livePVC.Labels, sandboxv1beta1.SandboxNameHashLabel)
-	require.Empty(t, livePVC.OwnerReferences)
 }

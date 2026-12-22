@@ -1343,8 +1343,13 @@ func (r *SandboxReconciler) retainExistingPVCs(ctx context.Context, sandbox *san
 }
 
 // pvcBelongsToSandbox reports whether pvc carries an owner reference to
-// sandbox, its tracking label, or its retained annotation.
+// sandbox, its tracking label, or its retained annotation, and no other owner
+// controls it. Adopting a PVC through the adoptable label keeps its earlier
+// tracking label, so the label alone does not prove ownership.
 func pvcBelongsToSandbox(pvc *corev1.PersistentVolumeClaim, sandbox *sandboxv1beta1.Sandbox, nameHash string) bool {
+	if ownership, _ := checkOwnership(pvc, sandbox); ownership == resourceOwnedByOther {
+		return false
+	}
 	for _, ref := range pvc.OwnerReferences {
 		if ref.UID == sandbox.UID {
 			return true

@@ -216,29 +216,15 @@ topologySpreadConstraints:
 
 For an existing release, run the upgrade command from [Upgrading](#upgrading) or [Upgrading from source](#upgrading-from-source), whichever matches how the release was installed, with `-f ha-values.yaml` added and `--namespace` set to the release namespace shown by `helm list -A`. If you change `namespace.create` from `true` to `false`, Helm deletes the namespace and everything in it.
 
-For a new release, run the following command.
-
-```bash
-helm install agent-sandbox ./helm/ \
-  --namespace agent-sandbox-system \
-  --create-namespace \
-  --set namespace.create=false \
-  --set image.tag=<version> \
-  -f ha-values.yaml
-```
+For a new release, add `-f ha-values.yaml` to the install command from [Installation](#installation) or [Installing from source](#installing-from-source).
 
 ## Metrics
 
 The controller serves Prometheus metrics over HTTP at `:8080/metrics` (exposed by the controller `Service` on the `metrics` port).
 
-To let the Prometheus Operator both scrape the controller and load the chart's starter alerting rule, enable the bundled `ServiceMonitor` and `PrometheusRule`:
+To let the Prometheus Operator both scrape the controller and load the chart's starter alerting rule, enable the bundled `ServiceMonitor` and `PrometheusRule` by adding these flags to the install command from [Installation](#installation) or [Installing from source](#installing-from-source):
 
 ```bash
-helm install agent-sandbox ./helm/ \
-  --namespace agent-sandbox-system \
-  --create-namespace \
-  --set namespace.create=false \
-  --set image.tag=<version> \
   --set metrics.serviceMonitor.enabled=true \
   --set metrics.prometheusRule.enabled=true \
   --set metrics.serviceMonitor.additionalLabels.release=kube-prometheus-stack \

@@ -7457,6 +7457,43 @@ func TestReconcilePVCs(t *testing.T) {
 			errContains: "retained annotation",
 		},
 		{
+			// PVC names can collide across Sandboxes: template "data" with Sandbox
+			// "a-b" and template "data-a" with Sandbox "b" both use data-a-b.
+			name: "refuses an adoptable PVC retained for a different sandbox when retention policy is Delete",
+			initialObjs: []runtime.Object{
+				&corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        pvcName,
+						Namespace:   sandboxNs,
+						Labels:      map[string]string{sandboxv1beta1.SandboxAdoptableLabel: "true"},
+						Annotations: map[string]string{sandboxv1beta1.SandboxRetainedNameHashAnnotation: NameHash("another-sandbox")},
+					},
+				},
+			},
+			expectErr:   true,
+			errContains: "retained annotation",
+		},
+		{
+			name: "refuses an adoptable PVC retained for a different sandbox when retention policy is Retain",
+			sandboxMutator: func(sb *sandboxv1beta1.Sandbox) {
+				sb.Spec.PersistentVolumeClaimRetentionPolicy = &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
+					WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
+				}
+			},
+			initialObjs: []runtime.Object{
+				&corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        pvcName,
+						Namespace:   sandboxNs,
+						Labels:      map[string]string{sandboxv1beta1.SandboxAdoptableLabel: "true"},
+						Annotations: map[string]string{sandboxv1beta1.SandboxRetainedNameHashAnnotation: NameHash("another-sandbox")},
+					},
+				},
+			},
+			expectErr:   true,
+			errContains: "retained annotation",
+		},
+		{
 			name: "adopts unowned PVC carrying legacy tracking label when adoptable label is absent",
 			initialObjs: []runtime.Object{
 				&corev1.PersistentVolumeClaim{
@@ -7512,6 +7549,8 @@ func TestReconcilePVCs(t *testing.T) {
 							err = r.Get(t.Context(), types.NamespacedName{Name: initialPVC.Name, Namespace: initialPVC.Namespace}, livePVC)
 							require.NoError(t, err)
 							assert.Empty(t, livePVC.OwnerReferences, "expected PVC %q to remain unowned after failed reconcile", livePVC.Name)
+							assert.Equal(t, initialPVC.Annotations[sandboxv1beta1.SandboxRetainedNameHashAnnotation], livePVC.Annotations[sandboxv1beta1.SandboxRetainedNameHashAnnotation],
+								"expected PVC %q to keep its retained annotation after failed reconcile", livePVC.Name)
 						}
 					}
 				}
@@ -7734,6 +7773,55 @@ func TestReconcilePVCsRetentionConflictPreservesConcurrentOwnerReference(t *test
 	livePVC := &corev1.PersistentVolumeClaim{}
 	require.NoError(t, rawClient.Get(t.Context(), client.ObjectKeyFromObject(pvc), livePVC))
 	require.ElementsMatch(t, []metav1.OwnerReference{sandboxControllerRef(sandboxName), otherRef, concurrentRef}, livePVC.OwnerReferences)
+}
+
+// TestReconcilePVCsAdoptionConflictPreservesConcurrentOwnerReference checks
+// that adopting an unowned PVC does not overwrite an owner reference that
+// another writer adds after the controller reads the PVC.
+func TestReconcilePVCsAdoptionConflictPreservesConcurrentOwnerReference(t *testing.T) {
+	const (
+		sandboxName = "adoption-conflict-sandbox"
+		sandboxNs   = "adoption-conflict-ns"
+		pvcName     = "data-adoption-conflict-sandbox"
+	)
+
+	sandbox := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: sandboxName, Namespace: sandboxNs, UID: sandboxUID},
+		Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+			VolumeClaimTemplates: []sandboxv1beta1.PersistentVolumeClaimTemplate{{
+				EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "data"},
+			}},
+		}},
+	}
+	concurrentRef := metav1.OwnerReference{APIVersion: "v1", Kind: "Secret", Name: "concurrent-marker", UID: types.UID("concurrent-marker-uid")}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name: pvcName, Namespace: sandboxNs,
+		Labels: map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sandboxName)},
+	}}
+
+	rawClient := newFakeClient(sandbox, pvc)
+	injected := false
+	fakeClient := interceptor.NewClient(rawClient, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && !injected {
+				injected = true
+				livePVC := &corev1.PersistentVolumeClaim{}
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pvc), livePVC))
+				livePVC.OwnerReferences = append(livePVC.OwnerReferences, concurrentRef)
+				require.NoError(t, c.Update(ctx, livePVC))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	r := SandboxReconciler{Client: fakeClient, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+
+	err := r.reconcilePVCs(t.Context(), sandbox, NameHash(sandboxName))
+	require.Error(t, err)
+	require.True(t, k8serrors.IsConflict(err), "expected adoption to use an optimistic-lock patch")
+
+	livePVC := &corev1.PersistentVolumeClaim{}
+	require.NoError(t, rawClient.Get(t.Context(), client.ObjectKeyFromObject(pvc), livePVC))
+	require.Equal(t, []metav1.OwnerReference{concurrentRef}, livePVC.OwnerReferences)
 }
 
 // TestRetainedPVCReusedBySameNameSandbox pins what happens to a PVC that a

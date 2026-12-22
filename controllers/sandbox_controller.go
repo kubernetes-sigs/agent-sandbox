@@ -2410,7 +2410,17 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 			case resourceUnowned:
 				isAdoptablePool := pvc.Labels != nil && pvc.Labels[sandboxv1beta1.SandboxAdoptableLabel] == "true"
 				hasTrackingLabel := pvc.Labels != nil && pvc.Labels[sandboxv1beta1.SandboxNameHashLabel] == nameHash
-				retainedForSandbox := pvc.Annotations != nil && pvc.Annotations[sandboxv1beta1.SandboxRetainedNameHashAnnotation] == nameHash
+				retainedHash, isRetained := pvc.Annotations[sandboxv1beta1.SandboxRetainedNameHashAnnotation]
+				retainedForSandbox := isRetained && retainedHash == nameHash
+				if isRetained && !retainedForSandbox {
+					// PVC names can collide across Sandboxes. The adoptable label does
+					// not let this Sandbox take or re-mark a PVC that another Sandbox
+					// retained.
+					logger.V(4).Info("Refusing to use PVC retained for a different Sandbox",
+						"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name, "RetainedAnnotation", sandboxv1beta1.SandboxRetainedNameHashAnnotation)
+					return fmt.Errorf("cannot use PVC %q: its retained annotation (%q) names a different sandbox than %q",
+						pvcName, sandboxv1beta1.SandboxRetainedNameHashAnnotation, sandbox.Name)
+				}
 				if !isAdoptablePool && !hasTrackingLabel && !retainedForSandbox {
 					logger.V(4).Info("Refusing to use unowned PVC: missing pool authorization label, sandbox tracking label, or retained annotation",
 						"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name,
@@ -2451,7 +2461,10 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 
 				logger.Info("Adopting unowned PVC", "PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
 
-				patch := client.MergeFrom(pvc.DeepCopy())
+				// The optimistic lock makes the patch fail with a conflict if another
+				// writer changed the PVC after the Get, instead of overwriting its owner
+				// references.
+				patch := client.MergeFromWithOptions(pvc.DeepCopy(), client.MergeFromWithOptimisticLock{})
 				// An adopted PVC is no longer retained. Drop the retained annotation.
 				// If the PVC was retained for this sandbox, restore its tracking label.
 				delete(pvc.Annotations, sandboxv1beta1.SandboxRetainedNameHashAnnotation)

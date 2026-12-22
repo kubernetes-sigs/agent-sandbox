@@ -18,7 +18,7 @@ Drop-in replacement for DeerFlow's OpenSandbox backend: point DeerFlow at it
 with
 
     sandbox:
-      use: agent_sandbox_provider.provider:AgentSandboxProvider
+      use: deer_flow_k8s_agent_sandbox.provider:AgentSandboxProvider
 
 Each DeerFlow sandbox becomes a Kubernetes pod claimed through a
 SandboxWarmPool (env AGENT_SANDBOX_WARMPOOL, default "deer-flow-warmpool") in

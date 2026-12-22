@@ -24,12 +24,13 @@ contract can be exercised end to end. Requires:
   3. A deer-flow checkout with the harness installed:
        git clone https://github.com/bytedance/deer-flow.git
        cd deer-flow/backend && uv sync --all-packages
-  4. The Python SDK (with gRPC for sandboxd) in the same env:
-       uv pip install "k8s-agent-sandbox[grpc]"
+  4. This package (pulls in the Python SDK with gRPC) in the same env, from
+     deer-flow/backend:
+       uv pip install /path/to/agent-sandbox/clients/integrations/deer-flow
 
 Run from this directory:
 
-    uv run --project /path/to/deer-flow/backend python main.py
+    uv run --no-sync --project /path/to/deer-flow/backend python main.py
 
 Environment:
     AGENT_SANDBOX_NAMESPACE  Namespace of the template/warmpool. Default "default".
@@ -60,7 +61,7 @@ FIB_EXPECTED = "[0, 1, 1, 2, 3, 5, 8, 13, 21, 34]"
 # DeerFlow's config schema owns the keys below.
 CONFIG_TEMPLATE = """\
 sandbox:
-  use: agent_sandbox_provider.provider:AgentSandboxProvider
+  use: deer_flow_k8s_agent_sandbox.provider:AgentSandboxProvider
   image: python:3.11
   ready_timeout: 300
   sandbox_timeout: 600
@@ -115,7 +116,7 @@ def main() -> None:
         # The provider reads this when it is constructed, below.
         os.environ["DEER_FLOW_CONFIG_PATH"] = str(config_path)
         # Import only after DEER_FLOW_CONFIG_PATH is set.
-        from agent_sandbox_provider.provider import AgentSandboxProvider
+        from deer_flow_k8s_agent_sandbox.provider import AgentSandboxProvider
 
         print(f"[config] DeerFlow config: {config_path}")
         print(f"[config] namespace={os.getenv('AGENT_SANDBOX_NAMESPACE', 'default')} "
@@ -143,10 +144,11 @@ def main() -> None:
     example_dir = Path(__file__).resolve().parent
     print(f"\nDeerFlow config used for this run:\n\n{CONFIG_TEMPLATE}")
     print("Run a DeerFlow agent turn whose tools execute in the sandbox:")
-    print(f"save the config above as {example_dir}/deer-flow-sandbox.yaml, then")
+    print("add it to a deer-flow config with models and tools, save that as")
+    print(f"{example_dir}/deer-flow-sandbox.yaml, then")
     print(f"  cd {example_dir}")
-    print("  PYTHONPATH=$PWD DEER_FLOW_CONFIG_PATH=$PWD/deer-flow-sandbox.yaml \\")
-    print("    uv run --project /path/to/deer-flow/backend \\")
+    print("  DEER_FLOW_CONFIG_PATH=$PWD/deer-flow-sandbox.yaml \\")
+    print("    uv run --no-sync --project /path/to/deer-flow/backend \\")
     print("    deerflow --print \"Run python3 -c 'print(2 ** 16)' and report the output\"")
 
 

@@ -24,7 +24,7 @@ Repository = "https://github.com/kubernetes-sigs/agent-sandbox"
 Documentation = "https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/integrations/deer-flow"
 
 [tool.setuptools.packages.find]
-include = ["agent_sandbox_provider*"]
+include = ["deer_flow_k8s_agent_sandbox*"]
 exclude = ["tests*"]
 
 [tool.setuptools.exclude-package-data]

@@ -22,11 +22,11 @@ daemon.
 
 ## Files
 
-- [agent_sandbox_provider/provider.py](./agent_sandbox_provider/provider.py) —
+- [deer_flow_k8s_agent_sandbox/provider.py](./deer_flow_k8s_agent_sandbox/provider.py) —
   `AgentSandboxProvider` (DeerFlow `SandboxProvider`) and `AgentSandbox`
   (DeerFlow `Sandbox` tool surface) built on the
   [`k8s-agent-sandbox`](../../python/agentic-sandbox-client/) SDK.
-- [agent_sandbox_provider/parsing.py](./agent_sandbox_provider/parsing.py) +
+- [deer_flow_k8s_agent_sandbox/parsing.py](./deer_flow_k8s_agent_sandbox/parsing.py) +
   [tests/unit/test_parsing.py](./tests/unit/test_parsing.py) — cluster-free parsing helpers
   (path translation, line windows, `find`/`grep` output) and their unit tests.
 - [sandbox-template.yaml](./sandbox-template.yaml) — `SandboxTemplate`:
@@ -42,7 +42,7 @@ daemon.
 ## Prerequisites
 
 1. A cluster with the agent-sandbox controller **and extension controllers**
-   (the example uses `SandboxTemplate`/`SandboxWarmPool`/`SandboxClaim`):
+   (this integration uses `SandboxTemplate`/`SandboxWarmPool`/`SandboxClaim`):
 
    ```bash
    EXTENSIONS=true make deploy-kind
@@ -74,10 +74,11 @@ daemon.
 
 ## Run the model-free demo
 
-From this directory (no model or API key needed):
+From this directory (no model or API key needed; `--no-sync` stops `uv run`
+from downgrading the protobuf version that the SDK needs):
 
 ```bash
-uv run --project /path/to/deer-flow/backend python main.py
+uv run --no-sync --project /path/to/deer-flow/backend python main.py
 ```
 
 It acquires a sandbox, exercises `execute_command`, `write_file`, `read_file`,
@@ -87,16 +88,16 @@ destroys the claim. Optional env: `AGENT_SANDBOX_NAMESPACE` (default
 
 ## Run a real DeerFlow agent turn
 
-Save the config below to a file (e.g. `deer-flow-sandbox.yaml` in this
-example's directory) and select it with `DEER_FLOW_CONFIG_PATH` — otherwise
-DeerFlow loads its own default config and never reaches
-`AgentSandboxProvider`. Put this directory on `PYTHONPATH` so
-`agent_sandbox_provider` is importable, and run the CLI through deer-flow's
-uv environment (`uv sync` does not put `deerflow` on the shell's `PATH`):
+Put the `sandbox` section below in a deer-flow config that also defines your
+`models` and `tools`, save it as `deer-flow-sandbox.yaml` in this directory,
+and select it with `DEER_FLOW_CONFIG_PATH`. Otherwise DeerFlow loads its own
+default config and never reaches `AgentSandboxProvider`. Run the CLI through
+deer-flow's uv environment (`uv sync` does not put `deerflow` on the shell's
+`PATH`):
 
 ```yaml
 sandbox:
-  use: agent_sandbox_provider.provider:AgentSandboxProvider
+  use: deer_flow_k8s_agent_sandbox.provider:AgentSandboxProvider
   image: python:3.11
   ready_timeout: 300
   sandbox_timeout: 600
@@ -105,8 +106,8 @@ sandbox:
 
 ```bash
 cd /path/to/agent-sandbox/clients/integrations/deer-flow
-PYTHONPATH=$PWD DEER_FLOW_CONFIG_PATH=$PWD/deer-flow-sandbox.yaml \
-  uv run --project /path/to/deer-flow/backend \
+DEER_FLOW_CONFIG_PATH=$PWD/deer-flow-sandbox.yaml \
+  uv run --no-sync --project /path/to/deer-flow/backend \
   deerflow --print "Run python3 -c 'print(2 ** 16)' and report the output"
 ```
 

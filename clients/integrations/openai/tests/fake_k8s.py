@@ -54,10 +54,15 @@ class FakeCommands:
     def __init__(self, sandbox: "FakeAsyncSandbox") -> None:
         self._sandbox = sandbox
 
-    async def run(self, command: str, timeout: int = 60) -> ExecutionResult:
+    async def run(
+        self, command: str, timeout: int = 60, command_timeout: float | None = None
+    ) -> ExecutionResult:
         self._sandbox.assert_live()
         self._sandbox.commands_run.append(command)
         self._sandbox.commands_timeouts.append(timeout)
+        self._sandbox.commands_command_timeouts.append(command_timeout)
+        if self._sandbox.fail_commands_with is not None:
+            raise self._sandbox.fail_commands_with
 
         if self._sandbox.fail_commands_matching is not None and (
             self._sandbox.fail_commands_matching in command
@@ -76,11 +81,15 @@ class FakeCommands:
             env={**os.environ, "HOME": str(self._sandbox.home)},
         )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=command_timeout or timeout
+            )
         except (asyncio.TimeoutError, TimeoutError):
             proc.kill()
             await proc.wait()
-            raise
+            if command_timeout is None:
+                raise
+            return ExecutionResult(exit_code=124, timed_out=True)
 
         return ExecutionResult(
             stdout=stdout.decode("utf-8", errors="replace"),
@@ -136,6 +145,8 @@ class FakeAsyncSandbox:
 
         self.commands_run: list[str] = []
         self.commands_timeouts: list[int] = []
+        self.commands_command_timeouts: list[float | None] = []
+        self.fail_commands_with: Exception | None = None
         self.files_read: list[str] = []
         self.files_written: list[str] = []
 

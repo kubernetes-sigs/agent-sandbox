@@ -108,6 +108,7 @@ async def test_unbounded_timeout_becomes_the_configured_default(
         await session.exec("true", timeout=None)
 
         assert sandbox.commands_timeouts == [42]
+        assert sandbox.commands_command_timeouts[-1] == 42
 
     await client.delete(session)
 
@@ -290,7 +291,7 @@ async def test_timeout_error_reports_the_requested_budget(
     await client.delete(session)
 
 
-async def test_timeout_error_marks_the_budget_as_client_side(
+async def test_timeout_error_marks_the_budget_as_server_side(
     client: K8sSandboxClient, workspace: Path
 ) -> None:
     """The error records which side enforced the budget."""
@@ -303,7 +304,26 @@ async def test_timeout_error_marks_the_budget_as_client_side(
         with pytest.raises(ExecTimeoutError) as excinfo:
             await session.exec("sleep 5", timeout=1)
 
+        assert excinfo.value.context["enforced_by"] == "server"
+
+    await client.delete(session)
+
+
+async def test_timeout_error_without_a_result_is_marked_client_side(
+    client: K8sSandboxClient, fake_client: FakeAsyncSandboxClient, workspace: Path
+) -> None:
+    session = await client.create(
+        manifest=Manifest(root=str(workspace)), options=make_options()
+    )
+
+    async with session:
+        sandbox = await fake_client.get_sandbox(session.state.claim_name, namespace=NAMESPACE)
+        sandbox.fail_commands_with = TimeoutError("no response")
+        with pytest.raises(ExecTimeoutError) as excinfo:
+            await session.exec("true", timeout=1)
+
         assert excinfo.value.context["enforced_by"] == "client"
+        sandbox.fail_commands_with = None
 
     await client.delete(session)
 

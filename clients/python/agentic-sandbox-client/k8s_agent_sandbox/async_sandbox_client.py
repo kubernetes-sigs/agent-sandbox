@@ -179,8 +179,8 @@ class AsyncSandboxClient(Generic[T]):
             wait_for_termination: If True, deleting a sandbox waits until its claim
                 is gone: delete_sandbox(), delete_all(), async context-manager exit
                 and every handle's terminate() use a foreground delete and wait.
-                atexit cleanup does not wait. Only tracked sandboxes wait: an
-                untracked delete_sandbox() and pending-claim cleanup do not.
+                atexit cleanup does not wait, and neither do an untracked
+                delete_sandbox() and pending-claim cleanup.
                 Claims named through create_sandbox() are closed locally on
                 exit, not deleted. If a claim outlasts the timeout,
                 terminate() and delete_sandbox() raise ``TimeoutError``, while

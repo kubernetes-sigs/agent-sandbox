@@ -101,6 +101,7 @@ class Sandbox:
         # Internal state tracking
         self._lifecycle_uid: str | None = None
         self._claim_uid_to_delete: str | None = None
+        self._claim_uid_lock = Lock()
         self._wait_for_termination = wait_for_termination
         self._termination_timeout = termination_timeout
         self._lifecycle_lock = Lock()
@@ -357,8 +358,11 @@ class Sandbox:
             deadline = time.monotonic() + timeout
             # Remember the UID so a retry after a timeout cannot delete a same-name replacement.
             if self._claim_uid_to_delete is None:
-                self._claim_uid_to_delete = self.k8s_helper.get_sandbox_claim_uid(
-                    self.claim_name, self.namespace, timeout)
+                uid = self.k8s_helper.get_sandbox_claim_uid(self.claim_name, self.namespace, timeout)
+                # An overlapping terminate() may have pinned the UID first.
+                with self._claim_uid_lock:
+                    if self._claim_uid_to_delete is None:
+                        self._claim_uid_to_delete = uid
             if self._claim_uid_to_delete is not None:
                 self.k8s_helper.delete_sandbox_claim_and_wait(
                     self.claim_name, self.namespace, max(deadline - time.monotonic(), 0),

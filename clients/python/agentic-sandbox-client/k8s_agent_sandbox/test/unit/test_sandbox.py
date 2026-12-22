@@ -598,6 +598,22 @@ class TestSandboxTerminateIdempotent(unittest.TestCase):
         self.assertEqual(
             [c.args[3] for c in helper.delete_sandbox_claim_and_wait.call_args_list], ["u1", "u1"])
 
+    def test_overlapping_terminates_keep_the_first_claim_uid(self):
+        sandbox, helper = self._build_sandbox(wait_for_termination=True, termination_timeout=10)
+        helper.delete_sandbox_claim_and_wait.side_effect = [TimeoutError("still there"), None]
+
+        def get_uid_while_another_terminate_runs(*_):
+            helper.get_sandbox_claim_uid.side_effect = ["u1"]
+            with self.assertRaises(TimeoutError):
+                sandbox.terminate()
+            return "u2"
+
+        helper.get_sandbox_claim_uid.side_effect = get_uid_while_another_terminate_runs
+        sandbox.terminate()
+
+        self.assertEqual(
+            [c.args[3] for c in helper.delete_sandbox_claim_and_wait.call_args_list], ["u1", "u1"])
+
     def test_terminate_retry_without_wait_keeps_the_first_claim_uid(self):
         sandbox, helper = self._build_sandbox(wait_for_termination=True, termination_timeout=10)
         helper.get_sandbox_claim_uid.return_value = "u1"

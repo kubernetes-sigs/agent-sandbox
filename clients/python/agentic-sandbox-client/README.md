@@ -902,9 +902,8 @@ client = SandboxClient(wait_for_termination=True, termination_timeout=60)
 ```
 
 Every `terminate()` then deletes the claim in the foreground and waits, as do
-`delete_sandbox()`, `delete_all()` and context-manager exit. Only tracked
-sandboxes wait: an untracked `delete_sandbox()` and pending-claim cleanup do
-not. This needs `get` on SandboxClaims. On timeout `terminate()` raises `TimeoutError` and keeps the
+`delete_sandbox()`, `delete_all()` and context-manager exit. An untracked
+`delete_sandbox()` and pending-claim cleanup do not wait. This needs `get` on SandboxClaims. On timeout `terminate()` raises `TimeoutError` and keeps the
 handle, so you can call it again. `AsyncSandbox` works the same with `await`.
 Async atexit cleanup does not wait.
 

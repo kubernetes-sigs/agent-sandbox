@@ -1481,6 +1481,7 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 		return pickByNodeSpread(keys)
 	}
 
+	retriedSamples := make(map[string]bool)
 	for {
 		uncachedSamples = nil
 		adoptedKey, ok := r.WarmSandboxQueue.GetWithStrategy(namespacedWarmPoolName, pickSmart)
@@ -1497,9 +1498,31 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 						}
 						continue
 					}
+					if isAdoptable(sample) != nil || getWarmPoolName(sample) != claim.Spec.WarmPoolRef.Name {
+						r.WarmSandboxQueue.RemoveItem(namespacedWarmPoolName, sampleKey)
+						continue
+					}
+					fetchedHash := sandboxQueueTemplateHash(sample)
+					if fetchedHash != sampleHash {
+						// Representative's blueprint changed between queue enqueue
+						// and Get; never cache its verdict under the old sampleHash.
+						refreshed := sandboxKeyFromSandbox(sample)
+						if refreshed.NodeName == "" && sampleKey.NodeName != "" {
+							refreshed.NodeName = sampleKey.NodeName
+						}
+						// Guard against stale-cache Get (older RV than queue entry)
+						// or repeated mismatch on the same sample causing a loop.
+						if fetchedHash == "" || refreshed.ResourceVersion < sampleKey.ResourceVersion || retriedSamples[sampleKey.Name] {
+							localVerdicts[sampleHash] = false
+							continue
+						}
+						retriedSamples[sampleKey.Name] = true
+						r.WarmSandboxQueue.Add(namespacedWarmPoolName, refreshed)
+						continue
+					}
 					fresh := compareSandboxBlueprint(tmpl, &sample.Spec.SandboxBlueprint)
-					localVerdicts[sampleHash] = fresh
-					r.templateFreshness.store(tmpl, sampleHash, fresh)
+					localVerdicts[fetchedHash] = fresh
+					r.templateFreshness.store(tmpl, fetchedHash, fresh)
 				}
 				continue
 			}

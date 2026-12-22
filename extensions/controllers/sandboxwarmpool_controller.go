@@ -112,6 +112,7 @@ const (
 	// Event reasons surfaced on the SandboxWarmPool when the pool cannot make
 	// progress toward spec.replicas (and when progress resumes).
 	reasonSandboxTemplateError   = "SandboxTemplateError"
+	reasonInvalidRollingUpdate   = "InvalidRollingUpdate"
 	reasonWarmPoolNotProgressing = "WarmPoolNotProgressing"
 	reasonWarmPoolProgressing    = "WarmPoolProgressing"
 )
@@ -748,17 +749,28 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 
 	maxTotal := desiredReplicas
 	minAvailable := desiredReplicas
+	var boundsErr error
 	if isRollingUpdate {
-		maxSurge, maxUnavailable := resolveRollingUpdateBounds(warmPool, desiredReplicas)
-		minAvailable = desiredReplicas - maxUnavailable
-		// Retain maxTotal = desired + maxSurge while stale members remain or
-		// during transient (non-NotFound) template resolution errors so
-		// in-flight surge members are not deleted and recreated when a
-		// template fetch blips mid-rollout. When the template is NotFound
-		// (deleted), allow genuine scale-downs all the way to desiredReplicas
-		// while still preserving minAvailable via the conservative fallback.
-		if isRollingOut || (tmplErr != nil && !k8serrors.IsNotFound(tmplErr)) {
-			maxTotal = desiredReplicas + maxSurge
+		var maxSurge, maxUnavailable int32
+		maxSurge, maxUnavailable, boundsErr = resolveRollingUpdateBounds(warmPool, desiredReplicas)
+		if boundsErr != nil {
+			logger.Error(boundsErr, "Invalid rollingUpdate configuration; pausing rolling update")
+			isRollingUpdate = false
+			isRollingOut = false
+			// Preserve existing members rather than substituting bounds or
+			// deleting in-flight surge while rollingUpdate parameters are invalid.
+			maxTotal = max(desiredReplicas, currentReplicas)
+		} else {
+			minAvailable = desiredReplicas - maxUnavailable
+			// Retain maxTotal = desired + maxSurge while stale members remain or
+			// during transient (non-NotFound) template resolution errors so
+			// in-flight surge members are not deleted and recreated when a
+			// template fetch blips mid-rollout. When the template is NotFound
+			// (deleted), allow genuine scale-downs all the way to desiredReplicas
+			// while still preserving minAvailable via the conservative fallback.
+			if isRollingOut || (tmplErr != nil && !k8serrors.IsNotFound(tmplErr)) {
+				maxTotal = desiredReplicas + maxSurge
+			}
 		}
 	}
 
@@ -1049,6 +1061,11 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	} else {
 		r.setNotProgressing(warmPool, poolKey, reasonSandboxTemplateError, "", "")
 	}
+	if boundsErr != nil {
+		r.setNotProgressing(warmPool, poolKey, reasonInvalidRollingUpdate, "Reconciling", boundsErr.Error())
+	} else {
+		r.setNotProgressing(warmPool, poolKey, reasonInvalidRollingUpdate, "", "")
+	}
 	cause, message := notProgressingSignal(unschedulableReplicas, gatedReplicas, desiredReplicas, graceWindow)
 	r.setNotProgressing(warmPool, poolKey, reasonWarmPoolNotProgressing, cause, message)
 	if cause != "" {
@@ -1228,9 +1245,9 @@ func resolveUpdateStrategy(warmPool *extensionsv1beta1.SandboxWarmPool) extensio
 // up; maxUnavailable rounds down). If both resolve to 0 for a positive desired
 // replica count (for example, maxSurge: 0 with a small maxUnavailable percentage
 // on a small pool), maxUnavailable is clamped to 1 to prevent rollout deadlock.
-func resolveRollingUpdateBounds(warmPool *extensionsv1beta1.SandboxWarmPool, desired int32) (maxSurge, maxUnavailable int32) {
+func resolveRollingUpdateBounds(warmPool *extensionsv1beta1.SandboxWarmPool, desired int32) (maxSurge, maxUnavailable int32, err error) {
 	if desired <= 0 {
-		return 0, 0
+		return 0, 0, nil
 	}
 	surgeParam := &defaultRollingUpdateMaxSurge
 	unavailParam := &defaultRollingUpdateMaxUnavailable
@@ -1244,12 +1261,18 @@ func resolveRollingUpdateBounds(warmPool *extensionsv1beta1.SandboxWarmPool, des
 	}
 
 	surgeVal, err := intstr.GetScaledValueFromIntOrPercent(surgeParam, int(desired), true)
-	if err != nil || surgeVal < 0 {
-		surgeVal = 0
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid rollingUpdate.maxSurge %q: %w", surgeParam.String(), err)
+	}
+	if surgeVal < 0 {
+		return 0, 0, fmt.Errorf("invalid rollingUpdate.maxSurge %q: must be non-negative", surgeParam.String())
 	}
 	unavailVal, err := intstr.GetScaledValueFromIntOrPercent(unavailParam, int(desired), false)
-	if err != nil || unavailVal < 0 {
-		unavailVal = 0
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid rollingUpdate.maxUnavailable %q: %w", unavailParam.String(), err)
+	}
+	if unavailVal < 0 {
+		return 0, 0, fmt.Errorf("invalid rollingUpdate.maxUnavailable %q: must be non-negative", unavailParam.String())
 	}
 
 	maxSurge = int32(min(surgeVal, math.MaxInt32-int(desired)))
@@ -1257,7 +1280,7 @@ func resolveRollingUpdateBounds(warmPool *extensionsv1beta1.SandboxWarmPool, des
 	if maxSurge == 0 && maxUnavailable == 0 {
 		maxUnavailable = 1
 	}
-	return maxSurge, maxUnavailable
+	return maxSurge, maxUnavailable, nil
 }
 
 // minReadyDurationForPool returns the configured spec.minReadySeconds as a
@@ -1808,8 +1831,6 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
 	currentSandboxBlueprintHash string,
 	vettedHashes map[string]bool,
 ) bool {
-	sandboxHash := sandbox.Labels[sandboxv1beta1.SandboxTemplateHashLabel]
-
 	// If the templateRefHash doesn't match, it's stale.
 	if sandbox.Labels[sandboxTemplateRefHash] != SandboxTemplateRefHash(template.Name) {
 		return true
@@ -1823,11 +1844,6 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
 		return !compareSandboxBlueprint(template, &sandbox.Spec.SandboxBlueprint)
 	}
 
-	// If hashes match, it's fresh.
-	if sandboxHash != "" && sandboxHash == currentSandboxBlueprintHash {
-		return false
-	}
-
 	// If currentSandboxBlueprintHash is empty, it means we failed to compute it.
 	// In this case, we should log an error and treat it as NOT stale to avoid
 	// mass-deleting existing sandboxes due to a marshal failure.
@@ -1836,12 +1852,12 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
 		return false
 	}
 
-	// Check if we've already evaluated this sandbox's effective semantic blueprint.
-	// Keying vettedHashes on the live semantic blueprint hash (which reflects
-	// post-ApplySandboxSecureDefaults fields such as DNS settings) rather than
-	// the raw SandboxTemplateHashLabel guarantees order-independent verdicts
-	// even when two members share a raw hash label but differ semantically
-	// (e.g., after toggling spec.networkPolicy followed by a metadata edit).
+	// Evaluate staleness against the sandbox's live effective semantic blueprint
+	// (which reflects post-ApplySandboxSecureDefaults fields such as DNS
+	// settings, even when the raw SandboxTemplateHashLabel did not change — e.g.,
+	// toggling spec.networkPolicy between nil and {}). Keying vettedHashes on the
+	// semantic blueprint hash keeps compareSandboxBlueprint O(unique blueprints)
+	// and guarantees order-independent verdicts across all members.
 	semanticHash, semanticHashErr := computeSemanticBlueprintHash(&sandbox.Spec.SandboxBlueprint)
 	if semanticHashErr == nil && semanticHash != "" {
 		if isStale, found := vettedHashes[semanticHash]; found {

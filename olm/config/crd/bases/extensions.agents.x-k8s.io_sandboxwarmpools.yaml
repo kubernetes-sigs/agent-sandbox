@@ -73,8 +73,8 @@ spec:
                         x-kubernetes-int-or-string: true
                         x-kubernetes-validations:
                         - message: maxSurge must be a non-negative integer or a non-negative
-                            percentage
-                          rule: 'type(self) == int ? self >= 0 : self.matches(''^(0|[1-9][0-9]*)%$'')'
+                            percentage up to 999999999%
+                          rule: 'type(self) == int ? self >= 0 : self.matches(''^(0|[1-9][0-9]{0,8})%$'')'
                       maxUnavailable:
                         anyOf:
                         - type: integer

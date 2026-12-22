@@ -217,7 +217,10 @@ func TestWarmPoolRollingUpdate(t *testing.T) {
 	require.NoError(t, tc.Update(t.Context(), template))
 
 	// Poll until all 2 members are updated and Ready, verifying readyReplicas
-	// never drops below spec.replicas while maxUnavailable is 0.
+	// never drops below spec.replicas while maxUnavailable is 0. Because status
+	// counts already equal 2 before the template edit (and template edits do not
+	// bump pool generation), also verify both active pool members actually carry
+	// TEST_ENV=updated and are Ready before succeeding.
 	require.Eventually(t, func() bool {
 		wp := &extensionsv1beta1.SandboxWarmPool{}
 		if err := tc.Get(t.Context(), sandboxWarmpoolID, wp); err != nil {
@@ -225,9 +228,45 @@ func TestWarmPoolRollingUpdate(t *testing.T) {
 		}
 		require.GreaterOrEqual(t, wp.Status.ReadyReplicas, replicas,
 			"readyReplicas must not drop below spec.replicas during RollingUpdate with maxUnavailable=0")
-		return wp.Status.Replicas == replicas &&
-			wp.Status.ReadyReplicas == replicas &&
-			wp.Status.UpdatedReplicas != nil && *wp.Status.UpdatedReplicas == replicas &&
-			wp.Status.UpdatedReadyReplicas != nil && *wp.Status.UpdatedReadyReplicas == replicas
+		if wp.Status.Replicas != replicas ||
+			wp.Status.ReadyReplicas != replicas ||
+			wp.Status.UpdatedReplicas == nil || *wp.Status.UpdatedReplicas != replicas ||
+			wp.Status.UpdatedReadyReplicas == nil || *wp.Status.UpdatedReadyReplicas != replicas {
+			return false
+		}
+
+		sandboxList := &sandboxv1beta1.SandboxList{}
+		if err := tc.List(t.Context(), sandboxList, client.InNamespace(ns.Name)); err != nil {
+			return false
+		}
+		updatedReady := int32(0)
+		activeCount := int32(0)
+		for i := range sandboxList.Items {
+			sb := &sandboxList.Items[i]
+			if !sb.DeletionTimestamp.IsZero() || !metav1.IsControlledBy(sb, wp) {
+				continue
+			}
+			activeCount++
+			hasUpdatedEnv := false
+			if len(sb.Spec.PodTemplate.Spec.Containers) > 0 {
+				for _, env := range sb.Spec.PodTemplate.Spec.Containers[0].Env {
+					if env.Name == "TEST_ENV" && env.Value == "updated" {
+						hasUpdatedEnv = true
+						break
+					}
+				}
+			}
+			isReady := false
+			for _, cond := range sb.Status.Conditions {
+				if cond.Type == string(sandboxv1beta1.SandboxConditionReady) && cond.Status == metav1.ConditionTrue {
+					isReady = true
+					break
+				}
+			}
+			if hasUpdatedEnv && isReady {
+				updatedReady++
+			}
+		}
+		return activeCount == replicas && updatedReady == replicas
 	}, 2*time.Minute, defaultPollingInterval, "expected RollingUpdate to converge to 2 updated Ready sandboxes")
 }

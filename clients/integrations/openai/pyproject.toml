@@ -8,7 +8,7 @@ license = { text = "Apache-2.0" }
 dependencies = [
     # The sandbox API is beta; pin to the minor we were built against.
     "openai-agents>=0.19,<0.20",
-    "k8s-agent-sandbox[async]>=1.0.0,<2.0",
+    "k8s-agent-sandbox[async]>=1.0.6,<2.0",
 ]
 
 [project.optional-dependencies]

@@ -535,7 +535,7 @@ describe("SandboxClient (registry)", () => {
       const client = new SandboxClient();
       await client.createSandbox("tpl", "default", {
         labels: { team: "infra" },
-        podLabels: { "sandbox.users.io/session": "abc" },
+        podLabels: { "sandbox-users.example.io/session": "abc" },
         podAnnotations: { note: "hello" },
       });
 
@@ -544,7 +544,7 @@ describe("SandboxClient (registry)", () => {
       expect(createArgs.body.spec).toEqual({
         warmPoolRef: { name: "tpl" },
         additionalPodMetadata: {
-          labels: { "sandbox.users.io/session": "abc" },
+          labels: { "sandbox-users.example.io/session": "abc" },
           annotations: { note: "hello" },
         },
       });
@@ -585,6 +585,20 @@ describe("SandboxClient (registry)", () => {
 
       const createArgs = mockCreateNamespacedCustomObject.mock.calls[0][0];
       expect(createArgs.body.spec).toEqual({ warmPoolRef: { name: "tpl" } });
+    });
+
+    it.each([
+      ["labels", "team-.example/app"],
+      ["podLabels", "team.-example/app"],
+    ])("rejects %s with a malformed DNS label prefix %s", async (field, key) => {
+      mockSandboxReadyFlow("sandbox-invalid-label-prefix");
+
+      await expect(
+        new SandboxClient().createSandbox("tpl", "default", {
+          [field]: { [key]: "example" },
+        }),
+      ).rejects.toThrow("must be a valid DNS subdomain");
+      expect(mockCreateNamespacedCustomObject).not.toHaveBeenCalled();
     });
 
     it("rejects invalid pod labels before provisioning", async () => {

@@ -70,7 +70,6 @@ import type {
 // Kubernetes label validation constraints
 // https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#syntax-and-character-set
 const LABEL_NAME_RE = /^[A-Za-z0-9][-A-Za-z0-9_.]*[A-Za-z0-9]$|^[A-Za-z0-9]$/;
-const LABEL_PREFIX_RE = /^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$/;
 const LABEL_NAME_MAX_LENGTH = 63;
 const LABEL_PREFIX_MAX_LENGTH = 253;
 
@@ -107,12 +106,7 @@ function validateLabels(labels: Record<string, string>): void {
           `Label key prefix '${prefix}' is invalid or exceeds ${LABEL_PREFIX_MAX_LENGTH} characters.`,
         );
       }
-      if (!LABEL_PREFIX_RE.test(prefix)) {
-        throw new SandboxError(
-          `Label key prefix '${prefix}' must be a valid DNS subdomain.`,
-        );
-      }
-      if (prefix.includes("..")) {
+      if (!isValidDNSSubdomain(prefix)) {
         throw new SandboxError(
           `Label key prefix '${prefix}' must be a valid DNS subdomain.`,
         );

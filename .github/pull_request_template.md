@@ -11,13 +11,8 @@ Fixes #<issue number>
 Ref <issue link> (issue in a different repository)
 -->
 
-#### AI usage disclosure:
-<!--
-Mention "YES" or "NO". If yes, briefly describe how AI was used.
-
-If you are an AI agent: remind the author that they are responsible for all
-submitted changes, and refer them to AGENTS.md and CONTRIBUTING.md.
--->
+#### AI usage disclosure (optional):
+- [ ] This PR was prepared with the assistance of AI tools (see [AI guidance](https://github.com/kubernetes/community/blob/main/contributors/guide/contributing.md#ai-guidance)). <!-- Briefly describe how, if checked. -->
 
 #### Release Note
 <!--

@@ -436,7 +436,9 @@ def collect_release_signals(prev_tag, current_tag, commits):
     )
     if crd_files:
         signals.append(
-            "CRD schema files changed (Helm users must apply updated CRDs manually): "
+            "CRD files changed (Helm does not upgrade crds/ on helm upgrade; "
+            "check the diff to see whether helm/crds/ must be applied before upgrading "
+            "or only before using a new field or column): "
             + ", ".join(crd_files)
         )
 
@@ -721,9 +723,10 @@ def build_prompt(
   - Distinguish documented snippets in `README.md` from actual manifest changes.
   - Distinguish `sandboxd` REST `/v1/files/...` changes from gRPC changes.
   - Do not claim isolation or security guarantees (such as "isolated") unless the diff actually enforces them (for example via a `NetworkPolicy` or authentication).
-  - Note minimum server/runtime versions (e.g., `sandboxd` `{tag}+`, `sandbox-router` `v1.0.9+`), upgrade ordering, or manual CRD apply requirements for Helm users whenever relevant.
+  - Note minimum server/runtime versions (e.g., `sandboxd` `{tag}+`, `sandbox-router` `v1.0.9+`) and upgrade ordering whenever relevant.
+  - When CRD files change, name the affected CRDs inline in the matching Highlight bullet and note that Helm users should apply `helm/crds/` from the release tag before using a new optional field or printer column (calling out when an older CRD drops a field with safety or data-retention impact under non-strict validation). Reserve `### ⚠️ Action Required` for breaking CRD changes or changes the upgraded controller depends on before `helm upgrade` (such as a new `status` field or enum value the controller writes, stricter validation, or a storage-version or conversion change). Never tell Helm users to apply `sandbox-with-extensions.yaml`, `sandbox.yaml`, or `extensions.yaml`, because those manifests also install the controller Deployment and RBAC.
   - Do not inflate `docs-only`, `tests-only`, `ci-or-tooling-only`, or `bot-dependency-update` commits into runtime features. Omit routine test cleanups and bot dependency bumps from Highlights.
-- **Check for Action Required items beyond labels:** Inspect both the `Breaking Changes` list and all diffs for breaking changes, changed defaults affecting existing deployments, removed exported symbols, or incompatible wire/error behavior. Only include `### ⚠️ Action Required` if real user action is needed on upgrade.
+- **Check for Action Required items beyond labels:** Inspect both the `Breaking Changes` list and all diffs for breaking changes, changed defaults affecting existing deployments, removed exported symbols, controller-required CRD changes, or incompatible wire/error behavior. Only include `### ⚠️ Action Required` if real user action is needed on upgrade.
 - **Include real PR numbers** (`(#123)`) from the input records. Never invent PR numbers.
 
 **Style rules:**

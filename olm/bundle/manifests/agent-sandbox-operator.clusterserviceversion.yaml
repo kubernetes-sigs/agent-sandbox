@@ -443,12 +443,14 @@ spec:
               topologySpreadConstraints:
               - labelSelector:
                   matchLabels:
+                    app.kubernetes.io/component: sandbox-router
                     app.kubernetes.io/name: sandbox-router
                 maxSkew: 1
                 topologyKey: topology.kubernetes.io/zone
                 whenUnsatisfiable: ScheduleAnyway
               - labelSelector:
                   matchLabels:
+                    app.kubernetes.io/component: sandbox-router
                     app.kubernetes.io/name: sandbox-router
                 maxSkew: 1
                 topologyKey: kubernetes.io/hostname

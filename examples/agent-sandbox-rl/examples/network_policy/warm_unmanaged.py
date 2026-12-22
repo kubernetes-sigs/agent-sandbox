@@ -72,7 +72,7 @@ def report(fleet: SandboxFleet, namespace: str) -> dict:
   mine = {t["metadata"]["name"] for t in templates}
   template_owned = [
       p.metadata.name for p in policies
-      if any(o.kind == "SandboxTemplate" for o in (p.metadata.owner_references or []))]
+      if "agents.x-k8s.io/sandbox-template-ref" in (p.metadata.annotations or {})]
   return {
       "run_id": fleet.run_id,
       "templates": [{"name": t["metadata"]["name"],

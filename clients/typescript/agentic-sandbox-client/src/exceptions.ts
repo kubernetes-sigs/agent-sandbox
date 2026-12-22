@@ -78,7 +78,8 @@ export class SandboxTemplateNotFoundError extends SandboxError {}
 export class SandboxWarmPoolNotFoundError extends SandboxError {}
 
 /**
- * Raised when the SandboxClaim reported a terminal Ready=False reason.
+ * Raised when the SandboxClaim or its Sandbox reports a terminal Ready=False
+ * reason.
  *
  * The claim controller will not retry these (e.g. InvalidMetadata,
  * VolumeClaimTemplatesError, ClaimExpired); the claim cannot become ready

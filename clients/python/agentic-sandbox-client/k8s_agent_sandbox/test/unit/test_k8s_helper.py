@@ -855,15 +855,37 @@ class TestK8sHelperWatchResourceVersion(unittest.TestCase):
     to establish initial state on every wait."""
 
     @patch("k8s_agent_sandbox.k8s_helper.watch.Watch")
+    def test_sandbox_wait_fails_on_current_pod_failure(
+        self, mock_watch_class, mock_config, mock_api_cls, mock_core_cls
+    ):
+        def events():
+            for generation, message in [(1, "old pod"), (2, "new pod")]:
+                yield {"type": "MODIFIED", "object": {
+                    "metadata": {"generation": 2},
+                    "status": {"conditions": [{
+                        "type": "Ready", "status": "False", "reason": "PodFailed",
+                        "observedGeneration": generation, "message": message,
+                    }]},
+                }}
+            self.fail("Kept watching after PodFailed")
+
+        mock_watch_class.return_value.stream.return_value = events()
+        with self.assertRaisesRegex(SandboxClaimFailedError, "PodFailed: new pod"):
+            K8sHelper().wait_for_sandbox_ready("test-sandbox", "default", timeout=5, min_generation=2)
+
+    @patch("k8s_agent_sandbox.k8s_helper.watch.Watch")
     def test_suspended_wait_skips_stale_generation(
         self, mock_watch_class, mock_config, mock_api_cls, mock_core_cls
     ):
         mock_watch_class.return_value.stream.return_value = [
-            {"type": "MODIFIED", "object": {"status": {
-                "conditions": [{"type": "Suspended", "status": "True", "observedGeneration": generation}],
+            {"type": "MODIFIED", "object": {"metadata": {"generation": 2}, "status": {
+                "conditions": [
+                    {"type": "Ready", "status": "False", "reason": reason, "observedGeneration": 2},
+                    {"type": "Suspended", "status": "True", "observedGeneration": generation},
+                ],
                 "podIPs": [f"10.0.0.{generation}"],
             }}}
-            for generation in (1, 2)
+            for generation, reason in [(1, "SandboxSuspended"), (2, "SandboxExpired")]
         ]
         helper = K8sHelper()
 

@@ -439,6 +439,25 @@ class TestAsyncK8sHelperWaitForSandboxReady(unittest.IsolatedAsyncioTestCase):
         self.helper._initialized = True
         self.helper.custom_objects_api = MagicMock()
 
+    @patch("k8s_agent_sandbox.async_k8s_helper.watch.Watch")
+    async def test_suspended_wait_fails_on_terminal_ready_reason(self, mock_watch_class):
+        async def events(*args, **kwargs):
+            for reason in ("SandboxSuspended", "InvalidConfiguration"):
+                yield {"type": "MODIFIED", "object": {
+                    "metadata": {"generation": 2},
+                    "status": {"conditions": [{
+                        "type": "Ready", "status": "False", "reason": reason, "observedGeneration": 2,
+                    }]},
+                }}
+            self.fail("Kept watching after InvalidConfiguration")
+
+        mock_watch_class.return_value.stream = events
+        mock_watch_class.return_value.close = AsyncMock()
+        with self.assertRaisesRegex(SandboxClaimFailedError, "InvalidConfiguration"):
+            await self.helper.wait_for_sandbox_ready(
+                "test-sandbox", "default", timeout=5, condition="Suspended", min_generation=2,
+            )
+
     async def test_suspended_wait_skips_stale_generation(self):
         async def _async_gen(*args, **kwargs):
             for generation in (1, 2):

@@ -90,8 +90,12 @@ const (
 //   - metadata.finalizers: never read on Pods by any controller in this repo
 //     (the sandboxes/finalizers RBAC is for the Sandbox CR itself, not Pods).
 //     Stripping is safe and saves a trivial amount of memory.
-//   - spec: the only spec field any controller reads is spec.nodeName
-//     (propagated to Sandbox status), so it is the only field preserved. The
+//   - spec: the only spec fields any controller reads are spec.nodeName
+//     (propagated to Sandbox status) and what decides whether an exited
+//     container will be restarted, for the crash-loop message:
+//     spec.restartPolicy and, for each init container and container, its
+//     name, restartPolicy and restartPolicyRules. Only those are preserved;
+//     each container is kept as a stub of those three fields. The
 //     pod spec the controller WRITES is built from the Sandbox's PodTemplate
 //     (reconcilePod's create path), never from the cached pod, and every pod write in this
 //     repo is a metadata-only merge patch diffed against the same transformed
@@ -109,8 +113,25 @@ func PodCacheTransform(obj any) (any, error) {
 	}
 	pod.ManagedFields = nil
 	pod.Finalizers = nil
-	pod.Spec = corev1.PodSpec{NodeName: pod.Spec.NodeName}
+	pod.Spec = corev1.PodSpec{
+		NodeName:       pod.Spec.NodeName,
+		RestartPolicy:  pod.Spec.RestartPolicy,
+		InitContainers: restartPolicyStubs(pod.Spec.InitContainers),
+		Containers:     restartPolicyStubs(pod.Spec.Containers),
+	}
 	return pod, nil
+}
+
+// restartPolicyStubs keeps only each container's name and restart settings.
+func restartPolicyStubs(containers []corev1.Container) []corev1.Container {
+	if containers == nil {
+		return nil
+	}
+	stubs := make([]corev1.Container, len(containers))
+	for i, c := range containers {
+		stubs[i] = corev1.Container{Name: c.Name, RestartPolicy: c.RestartPolicy, RestartPolicyRules: c.RestartPolicyRules}
+	}
+	return stubs
 }
 
 // resourceOwnership represents the ownership state of a Kubernetes resource relative to a Sandbox.
@@ -879,17 +900,44 @@ var startingWaitingReasons = map[string]bool{
 // podContainerIssue describes the first container of pod that cannot start, or
 // "" if there is none. Init containers come first because they gate the rest.
 func podContainerIssue(pod *corev1.Pod) string {
-	if issue := containerIssue("init container", pod.Status.InitContainerStatuses); issue != "" {
+	initContainerRestarts := func(name string, exitCode int32) bool {
+		c := findContainer(pod.Spec.InitContainers, name)
+		// A native sidecar is restarted after every exit.
+		if c != nil && c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			return true
+		}
+		// Any other init container runs to completion, so only a failed one
+		// can be restarted.
+		return exitCode != 0 && restartsAfterExit(pod.Spec.RestartPolicy, c, exitCode)
+	}
+	if issue := containerIssue("init container", pod.Status.InitContainerStatuses, initContainerRestarts); issue != "" {
 		return issue
 	}
-	return containerIssue("container", pod.Status.ContainerStatuses)
+	containerRestarts := func(name string, exitCode int32) bool {
+		return restartsAfterExit(pod.Spec.RestartPolicy, findContainer(pod.Spec.Containers, name), exitCode)
+	}
+	return containerIssue("container", pod.Status.ContainerStatuses, containerRestarts)
 }
 
 // containerIssue is built from stable fields only (name, reason, last exit
 // reason). Kubelet messages and the restart count change on every backoff and
-// would cost a status write each time.
-func containerIssue(kind string, statuses []corev1.ContainerStatus) string {
+// would cost a status write each time. restarts reports whether the kubelet
+// restarts the named container after an exit with the given code.
+func containerIssue(kind string, statuses []corev1.ContainerStatus, restarts func(name string, exitCode int32) bool) string {
 	for _, cs := range statuses {
+		// A container its startup probe keeps killing is running, not
+		// terminated or waiting, for almost all of each cycle. It gets the
+		// same message.
+		if restartedBeforeStarting(cs) {
+			return crashLoopIssue(kind, cs.Name, cs.LastTerminationState.Terminated.Reason)
+		}
+		// A crash-looping container spends most of each backoff in the
+		// terminated state, and is only reported as waiting/CrashLoopBackOff
+		// for part of it. Both states yield the same message, so the
+		// alternation costs no status writes.
+		if exit := restartingExit(cs, restarts); exit != nil {
+			return crashLoopIssue(kind, cs.Name, exit.Reason)
+		}
 		waiting := cs.State.Waiting
 		if waiting == nil || waiting.Reason == "" || startingWaitingReasons[waiting.Reason] {
 			continue
@@ -897,12 +945,140 @@ func containerIssue(kind string, statuses []corev1.ContainerStatus) string {
 		if waiting.Reason != "CrashLoopBackOff" {
 			return fmt.Sprintf("%s %q is waiting: %s", kind, cs.Name, waiting.Reason)
 		}
-		if last := cs.LastTerminationState.Terminated; last != nil && last.Reason != "" {
-			return fmt.Sprintf("%s %q is in CrashLoopBackOff (last exit: %s)", kind, cs.Name, last.Reason)
+		lastExit := ""
+		if last := cs.LastTerminationState.Terminated; last != nil {
+			lastExit = last.Reason
 		}
-		return fmt.Sprintf("%s %q is in CrashLoopBackOff", kind, cs.Name)
+		return crashLoopIssue(kind, cs.Name, lastExit)
 	}
 	return ""
+}
+
+// crashLoopBackOffResetPeriod is how long a container must run before the
+// kubelet resets its restart backoff (the documented default).
+const crashLoopBackOffResetPeriod = 10 * time.Minute
+
+// ranLongEnoughToResetBackoff reports a run long enough that the kubelet
+// reset the container's restart backoff when it ended. A container that
+// failed to start (StartError) reports StartedAt as the Unix epoch, so its run
+// length says nothing about a backoff reset.
+func ranLongEnoughToResetBackoff(terminated *corev1.ContainerStateTerminated) bool {
+	started := terminated.StartedAt
+	return started.Unix() > 0 && terminated.FinishedAt.Sub(started.Time) >= crashLoopBackOffResetPeriod
+}
+
+// restartingExit returns the current termination of a container that has
+// restarted before and that the kubelet will restart again, or nil. The first
+// exit is not reported: the kubelet restarts it without a backoff. Neither is
+// an exit after a run long enough to reset the backoff, which the kubelet
+// treats as a first exit again.
+func restartingExit(cs corev1.ContainerStatus, restarts func(name string, exitCode int32) bool) *corev1.ContainerStateTerminated {
+	terminated := cs.State.Terminated
+	if terminated == nil || cs.RestartCount == 0 {
+		return nil
+	}
+	if ranLongEnoughToResetBackoff(terminated) {
+		return nil
+	}
+	if !restarts(cs.Name, terminated.ExitCode) {
+		return nil
+	}
+	return terminated
+}
+
+// findContainer returns the spec of the container named name, or nil.
+func findContainer(specs []corev1.Container, name string) *corev1.Container {
+	for i := range specs {
+		if specs[i].Name == name {
+			return &specs[i]
+		}
+	}
+	return nil
+}
+
+// restartsAfterExit reports whether the kubelet restarts a container (not a
+// native sidecar) that exited with exitCode. c is the container's spec, or nil
+// when it is unknown. It follows the kubelet's ContainerShouldRestart
+// (kubernetes/kubernetes pkg/api/v1/pod/util.go at v1.37.2): with a container
+// restartPolicy set, the first restartPolicyRules entry matching the exit code
+// restarts the container if its action is Restart or RestartAllContainers
+// (whose feature gate is on by default since v1.36), else the container's
+// restartPolicy decides; without one, the Pod's restartPolicy decides, an
+// empty one being the apiserver default Always.
+func restartsAfterExit(podPolicy corev1.RestartPolicy, c *corev1.Container, exitCode int32) bool {
+	if c != nil && c.RestartPolicy != nil {
+		if rule, ok := matchingRestartRule(c.RestartPolicyRules, exitCode); ok {
+			switch rule.Action {
+			case corev1.ContainerRestartRuleActionRestart, corev1.ContainerRestartRuleActionRestartAllContainers:
+				return true
+			}
+		}
+		switch *c.RestartPolicy {
+		case corev1.ContainerRestartPolicyAlways:
+			return true
+		case corev1.ContainerRestartPolicyOnFailure:
+			return exitCode != 0
+		case corev1.ContainerRestartPolicyNever:
+			return false
+		}
+	}
+	switch podPolicy {
+	case corev1.RestartPolicyOnFailure:
+		return exitCode != 0
+	case corev1.RestartPolicyNever:
+		return false
+	default:
+		return true
+	}
+}
+
+// matchingRestartRule returns the first rule whose exit-code condition
+// matches exitCode, as the kubelet's FindMatchingContainerRestartRule does.
+func matchingRestartRule(rules []corev1.ContainerRestartRule, exitCode int32) (corev1.ContainerRestartRule, bool) {
+	for _, rule := range rules {
+		if rule.ExitCodes == nil {
+			continue
+		}
+		listed := slices.Contains(rule.ExitCodes.Values, exitCode)
+		switch rule.ExitCodes.Operator {
+		case corev1.ContainerRestartRuleOnExitCodesOpIn:
+			if listed {
+				return rule, true
+			}
+		case corev1.ContainerRestartRuleOnExitCodesOpNotIn:
+			if !listed {
+				return rule, true
+			}
+		}
+	}
+	return corev1.ContainerRestartRule{}, false
+}
+
+// restartedBeforeStarting reports a container that is running again after
+// two or more restarts but has not passed its startup probe, and whose previous
+// run ended before the kubelet would have reset its restart backoff: a startup
+// probe that never passes kills it at the end of every run. A container without
+// a startup probe is started as soon as it runs, so it never matches.
+//
+// As in restartingExit, the first exit is not reported: the kubelet restarts
+// it without a backoff. A running container's RestartCount counts its exits
+// so far, so one restart means one exit.
+func restartedBeforeStarting(cs corev1.ContainerStatus) bool {
+	last := cs.LastTerminationState.Terminated
+	if cs.State.Running == nil || cs.Started == nil || *cs.Started || cs.RestartCount < 2 || last == nil {
+		return false
+	}
+	return !ranLongEnoughToResetBackoff(last)
+}
+
+// crashLoopIssue is the message for a crash-looping container, shared by the
+// running, terminated and waiting states so alternating between them changes
+// nothing.
+func crashLoopIssue(kind, name, lastExit string) string {
+	if lastExit != "" {
+		return fmt.Sprintf("%s %q is in CrashLoopBackOff (last exit: %s)", kind, name, lastExit)
+	}
+	return fmt.Sprintf("%s %q is in CrashLoopBackOff", kind, name)
 }
 
 func (r *SandboxReconciler) computeFinishedCondition(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod, podErr error) *metav1.Condition {

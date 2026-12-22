@@ -129,7 +129,7 @@ kubectl apply -f https://github.com/kubernetes-sigs/agent-sandbox/releases/lates
 
 Two alternative packaging options also live in this repository:
 
-*   **Helm:** Install from source in `helm/` (the chart is not currently published to a Helm repository or OCI registry). See the [Helm chart README](helm/README.md) for install, upgrade, and manual CRD update steps.
+*   **Helm:** Stable releases publish the chart as an OCI artifact to `oci://registry.k8s.io/agent-sandbox/charts/agent-sandbox`, and you can also install from source in `helm/`. See the [Helm chart installation guide](helm/README.md) for install, upgrade, and manual CRD update steps.
 *   **Operator Lifecycle Manager (OLM):** For OLM-managed clusters, install from [OperatorHub.io](https://operatorhub.io/operator/agent-sandbox-operator) or build the bundle from source in `olm/`. See the [OLM README](olm/README.md) for details. The bundle is packaged and released separately from the main repository tags, so it may lag behind the latest Agent Sandbox release.
 
 ### Go SDK

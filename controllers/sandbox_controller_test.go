@@ -7178,11 +7178,16 @@ func TestReconcilePVCs(t *testing.T) {
 		errContains                  string
 		expectOwner                  bool
 		expectNonControllerOwnerRefs []metav1.OwnerReference
+		// expectRetained requires the retained annotation and no tracking label.
+		expectRetained bool
+		// expectTrackingLabel requires the tracking label and no retained annotation.
+		expectTrackingLabel bool
 	}{
 		{
-			name:        "creates new PVC when none exists",
-			expectErr:   false,
-			expectOwner: true,
+			name:                "creates new PVC when none exists",
+			expectErr:           false,
+			expectOwner:         true,
+			expectTrackingLabel: true,
 		},
 		{
 			name: "creates new PVC without owner when retention policy is Retain",
@@ -7191,8 +7196,9 @@ func TestReconcilePVCs(t *testing.T) {
 					WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
 				}
 			},
-			expectErr:   false,
-			expectOwner: false,
+			expectErr:      false,
+			expectOwner:    false,
+			expectRetained: true,
 		},
 		{
 			name: "uses existing PVC owned by this sandbox",
@@ -7248,8 +7254,9 @@ func TestReconcilePVCs(t *testing.T) {
 					},
 				},
 			},
-			expectErr:   false,
-			expectOwner: false,
+			expectErr:      false,
+			expectOwner:    false,
+			expectRetained: true,
 			expectNonControllerOwnerRefs: []metav1.OwnerReference{{
 				APIVersion: "v1",
 				Kind:       "ConfigMap",
@@ -7287,8 +7294,9 @@ func TestReconcilePVCs(t *testing.T) {
 					},
 				},
 			},
-			expectErr:   false,
-			expectOwner: false,
+			expectErr:      false,
+			expectOwner:    false,
+			expectRetained: true,
 			expectNonControllerOwnerRefs: []metav1.OwnerReference{{
 				APIVersion: "v1",
 				Kind:       "ConfigMap",
@@ -7353,8 +7361,100 @@ func TestReconcilePVCs(t *testing.T) {
 					},
 				},
 			},
-			expectErr:   false,
-			expectOwner: false,
+			expectErr:      false,
+			expectOwner:    false,
+			expectRetained: true,
+		},
+		{
+			name: "uses unowned PVC carrying the retained annotation when retention policy is Retain",
+			sandboxMutator: func(sb *sandboxv1beta1.Sandbox) {
+				sb.Spec.PersistentVolumeClaimRetentionPolicy = &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
+					WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
+				}
+			},
+			initialObjs: []runtime.Object{
+				&corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        pvcName,
+						Namespace:   sandboxNs,
+						Annotations: map[string]string{sandboxv1beta1.SandboxRetainedNameHashAnnotation: nameHash},
+					},
+				},
+			},
+			expectErr:      false,
+			expectOwner:    false,
+			expectRetained: true,
+		},
+		{
+			// Retained by an earlier version, so the PVC still has the tracking label.
+			name: "moves the tracking label of a legacy retained PVC to the retained annotation",
+			sandboxMutator: func(sb *sandboxv1beta1.Sandbox) {
+				sb.Spec.PersistentVolumeClaimRetentionPolicy = &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
+					WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
+				}
+			},
+			initialObjs: []runtime.Object{
+				&corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      pvcName,
+						Namespace: sandboxNs,
+						Labels:    map[string]string{sandboxv1beta1.SandboxNameHashLabel: nameHash},
+					},
+				},
+			},
+			expectErr:      false,
+			expectOwner:    false,
+			expectRetained: true,
+		},
+		{
+			name: "mounts a retained PVC without adopting it when retention policy is Delete",
+			initialObjs: []runtime.Object{
+				&corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        pvcName,
+						Namespace:   sandboxNs,
+						Annotations: map[string]string{sandboxv1beta1.SandboxRetainedNameHashAnnotation: nameHash},
+					},
+				},
+			},
+			expectErr:      false,
+			expectOwner:    false,
+			expectRetained: true,
+		},
+		{
+			name: "adopts a retained PVC labeled adoptable when retention policy is Delete",
+			initialObjs: []runtime.Object{
+				&corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        pvcName,
+						Namespace:   sandboxNs,
+						Labels:      map[string]string{sandboxv1beta1.SandboxAdoptableLabel: "true"},
+						Annotations: map[string]string{sandboxv1beta1.SandboxRetainedNameHashAnnotation: nameHash},
+					},
+				},
+			},
+			expectErr:           false,
+			expectOwner:         true,
+			expectTrackingLabel: true,
+		},
+		{
+			name: "refuses unowned PVC retained for a different sandbox name",
+			sandboxMutator: func(sb *sandboxv1beta1.Sandbox) {
+				sb.Spec.PersistentVolumeClaimRetentionPolicy = &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
+					WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
+				}
+			},
+			initialObjs: []runtime.Object{
+				&corev1.PersistentVolumeClaim{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:        pvcName,
+						Namespace:   sandboxNs,
+						Annotations: map[string]string{sandboxv1beta1.SandboxRetainedNameHashAnnotation: NameHash("another-sandbox")},
+					},
+				},
+			},
+			expectErr:   true,
+			errContains: "retained annotation",
 		},
 		{
 			name: "adopts unowned PVC carrying legacy tracking label when adoptable label is absent",
@@ -7439,6 +7539,14 @@ func TestReconcilePVCs(t *testing.T) {
 					}
 				}
 				require.ElementsMatch(t, tc.expectNonControllerOwnerRefs, nonControllerOwnerRefs)
+			}
+			if tc.expectRetained {
+				assert.NotContains(t, livePVC.Labels, sandboxv1beta1.SandboxNameHashLabel, "a retained PVC must not carry the tracking label")
+				assert.Equal(t, nameHash, livePVC.Annotations[sandboxv1beta1.SandboxRetainedNameHashAnnotation], "a retained PVC should carry the retained annotation")
+			}
+			if tc.expectTrackingLabel {
+				assert.Equal(t, nameHash, livePVC.Labels[sandboxv1beta1.SandboxNameHashLabel], "an owned PVC should carry the tracking label")
+				assert.NotContains(t, livePVC.Annotations, sandboxv1beta1.SandboxRetainedNameHashAnnotation)
 			}
 		})
 	}
@@ -7630,8 +7738,8 @@ func TestReconcilePVCsRetentionConflictPreservesConcurrentOwnerReference(t *test
 
 // TestRetainedPVCReusedBySameNameSandbox pins what happens to a PVC that a
 // deleted Sandbox retained when a new Sandbox of the same name reconciles in
-// the same namespace. The new Sandbox mounts the retained PVC, and its own
-// policy decides whether it takes ownership of it.
+// the same namespace. The new Sandbox mounts the retained PVC. It takes
+// ownership only when its policy is Delete and the PVC is labeled adoptable.
 func TestRetainedPVCReusedBySameNameSandbox(t *testing.T) {
 	const (
 		sandboxName = "reused-name"
@@ -7641,6 +7749,7 @@ func TestRetainedPVCReusedBySameNameSandbox(t *testing.T) {
 	)
 	retain := sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain
 	del := sandboxv1beta1.PersistentVolumeClaimRetentionPolicyDelete
+	nameHash := NameHash(sandboxName)
 
 	newSandbox := func(uid types.UID, policy sandboxv1beta1.PersistentVolumeClaimRetentionPolicyType) *sandboxv1beta1.Sandbox {
 		return &sandboxv1beta1.Sandbox{
@@ -7661,12 +7770,14 @@ func TestRetainedPVCReusedBySameNameSandbox(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name      string
-		policy    sandboxv1beta1.PersistentVolumeClaimRetentionPolicyType
-		wantOwned bool
+		name           string
+		policy         sandboxv1beta1.PersistentVolumeClaimRetentionPolicyType
+		labelAdoptable bool
+		wantOwned      bool
 	}{
 		{name: "a Retain Sandbox mounts the PVC and leaves it unowned", policy: retain},
-		{name: "a Delete Sandbox adopts the PVC, so it is deleted with that Sandbox", policy: del, wantOwned: true},
+		{name: "a Delete Sandbox mounts the PVC without adopting it", policy: del},
+		{name: "a Delete Sandbox adopts the PVC once it is labeled adoptable, so it is deleted with that Sandbox", policy: del, labelAdoptable: true, wantOwned: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			first := newSandbox("first-uid", retain)
@@ -7674,29 +7785,40 @@ func TestRetainedPVCReusedBySameNameSandbox(t *testing.T) {
 			r := SandboxReconciler{Client: c, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
 			pvcKey := types.NamespacedName{Name: pvcName, Namespace: sandboxNs}
 
-			require.NoError(t, r.reconcilePVCs(t.Context(), first, NameHash(sandboxName)))
+			require.NoError(t, r.reconcilePVCs(t.Context(), first, nameHash))
 			retained := &corev1.PersistentVolumeClaim{}
 			require.NoError(t, c.Get(t.Context(), pvcKey, retained))
 			require.Empty(t, retained.OwnerReferences, "a Retain Sandbox should create its PVC without an owner")
+			require.NotContains(t, retained.Labels, sandboxv1beta1.SandboxNameHashLabel, "a retained PVC must not carry the tracking label")
+			require.Equal(t, nameHash, retained.Annotations[sandboxv1beta1.SandboxRetainedNameHashAnnotation])
 
 			// Mark the PVC so the test can tell reuse from a delete and re-create.
-			retained.Annotations = map[string]string{markerKey: "true"}
+			retained.Annotations[markerKey] = "true"
+			if tc.labelAdoptable {
+				if retained.Labels == nil {
+					retained.Labels = map[string]string{}
+				}
+				retained.Labels[sandboxv1beta1.SandboxAdoptableLabel] = "true"
+			}
 			require.NoError(t, c.Update(t.Context(), retained))
 			require.NoError(t, c.Delete(t.Context(), first))
 
 			second := newSandbox("second-uid", tc.policy)
 			require.NoError(t, c.Create(t.Context(), second))
-			require.NoError(t, r.reconcilePVCs(t.Context(), second, NameHash(sandboxName)))
+			require.NoError(t, r.reconcilePVCs(t.Context(), second, nameHash))
 
 			reused := &corev1.PersistentVolumeClaim{}
 			require.NoError(t, c.Get(t.Context(), pvcKey, reused))
 			require.Equal(t, "true", reused.Annotations[markerKey], "the new Sandbox should reuse the retained PVC")
 			owner := metav1.GetControllerOf(reused)
 			if tc.wantOwned {
-				require.NotNil(t, owner, "a Delete Sandbox should adopt the retained PVC")
+				require.NotNil(t, owner, "a Delete Sandbox should adopt a retained PVC labeled adoptable")
 				require.Equal(t, second.UID, owner.UID)
+				require.NotContains(t, reused.Annotations, sandboxv1beta1.SandboxRetainedNameHashAnnotation, "an adopted PVC is no longer retained")
+				require.Equal(t, nameHash, reused.Labels[sandboxv1beta1.SandboxNameHashLabel], "an adopted PVC gets its tracking label back")
 			} else {
-				require.Empty(t, reused.OwnerReferences, "a Retain Sandbox should not adopt the retained PVC")
+				require.Empty(t, reused.OwnerReferences, "the new Sandbox should not adopt the retained PVC")
+				require.Equal(t, nameHash, reused.Annotations[sandboxv1beta1.SandboxRetainedNameHashAnnotation])
 			}
 		})
 	}
@@ -9958,6 +10080,7 @@ func TestExpiredSandboxAppliesPVCRetention(t *testing.T) {
 			}
 			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
 				Name: "data-" + sandboxName, Namespace: "default",
+				Labels:          map[string]string{sandboxv1beta1.SandboxNameHashLabel: NameHash(sandboxName)},
 				OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
 			}}
 			r := &SandboxReconciler{Client: newFakeClient(sandbox, pvc), Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
@@ -9977,6 +10100,13 @@ func TestExpiredSandboxAppliesPVCRetention(t *testing.T) {
 				}
 			}
 			require.Equal(t, tc.wantOwned, owned, "PVC owner references: %+v", livePVC.OwnerReferences)
+			if tc.wantOwned {
+				require.Equal(t, NameHash(sandboxName), livePVC.Labels[sandboxv1beta1.SandboxNameHashLabel], "an owned PVC keeps the tracking label")
+				require.NotContains(t, livePVC.Annotations, sandboxv1beta1.SandboxRetainedNameHashAnnotation)
+			} else {
+				require.NotContains(t, livePVC.Labels, sandboxv1beta1.SandboxNameHashLabel, "a retained PVC must not carry the tracking label")
+				require.Equal(t, NameHash(sandboxName), livePVC.Annotations[sandboxv1beta1.SandboxRetainedNameHashAnnotation])
+			}
 
 			pvcs := &corev1.PersistentVolumeClaimList{}
 			require.NoError(t, r.List(t.Context(), pvcs, client.InNamespace("default")))

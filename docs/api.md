@@ -89,11 +89,16 @@ a warm pool whose SandboxTemplate sets Retain is such a switch.
 
 A retained PVC keeps its name. A new Sandbox with the same name in the same
 namespace, and a volumeClaimTemplates entry of the same name, mounts the
-retained PVC instead of creating one, and the new Sandbox's policy then
-applies to it. Under Retain the PVC stays unowned.
-Under Delete the new Sandbox takes ownership of the PVC, and the PVC is
-deleted with that Sandbox. Delete a retained PVC before reusing its Sandbox's
-name if the new Sandbox must not see the old data.
+retained PVC instead of creating one. The PVC stays unowned, so it is not
+deleted with that Sandbox, unless the Sandbox uses Delete and the PVC is
+labeled agents.x-k8s.io/adoptable=true. Delete a retained PVC before reusing
+its Sandbox's name if the new Sandbox must not see the old data.
+
+Retained PVCs carry the agents.x-k8s.io/retained-sandbox-name-hash
+annotation instead of the agents.x-k8s.io/sandbox-name-hash label, so that
+controllers without PVC retention support do not take ownership of them.
+PVCs retained by earlier versions keep the label until a Sandbox under
+Retain reconciles them.
 
 
 

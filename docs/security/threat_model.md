@@ -89,6 +89,7 @@ The controller also relies on a set of **system-reserved** label and annotation 
 
 - `agents.x-k8s.io/sandbox-uid` — the selector label used by the per-Sandbox headless `Service`. Its value is the owning Sandbox's `metadata.uid`.
 - `agents.x-k8s.io/sandbox-name-hash` — retained for discovery and cache indexing, PVC tracking, and snapshot discovery. It is not the Service selector label.
+- `agents.x-k8s.io/retained-sandbox-name-hash` — controller-managed annotation that replaces the tracking label on retained PVCs, so controllers without PVC retention support do not adopt them.
 - `agents.x-k8s.io/propagated-labels`, `agents.x-k8s.io/propagated-annotations`, `agents.x-k8s.io/claim-name`, and `opentelemetry.io/trace-context` — controller-managed annotations.
 
 Extension controllers (warm pool, claim) may set additional system-prefixed labels on the **Sandbox CR** (`metadata.labels`, `spec.podTemplate`, etc.). The core Sandbox reconciler does not propagate those to Pods; extension controllers own that lifecycle separately.

@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import re
 import threading
 import unittest
 from types import SimpleNamespace
@@ -823,6 +824,36 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
         self.assertEqual(result.error_code, 1)
         self.assertIn("Failed to create PodSnapshotManualTrigger", result.error_reason)
         self.assertIn("Invalid value", result.error_reason)
+
+    def test_snapshots_create_sanitizes_trigger_name(self):
+        cases = (
+            ("nightly backup/v2", "nightly-backup-v2"),
+            ("release.v1", "release-v1"),
+            ("user@host:1.0", "user-host-1-0"),
+            ("UPPER_CASE", "upper-case"),
+            ("a !!!---@@@ b", "a-b"),
+            ("___@@@___", "snap"),
+            ("---leading-and-trailing---", "leading-and-trailing"),
+            ("a" * 37 + ".tail", "a" * 37),
+            ("a" * 80, "a" * 38),
+        )
+        dns1123_label = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+        for requested_name, expected_prefix in cases:
+            with self.subTest(requested_name=requested_name):
+                self.mock_k8s_helper.custom_objects_api.create_namespaced_custom_object.side_effect = (
+                    ApiException(status=422)
+                )
+                result = self.engine.create(requested_name)
+                generated_name = (
+                    self.mock_k8s_helper.custom_objects_api.create_namespaced_custom_object
+                    .call_args.kwargs["body"]["metadata"]["name"]
+                )
+
+                self.assertFalse(result.success)
+                self.assertTrue(generated_name.startswith(expected_prefix + "-"))
+                self.assertLessEqual(len(generated_name), 63)
+                self.assertRegex(generated_name, dns1123_label)
 
     def test_delete_manual_triggers(self):
         self.engine.created_manual_triggers = ["trigger-1", "trigger-2"]

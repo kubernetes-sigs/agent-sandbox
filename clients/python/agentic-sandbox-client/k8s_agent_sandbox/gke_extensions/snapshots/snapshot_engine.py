@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import re
 import uuid
 import time
 from typing import Any, Literal
@@ -122,7 +123,7 @@ class SnapshotEngine:
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         suffix = uuid.uuid4().hex[:8]
         # Sanitize to comply with Kubernetes resource name rules
-        safe_trigger_name = trigger_name.lower().replace("_", "-")
+        safe_trigger_name = re.sub(r"[^a-z0-9]+", "-", trigger_name.lower())
 
         # Truncate to avoid exceeding Kubernetes 63-character limit for resource names
         # "-{timestamp}-{suffix}" is 25 chars long, leaving a max of 38 chars for safe_trigger_name

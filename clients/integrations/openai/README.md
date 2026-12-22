@@ -94,7 +94,10 @@ intends to `resume()`. Pass `cleanup=False` and rely on `shutdown_after_seconds`
 the HTTP API has no unbounded mode.
 
 **Timeouts.** The sandbox stops a command that exceeds its timeout, and `exec()` raises
-`ExecTimeoutError` without the command's partial output.
+`ExecTimeoutError` without the command's partial output. A runtime too old to enforce the limit
+may leave the command running in the pod after the client raises `ExecTimeoutError`. Through the
+sandbox router, a legacy runtime request is also bounded by the router's `--proxy-timeout` (180s
+by default), so a longer timeout ends in a 502/504 error instead.
 
 ## Tests
 

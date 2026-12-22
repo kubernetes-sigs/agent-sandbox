@@ -122,14 +122,16 @@ func TestPortConnectRelaysBothWays(t *testing.T) {
 // call against a silent peer ends the handler.
 func TestPortConnectCancelAfterHalfClose(t *testing.T) {
 	lis := listenLoopback(t)
-	accepted := make(chan struct{})
+	halfClosed := make(chan struct{})
 	go func() {
 		conn, err := lis.Accept()
 		if err != nil {
 			return
 		}
 		t.Cleanup(func() { _ = conn.Close() })
-		close(accepted)
+		// EOF means the handler already called CloseWrite.
+		_, _ = io.Copy(io.Discard, conn)
+		close(halfClosed)
 	}()
 
 	handlerDone := make(chan struct{})
@@ -144,7 +146,11 @@ func TestPortConnectCancelAfterHalfClose(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, stream.Send(portRequest(uint32(lis.Addr().(*net.TCPAddr).Port))))
 	require.NoError(t, stream.CloseSend())
-	<-accepted
+	select {
+	case <-halfClosed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("peer never saw the half-close")
+	}
 	cancel()
 
 	select {

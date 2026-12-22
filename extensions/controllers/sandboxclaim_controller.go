@@ -1322,22 +1322,14 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 						}
 					} else {
 						expectedTemplate = template
-						var hash string
-						var hashErr error
 						if poolStrategy == extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType {
-							hash, hashErr = computeTemplateSemanticBlueprintHash(template)
-						} else {
-							hash, hashErr = computeSandboxBlueprintHash(template)
-						}
-						if hashErr != nil {
-							if poolStrategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType {
-								strategyResolveErr = hashErr
-							} else {
+							hash, hashErr := computeTemplateSemanticBlueprintHash(template)
+							if hashErr != nil {
 								logger.V(1).Info("Unable to hash template for RollingUpdate fresh preference; falling back to any ready member",
 									"warmPool", claim.Spec.WarmPoolRef.Name, "error", hashErr.Error())
+							} else {
+								expectedBlueprintHash = hash
 							}
-						} else {
-							expectedBlueprintHash = hash
 						}
 					}
 				}
@@ -1558,7 +1550,7 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 		}
 
 		// Enforce blueprint version consistency only under the Recreate strategy (issue #764).
-		strategy, _, expectedHash, expectedTemplate, _, err := resolveStrategy()
+		strategy, _, _, expectedTemplate, _, err := resolveStrategy()
 		if err != nil {
 			// We cannot determine the pool's strategy or compute the expected hash. This is likely
 			// a transient lookup error and the candidate may well be fresh, so requeue it rather
@@ -1582,15 +1574,16 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 			adoptedKey = refreshed
 		}
 
-		// Under Recreate, mirror the pool controller's isSandboxStale semantics: a hash-label match
-		// means fresh, but a missing/mismatched hash label falls back to the same semantic blueprint
-		// comparison rather than being treated as stale outright. Only drop the candidate when the
-		// blueprint also differs semantically. Dropping without requeue is safe there because such a
-		// candidate is genuinely stale, so the pool controller is deleting it and will enqueue a
-		// fresh replacement via the Sandbox watch. Conversely, a semantically-identical candidate is
-		// kept by the pool, so we must adopt it here instead of cold-starting against a "full" pool.
+		// Under Recreate, mirror the pool controller's isSandboxStale semantics:
+		// always validate the candidate's live effective blueprint semantically
+		// (including post-ApplySandboxSecureDefaults fields such as DNS settings)
+		// rather than trusting SandboxTemplateHashLabel alone. Dropping without
+		// requeue is safe when the blueprint differs because such a candidate is
+		// genuinely stale, so the pool controller is deleting it and will enqueue a
+		// fresh replacement via the Sandbox watch. Conversely, a semantically-
+		// identical candidate is kept by the pool, so we must adopt it here instead
+		// of cold-starting against a "full" pool.
 		if strategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType &&
-			adopted.Labels[v1beta1.SandboxTemplateHashLabel] != expectedHash &&
 			!compareSandboxBlueprint(expectedTemplate, &adopted.Spec.SandboxBlueprint) {
 			logger.V(1).Info("Skipping stale candidate under Recreate strategy", "sandbox", adopted.Name, "warmPool", claim.Spec.WarmPoolRef.Name)
 			continue

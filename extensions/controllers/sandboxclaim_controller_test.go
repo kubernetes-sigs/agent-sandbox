@@ -2926,11 +2926,37 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 			existingObjects: []client.Object{
 				template,
 				claim,
-				withBlueprintHash(createWarmPoolSandbox("fresh-recreate", metav1.Now(), true), matchingBlueprintHash),
+				func() client.Object {
+					sb := withBlueprintHash(createWarmPoolSandbox("fresh-recreate", metav1.Now(), true), matchingBlueprintHash)
+					ApplySandboxSecureDefaults(template, &sb.Spec.PodTemplate.Spec)
+					return sb
+				}(),
 			},
 			expectSandboxAdoption:   true,
 			expectedAdoptedSandbox:  "fresh-recreate",
 			expectNewSandboxCreated: false,
+		},
+		{
+			// Even when SandboxTemplateHashLabel matches, Recreate must still validate
+			// the live effective blueprint (e.g., DNS settings changed via spec.networkPolicy)
+			// so Claim adoption stays consistent with WarmPool's isSandboxStale.
+			name:             "skips stale candidate under Recreate when raw hash matches but effective DNS differs",
+			warmPoolStrategy: recreateStrategy,
+			existingObjects: []client.Object{
+				func() client.Object {
+					edited := template.DeepCopy()
+					edited.Spec.NetworkPolicy = &extensionsv1beta1.NetworkPolicySpec{}
+					return edited
+				}(),
+				claim,
+				func() client.Object {
+					sb := withBlueprintHash(createWarmPoolSandbox("stale-dns-recreate", metav1.Now(), true), matchingBlueprintHash)
+					ApplySandboxSecureDefaults(template, &sb.Spec.PodTemplate.Spec)
+					return sb
+				}(),
+			},
+			expectSandboxAdoption:   false,
+			expectNewSandboxCreated: true,
 		},
 		{
 			// Regression for issue #764: a candidate whose blueprint-hash label is missing (e.g. a

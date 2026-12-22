@@ -41,8 +41,10 @@ from nemo_gym_k8s_agent_sandbox.provider import (  # noqa: E402
 )
 
 
-def exec_result(stdout: str = "", stderr: str = "", exit_code: int = 0) -> SimpleNamespace:
-    return SimpleNamespace(stdout=stdout, stderr=stderr, exit_code=exit_code)
+def exec_result(
+    stdout: str = "", stderr: str = "", exit_code: int = 0, timed_out: bool = False
+) -> SimpleNamespace:
+    return SimpleNamespace(stdout=stdout, stderr=stderr, exit_code=exit_code, timed_out=timed_out)
 
 
 class FakeCommands:
@@ -51,8 +53,10 @@ class FakeCommands:
         self.results: deque = deque()
         self.default = exec_result()
         self.error: BaseException | None = None
+        self.command_timeouts: list[float | None] = []
 
-    async def run(self, command: str, timeout: int = 60):
+    async def run(self, command: str, timeout: int = 60, command_timeout: float | None = None):
+        self.command_timeouts.append(command_timeout)
         self.calls.append((command, timeout))
         if self.error is not None:
             raise self.error
@@ -358,6 +362,7 @@ async def test_exec_wraps_env_cwd_and_maps_result():
         "echo hi; false",
     ]
     assert timeout == 10
+    assert sandbox._commands.command_timeouts == [10]
     assert (result.stdout, result.stderr, result.return_code) == ("out", "err", 3)
     assert result.error_type is None
 
@@ -394,6 +399,17 @@ async def test_exec_timeout_and_runtime_failures_return_sentinel():
     sandbox._commands.error = ZeroDivisionError("bug in caller land")
     with pytest.raises(ZeroDivisionError):
         await provider.exec(handle, "true")
+
+
+async def test_exec_server_side_timeout_returns_sentinel_with_output():
+    sandbox = FakeAsyncSandbox()
+    sandbox._commands.default = exec_result(stdout="partial", exit_code=124, timed_out=True)
+    provider = make_provider()
+
+    result = await provider.exec(make_handle(sandbox), "sleep 999")
+
+    assert (result.return_code, result.error_type) == (SANDBOX_RUNTIME_RETURN_CODE, "timeout")
+    assert result.stdout == "partial"
 
 
 async def test_exec_runtime_error_scoping():

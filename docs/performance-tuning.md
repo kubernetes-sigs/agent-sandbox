@@ -451,7 +451,7 @@ primary constraint — which is why the sustained profile below omits it.
 
 Each `Sandbox` custom resource stores an inlined `PodTemplate` plus
 `metadata.managedFields` (~10 KB per object in etcd). Although the controller
-strips `managedFields` and `Pod.spec` in its local informer cache, every
+strips `managedFields` in its local informer cache, every
 `Sandbox` create, adoption, or status write still serializes the full object
 through etcd and the `kube-apiserver` watch cache. At 30+ sustained claims/s
 (~100+ `Sandbox` writes/s alongside `Pod` writes), the Kubernetes control plane

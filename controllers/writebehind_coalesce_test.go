@@ -144,13 +144,13 @@ func (w *wbCounters) interceptors() interceptor.Funcs {
 }
 
 func newWbClient(counters *wbCounters, objs ...runtime.Object) client.WithWatch {
-	return fake.NewClientBuilder().
+	return withPodCacheTransform(fake.NewClientBuilder().
 		WithScheme(Scheme).
 		WithStatusSubresource(&sandboxv1beta1.Sandbox{}).
 		WithIndex(&corev1.Pod{}, podSandboxNameHashIndex, podSandboxNameHashIndexer).
 		WithInterceptorFuncs(counters.interceptors()).
 		WithRuntimeObjects(objs...).
-		Build()
+		Build())
 }
 
 // newWbReconciler builds a SandboxReconciler; window == 0 models the default

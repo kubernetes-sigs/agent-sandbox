@@ -56,22 +56,49 @@ import (
 )
 
 func newFakeClient(initialObjs ...runtime.Object) client.WithWatch {
-	return fake.NewClientBuilder().
+	return withPodCacheTransform(fake.NewClientBuilder().
 		WithScheme(Scheme).
 		WithStatusSubresource(&sandboxv1beta1.Sandbox{}).
 		WithIndex(&corev1.Pod{}, podSandboxNameHashIndex, podSandboxNameHashIndexer).
 		WithRuntimeObjects(initialObjs...).
-		Build()
+		Build())
 }
 
 func newFakeClientWithInterceptor(funcs interceptor.Funcs, initialObjs ...runtime.Object) client.WithWatch {
-	return fake.NewClientBuilder().
+	return withPodCacheTransform(fake.NewClientBuilder().
 		WithScheme(Scheme).
 		WithStatusSubresource(&sandboxv1beta1.Sandbox{}).
 		WithIndex(&corev1.Pod{}, podSandboxNameHashIndex, podSandboxNameHashIndexer).
 		WithRuntimeObjects(initialObjs...).
 		WithInterceptorFuncs(funcs).
-		Build()
+		Build())
+}
+
+// withPodCacheTransform makes Pod reads return Pods as the manager's informer
+// cache stores them.
+func withPodCacheTransform(c client.WithWatch) client.WithWatch {
+	return interceptor.NewClient(c, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			_, err := PodCacheTransform(obj)
+			return err
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := c.List(ctx, list, opts...); err != nil {
+				return err
+			}
+			if pods, ok := list.(*corev1.PodList); ok {
+				for i := range pods.Items {
+					if _, err := PodCacheTransform(&pods.Items[i]); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		},
+	})
 }
 
 // invalidServiceNameError mirrors the apiserver's rejection of a Service whose
@@ -4408,9 +4435,6 @@ func TestReconcilePod(t *testing.T) {
 						},
 					},
 				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "c"}},
-				},
 			},
 			expectErr:              false,
 			wantSandboxAnnotations: map[string]string{"other-annotation": "keep-me"},
@@ -4449,9 +4473,6 @@ func TestReconcilePod(t *testing.T) {
 					Name:            "unowned-pod",
 					Namespace:       sandboxNs,
 					ResourceVersion: "1",
-				},
-				Spec: corev1.PodSpec{
-					Containers: []corev1.Container{{Name: "c"}},
 				},
 			},
 			expectErr:              false,

@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
@@ -59,11 +60,55 @@ func fullPodFixture() *corev1.Pod {
 	}
 }
 
+// untrackedPodFixture is a Pod the controllers don't act on.
+func untrackedPodFixture() *corev1.Pod {
+	pod := fullPodFixture()
+	delete(pod.Labels, sandboxv1beta1.SandboxNameHashLabel)
+	pod.Labels["app"] = "other"
+	return pod
+}
+
+// TestPodCacheTransformKeepsSandboxPods verifies that Pods the controllers may
+// act on lose only managedFields.
+func TestPodCacheTransformKeepsSandboxPods(t *testing.T) {
+	tests := map[string]func(*corev1.Pod){
+		"tracked": func(*corev1.Pod) {},
+		"adoptable": func(p *corev1.Pod) {
+			p.Labels = map[string]string{sandboxv1beta1.SandboxAdoptableLabel: "true"}
+		},
+		"controlled by a Sandbox": func(p *corev1.Pod) {
+			p.Labels = nil
+			p.OwnerReferences = []metav1.OwnerReference{{
+				APIVersion: sandboxv1beta1.GroupVersion.String(),
+				Kind:       sandboxv1beta1.SandboxKind,
+				Name:       "sb",
+				UID:        "sb-uid",
+				Controller: new(true),
+			}}
+		},
+	}
+	for name, setup := range tests {
+		t.Run(name, func(t *testing.T) {
+			pod := fullPodFixture()
+			setup(pod)
+			want := pod.DeepCopy()
+			want.ManagedFields = nil
+			got, err := PodCacheTransform(pod)
+			if err != nil {
+				t.Fatalf("PodCacheTransform error: %v", err)
+			}
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("Pod changed beyond managedFields (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 // TestPodCacheTransform verifies exactly what the informer transform keeps
-// and drops: everything the controllers read survives (metadata, status,
-// spec.nodeName); managedFields and the bulky spec payload do not.
+// and drops from an untracked Pod: metadata and status survive; managedFields,
+// finalizers and the spec do not.
 func TestPodCacheTransform(t *testing.T) {
-	out, err := PodCacheTransform(fullPodFixture())
+	out, err := PodCacheTransform(untrackedPodFixture())
 	if err != nil {
 		t.Fatalf("PodCacheTransform error: %v", err)
 	}
@@ -79,16 +124,13 @@ func TestPodCacheTransform(t *testing.T) {
 	if pod.Finalizers != nil {
 		t.Error("finalizers not stripped")
 	}
-	if len(pod.Spec.Containers) != 0 || len(pod.Spec.InitContainers) != 0 ||
+	if pod.Spec.NodeName != "" || len(pod.Spec.Containers) != 0 || len(pod.Spec.InitContainers) != 0 ||
 		len(pod.Spec.Volumes) != 0 || len(pod.Spec.Tolerations) != 0 {
 		t.Errorf("pod spec not stripped: %+v", pod.Spec)
 	}
 
 	// Kept: the fields the controllers actually read.
-	if pod.Spec.NodeName != "node-7" {
-		t.Errorf("spec.nodeName lost: %q", pod.Spec.NodeName)
-	}
-	if pod.Labels[sandboxv1beta1.SandboxNameHashLabel] != "hash-1" {
+	if pod.Labels["app"] != "other" {
 		t.Error("labels lost")
 	}
 	if pod.Annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] != "true" {
@@ -124,7 +166,7 @@ func TestPodCacheTransformMergePatchUnaffected(t *testing.T) {
 	}
 
 	// Patch from the FULL pod (behavior without the cache transform).
-	full := fullPodFixture()
+	full := untrackedPodFixture()
 	fullBase := client.MergeFrom(full.DeepCopy())
 	mutate(full)
 	fullData, err := fullBase.Data(full)
@@ -133,7 +175,7 @@ func TestPodCacheTransformMergePatchUnaffected(t *testing.T) {
 	}
 
 	// Patch from the TRANSFORMED pod (behavior with the cache transform).
-	strippedAny, err := PodCacheTransform(fullPodFixture())
+	strippedAny, err := PodCacheTransform(untrackedPodFixture())
 	if err != nil {
 		t.Fatalf("transform: %v", err)
 	}

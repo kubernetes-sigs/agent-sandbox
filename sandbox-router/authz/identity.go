@@ -117,7 +117,7 @@ func TokenFromRequest(r *http.Request, loc TokenLocations) (string, TokenSource,
 	if r == nil {
 		return "", "", false
 	}
-	if loc.QueryParam != "" {
+	if loc.QueryParam != "" && r.URL != nil {
 		if tok := r.URL.Query().Get(loc.QueryParam); tok != "" {
 			return tok, TokenSourceQuery, true
 		}

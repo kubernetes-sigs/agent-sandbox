@@ -666,7 +666,7 @@ _Appears in:_
 
 _Underlying type:_ _string_
 
-ShutdownPolicy describes the policy for shutting down the underlying Sandbox when the SandboxClaim expires.
+ShutdownPolicy controls whether the controller keeps or deletes the SandboxClaim when it expires.
 
 _Validation:_
 - Enum: [Delete DeleteForeground Retain]

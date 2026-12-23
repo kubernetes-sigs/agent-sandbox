@@ -25,6 +25,8 @@ import (
 //
 // SandboxStatus defines the observed state of Sandbox.
 type SandboxStatusApplyConfiguration struct {
+	// conditions defines the status conditions array
+	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
 	// serviceFQDN that is valid for default cluster settings
 	// The domain defaults to cluster.local but is configurable via the controller's --cluster-domain flag.
 	ServiceFQDN *string `json:"serviceFQDN,omitempty"`
@@ -33,8 +35,6 @@ type SandboxStatusApplyConfiguration struct {
 	// unset with no pre-existing Service). See serviceFQDN for the fully qualified
 	// in-cluster DNS name of this Service.
 	Service *string `json:"service,omitempty"`
-	// conditions defines the status conditions array
-	Conditions []v1.ConditionApplyConfiguration `json:"conditions,omitempty"`
 	// selector is the label selector for pods.
 	LabelSelector *string `json:"selector,omitempty"`
 	// podIPs are the IP addresses of the underlying pod.
@@ -54,6 +54,19 @@ func SandboxStatus() *SandboxStatusApplyConfiguration {
 	return &SandboxStatusApplyConfiguration{}
 }
 
+// WithConditions adds the given value to the Conditions field in the declarative configuration
+// and returns the receiver, so that objects can be build by chaining "With" function invocations.
+// If called multiple times, values provided by each call will be appended to the Conditions field.
+func (b *SandboxStatusApplyConfiguration) WithConditions(values ...*v1.ConditionApplyConfiguration) *SandboxStatusApplyConfiguration {
+	for i := range values {
+		if values[i] == nil {
+			panic("nil value passed to WithConditions")
+		}
+		b.Conditions = append(b.Conditions, *values[i])
+	}
+	return b
+}
+
 // WithServiceFQDN sets the ServiceFQDN field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the ServiceFQDN field is set to the value of the last call.
@@ -67,19 +80,6 @@ func (b *SandboxStatusApplyConfiguration) WithServiceFQDN(value string) *Sandbox
 // If called multiple times, the Service field is set to the value of the last call.
 func (b *SandboxStatusApplyConfiguration) WithService(value string) *SandboxStatusApplyConfiguration {
 	b.Service = &value
-	return b
-}
-
-// WithConditions adds the given value to the Conditions field in the declarative configuration
-// and returns the receiver, so that objects can be build by chaining "With" function invocations.
-// If called multiple times, values provided by each call will be appended to the Conditions field.
-func (b *SandboxStatusApplyConfiguration) WithConditions(values ...*v1.ConditionApplyConfiguration) *SandboxStatusApplyConfiguration {
-	for i := range values {
-		if values[i] == nil {
-			panic("nil value passed to WithConditions")
-		}
-		b.Conditions = append(b.Conditions, *values[i])
-	}
 	return b
 }
 

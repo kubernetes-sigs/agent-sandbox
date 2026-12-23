@@ -114,6 +114,12 @@ Apply the claim:
 kubectl apply -f sandbox-claim.yaml
 ```
 
+Wait for the claim to be ready, then save the name of its Pod. When the claim adopts a ready Sandbox from the warm pool, the Sandbox and its Pod keep the pool-generated name instead of `my-stateful-sandbox`:
+```bash
+kubectl wait --for=condition=Ready sandboxclaim/my-stateful-sandbox --timeout=120s
+POD_NAME=$(kubectl get sandboxclaim my-stateful-sandbox -o jsonpath='{.status.sandbox.name}')
+```
+
 ### Verify the Automatically Provisioned Storage
 When you applied the `SandboxClaim`, the Sandbox controller automatically intercepted the `volumeClaimTemplates` definition, created a dedicated Persistent Volume Claim, and attached it to your Sandbox's Pod.
 
@@ -125,7 +131,7 @@ kubectl get pvc
 
 If you execute into the sandbox container, you can verify that the volume is mounted correctly at the `/data` directory:
 ```bash
-kubectl exec -it my-stateful-sandbox -- df -h /data
+kubectl exec -it $POD_NAME -- df -h /data
 ```
 
 ### Validate Data Persistence
@@ -135,19 +141,19 @@ To validate the data persistence, destroy the underlying pod to simulate a crash
 **1. Write data to the persistent volume**
 Execute a command inside your running sandbox container to create a text file within the mounted `/data` directory:
 ```bash
-kubectl exec -it my-stateful-sandbox -- sh -c "echo 'This data will survive a pod crash!' > /data/evidence.txt"
+kubectl exec -it $POD_NAME -- sh -c "echo 'This data will survive a pod crash!' > /data/evidence.txt"
 ```
 
 **2. Verify the data exists**
 Read the file back to ensure it was written successfully:
 ```bash
-kubectl exec -it my-stateful-sandbox -- cat /data/evidence.txt
+kubectl exec -it $POD_NAME -- cat /data/evidence.txt
 ```
 
 **3. Simulate a failure by deleting the pod**
 Because sandboxes are managed by the Sandbox controller, deleting the pod directly simulates an unexpected failure (the Pod object is gone). Missing pods are recreated automatically when `operatingMode` is `Running`.
 ```bash
-kubectl delete pod my-stateful-sandbox
+kubectl delete pod $POD_NAME
 ```
 
 > **Note:** If the Pod remains in etcd with `phase=Failed` (for example after node-pressure eviction), the controller does **not** recreate it by default. Set `spec.failedPodPolicy: Recreate` on the Sandbox, or on the `SandboxTemplate` used by a claim, to delete the Failed Pod and create a replacement while keeping the Sandbox and its PVCs. See [KEP-729](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/docs/keps/729-opt-in-pod-recreation-on-failure/README.md).
@@ -162,7 +168,7 @@ kubectl get pods -w
 **5. Verify the data survived**
 Once the new replacement pod is in the `Running` state, execute into it and read the file again:
 ```bash
-kubectl exec -it my-stateful-sandbox -- cat /data/evidence.txt
+kubectl exec -it $POD_NAME -- cat /data/evidence.txt
 ```
 
 **The Result:** You should see the text `'This data will survive a pod crash!'` printed in your terminal.

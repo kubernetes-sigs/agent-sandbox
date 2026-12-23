@@ -1,0 +1,587 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""veRL BaseTool implementations backed by agent-sandbox SandboxClaims."""
+
+from __future__ import annotations
+
+import dataclasses
+import math
+import re
+import shlex
+from typing import Any
+from uuid import uuid4
+
+from k8s_agent_sandbox.exceptions import SandboxError
+from k8s_agent_sandbox.models import ExecutionResult, FileEntry
+
+from ._compat import (
+    BaseTool,
+    OpenAIFunctionParametersSchema,
+    OpenAIFunctionPropertySchema,
+    OpenAIFunctionSchema,
+    OpenAIFunctionToolSchema,
+    ToolResponse,
+)
+from .config import VerlSandboxToolConfig
+from .session import (
+    AGENT_DATA_SESSION_KEY,
+    ClientFactory,
+    SandboxSessionManager,
+    SessionRecord,
+    resolve_trajectory_session_id,
+)
+
+_TRUNCATION_SUFFIX = "\n...[truncated]"
+_DETERMINISTIC_REQUEST_ID_RE = re.compile(r"^det-\d+$")
+_FENCED_CODE_RE = re.compile(
+    r"^\s*```(?:python|py)?\s*\n(.*?)\n```\s*$",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+@dataclasses.dataclass
+class _InvocationState:
+    """Per-call state bridging ``create()``, ``execute()``, and ``release()``."""
+
+    explicit_instance_id: bool
+    create_kwargs: dict[str, Any]
+    bound_session_id: str | None = None
+    via_agent_loop: bool = False
+
+
+def _cap_utf8_text(text: str, max_bytes: int) -> tuple[str, bool]:
+    """Bound ``text`` to ``max_bytes`` of UTF-8 without splitting code points."""
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text, False
+    clipped = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return clipped + _TRUNCATION_SUFFIX, True
+
+
+def _format_execution_result(
+    result: ExecutionResult,
+    *,
+    timeout_s: float,
+    max_output_bytes: int,
+) -> tuple[str, bool]:
+    """Format an ``ExecutionResult`` into bounded text for ``ToolResponse``."""
+    parts: list[str] = []
+    if result.timed_out:
+        parts.append(f"[Command timed out after {timeout_s:g}s (exit code {result.exit_code})]")
+    elif result.exit_code != 0:
+        parts.append(f"[Exit code: {result.exit_code}]")
+
+    if result.stdout:
+        parts.append(result.stdout.rstrip("\n"))
+    if result.stderr:
+        label = "[stderr]\n" if result.stdout else ""
+        parts.append(f"{label}{result.stderr.rstrip(chr(10))}")
+
+    combined = "\n".join(parts) if parts else "[Exit code: 0]"
+    return _cap_utf8_text(combined, max_output_bytes)
+
+
+def _strip_code_fences(code: str) -> str:
+    """Strip an enclosing Markdown code fence when a model wraps Python snippets."""
+    match = _FENCED_CODE_RE.match(code)
+    if match is not None:
+        return match.group(1)
+    return code
+
+
+class AgentSandboxBaseTool(BaseTool):
+    """Base class for veRL tools executing inside pre-warmed ``SandboxClaim`` pods."""
+
+    def __init__(
+        self,
+        config: dict[str, Any],
+        tool_schema: OpenAIFunctionToolSchema | None = None,
+        *,
+        session_manager: SandboxSessionManager | None = None,
+        client_factory: ClientFactory | None = None,
+    ) -> None:
+        self.sandbox_config = VerlSandboxToolConfig.model_validate(config)
+        self._session_manager = session_manager
+        self._client_factory = client_factory
+        self._invocations: dict[str, _InvocationState] = {}
+        super().__init__(config, tool_schema or self.get_openai_tool_schema())
+
+    @property
+    def session_manager(self) -> SandboxSessionManager:
+        """Return the ``SandboxSessionManager`` backing this tool."""
+        if self._session_manager is None:
+            self._session_manager = SandboxSessionManager.for_config(
+                self.sandbox_config,
+                client_factory=self._client_factory,
+            )
+        return self._session_manager
+
+    async def create(
+        self, instance_id: str | None = None, **kwargs: Any
+    ) -> tuple[str, ToolResponse]:
+        """Record an invocation handle before ``execute()`` resolves the trajectory."""
+        explicit = instance_id is not None
+        resolved_id = instance_id if instance_id is not None else f"call-{uuid4().hex}"
+        raw_create_kwargs = kwargs.get("create_kwargs")
+        create_kwargs = dict(raw_create_kwargs) if isinstance(raw_create_kwargs, dict) else {}
+        for passthrough_key in ("session_id", "trajectory_id", "warm_pool_name", "claim_labels", "ttl_s"):
+            if passthrough_key in kwargs and passthrough_key not in create_kwargs:
+                create_kwargs[passthrough_key] = kwargs[passthrough_key]
+
+        self._invocations[resolved_id] = _InvocationState(
+            explicit_instance_id=explicit,
+            create_kwargs=create_kwargs,
+        )
+        return resolved_id, ToolResponse()
+
+    def _resolve_session_id(
+        self,
+        instance_id: str,
+        state: _InvocationState | None,
+        agent_data: Any,
+    ) -> str:
+        has_agent_loop = agent_data is not None
+        if state is not None:
+            for key in ("session_id", "trajectory_id"):
+                val = state.create_kwargs.get(key)
+                if isinstance(val, str) and val:
+                    if not state.explicit_instance_id:
+                        state.via_agent_loop = True
+                    return val
+            if state.explicit_instance_id:
+                return instance_id
+
+        extra_fields = getattr(agent_data, "extra_fields", None)
+        if isinstance(extra_fields, dict):
+            existing = extra_fields.get(AGENT_DATA_SESSION_KEY)
+            if isinstance(existing, str) and existing:
+                if state is not None:
+                    state.via_agent_loop = True
+                return existing
+
+        request_id = getattr(agent_data, "request_id", None)
+        if isinstance(request_id, str) and request_id:
+            if state is not None:
+                state.via_agent_loop = True
+            # veRL's full_determinism=True sets request_id to "det-<priority>"
+            # across trajectories. Stamp a per-AgentData unique suffix in
+            # extra_fields so turns within one trajectory share a sandbox while
+            # distinct trajectories never contaminate one another.
+            if _DETERMINISTIC_REQUEST_ID_RE.match(request_id):
+                resolved = f"{request_id}-{uuid4().hex[:12]}"
+            else:
+                resolved = request_id
+            if isinstance(extra_fields, dict):
+                extra_fields[AGENT_DATA_SESSION_KEY] = resolved
+            return resolved
+
+        if state is not None and has_agent_loop and not state.explicit_instance_id:
+            state.via_agent_loop = True
+        return instance_id
+
+    def _clamp_timeout(self, requested: Any) -> float:
+        if requested is None:
+            return self.sandbox_config.command_timeout_s
+        if isinstance(requested, bool):
+            raise ValueError("timeout must be a positive number, not a boolean")
+        value = float(requested)
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError("timeout must be a finite positive number")
+        return min(value, self.sandbox_config.max_command_timeout_s)
+
+    @staticmethod
+    def _coerce_positive_int(value: Any, field_name: str) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError(f"{field_name} must be an integer, not a boolean")
+        parsed = int(value)
+        if parsed <= 0:
+            raise ValueError(f"{field_name} must be positive")
+        return parsed
+
+    async def execute(
+        self, instance_id: str, parameters: dict[str, Any], **kwargs: Any
+    ) -> tuple[ToolResponse, float, dict[str, Any]]:
+        """Execute the tool inside the trajectory's ``SandboxClaim``."""
+        agent_data = kwargs.get("agent_data")
+        state = self._invocations.get(instance_id)
+        session_id = self._resolve_session_id(instance_id, state, agent_data)
+        if state is not None:
+            state.bound_session_id = session_id
+
+        if not isinstance(parameters, dict):
+            return (
+                ToolResponse(
+                    text=f"Sandbox tool '{self.name}' error (TypeError): parameters must be a JSON object"
+                ),
+                0.0,
+                {"error": "TypeError"},
+            )
+
+        create_kwargs = state.create_kwargs if state is not None else {}
+        warm_pool_override = create_kwargs.get("warm_pool_name")
+        labels_override = create_kwargs.get("claim_labels")
+        ttl_raw = create_kwargs.get("ttl_s")
+
+        try:
+            ttl_override = self._coerce_positive_int(ttl_raw, "ttl_s")
+            if warm_pool_override is not None and not isinstance(warm_pool_override, str):
+                raise ValueError("warm_pool_name must be a string")
+            if labels_override is not None and not isinstance(labels_override, dict):
+                raise ValueError("claim_labels must be a dict")
+            async with self.session_manager.checkout(
+                session_id,
+                warm_pool_name=warm_pool_override,
+                claim_labels=labels_override,
+                ttl_s=ttl_override,
+            ) as record:
+                return await self._execute_in_sandbox(record, parameters)
+        except (SandboxError, TimeoutError, OSError, RuntimeError, ValueError, TypeError) as exc:
+            error_msg = f"Sandbox tool '{self.name}' error ({type(exc).__name__}): {exc}"
+            return ToolResponse(text=error_msg), 0.0, {"error": type(exc).__name__}
+
+    async def _execute_in_sandbox(
+        self,
+        record: SessionRecord,
+        parameters: dict[str, Any],
+    ) -> tuple[ToolResponse, float, dict[str, Any]]:
+        raise NotImplementedError
+
+    async def _run_shell_command(
+        self,
+        record: SessionRecord,
+        command: str,
+        *,
+        timeout_s: float,
+        cwd: str | None = None,
+        extra_env: dict[str, str] | None = None,
+    ) -> ExecutionResult:
+        effective_cwd = cwd if cwd is not None else self.sandbox_config.default_cwd
+        merged_env = {**self.sandbox_config.default_env, **(extra_env or {})}
+
+        # The legacy python-runtime rejects non-None env/cwd kwargs; fold them
+        # into the shell invocation when not connected to sandboxd.
+        if not self.sandbox_config.uses_sandboxd and (effective_cwd or merged_env):
+            exports = " ".join(
+                f"export {shlex.quote(k)}={shlex.quote(v)};"
+                for k, v in merged_env.items()
+            )
+            cd_prefix = f"cd {shlex.quote(effective_cwd)} && " if effective_cwd else ""
+            wrapped = f"{exports} {cd_prefix}{command}".strip()
+            return await record.sandbox.commands.run(
+                wrapped,
+                timeout=max(60, int(timeout_s) + 15),
+                command_timeout=timeout_s,
+            )
+
+        return await record.sandbox.commands.run(
+            command,
+            timeout=max(60, int(timeout_s) + 15),
+            command_timeout=timeout_s,
+            env=merged_env or None,
+            cwd=effective_cwd,
+        )
+
+    async def calc_reward(self, instance_id: str, **kwargs: Any) -> float:
+        """Run ``reward_command`` in the trajectory sandbox when configured."""
+        reward_cmd = self.sandbox_config.reward_command
+        if not reward_cmd:
+            return 0.0
+
+        state = self._invocations.get(instance_id)
+        agent_data = kwargs.get("agent_data")
+        session_id = (
+            state.bound_session_id
+            if state is not None and state.bound_session_id is not None
+            else self._resolve_session_id(instance_id, state, agent_data)
+        )
+        record = self.session_manager.get_record(session_id)
+        if record is None:
+            return 0.0
+
+        try:
+            async with self.session_manager.checkout(session_id) as checked_out:
+                result = await self._run_shell_command(
+                    checked_out,
+                    reward_cmd,
+                    timeout_s=self.sandbox_config.reward_timeout_s,
+                )
+        except (SandboxError, TimeoutError, OSError, RuntimeError, ValueError):
+            return 0.0
+
+        if result.timed_out or result.exit_code != 0:
+            return 0.0
+        if self.sandbox_config.reward_parse_stdout:
+            lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+            if lines:
+                try:
+                    score = float(lines[-1])
+                except ValueError:
+                    return 0.0
+                return score if math.isfinite(score) else 0.0
+        return 1.0
+
+    async def release(self, instance_id: str, **kwargs: Any) -> None:
+        """Release a per-call handle or delete the trajectory's ``SandboxClaim``."""
+        state = self._invocations.pop(instance_id, None)
+        force = bool(kwargs.get("force", False))
+
+        if state is None:
+            # Direct release by trajectory request_id / session_id.
+            await self.session_manager.release_session(instance_id)
+            return
+
+        session_id = state.bound_session_id or instance_id
+        should_delete = (
+            force
+            or not self.sandbox_config.reuse_across_turns
+            or not state.via_agent_loop
+        )
+        if should_delete:
+            await self.session_manager.release_session(session_id)
+
+    async def release_session(self, target: Any) -> bool:
+        """Explicitly delete the ``SandboxClaim`` for a session ID or ``AgentData``."""
+        return await self.session_manager.release_session(
+            resolve_trajectory_session_id(target)
+        )
+
+
+class AgentSandboxBashTool(AgentSandboxBaseTool):
+    """Execute shell commands inside a trajectory's ``SandboxClaim`` pod."""
+
+    def get_openai_tool_schema(self) -> OpenAIFunctionToolSchema:
+        return OpenAIFunctionToolSchema(
+            type="function",
+            function=OpenAIFunctionSchema(
+                name="bash",
+                description="Execute a bash command inside the isolated workspace sandbox.",
+                parameters=OpenAIFunctionParametersSchema(
+                    type="object",
+                    properties={
+                        "command": OpenAIFunctionPropertySchema(
+                            type="string",
+                            description="Shell command to execute.",
+                        ),
+                        "cwd": OpenAIFunctionPropertySchema(
+                            type="string",
+                            description="Optional working directory relative to or inside the sandbox.",
+                        ),
+                        "timeout": OpenAIFunctionPropertySchema(
+                            type="number",
+                            description="Optional command timeout in seconds.",
+                        ),
+                    },
+                    required=["command"],
+                ),
+            ),
+        )
+
+    async def _execute_in_sandbox(
+        self,
+        record: SessionRecord,
+        parameters: dict[str, Any],
+    ) -> tuple[ToolResponse, float, dict[str, Any]]:
+        command = parameters.get("command")
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("'command' must be a non-empty string")
+        cwd = parameters.get("cwd")
+        if cwd is not None and not isinstance(cwd, str):
+            raise ValueError("'cwd' must be a string when provided")
+
+        timeout_s = self._clamp_timeout(parameters.get("timeout"))
+        result = await self._run_shell_command(
+            record,
+            command,
+            timeout_s=timeout_s,
+            cwd=cwd,
+        )
+        formatted, truncated = _format_execution_result(
+            result,
+            timeout_s=timeout_s,
+            max_output_bytes=self.sandbox_config.max_output_bytes,
+        )
+        metrics: dict[str, Any] = {
+            "exit_code": result.exit_code,
+            "timed_out": result.timed_out,
+            "truncated": truncated,
+            "claim_name": record.claim_name,
+            "sandbox_id": record.sandbox_id,
+        }
+        return ToolResponse(text=formatted), 0.0, metrics
+
+
+class AgentSandboxPythonTool(AgentSandboxBaseTool):
+    """Execute Python code snippets inside a trajectory's ``SandboxClaim`` pod."""
+
+    def get_openai_tool_schema(self) -> OpenAIFunctionToolSchema:
+        return OpenAIFunctionToolSchema(
+            type="function",
+            function=OpenAIFunctionSchema(
+                name="python",
+                description="Execute Python code inside the isolated workspace sandbox.",
+                parameters=OpenAIFunctionParametersSchema(
+                    type="object",
+                    properties={
+                        "code": OpenAIFunctionPropertySchema(
+                            type="string",
+                            description="Python source code to execute.",
+                        ),
+                        "cwd": OpenAIFunctionPropertySchema(
+                            type="string",
+                            description="Optional working directory inside the sandbox.",
+                        ),
+                        "timeout": OpenAIFunctionPropertySchema(
+                            type="number",
+                            description="Optional execution timeout in seconds.",
+                        ),
+                    },
+                    required=["code"],
+                ),
+            ),
+        )
+
+    async def _execute_in_sandbox(
+        self,
+        record: SessionRecord,
+        parameters: dict[str, Any],
+    ) -> tuple[ToolResponse, float, dict[str, Any]]:
+        raw_code = parameters.get("code")
+        if not isinstance(raw_code, str) or not raw_code.strip():
+            raise ValueError("'code' must be a non-empty string")
+        code = (
+            _strip_code_fences(raw_code)
+            if self.sandbox_config.strip_markdown_fences
+            else raw_code
+        )
+        cwd = parameters.get("cwd")
+        if cwd is not None and not isinstance(cwd, str):
+            raise ValueError("'cwd' must be a string when provided")
+
+        timeout_s = self._clamp_timeout(parameters.get("timeout"))
+        command = f"{shlex.quote(self.sandbox_config.python_executable)} -c {shlex.quote(code)}"
+        result = await self._run_shell_command(
+            record,
+            command,
+            timeout_s=timeout_s,
+            cwd=cwd,
+        )
+        formatted, truncated = _format_execution_result(
+            result,
+            timeout_s=timeout_s,
+            max_output_bytes=self.sandbox_config.max_output_bytes,
+        )
+        metrics: dict[str, Any] = {
+            "exit_code": result.exit_code,
+            "timed_out": result.timed_out,
+            "truncated": truncated,
+            "claim_name": record.claim_name,
+            "sandbox_id": record.sandbox_id,
+        }
+        return ToolResponse(text=formatted), 0.0, metrics
+
+
+class AgentSandboxFileTool(AgentSandboxBaseTool):
+    """Read, write, and list workspace files inside a trajectory's ``SandboxClaim`` pod."""
+
+    def get_openai_tool_schema(self) -> OpenAIFunctionToolSchema:
+        return OpenAIFunctionToolSchema(
+            type="function",
+            function=OpenAIFunctionSchema(
+                name="file",
+                description="Read, write, or list files in the isolated workspace sandbox.",
+                parameters=OpenAIFunctionParametersSchema(
+                    type="object",
+                    properties={
+                        "action": OpenAIFunctionPropertySchema(
+                            type="string",
+                            enum=["read", "write", "list"],
+                            description="Filesystem operation to perform.",
+                        ),
+                        "path": OpenAIFunctionPropertySchema(
+                            type="string",
+                            description="Target file or directory path inside the sandbox.",
+                        ),
+                        "content": OpenAIFunctionPropertySchema(
+                            type="string",
+                            description="UTF-8 content to write when action is 'write'.",
+                        ),
+                        "append": OpenAIFunctionPropertySchema(
+                            type="boolean",
+                            description="Append to an existing file when action is 'write' (sandboxd only).",
+                        ),
+                    },
+                    required=["action", "path"],
+                ),
+            ),
+        )
+
+    async def _execute_in_sandbox(
+        self,
+        record: SessionRecord,
+        parameters: dict[str, Any],
+    ) -> tuple[ToolResponse, float, dict[str, Any]]:
+        action = parameters.get("action")
+        path = parameters.get("path")
+        if action not in ("read", "write", "list"):
+            raise ValueError("'action' must be one of 'read', 'write', or 'list'")
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("'path' must be a non-empty string")
+
+        op_timeout = max(30, int(self.sandbox_config.command_timeout_s))
+        base_metrics: dict[str, Any] = {
+            "action": action,
+            "claim_name": record.claim_name,
+            "sandbox_id": record.sandbox_id,
+        }
+
+        if action == "read":
+            raw_bytes = await record.sandbox.files.read(path, timeout=op_timeout)
+            decoded = raw_bytes.decode("utf-8", errors="replace")
+            bounded, truncated = _cap_utf8_text(decoded, self.sandbox_config.max_output_bytes)
+            return (
+                ToolResponse(text=bounded),
+                0.0,
+                {**base_metrics, "bytes_read": len(raw_bytes), "truncated": truncated},
+            )
+
+        if action == "write":
+            content = parameters.get("content")
+            if not isinstance(content, str):
+                raise ValueError("'content' must be a string when action is 'write'")
+            append = bool(parameters.get("append", False))
+            await record.sandbox.files.write(
+                path,
+                content,
+                timeout=op_timeout,
+                append=append,
+            )
+            byte_len = len(content.encode("utf-8"))
+            return (
+                ToolResponse(text=f"Wrote {byte_len} bytes to {path}."),
+                0.0,
+                {**base_metrics, "bytes_written": byte_len, "append": append},
+            )
+
+        entries: list[FileEntry] = await record.sandbox.files.list(path, timeout=op_timeout)
+        lines = [f"{entry.type}\t{entry.size}\t{entry.name}" for entry in entries]
+        listing = "\n".join(lines) if lines else "(empty directory)"
+        bounded, truncated = _cap_utf8_text(listing, self.sandbox_config.max_output_bytes)
+        return (
+            ToolResponse(text=bounded),
+            0.0,
+            {**base_metrics, "entry_count": len(entries), "truncated": truncated},
+        )

@@ -13,6 +13,7 @@ This directory contains specialized adapters and integration packages that bridg
 | [**`nemo-gym/`**](./nemo-gym) | `nemo-gym-k8s-agent-sandbox` | [NVIDIA NeMo Gym](https://github.com/NVIDIA-NeMo/Gym) | Registers Agent Sandbox warm pools as the `agent_sandbox` sandbox provider for NeMo Gym RL training environments. |
 | [**`openai/`**](./openai) | `openai-agents-k8s-sandbox` | [OpenAI Agents SDK](https://github.com/openai/openai-agents-python) | Prototype. `K8sSandboxClient`: an out-of-tree sandbox provider that runs `SandboxAgent` workloads on Agent Sandbox warm pools. |
 | [**`openhands/`**](./openhands) | `openhands-k8s-agent-sandbox` | [OpenHands agent SDK](https://github.com/OpenHands/software-agent-sdk) | `AgentSandboxWorkspace`: runs OpenHands conversations on pre-warmed Agent Sandbox pods instead of cold-started Docker containers. |
+| [**`verl/`**](./verl) | `k8s-agent-sandbox-verl` | [veRL](https://github.com/volcengine/verl) | `AgentSandboxBashTool`, `AgentSandboxPythonTool`, and `AgentSandboxFileTool`: trajectory-scoped `ToolAgentLoop` tools backed by `SandboxClaim` warm pools over `sandboxd`. |
 
 ## Adding a New Integration
 

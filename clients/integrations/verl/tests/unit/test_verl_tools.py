@@ -1,0 +1,1254 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unit tests for k8s_agent_sandbox_verl."""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+from datetime import datetime, timezone
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any, Literal
+
+from pydantic import ValidationError
+import pytest
+import yaml
+
+from k8s_agent_sandbox.exceptions import (
+    SandboxClaimFailedError,
+    SandboxNotFoundError,
+    SandboxRequestError,
+    SandboxResponseTooLargeError,
+)
+from k8s_agent_sandbox.files.async_filesystem import AsyncFilesystem
+from k8s_agent_sandbox.models import (
+    ExecutionResult,
+    FileEntry,
+    SandboxDirectConnectionConfig,
+    SandboxFileConfig,
+    SandboxGatewayConnectionConfig,
+    SandboxdInClusterConnectionConfig,
+    SandboxdPodTunnelConnectionConfig,
+    SandboxdRouterTunnelConnectionConfig,
+)
+from k8s_agent_sandbox_verl import (
+    MANAGED_BY_LABEL_KEY,
+    MANAGED_BY_LABEL_VALUE,
+    SESSION_HASH_LABEL_KEY,
+    AgentSandboxBashTool,
+    AgentSandboxFileTool,
+    AgentSandboxPythonTool,
+    SandboxSessionManager,
+    ToolResponse,
+    VerlSandboxToolConfig,
+)
+
+
+@dataclasses.dataclass
+class FakeAgentData:
+    """Stand-in for ``verl.experimental.agent_loop.tool_agent_loop.AgentData``."""
+
+    request_id: str
+    extra_fields: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+
+class LocalProcessCommands:
+    """Executes real local shell commands inside a per-claim temporary directory."""
+
+    def __init__(self, root: Path, *, allow_process_options: bool = True) -> None:
+        self._root = root
+        self._allow_process_options = allow_process_options
+        self.calls: list[dict[str, Any]] = []
+
+    async def run(
+        self,
+        command: str,
+        timeout: int = 60,
+        command_timeout: float | None = None,
+        *,
+        env: dict[str, str] | None = None,
+        cwd: str | None = None,
+    ) -> ExecutionResult:
+        if not self._allow_process_options and (env is not None or cwd is not None):
+            raise NotImplementedError("legacy runtime does not accept env or cwd")
+        self.calls.append({
+            "command": command,
+            "timeout": timeout,
+            "command_timeout": command_timeout,
+            "env": env,
+            "cwd": cwd,
+        })
+        workdir = self._root
+        if cwd:
+            candidate = Path(cwd)
+            workdir = candidate if candidate.is_absolute() else (self._root / candidate)
+            workdir.mkdir(parents=True, exist_ok=True)
+
+        merged_env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin"}
+        if env:
+            merged_env.update(env)
+
+        proc = await asyncio.create_subprocess_shell(
+            command,
+            cwd=str(workdir),
+            env=merged_env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        effective_limit = command_timeout if command_timeout is not None else float(timeout)
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=effective_limit)
+            return ExecutionResult(
+                stdout=stdout_b.decode("utf-8", errors="replace"),
+                stderr=stderr_b.decode("utf-8", errors="replace"),
+                exit_code=proc.returncode if proc.returncode is not None else 0,
+                timed_out=False,
+            )
+        except TimeoutError:
+            proc.kill()
+            stdout_b, stderr_b = await proc.communicate()
+            return ExecutionResult(
+                stdout=stdout_b.decode("utf-8", errors="replace"),
+                stderr=stderr_b.decode("utf-8", errors="replace"),
+                exit_code=124,
+                timed_out=True,
+            )
+
+
+class LocalDirectoryFiles:
+    """Performs real confined file operations inside a per-claim temporary directory."""
+
+    def __init__(self, root: Path, *, max_download_size: int | None = None) -> None:
+        self._root = root.resolve()
+        self._max_download_size = max_download_size
+
+    def _resolve(self, path: str) -> Path:
+        raw = Path(path)
+        candidate = (self._root / raw.relative_to("/")) if raw.is_absolute() else (self._root / raw)
+        resolved = candidate.resolve()
+        if resolved != self._root and self._root not in resolved.parents:
+            raise ValueError(f"path escapes sandbox root: {path}")
+        return resolved
+
+    async def write(
+        self,
+        path: str,
+        content: bytes | str,
+        timeout: int = 60,
+        allow_unsafe_paths: bool = False,
+        append: bool = False,
+        create_only: bool = False,
+    ) -> None:
+        del timeout, allow_unsafe_paths, create_only
+        target = self._resolve(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        data = content.encode("utf-8") if isinstance(content, str) else content
+        if append and target.exists():
+            target.write_bytes(target.read_bytes() + data)
+        else:
+            target.write_bytes(data)
+
+    async def read(
+        self,
+        path: str,
+        timeout: int = 60,
+        allow_unsafe_paths: bool = False,
+    ) -> bytes:
+        del timeout, allow_unsafe_paths
+        target = self._resolve(path)
+        if not target.is_file():
+            raise SandboxRequestError(f"File not found: {path}", status_code=404)
+        raw = target.read_bytes()
+        if self._max_download_size is not None and len(raw) > self._max_download_size:
+            raise SandboxResponseTooLargeError(
+                f"File size {len(raw)} exceeds limit of {self._max_download_size} bytes."
+            )
+        return raw
+
+    async def list(self, path: str = ".", timeout: int = 60) -> list[FileEntry]:
+        del timeout
+        target = self._resolve(path)
+        if not target.is_dir():
+            raise SandboxRequestError(f"Directory not found: {path}", status_code=404)
+        entries: list[FileEntry] = []
+        for child in sorted(target.iterdir(), key=lambda p: p.name):
+            stat = child.stat()
+            entries.append(
+                FileEntry(
+                    name=child.name,
+                    size=stat.st_size,
+                    type="directory" if child.is_dir() else "file",
+                    modified=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc),
+                )
+            )
+        return entries
+
+
+class FakeAsyncSandbox:
+    """In-process ``AsyncSandbox`` stand-in backed by a real temporary directory."""
+
+    def __init__(
+        self,
+        *,
+        claim_name: str,
+        sandbox_id: str,
+        namespace: str,
+        root: Path,
+        allow_process_options: bool = True,
+    ) -> None:
+        self.claim_name: str | None = claim_name
+        self.sandbox_id = sandbox_id
+        self.namespace = namespace
+        self.root = root
+        self._commands = LocalProcessCommands(root, allow_process_options=allow_process_options)
+        self._files = LocalDirectoryFiles(root)
+
+    @property
+    def commands(self) -> LocalProcessCommands:
+        return self._commands
+
+    @property
+    def files(self) -> LocalDirectoryFiles:
+        return self._files
+
+
+class FakeAsyncSandboxClient:
+    """Records ``create_sandbox`` and ``delete_sandbox`` calls and spawns local workspaces."""
+
+    def __init__(
+        self,
+        base_dir: Path,
+        *,
+        create_delay_s: float = 0.0,
+        allow_process_options: bool = True,
+        fail_create: Exception | None = None,
+    ) -> None:
+        self._base_dir = base_dir
+        self._create_delay_s = create_delay_s
+        self._allow_process_options = allow_process_options
+        self.fail_create = fail_create
+        self.created: list[dict[str, Any]] = []
+        self.deleted: list[tuple[str, str]] = []
+        self.closed = False
+        self._counter = 0
+        self.sandboxes: dict[str, FakeAsyncSandbox] = {}
+
+    async def create_sandbox(
+        self,
+        warmpool: str,
+        namespace: str = "default",
+        sandbox_ready_timeout: int = 180,
+        labels: dict[str, str] | None = None,
+        *,
+        claim_name: str | None = None,
+        adopt_existing: bool = False,
+        shutdown_after_seconds: int | None = None,
+        shutdown_policy: Literal["Delete", "DeleteForeground", "Retain"] | None = None,
+    ) -> FakeAsyncSandbox:
+        if self._create_delay_s > 0:
+            await asyncio.sleep(self._create_delay_s)
+        if self.fail_create is not None:
+            raise self.fail_create
+        self._counter += 1
+        resolved_claim = claim_name or f"sandbox-claim-{self._counter:04d}"
+        sandbox_id = f"{warmpool}-pod-{self._counter:04d}"
+        root = self._base_dir / resolved_claim
+        root.mkdir(parents=True, exist_ok=True)
+        handle = FakeAsyncSandbox(
+            claim_name=resolved_claim,
+            sandbox_id=sandbox_id,
+            namespace=namespace,
+            root=root,
+            allow_process_options=self._allow_process_options,
+        )
+        self.sandboxes[resolved_claim] = handle
+        self.created.append({
+            "claim_name": resolved_claim,
+            "sandbox_id": sandbox_id,
+            "warmpool": warmpool,
+            "namespace": namespace,
+            "sandbox_ready_timeout": sandbox_ready_timeout,
+            "labels": dict(labels or {}),
+            "adopt_existing": adopt_existing,
+            "shutdown_after_seconds": shutdown_after_seconds,
+            "shutdown_policy": shutdown_policy,
+        })
+        return handle
+
+    async def delete_sandbox(self, claim_name: str, namespace: str = "default") -> None:
+        if claim_name not in self.sandboxes:
+            raise SandboxNotFoundError(f"Claim {claim_name} already deleted")
+        self.sandboxes.pop(claim_name, None)
+        self.deleted.append((namespace, claim_name))
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+async def _simulate_agent_loop_call(
+    tool: Any,
+    parameters: dict[str, Any],
+    agent_data: FakeAgentData,
+    create_kwargs: dict[str, Any] | None = None,
+) -> tuple[ToolResponse, float, dict[str, Any]]:
+    """Mirror ``ToolAgentLoop._call_tool``'s exact create -> execute -> release sequence."""
+    instance_id, _ = await tool.create(create_kwargs=create_kwargs or {})
+    try:
+        return await tool.execute(instance_id, parameters, agent_data=agent_data)
+    finally:
+        await tool.release(instance_id)
+
+
+@pytest.fixture(autouse=True)
+async def _cleanup_shared_managers() -> Any:
+    yield
+    await SandboxSessionManager.close_all_shared()
+
+
+def test_mypy_strict_passes() -> None:
+    package_root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "mypy",
+            "--config-file",
+            str(package_root / "pyproject.toml"),
+            str(package_root / "k8s_agent_sandbox_verl"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, f"mypy failed:\n{result.stdout}\n{result.stderr}"
+
+
+def test_config_connection_modes_and_validation() -> None:
+    pod_ip_cfg = VerlSandboxToolConfig(warm_pool_name="pool-a")
+    conn = pod_ip_cfg.build_connection_config()
+    assert isinstance(conn, SandboxdInClusterConnectionConfig)
+    assert conn.mode == "in-cluster-pod-ip"
+
+    svc_cfg = VerlSandboxToolConfig(
+        warm_pool_name="pool-a",
+        connection_mode="in-cluster-service",
+        rest_port=18080,
+        grpc_port=19090,
+    )
+    svc_conn = svc_cfg.build_connection_config()
+    assert isinstance(svc_conn, SandboxdInClusterConnectionConfig)
+    assert svc_conn.mode == "in-cluster-service"
+    assert svc_conn.rest_port == 18080
+
+    router_cfg = VerlSandboxToolConfig(
+        warm_pool_name="pool-a",
+        connection_mode="router-tunnel",
+        auth_token="sandbox-secret",
+        router_auth_token="router-secret",
+    )
+    assert "sandbox-secret" not in repr(router_cfg)
+    assert "router-secret" not in repr(router_cfg)
+    assert "sandbox-secret" not in repr(router_cfg.pool_cache_key())
+    assert "router-secret" not in repr(router_cfg.pool_cache_key())
+    router_conn = router_cfg.build_connection_config()
+    assert isinstance(router_conn, SandboxdRouterTunnelConnectionConfig)
+
+    # Manager-level fields must differentiate pool_cache_key() while tool-only fields share it.
+    cfg_ttl_a = VerlSandboxToolConfig(warm_pool_name="pool-a", idle_ttl_s=30.0)
+    cfg_ttl_b = VerlSandboxToolConfig(warm_pool_name="pool-a", idle_ttl_s=60.0)
+    cfg_cmd_b = VerlSandboxToolConfig(warm_pool_name="pool-a", idle_ttl_s=30.0, command_timeout_s=10.0)
+    assert cfg_ttl_a.pool_cache_key() != cfg_ttl_b.pool_cache_key()
+    assert cfg_ttl_a.pool_cache_key() == cfg_cmd_b.pool_cache_key()
+
+    pod_tunnel_cfg = VerlSandboxToolConfig(
+        warm_pool_name="pool-a",
+        connection_mode="pod-tunnel",
+    )
+    assert isinstance(pod_tunnel_cfg.build_connection_config(), SandboxdPodTunnelConnectionConfig)
+
+    direct_cfg = VerlSandboxToolConfig(
+        warm_pool_name="pool-a",
+        connection_mode="direct",
+        api_url="http://router.example.internal:8080",
+        router_auth_token="tok-123",
+    )
+    direct_conn = direct_cfg.build_connection_config()
+    assert isinstance(direct_conn, SandboxDirectConnectionConfig)
+    assert direct_conn.extra_headers["Authorization"] == "Bearer tok-123"
+
+    gw_cfg = VerlSandboxToolConfig(
+        warm_pool_name="pool-a",
+        connection_mode="gateway",
+        gateway_name="sandbox-gw",
+    )
+    assert isinstance(gw_cfg.build_connection_config(), SandboxGatewayConnectionConfig)
+
+    with pytest.raises(ValidationError):
+        VerlSandboxToolConfig(warm_pool_name="pool-a", unknown_key=True)  # type: ignore[call-arg]
+
+    with pytest.raises(ValidationError):
+        VerlSandboxToolConfig(warm_pool_name="pool-a", rest_port=8080, grpc_port=8080)
+
+    with pytest.raises(ValidationError):
+        VerlSandboxToolConfig(warm_pool_name="pool-a", connection_mode="direct")
+
+    with pytest.raises(ValidationError):
+        VerlSandboxToolConfig(warm_pool_name="pool-a", connection_mode="gateway")
+
+    with pytest.raises(ValidationError):
+        VerlSandboxToolConfig(
+            warm_pool_name="pool-a",
+            command_timeout_s=60.0,
+            max_command_timeout_s=10.0,
+        )
+
+    with pytest.raises(ValidationError):
+        VerlSandboxToolConfig(
+            warm_pool_name="pool-a",
+            claim_labels={"invalid label key/with spaces": "x"},
+        )
+
+    with pytest.raises(ValidationError):
+        VerlSandboxToolConfig(
+            warm_pool_name="pool-a",
+            default_env={"BAD-ENV-NAME": "1"},
+        )
+
+    with pytest.raises(ValidationError):
+        VerlSandboxToolConfig(
+            warm_pool_name="pool-a",
+            max_output_bytes=1024,
+            max_file_read_bytes=512,
+        )
+
+
+def test_bundled_yaml_configs_load_cleanly() -> None:
+    package_root = Path(__file__).resolve().parents[2]
+    template_yaml = yaml.safe_load((package_root / "configs" / "sandbox-template.yaml").read_text())
+    warmpool_yaml = yaml.safe_load((package_root / "configs" / "warmpool.yaml").read_text())
+    assert template_yaml["kind"] == "SandboxTemplate"
+    assert warmpool_yaml["spec"]["sandboxTemplateRef"]["name"] == template_yaml["metadata"]["name"]
+
+    tools_yaml = yaml.safe_load((package_root / "configs" / "verl-tools.yaml").read_text())
+    assert len(tools_yaml["tools"]) == 2
+
+    classes = {
+        "k8s_agent_sandbox_verl.AgentSandboxBashTool": AgentSandboxBashTool,
+        "k8s_agent_sandbox_verl.AgentSandboxPythonTool": AgentSandboxPythonTool,
+        "k8s_agent_sandbox_verl.AgentSandboxFileTool": AgentSandboxFileTool,
+    }
+    names = []
+    for entry in tools_yaml["tools"]:
+        cls = classes[entry["class_name"]]
+        tool = cls(config=entry["config"])
+        names.append(tool.name)
+    assert names == ["bash", "file"]
+
+
+async def test_multiturn_cross_tool_sharing_via_shared_manager(tmp_path: Path) -> None:
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    common_cfg = {
+        "type": "native",
+        "warm_pool_name": "verl-pool",
+        "namespace": "rl-train",
+        "ttl_s": 900,
+        "python_executable": sys.executable,
+    }
+    bash_tool = AgentSandboxBashTool(common_cfg, client_factory=factory)
+    py_tool = AgentSandboxPythonTool(common_cfg, client_factory=factory)
+    file_tool = AgentSandboxFileTool(common_cfg, client_factory=factory)
+
+    # All three tools share the same loop-scoped SandboxSessionManager automatically.
+    assert bash_tool.session_manager is py_tool.session_manager
+    assert py_tool.session_manager is file_tool.session_manager
+
+    long_request_id = "rollout-step-42/sample-0007:" + ("x" * 90)
+    agent_data = FakeAgentData(request_id=long_request_id)
+
+    # Turn 1: Bash creates a Python module inside the sandbox.
+    resp1, _, metrics1 = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "printf 'VALUE = 21\\n' > helper.py && echo created"},
+        agent_data,
+    )
+    assert resp1.text == "created"
+    assert metrics1["exit_code"] == 0
+    assert len(fake_client.created) == 1
+    assert len(fake_client.deleted) == 0
+
+    created_meta = fake_client.created[0]
+    assert created_meta["warmpool"] == "verl-pool"
+    assert created_meta["namespace"] == "rl-train"
+    assert created_meta["shutdown_after_seconds"] == 900
+    assert created_meta["shutdown_policy"] == "Delete"
+    assert created_meta["labels"][MANAGED_BY_LABEL_KEY] == MANAGED_BY_LABEL_VALUE
+    assert len(created_meta["labels"][SESSION_HASH_LABEL_KEY]) == 16
+
+    # Turn 2: Python tool (wrapped in Markdown fences) imports helper.py and writes result.txt.
+    fenced_code = "```python\nimport helper\nopen('result.txt', 'w').write(str(helper.VALUE * 2))\nprint('computed')\n```"
+    resp2, _, metrics2 = await _simulate_agent_loop_call(
+        py_tool,
+        {"code": fenced_code},
+        agent_data,
+    )
+    assert resp2.text == "computed"
+    assert metrics2["claim_name"] == metrics1["claim_name"]
+    assert len(fake_client.created) == 1
+
+    # Turn 3: File tool appends, lists, and reads result.txt from the same sandbox.
+    await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "write", "path": "result.txt", "content": "!", "append": True},
+        agent_data,
+    )
+    list_resp, _, list_metrics = await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "list", "path": "."},
+        agent_data,
+    )
+    assert list_metrics["entry_count"] >= 2
+    assert "helper.py" in (list_resp.text or "")
+    assert "result.txt" in (list_resp.text or "")
+
+    read_resp, _, _ = await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "read", "path": "result.txt"},
+        agent_data,
+    )
+    assert read_resp.text == "42!"
+    assert len(fake_client.created) == 1
+    assert len(fake_client.deleted) == 0
+
+    # End of trajectory: release once, verify idempotency on repeat.
+    released = await SandboxSessionManager.release_request(long_request_id)
+    assert released == 1
+    assert fake_client.deleted == [("rl-train", "sandbox-claim-0001")]
+    assert await SandboxSessionManager.release_request(long_request_id) == 0
+
+
+async def test_parallel_tool_calls_coalesce_and_isolate_trajectories(tmp_path: Path) -> None:
+    fake_client = FakeAsyncSandboxClient(tmp_path, create_delay_s=0.05)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    cfg = VerlSandboxToolConfig(warm_pool_name="verl-pool")
+    manager = SandboxSessionManager(cfg, client_factory=factory)
+    bash_tool = AgentSandboxBashTool({"warm_pool_name": "verl-pool"}, session_manager=manager)
+
+    traj_a = FakeAgentData(request_id="traj-a")
+    traj_b = FakeAgentData(request_id="traj-b")
+
+    results = await asyncio.gather(
+        _simulate_agent_loop_call(bash_tool, {"command": "echo a1 > a1.txt && echo ok1"}, traj_a),
+        _simulate_agent_loop_call(bash_tool, {"command": "echo a2 > a2.txt && echo ok2"}, traj_a),
+        _simulate_agent_loop_call(bash_tool, {"command": "echo a3 > a3.txt && echo ok3"}, traj_a),
+        _simulate_agent_loop_call(bash_tool, {"command": "echo b1 > b1.txt && echo okb"}, traj_b),
+    )
+
+    claims_a = {results[0][2]["claim_name"], results[1][2]["claim_name"], results[2][2]["claim_name"]}
+    claim_b = results[3][2]["claim_name"]
+    assert len(claims_a) == 1
+    assert claim_b not in claims_a
+    assert len(fake_client.created) == 2
+
+    # Verify trajectory B cannot see trajectory A's files.
+    check_b, _, check_b_metrics = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "test ! -f a1.txt && test -f b1.txt && echo isolated"},
+        traj_b,
+    )
+    assert check_b_metrics["exit_code"] == 0
+    assert check_b.text == "isolated"
+
+    await manager.close()
+    assert len(fake_client.deleted) == 2
+    assert fake_client.closed is True
+
+
+async def test_direct_lifecycle_and_stateless_modes_release_immediately(tmp_path: Path) -> None:
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    manager = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="verl-pool"),
+        client_factory=factory,
+    )
+    bash_tool = AgentSandboxBashTool({"warm_pool_name": "verl-pool"}, session_manager=manager)
+
+    # Direct BaseTool caller without agent_data: release(iid) deletes the claim immediately.
+    iid, _ = await bash_tool.create(instance_id="manual-1")
+    resp, _, _ = await bash_tool.execute(iid, {"command": "echo direct"})
+    assert resp.text == "direct"
+    assert len(fake_client.deleted) == 0
+    await bash_tool.release(iid)
+    assert len(fake_client.deleted) == 1
+
+    # Stateless single-turn config (reuse_across_turns=False) deletes after each AgentLoop call.
+    stateless_mgr = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="verl-pool", reuse_across_turns=False),
+        client_factory=factory,
+    )
+    stateless_tool = AgentSandboxBashTool(
+        {"warm_pool_name": "verl-pool", "reuse_across_turns": False},
+        session_manager=stateless_mgr,
+    )
+    await _simulate_agent_loop_call(
+        stateless_tool,
+        {"command": "echo one-shot"},
+        FakeAgentData(request_id="req-stateless"),
+    )
+    assert len(fake_client.deleted) == 2
+
+
+async def test_timeout_truncation_and_batch_safe_errors(tmp_path: Path) -> None:
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    cfg_dict = {
+        "warm_pool_name": "verl-pool",
+        "command_timeout_s": 5.0,
+        "max_command_timeout_s": 10.0,
+        "max_output_bytes": 48,
+        "python_executable": sys.executable,
+    }
+    manager = SandboxSessionManager(VerlSandboxToolConfig.model_validate(cfg_dict), client_factory=factory)
+    bash_tool = AgentSandboxBashTool(cfg_dict, session_manager=manager)
+    py_tool = AgentSandboxPythonTool(cfg_dict, session_manager=manager)
+    file_tool = AgentSandboxFileTool(cfg_dict, session_manager=manager)
+    agent = FakeAgentData(request_id="req-safety")
+
+    # 1. Command timeout returns structured ToolResponse with exit code 124 and keeps session usable.
+    timeout_resp, _, timeout_metrics = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "sleep 5", "timeout": 0.15},
+        agent,
+    )
+    assert timeout_metrics["timed_out"] is True
+    assert timeout_metrics["exit_code"] == 124
+    assert "Command timed out" in (timeout_resp.text or "")
+
+    # 2. Multi-byte UTF-8 output exceeding max_output_bytes truncates on a valid code-point boundary.
+    utf8_resp, _, utf8_metrics = await _simulate_agent_loop_call(
+        py_tool,
+        {"code": "print('∑∏∫√' * 30)"},
+        agent,
+    )
+    assert utf8_metrics["truncated"] is True
+    assert (utf8_resp.text or "").endswith("...[truncated]")
+    assert "\ufffd" not in (utf8_resp.text or "")
+
+    # 3. Path traversal and missing file return ToolResponse errors without crashing the batch.
+    traversal_resp, _, traversal_metrics = await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "read", "path": "../../etc/passwd"},
+        agent,
+    )
+    assert traversal_metrics["error"] == "ValueError"
+    assert "Sandbox tool 'file' error" in (traversal_resp.text or "")
+
+    missing_resp, _, missing_metrics = await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "read", "path": "nonexistent.txt"},
+        agent,
+    )
+    assert missing_metrics["error"] == "SandboxRequestError"
+    assert "404" in (missing_resp.text or "") or "File not found" in (missing_resp.text or "")
+
+    # 4. Claim creation failure surfaces as ToolResponse and leaves no leaked session record.
+    failing_client = FakeAsyncSandboxClient(
+        tmp_path,
+        fail_create=SandboxClaimFailedError("SandboxWarmPool quota exceeded"),
+    )
+
+    async def failing_factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return failing_client
+
+    fail_mgr = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="broken-pool"),
+        client_factory=failing_factory,
+    )
+    fail_tool = AgentSandboxBashTool({"warm_pool_name": "broken-pool"}, session_manager=fail_mgr)
+    err_resp, _, err_metrics = await _simulate_agent_loop_call(
+        fail_tool,
+        {"command": "echo hi"},
+        FakeAgentData(request_id="req-broken"),
+    )
+    assert err_metrics["error"] == "SandboxClaimFailedError"
+    assert "quota exceeded" in (err_resp.text or "")
+    assert fail_mgr.active_session_ids == []
+
+
+async def test_idle_ttl_and_max_active_sessions_eviction(tmp_path: Path) -> None:
+    now = [100.0]
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    cfg_dict = {
+        "warm_pool_name": "verl-pool",
+        "ttl_s": 600,
+        "idle_ttl_s": 30.0,
+        "max_active_sessions": 2,
+    }
+    manager = SandboxSessionManager(
+        VerlSandboxToolConfig.model_validate(cfg_dict),
+        client_factory=factory,
+        clock=lambda: now[0],
+    )
+    bash_tool = AgentSandboxBashTool(cfg_dict, session_manager=manager)
+
+    await _simulate_agent_loop_call(bash_tool, {"command": "echo 1"}, FakeAgentData("s1"))
+    now[0] += 5.0
+    await _simulate_agent_loop_call(bash_tool, {"command": "echo 2"}, FakeAgentData("s2"))
+    assert manager.active_session_ids == ["s1", "s2"]
+
+    # Checking out s3 when max_active_sessions=2 evicts LRU session s1.
+    now[0] += 5.0
+    await _simulate_agent_loop_call(bash_tool, {"command": "echo 3"}, FakeAgentData("s3"))
+    assert manager.active_session_ids == ["s2", "s3"]
+    assert fake_client.deleted == [("default", "sandbox-claim-0001")]
+
+    # Advancing past idle_ttl_s (30s) reaps idle sessions and gives reused ID s2 a fresh claim.
+    now[0] += 35.0
+    _, _, s2_new_metrics = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "echo 2-fresh"},
+        FakeAgentData("s2"),
+    )
+    assert s2_new_metrics["claim_name"] == "sandbox-claim-0004"
+    assert len(fake_client.deleted) == 3
+
+
+async def test_calc_reward_and_legacy_runtime_shell_folding(tmp_path: Path) -> None:
+    fake_client = FakeAsyncSandboxClient(tmp_path, allow_process_options=False)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    cfg_dict = {
+        "warm_pool_name": "verl-pool",
+        "connection_mode": "direct",
+        "api_url": "http://legacy-router.internal:8080",
+        "default_cwd": "sub",
+        "default_env": {"GREETING": "hello world"},
+        "reward_command": "test -f answer.txt && cat answer.txt",
+        "reward_parse_stdout": True,
+    }
+    manager = SandboxSessionManager(VerlSandboxToolConfig.model_validate(cfg_dict), client_factory=factory)
+    bash_tool = AgentSandboxBashTool(cfg_dict, session_manager=manager)
+    agent = FakeAgentData(request_id="req-reward")
+
+    # Legacy runtime folds env and cwd into the shell string without passing env/cwd kwargs.
+    # Pre-create the configured default_cwd inside the sandbox root before running commands in it.
+    await _simulate_agent_loop_call(
+        AgentSandboxFileTool(
+            {
+                "warm_pool_name": "verl-pool",
+                "connection_mode": "direct",
+                "api_url": "http://legacy-router.internal:8080",
+            },
+            session_manager=manager,
+        ),
+        {"action": "write", "path": "sub/.keep", "content": ""},
+        agent,
+    )
+    resp, _, _ = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": 'printf "%s\\n0.875\\n" "$GREETING" > answer.txt && head -n 1 answer.txt'},
+        agent,
+    )
+    assert resp.text == "hello world"
+
+    reward = await bash_tool.calc_reward("req-reward")
+    assert reward == pytest.approx(0.875)
+
+    # Removing answer.txt drops reward to 0.0.
+    await _simulate_agent_loop_call(bash_tool, {"command": "mv answer.txt answer.bak"}, agent)
+    assert await bash_tool.calc_reward("req-reward") == 0.0
+
+
+async def test_per_sample_create_kwargs_overrides_and_explicit_release(tmp_path: Path) -> None:
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    manager = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="default-pool", ttl_s=600),
+        client_factory=factory,
+    )
+    bash_tool = AgentSandboxBashTool({"warm_pool_name": "default-pool"}, session_manager=manager)
+    agent = FakeAgentData(request_id="req-default")
+
+    # Override session_id, warm_pool_name, claim_labels, and ttl_s per trajectory via create_kwargs.
+    override_kwargs = {
+        "session_id": "custom-traj-99",
+        "warm_pool_name": "swe-task-pool",
+        "claim_labels": {"task": "django-123"},
+        "ttl_s": 300,
+    }
+    resp1, _, _ = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "echo step1 > step.txt && cat step.txt"},
+        agent,
+        create_kwargs=override_kwargs,
+    )
+    assert resp1.text == "step1"
+    assert fake_client.created[0]["warmpool"] == "swe-task-pool"
+    assert fake_client.created[0]["shutdown_after_seconds"] == 300
+    assert fake_client.created[0]["labels"]["task"] == "django-123"
+    assert manager.active_session_ids == ["custom-traj-99"]
+
+    resp2, _, _ = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "cat step.txt"},
+        agent,
+        create_kwargs={"session_id": "custom-traj-99"},
+    )
+    assert resp2.text == "step1"
+    assert await bash_tool.release_session("custom-traj-99") is True
+    assert manager.active_session_ids == []
+    assert len(fake_client.deleted) == 1
+
+
+async def test_in_flight_call_protected_from_idle_release(tmp_path: Path) -> None:
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    manager = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="verl-pool"),
+        client_factory=factory,
+    )
+    bash_tool = AgentSandboxBashTool({"warm_pool_name": "verl-pool"}, session_manager=manager)
+    agent = FakeAgentData(request_id="req-inflight")
+
+    task = asyncio.create_task(
+        _simulate_agent_loop_call(bash_tool, {"command": "sleep 0.25 && echo finished"}, agent)
+    )
+    await asyncio.sleep(0.05)
+    record = manager.get_record("req-inflight")
+    assert record is not None
+    assert record.in_flight == 1
+
+    # Idle-only eviction must refuse to delete a claim while a command is running.
+    assert await manager.release_session("req-inflight", only_if_idle=True) is False
+    assert len(fake_client.deleted) == 0
+
+    resp, _, _ = await task
+    assert resp.text == "finished"
+    assert await manager.release_session("req-inflight", only_if_idle=True) is True
+    assert len(fake_client.deleted) == 1
+
+
+async def test_nonzero_exit_and_stderr_formatting(tmp_path: Path) -> None:
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    manager = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="verl-pool"),
+        client_factory=factory,
+    )
+    bash_tool = AgentSandboxBashTool({"warm_pool_name": "verl-pool"}, session_manager=manager)
+    resp, _, metrics = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "echo out_line && echo err_line >&2 && exit 7"},
+        FakeAgentData(request_id="req-exit"),
+    )
+    assert metrics["exit_code"] == 7
+    assert metrics["timed_out"] is False
+    text = resp.text or ""
+    assert "[Exit code: 7]" in text
+    assert "out_line" in text
+    assert "[stderr]\nerr_line" in text
+
+
+async def test_context_bound_api_client_closed_on_manager_close(tmp_path: Path) -> None:
+    from k8s_agent_sandbox_verl.session import _ContextBoundClientWrapper
+
+    fake_sdk = FakeAsyncSandboxClient(tmp_path)
+    api_closed = False
+
+    class FakeApiClient:
+        async def close(self) -> None:
+            nonlocal api_closed
+            api_closed = True
+
+    wrapped = _ContextBoundClientWrapper(fake_sdk, FakeApiClient())  # type: ignore[arg-type]
+
+    async def factory(_: VerlSandboxToolConfig) -> Any:
+        return wrapped
+
+    manager = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="verl-pool", kube_context="kind-test"),
+        client_factory=factory,
+    )
+    bash_tool = AgentSandboxBashTool({"warm_pool_name": "verl-pool"}, session_manager=manager)
+    await _simulate_agent_loop_call(bash_tool, {"command": "echo ok"}, FakeAgentData("req-ctx"))
+    await manager.close()
+    assert fake_sdk.closed is True
+    assert api_closed is True
+
+
+async def test_nan_inf_bool_inputs_and_non_finite_reward_rejected(tmp_path: Path) -> None:
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    cfg_dict = {
+        "warm_pool_name": "verl-pool",
+        "reward_command": "echo nan",
+        "reward_parse_stdout": True,
+    }
+    manager = SandboxSessionManager(VerlSandboxToolConfig.model_validate(cfg_dict), client_factory=factory)
+    bash_tool = AgentSandboxBashTool(cfg_dict, session_manager=manager)
+    agent = FakeAgentData("req-num")
+
+    for bad_timeout in (float("nan"), float("inf"), True, -1.0, 0.0):
+        _, _, metrics = await _simulate_agent_loop_call(
+            bash_tool,
+            {"command": "echo x", "timeout": bad_timeout},
+            agent,
+        )
+        assert metrics["error"] == "ValueError"
+
+    _, _, bool_ttl_metrics = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "echo x"},
+        agent,
+        create_kwargs={"ttl_s": True},
+    )
+    assert bool_ttl_metrics["error"] == "ValueError"
+
+    # Non-finite stdout ("nan") must return 0.0 rather than poisoning GRPO advantages with NaN.
+    await _simulate_agent_loop_call(bash_tool, {"command": "echo ok"}, agent)
+    assert await bash_tool.calc_reward("req-num") == 0.0
+
+
+async def test_sandbox_not_found_evicts_dead_session_and_warmpool_mismatch_refused(
+    tmp_path: Path,
+) -> None:
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    manager = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="pool-a"),
+        client_factory=factory,
+    )
+    bash_tool = AgentSandboxBashTool({"warm_pool_name": "pool-a"}, session_manager=manager)
+    agent = FakeAgentData("req-evict")
+
+    _, _, m1 = await _simulate_agent_loop_call(bash_tool, {"command": "echo turn1"}, agent)
+    assert m1["claim_name"] == "sandbox-claim-0001"
+
+    # Refuses switching warm_pool_name on an already-bound session.
+    mismatch_resp, _, mismatch_m = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "echo wrong_pool"},
+        agent,
+        create_kwargs={"warm_pool_name": "pool-b"},
+    )
+    assert mismatch_m["error"] == "ValueError"
+    assert "already bound to warm pool 'pool-a'" in (mismatch_resp.text or "")
+
+    # Simulate underlying pod/claim disappearing mid-trajectory -> SandboxNotFoundError evicts record.
+    record = manager.get_record("req-evict")
+    assert record is not None
+
+    async def raise_gone(*_args: Any, **_kwargs: Any) -> ExecutionResult:
+        raise SandboxNotFoundError("Sandbox pod disappeared")
+
+    record.sandbox.commands.run = raise_gone  # type: ignore[method-assign]
+    _, _, gone_m = await _simulate_agent_loop_call(bash_tool, {"command": "echo lost"}, agent)
+    assert gone_m["error"] == "SandboxNotFoundError"
+    assert manager.active_session_ids == []
+
+    # Subsequent turn transparently provisions a fresh SandboxClaim instead of staying wedged.
+    r3, _, m3 = await _simulate_agent_loop_call(bash_tool, {"command": "echo recovered"}, agent)
+    assert r3.text == "recovered"
+    assert m3["claim_name"] == "sandbox-claim-0002"
+
+
+async def test_separate_client_factories_do_not_collide_in_shared_registry(
+    tmp_path: Path,
+) -> None:
+    c1 = FakeAsyncSandboxClient(tmp_path / "c1")
+    c2 = FakeAsyncSandboxClient(tmp_path / "c2")
+
+    async def f1(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return c1
+
+    async def f2(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return c2
+
+    t1 = AgentSandboxBashTool({"warm_pool_name": "same-pool"}, client_factory=f1)
+    t2 = AgentSandboxBashTool({"warm_pool_name": "same-pool"}, client_factory=f2)
+    assert t1.session_manager is not t2.session_manager
+
+
+async def test_real_async_filesystem_truncates_within_download_cap_and_rejects_oversized(
+    tmp_path: Path,
+) -> None:
+    import httpx
+
+    from k8s_agent_sandbox.trace_manager import create_tracer_manager
+
+    files_store: dict[str, bytes] = {
+        "/v1/files/medium.txt": ("abcde\n" * 30).encode("utf-8"),  # 180 bytes
+        "/v1/files/huge.bin": b"x" * 512,  # 512 bytes (> max_file_read_bytes=256)
+    }
+
+    class StubSandboxdConnector:
+        def is_sandboxd(self) -> bool:
+            return True
+
+        async def send_request(self, method: str, endpoint: str, **kwargs: Any) -> httpx.Response:
+            del method, kwargs
+            clean_path = "/" + endpoint.split("?", 1)[0].lstrip("/")
+            payload = files_store[clean_path]
+            return httpx.Response(
+                200,
+                content=payload,
+                headers={"Content-Length": str(len(payload))},
+            )
+
+    from k8s_agent_sandbox.models import SandboxTracerConfig
+
+    _, tracer = create_tracer_manager(SandboxTracerConfig())
+    real_fs = AsyncFilesystem(
+        StubSandboxdConnector(),  # type: ignore[arg-type]
+        tracer,
+        "test",
+        file_config=SandboxFileConfig(max_download_size=256),
+    )
+
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    cfg = {"warm_pool_name": "p", "max_output_bytes": 64, "max_file_read_bytes": 256}
+    manager = SandboxSessionManager(VerlSandboxToolConfig.model_validate(cfg), client_factory=factory)
+    file_tool = AgentSandboxFileTool(cfg, session_manager=manager)
+    agent = FakeAgentData("req-realfs")
+
+    # Prime session and attach real AsyncFilesystem to the sandbox handle.
+    await _simulate_agent_loop_call(file_tool, {"action": "list", "path": "."}, agent)
+    rec = manager.get_record("req-realfs")
+    assert rec is not None
+    rec.sandbox._files = real_fs  # type: ignore[attr-defined]
+
+    # 180-byte file (< max_file_read_bytes=256, > max_output_bytes=64) downloads and truncates cleanly.
+    ok_resp, _, ok_m = await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "read", "path": "medium.txt"},
+        agent,
+    )
+    assert ok_m["bytes_read"] == 180
+    assert ok_m["truncated"] is True
+    assert (ok_resp.text or "").endswith("...[truncated]")
+
+    # 512-byte file (> max_file_read_bytes=256) is blocked by SandboxFileConfig into ToolResponse.
+    big_resp, _, big_m = await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "read", "path": "huge.bin"},
+        agent,
+    )
+    assert big_m["error"] == "SandboxResponseTooLargeError"
+    assert "exceeds limit of 256 bytes" in (big_resp.text or "")
+
+
+async def test_release_and_concurrent_checkouts_do_not_split_session_lock(
+    tmp_path: Path,
+) -> None:
+    delete_entered = asyncio.Event()
+    allow_delete_finish = asyncio.Event()
+    create_entered = asyncio.Event()
+
+    class GatedClient(FakeAsyncSandboxClient):
+        async def create_sandbox(self, *args: Any, **kwargs: Any) -> FakeAsyncSandbox:
+            if len(self.created) >= 1:
+                create_entered.set()
+                await asyncio.sleep(0.05)
+            return await super().create_sandbox(*args, **kwargs)
+
+        async def delete_sandbox(self, claim_name: str, namespace: str = "default") -> None:
+            delete_entered.set()
+            await allow_delete_finish.wait()
+            await super().delete_sandbox(claim_name, namespace=namespace)
+
+    gated = GatedClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> GatedClient:
+        return gated
+
+    manager = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="verl-pool"),
+        client_factory=factory,
+    )
+
+    async with manager.checkout("s1") as r1:
+        assert r1.claim_name == "sandbox-claim-0001"
+
+    # Task A enters delete_sandbox while holding s1's lock; Task B queues on that lock.
+    rel_task = asyncio.create_task(manager.release_session("s1"))
+    await delete_entered.wait()
+
+    async def grab() -> str:
+        async with manager.checkout("s1") as rec:
+            return rec.claim_name
+
+    task_b = asyncio.create_task(grab())
+    await asyncio.sleep(0.01)
+    allow_delete_finish.set()
+    await rel_task
+    await create_entered.wait()
+
+    # Task C arrives while Task B is inside create_sandbox; reference-counted lock prevents a 3rd claim.
+    task_c = asyncio.create_task(grab())
+    claim_b, claim_c = await asyncio.gather(task_b, task_c)
+    assert claim_b == "sandbox-claim-0002"
+    assert claim_c == "sandbox-claim-0002"
+    assert len(gated.created) == 2
+
+    allow_delete_finish.set()
+    await manager.release_session("s1")
+    assert manager._session_locks == {}
+
+
+async def test_full_determinism_det_request_id_isolates_trajectories_and_shares_turns(
+    tmp_path: Path,
+) -> None:
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    cfg = {"warm_pool_name": "verl-pool"}
+    bash_tool = AgentSandboxBashTool(cfg, client_factory=factory)
+    file_tool = AgentSandboxFileTool(cfg, client_factory=factory)
+
+    # Two distinct rollouts both receive request_id="det-0" under veRL full_determinism=True.
+    traj_1 = FakeAgentData(request_id="det-0")
+    traj_2 = FakeAgentData(request_id="det-0")
+
+    await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "printf 'secret_1' > marker.txt"},
+        traj_1,
+    )
+    # Turn 2 of traj_1 (different tool!) sees marker.txt on the same SandboxClaim.
+    read_1, _, _ = await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "read", "path": "marker.txt"},
+        traj_1,
+    )
+    assert read_1.text == "secret_1"
+
+    # traj_2 with the same "det-0" request_id gets a clean sandbox with no marker.txt.
+    check_2, _, m2 = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "test ! -f marker.txt && echo isolated_det"},
+        traj_2,
+    )
+    assert m2["exit_code"] == 0
+    assert check_2.text == "isolated_det"
+    assert len(fake_client.created) == 2
+
+    assert await SandboxSessionManager.release_request(traj_1) == 1
+    assert await SandboxSessionManager.release_request(traj_2) == 1
+    assert len(fake_client.deleted) == 2
+
+
+async def test_close_racing_with_inflight_create_deletes_orphan_claim(
+    tmp_path: Path,
+) -> None:
+    create_started = asyncio.Event()
+    finish_create = asyncio.Event()
+
+    class SlowCreateClient(FakeAsyncSandboxClient):
+        async def create_sandbox(self, *args: Any, **kwargs: Any) -> FakeAsyncSandbox:
+            create_started.set()
+            await finish_create.wait()
+            return await super().create_sandbox(*args, **kwargs)
+
+    slow_client = SlowCreateClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> SlowCreateClient:
+        return slow_client
+
+    manager = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="verl-pool"),
+        client_factory=factory,
+    )
+    bash_tool = AgentSandboxBashTool({"warm_pool_name": "verl-pool"}, session_manager=manager)
+
+    exec_task = asyncio.create_task(
+        _simulate_agent_loop_call(bash_tool, {"command": "echo hi"}, FakeAgentData("req-race"))
+    )
+    await create_started.wait()
+    close_task = asyncio.create_task(manager.close())
+    await asyncio.sleep(0.01)
+    finish_create.set()
+
+    resp, _, metrics = await exec_task
+    await close_task
+    assert metrics["error"] == "RuntimeError"
+    assert "closed" in (resp.text or "")
+    assert manager.active_session_ids == []
+    assert slow_client.deleted == [("default", "sandbox-claim-0001")]
+
+
+async def test_non_dict_parameters_and_tool_response_schema_parity(tmp_path: Path) -> None:
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    bash_tool = AgentSandboxBashTool({"warm_pool_name": "verl-pool"}, client_factory=factory)
+    cid, _ = await bash_tool.create()
+    resp, _, metrics = await bash_tool.execute(
+        cid,
+        ["not", "a", "dict"],  # type: ignore[arg-type]
+        agent_data=FakeAgentData("req-bad-args"),
+    )
+    await bash_tool.release(cid)
+    assert metrics["error"] == "TypeError"
+    assert "parameters must be a JSON object" in (resp.text or "")
+    assert len(fake_client.created) == 0
+
+    with pytest.raises(ValidationError):
+        ToolResponse(image=None)
+
+
+

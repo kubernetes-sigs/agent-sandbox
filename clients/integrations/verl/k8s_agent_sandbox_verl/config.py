@@ -1,0 +1,246 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Validated configuration model for veRL Agent Sandbox tools."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+
+from k8s_agent_sandbox.models import (
+    SandboxConnectionConfig,
+    SandboxDirectConnectionConfig,
+    SandboxGatewayConnectionConfig,
+    SandboxdInClusterConnectionConfig,
+    SandboxdPodTunnelConnectionConfig,
+    SandboxdRouterTunnelConnectionConfig,
+)
+from k8s_agent_sandbox.pod_metadata import validate_labels
+
+_DNS_LABEL_PATTERN = r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+_POSIX_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SANDBOXD_MODES = frozenset({
+    "in-cluster-pod-ip",
+    "in-cluster-service",
+    "router-tunnel",
+    "pod-tunnel",
+})
+
+ConnectionMode = Literal[
+    "in-cluster-pod-ip",
+    "in-cluster-service",
+    "router-tunnel",
+    "pod-tunnel",
+    "direct",
+    "gateway",
+]
+
+
+class VerlSandboxToolConfig(BaseModel):
+    """Configuration parsed from a veRL ``tools[*].config`` mapping.
+
+    Unknown keys fail validation immediately so typos in a veRL YAML file
+    surface at worker startup instead of silently falling back to defaults.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    # veRL's tool_registry reads config.type ("native") before passing the
+    # full config dict to the tool constructor.
+    type: Literal["native"] = "native"
+
+    warm_pool_name: str = Field(min_length=1)
+    namespace: str = Field(
+        default="default",
+        min_length=1,
+        max_length=63,
+        pattern=_DNS_LABEL_PATTERN,
+    )
+    connection_mode: ConnectionMode = "in-cluster-pod-ip"
+
+    # sandboxd ports (REST filesystem on 8080, gRPC ProcessService on 9090).
+    rest_port: int = Field(default=8080, ge=1, le=65535)
+    grpc_port: int = Field(default=9090, ge=1, le=65535)
+
+    # Legacy HTTP / Gateway port.
+    server_port: int = Field(default=8888, ge=1, le=65535)
+
+    # Router / Direct / Gateway connection settings.
+    router_namespace: str = Field(
+        default="agent-sandbox-system",
+        min_length=1,
+        max_length=63,
+        pattern=_DNS_LABEL_PATTERN,
+    )
+    api_url: str | None = None
+    gateway_name: str | None = None
+    gateway_namespace: str = Field(
+        default="default",
+        min_length=1,
+        max_length=63,
+        pattern=_DNS_LABEL_PATTERN,
+    )
+    gateway_ready_timeout_s: int = Field(default=180, gt=0)
+    port_forward_ready_timeout_s: int = Field(default=30, gt=0)
+
+    auth_token: SecretStr | None = Field(default=None, repr=False)
+    router_auth_token: SecretStr | None = Field(default=None, repr=False)
+    kube_context: str | None = None
+
+    # Claim lifecycle and session reuse bounds.
+    ttl_s: int = Field(default=1800, gt=0)
+    idle_ttl_s: float | None = Field(default=None, gt=0)
+    max_active_sessions: int | None = Field(default=None, gt=0)
+    ready_timeout_s: int = Field(default=180, gt=0)
+    reuse_across_turns: bool = True
+    claim_labels: dict[str, str] = Field(default_factory=dict)
+
+    # Execution limits and defaults.
+    command_timeout_s: float = Field(default=30.0, gt=0)
+    max_command_timeout_s: float = Field(default=300.0, gt=0)
+    max_output_bytes: int = Field(default=65536, gt=0)
+    max_file_read_bytes: int = Field(default=4 * 1024 * 1024, gt=0)
+    default_cwd: str | None = None
+    default_env: dict[str, str] = Field(default_factory=dict)
+
+    # Python tool and reward verification hooks.
+    python_executable: str = Field(default="python3", min_length=1)
+    strip_markdown_fences: bool = True
+    reward_command: str | None = None
+    reward_timeout_s: float = Field(default=60.0, gt=0)
+    reward_parse_stdout: bool = False
+
+    @field_validator("claim_labels")
+    @classmethod
+    def _validate_claim_labels(cls, labels: dict[str, str]) -> dict[str, str]:
+        if labels:
+            validate_labels(labels)
+        return dict(labels)
+
+    @field_validator("default_env")
+    @classmethod
+    def _validate_default_env(cls, env: dict[str, str]) -> dict[str, str]:
+        for name in env:
+            if not _POSIX_ENV_NAME_RE.fullmatch(name):
+                raise ValueError(
+                    f"Invalid environment variable name {name!r}: must match ^[A-Za-z_][A-Za-z0-9_]*$"
+                )
+        return dict(env)
+
+    @model_validator(mode="after")
+    def _validate_mode_constraints(self) -> VerlSandboxToolConfig:
+        if self.max_command_timeout_s < self.command_timeout_s:
+            raise ValueError("max_command_timeout_s must be >= command_timeout_s")
+        if self.max_file_read_bytes < self.max_output_bytes:
+            raise ValueError("max_file_read_bytes must be >= max_output_bytes")
+        if self.connection_mode in _SANDBOXD_MODES and self.rest_port == self.grpc_port:
+            raise ValueError("rest_port and grpc_port must be different for sandboxd modes")
+        if self.connection_mode == "direct" and not self.api_url:
+            raise ValueError("api_url is required when connection_mode is 'direct'")
+        if self.connection_mode == "gateway" and not self.gateway_name:
+            raise ValueError("gateway_name is required when connection_mode is 'gateway'")
+        return self
+
+    @property
+    def uses_sandboxd(self) -> bool:
+        """Return whether the selected connection mode speaks to sandboxd."""
+        return self.connection_mode in _SANDBOXD_MODES
+
+    def build_connection_config(self) -> SandboxConnectionConfig:
+        """Construct the Python SDK ``SandboxConnectionConfig`` for this tool."""
+        if self.connection_mode in ("in-cluster-pod-ip", "in-cluster-service"):
+            return SandboxdInClusterConnectionConfig(
+                mode=self.connection_mode,
+                rest_port=self.rest_port,
+                grpc_port=self.grpc_port,
+                auth_token=self.auth_token,
+            )
+        if self.connection_mode == "router-tunnel":
+            return SandboxdRouterTunnelConnectionConfig(
+                router_namespace=self.router_namespace,
+                rest_port=self.rest_port,
+                grpc_port=self.grpc_port,
+                auth_token=self.auth_token,
+                router_auth_token=self.router_auth_token,
+                port_forward_ready_timeout=self.port_forward_ready_timeout_s,
+            )
+        if self.connection_mode == "pod-tunnel":
+            return SandboxdPodTunnelConnectionConfig(
+                rest_port=self.rest_port,
+                grpc_port=self.grpc_port,
+                auth_token=self.auth_token,
+                port_forward_ready_timeout=self.port_forward_ready_timeout_s,
+            )
+        if self.connection_mode == "direct":
+            assert self.api_url is not None
+            headers: dict[str, str] = {}
+            if self.router_auth_token is not None:
+                headers["Authorization"] = f"Bearer {self.router_auth_token.get_secret_value()}"
+            return SandboxDirectConnectionConfig(
+                api_url=self.api_url,
+                server_port=self.server_port,
+                extra_headers=headers,
+            )
+        assert self.gateway_name is not None
+        return SandboxGatewayConnectionConfig(
+            gateway_name=self.gateway_name,
+            gateway_namespace=self.gateway_namespace,
+            gateway_ready_timeout=self.gateway_ready_timeout_s,
+            server_port=self.server_port,
+        )
+
+    def pool_cache_key(self) -> tuple[Any, ...]:
+        """Return a key identifying tools that can share one session manager.
+
+        Secrets are hashed so plaintext tokens are never stored in dictionary keys.
+        Manager-level lifecycle and download limits are included so tools with
+        different session management policies do not silently shadow one another.
+        """
+        auth_digest = (
+            hashlib.sha256(self.auth_token.get_secret_value().encode("utf-8")).hexdigest()
+            if self.auth_token is not None
+            else None
+        )
+        router_auth_digest = (
+            hashlib.sha256(self.router_auth_token.get_secret_value().encode("utf-8")).hexdigest()
+            if self.router_auth_token is not None
+            else None
+        )
+        return (
+            self.namespace,
+            self.warm_pool_name,
+            self.connection_mode,
+            self.rest_port,
+            self.grpc_port,
+            self.server_port,
+            self.router_namespace,
+            self.api_url,
+            self.gateway_name,
+            self.gateway_namespace,
+            self.gateway_ready_timeout_s,
+            self.port_forward_ready_timeout_s,
+            self.kube_context,
+            self.ttl_s,
+            self.idle_ttl_s,
+            self.max_active_sessions,
+            self.ready_timeout_s,
+            self.max_file_read_bytes,
+            tuple(sorted(self.claim_labels.items())),
+            auth_digest,
+            router_auth_digest,
+        )

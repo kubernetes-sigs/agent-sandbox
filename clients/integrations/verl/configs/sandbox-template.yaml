@@ -1,0 +1,73 @@
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Sample SandboxTemplate running sandboxd (KEP-539.2).
+#
+# Notes:
+# 1. NetworkPolicy: the controller's default Managed policy allows ingress from
+#    sandbox-router (working out of the box with connection_mode: router-tunnel
+#    or pod-tunnel). For direct in-cluster connectivity (in-cluster-pod-ip or
+#    in-cluster-service), configure spec.networkPolicy to admit your Ray rollout
+#    workers on TCP ports 8080 and 9090 (and set spec.service: true for
+#    in-cluster-service); see packages/sandboxd/USER_GUIDE.md.
+# 2. Toolchain image: the base sandboxd image contains a shell and coreutils.
+#    To use AgentSandboxPythonTool, copy /usr/local/bin/sandboxd into your
+#    Python toolchain image (Topology B in packages/sandboxd/USER_GUIDE.md).
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: verl-sandboxd-template
+  namespace: default
+spec:
+  podTemplate:
+    spec:
+      automountServiceAccountToken: false
+      restartPolicy: "OnFailure"
+      securityContext:
+        runAsNonRoot: true
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: sandboxd
+          image: us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/sandboxd:latest-main
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          ports:
+            - containerPort: 8080
+            - containerPort: 9090
+          readinessProbe:
+            httpGet:
+              path: /v1/health
+              port: 8080
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+      volumes:
+        - name: workspace
+          emptyDir: {}

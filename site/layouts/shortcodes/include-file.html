@@ -4,22 +4,9 @@
 {{/* Remove first heading */}}
 {{- $content := replaceRE `(?m)^#[^\n]*\n*` "" $md.Content 1 -}}
 
-{{/* Get the current page's section path */}}
-{{- $pagePath := .Page.RelPermalink -}}
-{{- $sectionPath := replaceRE "/[^/]+/$" "/" $pagePath -}}
-
-{{/* Load link replacement rules from data file */}}
-{{- $rules := .Site.Data.link_replacements.replacements -}}
-
-{{/* Apply each replacement rule */}}
-{{- range $rules -}}
-  {{- if .dynamic -}}
-    {{/* Dynamic replacement using current section path */}}
-    {{- $content = replaceRE .pattern (printf "](%s$1)" (strings.TrimSuffix "/" $sectionPath)) $content -}}
-  {{- else -}}
-    {{/* Static replacement from YAML */}}
-    {{- $content = replaceRE .pattern .replacement $content -}}
-  {{- end -}}
+{{/* Apply explicit link replacement rules in order. */}}
+{{- range hugo.Data.link_replacements.replacements -}}
+  {{- $content = replaceRE .pattern .replacement $content -}}
 {{- end -}}
 
 {{/* Fix image paths that reference site/assets/ to use the static mount */}}
@@ -42,10 +29,9 @@
 {{/* Rewrite images first so a normal link to the same file cannot change its src. */}}
 {{- range slice true false -}}
   {{- $images := . -}}
-  {{- range findRESubmatch `(!\[[^\]\n]*)?\]\((<[^>\n]+>|[^[:space:]<>)]+)([^)\n]*)\)` $content -}}
+  {{- range findRESubmatch `(!\[[^\]\n]*)?\]\(([^[:space:]<>)]+)\)` $content -}}
     {{- $imageLabel := index . 1 -}}
-    {{- $rawTarget := index . 2 -}}
-    {{- $target := strings.TrimSuffix ">" (strings.TrimPrefix "<" $rawTarget) -}}
+    {{- $target := index . 2 -}}
     {{- if and (eq (ne $imageLabel "") $images) (not (findRE `^([a-zA-Z][a-zA-Z0-9+.-]*:|/|#)` $target)) -}}
       {{- $linkPath := replaceRE `[?#].*$` "" $target -}}
       {{- $suffix := strings.TrimPrefix $linkPath $target -}}
@@ -57,7 +43,7 @@
         {{- $kind = "tree" -}}
       {{- end -}}
       {{- $url := printf "https://github.com/kubernetes-sigs/agent-sandbox/%s/main/%s%s" $kind $repoPath $suffix -}}
-      {{- $content = replace $content (index . 0) (printf "%s](%s%s)" $imageLabel (replace $rawTarget $target $url) (index . 3)) -}}
+      {{- $content = replace $content (index . 0) (printf "%s](%s)" $imageLabel $url) -}}
     {{- end -}}
   {{- end -}}
 {{- end -}}

@@ -19,9 +19,9 @@ Pulls recent results from the TestGrid JSON API, classifies each failing test
 as flaky (intermittent), consistently failing, or an infrastructure failure
 (the job died before tests ran), and prints a markdown report. Red runs with
 no failing testcase are resolved against the run's GCS artifacts first:
-aborted runs, stale-PR clone failures, and pre-test PR breakage (compile,
-vet, mypy, and generated-file gates, or an image build the PR itself broke) are
-reported separately instead of being counted as infra.
+aborted runs, merge conflicts, HTTP 5xx errors during git fetch, and pre-test
+PR breakage (compile, vet, mypy, generated-file gates or an image build the
+PR itself broke) are reported separately instead of being counted as infra.
 Per-test failures are not counted when the run was aborted, when a whole
 suite failed at once (broken fixture), or when the failing PR modified the
 test's own sources; such PR-local failures are listed but never filed. The
@@ -268,6 +268,19 @@ def clone_merge_conflict(record):
     return False
 
 
+def clone_fetch_server_error(record):
+    """Check the final command in a failed clonerefs record, not the job log."""
+    commands = record.get("commands") or []
+    if not commands:
+        return False
+    cmd = commands[-1]
+    # Prow can prefix the git command with PWD=/path/to/repo.
+    if not re.match(r"(?:PWD=\S+\s+)?git\s+fetch(?:\s|$)", cmd.get("command") or ""):
+        return False
+    text = "%s\n%s" % (cmd.get("output", ""), cmd.get("error", ""))
+    return bool(re.search(r"The requested URL returned error: 5\d\d\b", text))
+
+
 # Error lines printed by junit-less gates when the PR's own change fails
 # them. dev/ci/presubmits/test-autogen-up-to-date writes no junit at all, so
 # a PR with stale generated files goes red in the same shape as a pod that
@@ -332,6 +345,7 @@ def classify_red_run(has_failing_test, has_test_results, fetch_artifact,
       "clone_failure"   -- the PR no longer merges cleanly onto main: a
                            merge conflict verified in clone-records.json
                            (rebase needed)
+      "clone_fetch_failure" -- git fetch received an HTTP 5xx during checkout
       "infra"           -- pod started, produced no junit, and none of the
                            above explains the red run
       "unknown"         -- the run's artifacts could not be fetched, so no
@@ -366,8 +380,10 @@ def classify_red_run(has_failing_test, has_test_results, fetch_artifact,
         if failed:
             if any(clone_merge_conflict(r) for r in failed):
                 return "clone_failure"
-            # The clone failed without a merge conflict (network error,
-            # unreachable ref): that is infrastructure, not a stale PR.
+            if all(clone_fetch_server_error(r) for r in failed):
+                return "clone_fetch_failure"
+            # Other clone failures, such as a timeout or an unreachable ref,
+            # still count as infrastructure failures.
             return "infra"
     # A junit-less gate (autogen) writes no failing test to show that the
     # PR's own change failed it; its build log ends with the gate's error line.
@@ -1107,11 +1123,9 @@ def analyze_tab(dashboard, tab, window, pr_files=None):
         if not any(f["test"].startswith(p + "/") for p in parents if p != f["test"])
     ]
 
-    # Infra failure: the job started a pod, produced no junit, and was not
-    # aborted or clone-failed (cluster bring-up, image push, timeouts before
-    # junit was written). Aborted runs, stale-PR clone failures, and pre-test
-    # PR breakage produce the same red-without-failing-test TestGrid shape
-    # but are not infra; report them separately.
+    # Aborts, conflicts, HTTP 5xx errors during git fetch and pre-test PR
+    # breakage also produce red runs without a failing testcase. Report
+    # them separately so they cannot trigger an infrastructure issue.
     infra = None
     if col_class:
         infra_cols = [i for i, c in col_class.items() if c == "infra"]
@@ -1122,6 +1136,8 @@ def analyze_tab(dashboard, tab, window, pr_files=None):
             "aborted_runs": sum(1 for c in col_class.values() if c == "aborted"),
             "clone_failures": sum(
                 1 for c in col_class.values() if c == "clone_failure"),
+            "clone_fetch_failures": sum(
+                1 for c in col_class.values() if c == "clone_fetch_failure"),
             "pretest_failures": sum(
                 1 for c in col_class.values() if c == "pretest_failure"),
             "unknown_runs": sum(1 for c in col_class.values() if c == "unknown"),
@@ -1330,7 +1346,7 @@ def render_report(dashboard, flaky, consistent, infra, window, pr_local=(),
             )
     else:
         lines.append("- none")
-    lines += ["", "## Red runs excluded from infra (benign or author-actionable)"]
+    lines += ["", "## Red runs excluded from infra"]
     excluded_any = False
     for i in infra:
         if not i:
@@ -1343,6 +1359,10 @@ def render_report(dashboard, flaky, consistent, infra, window, pr_local=(),
             lines.append(
                 f"- {i['tab']}: {i['clone_failures']} red run(s) were "
                 f"stale-PR clone failures (rebase needed)")
+        if i.get("clone_fetch_failures"):
+            lines.append(
+                f"- {i['tab']}: {i['clone_fetch_failures']} red run(s) failed "
+                f"during git fetch (HTTP 5xx during checkout)")
         if i.get("pretest_failures"):
             lines.append(
                 f"- {i['tab']}: {i['pretest_failures']} red run(s) were "
@@ -1355,7 +1375,7 @@ def render_report(dashboard, flaky, consistent, infra, window, pr_local=(),
                 f"the report before acting on this tab")
         excluded_any = excluded_any or any(
             i.get(k) for k in ("aborted_runs", "clone_failures",
-                               "pretest_failures", "unknown_runs"))
+                               "clone_fetch_failures", "pretest_failures", "unknown_runs"))
     if not excluded_any:
         lines.append("- none")
     return "\n".join(lines) + "\n"
@@ -1654,9 +1674,9 @@ def update_issues(repo, flaky, infra, dry_run, breakages=()):
 Job history: {i['job_history']}
 
 These are not fixed by editing tests; look at `dev/ci/shared/runner.py` retries,
-image prepulls, or job resources. Aborted runs, stale-PR clone failures, and
-PRs that break a pre-test step (compile/vet/mypy/generated files, or an image
-they changed) are already excluded from this count.
+image prepulls, or job resources. Aborted runs, merge conflicts, HTTP 5xx
+errors during git fetch, and PRs that break a pre-test step (compile/vet/mypy/
+generated files or an image they changed) are already excluded from this count.
 
 /kind flake
 <!-- last-reported-failure={i['last_failure_ts']} -->

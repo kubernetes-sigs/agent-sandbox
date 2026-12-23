@@ -13,6 +13,7 @@ spec:
     plural: sandboxtemplates
     shortNames:
     - sandboxtemplate
+    - sbxt
     singular: sandboxtemplate
   scope: Namespaced
   versions:

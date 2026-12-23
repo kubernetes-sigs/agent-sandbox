@@ -406,10 +406,10 @@ func TestSandboxdList_RecursiveQuery(t *testing.T) {
 		opts []CallOption
 		want string
 	}{
-		{"flat", nil, ""},
-		{"recursive", []CallOption{WithRecursive()}, "recursive=true"},
-		{"max depth", []CallOption{WithRecursive(), WithMaxDepth(2)}, "max_depth=2&recursive=true"},
-		{"max depth alone", []CallOption{WithMaxDepth(2)}, ""},
+		{"flat", nil, "type=directory"},
+		{"recursive", []CallOption{WithRecursive()}, "recursive=true&type=directory"},
+		{"max depth", []CallOption{WithRecursive(), WithMaxDepth(2)}, "max_depth=2&recursive=true&type=directory"},
+		{"max depth alone", []CallOption{WithMaxDepth(2)}, "type=directory"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got string

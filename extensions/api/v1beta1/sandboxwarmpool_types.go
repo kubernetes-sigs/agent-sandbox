@@ -145,7 +145,7 @@ type RollingUpdateSandboxWarmPool struct {
 	// Defaults to 0 so warm capacity is preserved during rollouts.
 	// +optional
 	// +kubebuilder:validation:XIntOrString
-	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self >= 0 : self.matches('^(100|[1-9]?[0-9])%$')",message="maxUnavailable must be a non-negative integer or a percentage between 0% and 100%"
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? (self >= 0 && self <= 2147483647) : self.matches('^(100|[1-9]?[0-9])%$')",message="maxUnavailable must be an int32 >= 0 or a percentage between 0% and 100%"
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 
 	// maxSurge is the maximum number of sandboxes that can be created above the
@@ -155,7 +155,7 @@ type RollingUpdateSandboxWarmPool struct {
 	// Defaults to 25%.
 	// +optional
 	// +kubebuilder:validation:XIntOrString
-	// +kubebuilder:validation:XValidation:rule="type(self) == int ? self >= 0 : self.matches('^(0|[1-9][0-9]{0,8})%$')",message="maxSurge must be a non-negative integer or a non-negative percentage up to 999999999%"
+	// +kubebuilder:validation:XValidation:rule="type(self) == int ? (self >= 0 && self <= 2147483647) : self.matches('^(0|[1-9][0-9]{0,8})%$')",message="maxSurge must be an int32 >= 0 or a non-negative percentage up to 999999999%"
 	MaxSurge *intstr.IntOrString `json:"maxSurge,omitempty"`
 }
 

@@ -342,7 +342,7 @@ DeleteAll closes every tracked handle, which deletes its claim. Best\-effort: th
 func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string) error
 ```
 
-DeleteSandbox closes the handle tracked for the claim, which deletes the claim. If Close fails, the Client keeps tracking the handle, so calling DeleteSandbox again retries it. A claim the Client does not track is deleted by name. If the tracked handle holds another claim by the time DeleteSandbox gets to it, DeleteSandbox leaves the handle alone.
+DeleteSandbox deletes whichever claim currently has the name claimName. If the Client tracks a handle that holds the claim, DeleteSandbox closes the handle. If Close fails, the Client keeps tracking the handle, so calling DeleteSandbox again retries it. A tracked handle that has moved to a claim with another name is left alone.
 
 <a name="Client.EnableAutoCleanup"></a>
 #### func \(\*Client\) [EnableAutoCleanup](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)
@@ -360,7 +360,7 @@ EnableAutoCleanup deletes tracked sandboxes on SIGINT/SIGTERM. Claims created wi
 func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*Sandbox, error)
 ```
 
-GetSandbox retrieves an existing sandbox by claim name. Returns the cached handle if connected, otherwise re\-attaches. Re\-attaching returns ErrSandboxDeleted if the claim is being deleted or was replaced. A suspended sandbox returns a handle that is not ready; call Resume on it. If re\-attaching fails, the Client keeps tracking the previous handle so that DeleteAll still deletes its claim. It stops tracking that handle if the claim is gone or was replaced.
+GetSandbox retrieves an existing sandbox by claim name. It reads the claim and returns the cached handle if that handle holds the same claim object, the claim is not being deleted, and the handle is connected or suspended. Otherwise it re\-attaches. Re\-attaching returns ErrSandboxDeleted if the claim is being deleted or was replaced. A suspended sandbox returns a handle that is not ready; call Resume on it. If reading the claim or re\-attaching fails, the Client keeps tracking the previous handle so that DeleteAll still deletes its claim. It stops tracking that handle if the claim is gone or was replaced.
 
 <a name="Client.ListActiveSandboxes"></a>
 #### func \(\*Client\) [ListActiveSandboxes](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)
@@ -1186,12 +1186,11 @@ type Options struct {
     // the caller's context is already cancelled. Default: 30s.
     CleanupTimeout time.Duration
 
-    // WaitForTermination makes Close delete the claim with foreground
-    // propagation and wait until the claim is gone. The wait shares
-    // CleanupTimeout, so raise it above the Pod's termination grace period.
-    // Cancelling the context passed to Close stops the wait. The caller needs
-    // "get" on SandboxClaims. Client.DeleteSandbox on a claim this client does
-    // not track deletes it without waiting. Default: false.
+    // WaitForTermination makes Close and Client.DeleteSandbox delete the claim
+    // with foreground propagation and wait until the claim is gone. The wait
+    // shares CleanupTimeout, so raise it above the Pod's termination grace
+    // period. Cancelling the context passed to Close or DeleteSandbox stops
+    // the wait. The caller needs "get" on SandboxClaims. Default: false.
     WaitForTermination bool
 
     // RequestTimeout is the total timeout for a single SDK method call
@@ -1466,7 +1465,7 @@ func (s *Sandbox) ClaimName() string
 func (s *Sandbox) Close(ctx context.Context) error
 ```
 
-Close deletes the SandboxClaim and cleans up resources.
+Close deletes the SandboxClaim the handle holds and cleans up resources. If another claim has replaced it under the same name, Close leaves the replacement alone.
 
 <a name="Sandbox.Commands"></a>
 #### func \(\*Sandbox\) [Commands](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/sandbox.go>)

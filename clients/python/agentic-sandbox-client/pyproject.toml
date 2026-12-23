@@ -52,7 +52,7 @@ root = "../../.."
 
 [project.optional-dependencies]
 async = [
-    "httpx",
+    "httpx2",
     "certifi",
     "kubernetes_asyncio<37.0.0",
 ]
@@ -68,7 +68,7 @@ test = [
     "pytest",
     "pytest-xdist",
     "pytest-asyncio",
-    "httpx",
+    "httpx2",
     "certifi",
     "kubernetes_asyncio<37.0.0",
     "mypy~=1.14",

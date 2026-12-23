@@ -14,7 +14,7 @@
 
 """Async HTTP and sandboxd transports used by the Python SDK.
 
-Router-based connections share an ``httpx`` client. The sandboxd runtime uses
+Router-based connections share an ``httpx2`` client. The sandboxd runtime uses
 either a direct in-cluster address or one ``kubectl port-forward`` to a Pod or
 router. The connector owns both REST and gRPC transports.
 """
@@ -30,7 +30,7 @@ from collections.abc import Callable
 from typing import Any, Awaitable
 
 import certifi
-import httpx
+import httpx2
 
 
 from .async_k8s_helper import AsyncK8sHelper
@@ -64,7 +64,7 @@ BACKOFF_FACTOR = 0.5
 _ERROR_BODY_LIMIT = 64 * 1024
 
 
-async def _capture_streamed_error_body(response: httpx.Response) -> None:
+async def _capture_streamed_error_body(response: httpx2.Response) -> None:
     """Preserve a bounded error body before closing a streamed response."""
     chunks: list[bytes] = []
     captured = 0
@@ -80,7 +80,7 @@ async def _capture_streamed_error_body(response: httpx.Response) -> None:
             captured += len(chunk)
             if captured >= _ERROR_BODY_LIMIT:
                 break
-        # httpx exposes content and text only after the response has been read.
+        # httpx2 exposes content and text only after the response has been read.
         # Cache the bounded body so diagnostics remain available after close().
         response._content = b"".join(chunks)
     except Exception:
@@ -95,7 +95,7 @@ def _router_timeout_header_value(timeout: Any) -> str | None:
         return None
     if isinstance(timeout, (int, float)):
         value = timeout
-    elif isinstance(timeout, httpx.Timeout):
+    elif isinstance(timeout, httpx2.Timeout):
         value = timeout.read
     else:
         return None
@@ -106,12 +106,12 @@ def _router_timeout_header_value(timeout: Any) -> str | None:
 
 
 def _build_ssl_context(config: SandboxDirectConnectionConfig) -> ssl.SSLContext:
-    """Build the TLS context (httpx deprecates verify/cert paths)."""
+    """Build the TLS context (httpx2 deprecates verify/cert paths)."""
     if config.ca_cert:
         context = ssl.create_default_context(cafile=config.ca_cert)
     else:
         # Same trust store as the default client.
-        context = httpx.create_ssl_context()
+        context = httpx2.create_ssl_context()
     if config.client_cert:
         context.load_cert_chain(*config.client_cert)
     return context
@@ -134,16 +134,16 @@ class _DefaultSSLContext:
         # those, and contexts with key logging, to HTTPX's normal loading path.
         cafile = os.environ.get("SSL_CERT_FILE")
         if (not cafile and os.environ.get("SSL_CERT_DIR")) or os.environ.get("SSLKEYLOGFILE"):
-            return httpx.create_ssl_context()
+            return httpx2.create_ssl_context()
         cafile = cafile or certifi.where()
         try:
             info = os.stat(cafile)
         except OSError:
             # Let HTTPX report inaccessible trust stores through its normal path.
-            return httpx.create_ssl_context()
+            return httpx2.create_ssl_context()
         key = (cafile, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
         if self._context is None or key != self._key:
-            context = httpx.create_ssl_context()
+            context = httpx2.create_ssl_context()
             self._context = context
             self._key = key
         return self._context
@@ -151,7 +151,7 @@ class _DefaultSSLContext:
 
 class AsyncSandboxConnector:
     """
-    Async connector for communicating with a Sandbox over HTTP using httpx.
+    Async connector for communicating with a Sandbox over HTTP using httpx2.
 
     Supports DirectConnection, GatewayConnection, InCluster, and sandboxd
     modes, including Pod and router tunnels. The legacy LocalTunnel mode
@@ -246,8 +246,8 @@ class AsyncSandboxConnector:
 
         self._extra_headers: dict[str, str] = {}
         self._ssl_context: ssl.SSLContext | None = None
-        self._default_ssl_context: Callable[[], ssl.SSLContext] = httpx.create_ssl_context
-        self._client: httpx.AsyncClient | None = None
+        self._default_ssl_context: Callable[[], ssl.SSLContext] = httpx2.create_ssl_context
+        self._client: httpx2.AsyncClient | None = None
         if isinstance(connection_config, SandboxDirectConnectionConfig):
             self._extra_headers = connection_config.extra_headers
             if connection_config.ca_cert or connection_config.client_cert:
@@ -259,26 +259,26 @@ class AsyncSandboxConnector:
         """Carry the default SSL-context provider when the handle replaces a closed connector."""
         self._default_ssl_context = other._default_ssl_context
 
-    def _ensure_client(self) -> httpx.AsyncClient:
+    def _ensure_client(self) -> httpx2.AsyncClient:
         """Create the HTTP client on first use within this connector's event loop."""
         if self._client is None:
             self._ensure_open()
             # Initialization is synchronous, so tasks on one event loop cannot
             # publish competing clients or contexts.
             context = self._ssl_context or self._default_ssl_context()
-            transport = httpx.AsyncHTTPTransport(verify=context)
-            self._client = httpx.AsyncClient(
-                transport=transport, timeout=httpx.Timeout(60.0)
+            transport = httpx2.AsyncHTTPTransport(verify=context)
+            self._client = httpx2.AsyncClient(
+                transport=transport, timeout=httpx2.Timeout(60.0)
             )
         return self._client
 
     @property
-    def client(self) -> httpx.AsyncClient:
+    def client(self) -> httpx2.AsyncClient:
         """Return the HTTP client, creating it on first access."""
         return self._ensure_client()
 
     @client.setter
-    def client(self, value: httpx.AsyncClient) -> None:
+    def client(self, value: httpx2.AsyncClient) -> None:
         # Preserve support for callers that replace the HTTP client.
         self._client = value
 
@@ -372,7 +372,7 @@ class AsyncSandboxConnector:
 
     async def send_request(
         self, method: str, endpoint: str, *, stream: bool = False, **kwargs: Any
-    ) -> httpx.Response:
+    ) -> httpx2.Response:
         """Sends an HTTP request asynchronously to the sandbox with standard parameters.
 
         This method automatically resolves the gateway connection, appends the router/sandbox
@@ -385,13 +385,13 @@ class AsyncSandboxConnector:
             stream: Return the response without buffering its body. The caller
                 must close streaming responses with ``aclose()``.
             **kwargs: Extra keyword arguments passed directly to the underlying
-                `httpx.AsyncClient.request` invocation. Note that 'follow_redirects'
+                `httpx2.AsyncClient.request` invocation. Note that 'follow_redirects'
                 is explicitly popped and overridden. `allowed_statuses` may be
                 supplied as a set of status codes that should be returned without
                 raising an HTTP status error.
 
         Returns:
-            The `httpx.Response` object representing the response from the sandbox.
+            The `httpx2.Response` object representing the response from the sandbox.
 
         Raises:
             SandboxRequestError: If a connection/HTTP status error occurs, or if a redirect is
@@ -399,12 +399,12 @@ class AsyncSandboxConnector:
 
         Note on Redirect Handling:
             Automatic redirection (SSRF risk mitigation) is explicitly disabled in the
-            HTTP client. If a redirect status code recognized by httpx (301, 302,
+            HTTP client. If a redirect status code recognized by httpx2 (301, 302,
             303, 307, 308) is returned, a SandboxRequestError wrapping HTTPStatusError is
             raised. Non-redirect 3xx status codes, such as 300 (Multiple Choices), 304
             (Not Modified), 305 (Use Proxy), and 306 (Switch Proxy), do not trigger
             automatic client redirection or raise redirect errors; they are returned
-            directly to the caller because httpx does not consider them redirects
+            directly to the caller because httpx2 does not consider them redirects
             and raise_for_status only raises for status codes 400 and above.
         """
         async with self._lifecycle_lock:
@@ -422,7 +422,7 @@ class AsyncSandboxConnector:
         # For security and SSRF mitigation, the SDK explicitly mandates blocking all HTTP redirects
         # to the internal sandbox endpoints. Any user-provided redirect settings are overridden and
         # ignored. We pop 'follow_redirects' here to prevent a TypeError due to duplicate keyword
-        # arguments when calling httpx.AsyncClient.request.
+        # arguments when calling httpx2.AsyncClient.request.
         kwargs.pop("follow_redirects", None)
 
         if self._inject_router_headers:
@@ -455,11 +455,11 @@ class AsyncSandboxConnector:
             headers = merge_headers(headers, router_headers)
 
         stream_auth = (
-            kwargs.pop("auth", httpx.USE_CLIENT_DEFAULT)
+            kwargs.pop("auth", httpx2.USE_CLIENT_DEFAULT)
             if stream
-            else httpx.USE_CLIENT_DEFAULT
+            else httpx2.USE_CLIENT_DEFAULT
         )
-        last_response: httpx.Response | None = None
+        last_response: httpx2.Response | None = None
         max_retries = 0 if disable_retries else MAX_RETRIES
         for attempt in range(max_retries + 1):
             try:
@@ -494,7 +494,7 @@ class AsyncSandboxConnector:
                     await asyncio.sleep(delay)
                     continue
                 if response.is_redirect:
-                    raise httpx.HTTPStatusError(
+                    raise httpx2.HTTPStatusError(
                         f"Redirection is not allowed (status code {response.status_code}).",
                         request=response.request,
                         response=response,
@@ -507,7 +507,7 @@ class AsyncSandboxConnector:
                 if stream and self.is_sandboxd():
                     response.extensions["sandboxd_transport_token"] = transport_token
                 return response
-            except httpx.HTTPStatusError as e:
+            except httpx2.HTTPStatusError as e:
                 if stream:
                     try:
                         await _capture_streamed_error_body(e.response)
@@ -526,9 +526,9 @@ class AsyncSandboxConnector:
                     status_code=e.response.status_code,
                     response=e.response,
                 ) from e
-            except httpx.HTTPError as e:
+            except httpx2.HTTPError as e:
                 if attempt < max_retries and (
-                    isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout))
+                    isinstance(e, (httpx2.ConnectError, httpx2.ConnectTimeout))
                     or method.upper() in RETRYABLE_METHODS
                 ):
                     delay = BACKOFF_FACTOR * (2 ** attempt)

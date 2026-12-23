@@ -20,7 +20,7 @@ import unittest
 import urllib.parse
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2
 import requests
 
 from k8s_agent_sandbox import AsyncSandboxClient, SandboxClient
@@ -221,7 +221,7 @@ class TestFilesystemSafeUploadPath(unittest.TestCase):
                     "/v1/files/",
                 )
                 self.assertEqual(
-                    httpx.Request("GET", url).url.raw_path,
+                    httpx2.Request("GET", url).url.raw_path,
                     b"/v1/files/",
                 )
 
@@ -255,7 +255,7 @@ class TestFilesystemSafeUploadPath(unittest.TestCase):
                     requests.Request("GET", url).prepare().path_url, path_url
                 )
                 self.assertEqual(
-                    httpx.Request("GET", url).url.raw_path, path_url.encode()
+                    httpx2.Request("GET", url).url.raw_path, path_url.encode()
                 )
 
 
@@ -658,11 +658,11 @@ class TestAsyncSandboxdFilesystem(unittest.IsolatedAsyncioTestCase):
         response = MagicMock(aclose=AsyncMock())
         response.headers = {"Content-Type": "application/json"}
         response.extensions = {"sandboxd_transport_token": (token := object())}
-        response.aread = AsyncMock(side_effect=httpx.ReadError("lost"))
+        response.aread = AsyncMock(side_effect=httpx2.ReadError("lost"))
         self.connector.send_request.return_value = response
         self.connector.invalidate_sandboxd_transport = AsyncMock()
 
-        with self.assertRaises(httpx.ReadError):
+        with self.assertRaises(httpx2.ReadError):
             await self.fs.stat("notes.txt")
         self.connector.invalidate_sandboxd_transport.assert_awaited_once_with(
             None, transport_token=token)
@@ -1202,13 +1202,13 @@ class TestAsyncFilesystemStreamingRead(unittest.IsolatedAsyncioTestCase):
         async def broken_stream(*, chunk_size: int):
             del chunk_size
             yield b"partial"
-            raise httpx.ReadError("connection lost")
+            raise httpx2.ReadError("connection lost")
 
         response.aiter_bytes = broken_stream
         self.connector.send_request.return_value = response
         destination = AsyncPartialWriter(max_write=10)
 
-        with self.assertRaises(httpx.ReadError):
+        with self.assertRaises(httpx2.ReadError):
             await self.filesystem.read_to("file.bin", destination)
 
         self.assertEqual(destination.content, b"partial")
@@ -1230,14 +1230,14 @@ class TestAsyncFilesystemStreamingRead(unittest.IsolatedAsyncioTestCase):
 
         async def broken_stream(*, chunk_size):
             yield b"partial"
-            raise httpx.ReadError("connection lost")
+            raise httpx2.ReadError("connection lost")
 
         response.aiter_bytes = broken_stream
         connector.client.send = AsyncMock(return_value=response)
         connector.client.request = AsyncMock(return_value=response)
         filesystem = AsyncFilesystem(connector, None, "test")
         try:
-            with self.assertRaises(httpx.ReadError):
+            with self.assertRaises(httpx2.ReadError):
                 await filesystem.read_to("file.bin", AsyncPartialWriter(max_write=10))
 
             await connector.send_request("GET", "v1/health")

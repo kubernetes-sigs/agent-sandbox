@@ -22,7 +22,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import httpx
+import httpx2
 import prometheus_client
 from kubernetes_asyncio import client as async_client
 
@@ -82,9 +82,9 @@ class TestAsyncSandboxdConnector(unittest.IsolatedAsyncioTestCase):
     async def test_disable_retries_for_non_replayable_request_body(self):
         connector = self._build()
         connector._resolve_base_url = AsyncMock(return_value="http://127.0.0.1:18080")
-        request = httpx.Request("PUT", "http://127.0.0.1:18080/v1/files/data")
+        request = httpx2.Request("PUT", "http://127.0.0.1:18080/v1/files/data")
         connector.client.request = AsyncMock(
-            return_value=httpx.Response(503, request=request)
+            return_value=httpx2.Response(503, request=request)
         )
 
         async def body():
@@ -105,9 +105,9 @@ class TestAsyncSandboxdConnector(unittest.IsolatedAsyncioTestCase):
     async def test_disable_retries_for_non_replayable_transport_failure(self):
         connector = self._build()
         connector._resolve_base_url = AsyncMock(return_value="http://127.0.0.1:18080")
-        request = httpx.Request("PUT", "http://127.0.0.1:18080/v1/files/data")
+        request = httpx2.Request("PUT", "http://127.0.0.1:18080/v1/files/data")
         connector.client.request = AsyncMock(
-            side_effect=httpx.ConnectError("connection failed", request=request)
+            side_effect=httpx2.ConnectError("connection failed", request=request)
         )
 
         try:
@@ -203,7 +203,7 @@ class TestAsyncSandboxdConnector(unittest.IsolatedAsyncioTestCase):
         connector._sandboxd_strategy.close.assert_awaited_once()
         self.assertFalse(connector._close_complete)
 
-    @patch("k8s_agent_sandbox.async_connector.httpx.AsyncClient", wraps=httpx.AsyncClient)
+    @patch("k8s_agent_sandbox.async_connector.httpx2.AsyncClient", wraps=httpx2.AsyncClient)
     async def test_concurrent_grpc_channel_creates_one_channel(self, http_client):
         connector = self._build()
         connector._sandboxd_strategy.connect = AsyncMock(
@@ -669,8 +669,8 @@ class TestAsyncSandboxdInClusterConnector(unittest.IsolatedAsyncioTestCase):
     @patch("k8s_agent_sandbox.async_connector.asyncio.create_subprocess_exec")
     async def test_rest_request_has_no_router_headers_or_subprocess(self, subprocess_exec):
         connector, _, _ = self._build(mode="in-cluster-pod-ip")
-        response = httpx.Response(
-            200, request=httpx.Request("GET", "http://10.0.0.1:8080/v1/files/a.txt")
+        response = httpx2.Response(
+            200, request=httpx2.Request("GET", "http://10.0.0.1:8080/v1/files/a.txt")
         )
         connector.client.request = AsyncMock(return_value=response)
         try:
@@ -707,11 +707,11 @@ class TestAsyncSandboxdInClusterConnector(unittest.IsolatedAsyncioTestCase):
     async def test_service_transport_failure_refreshes_fqdn_next_time(self):
         service = AsyncMock(side_effect=["old.agents.svc", "new.agents.svc"])
         connector, _, _ = self._build(service_fqdn=service)
-        request = httpx.Request("GET", "http://old.agents.svc:8080/v1/files/a.txt")
-        response = httpx.Response(200, request=request)
+        request = httpx2.Request("GET", "http://old.agents.svc:8080/v1/files/a.txt")
+        response = httpx2.Response(200, request=request)
         connector.client.request = AsyncMock(
             side_effect=[
-                httpx.ConnectError("dns failed", request=request)
+                httpx2.ConnectError("dns failed", request=request)
                 for _ in range(MAX_RETRIES + 1)
             ] + [response]
         )
@@ -736,9 +736,9 @@ class TestAsyncSandboxdInClusterConnector(unittest.IsolatedAsyncioTestCase):
         first.close = AsyncMock()
         second.close = AsyncMock()
         dial = MagicMock(side_effect=[first, second])
-        request = httpx.Request("GET", "http://stable.agents.svc:8080/v1/files/a.txt")
+        request = httpx2.Request("GET", "http://stable.agents.svc:8080/v1/files/a.txt")
         connector.client.request = AsyncMock(
-            side_effect=httpx.ConnectError("connection failed", request=request)
+            side_effect=httpx2.ConnectError("connection failed", request=request)
         )
         fake_grpc = SimpleNamespace(aio=SimpleNamespace(insecure_channel=dial))
         try:
@@ -760,9 +760,9 @@ class TestAsyncSandboxdInClusterConnector(unittest.IsolatedAsyncioTestCase):
         connector, _, _ = self._build(mode="in-cluster-pod-ip")
         channel = MagicMock()
         channel.close = AsyncMock()
-        request = httpx.Request("GET", "http://10.0.0.1:8080/v1/files/a.txt")
+        request = httpx2.Request("GET", "http://10.0.0.1:8080/v1/files/a.txt")
         connector.client.request = AsyncMock(
-            side_effect=httpx.ConnectError("connection failed", request=request)
+            side_effect=httpx2.ConnectError("connection failed", request=request)
         )
         fake_grpc = SimpleNamespace(
             aio=SimpleNamespace(insecure_channel=MagicMock(return_value=channel))
@@ -780,9 +780,9 @@ class TestAsyncSandboxdInClusterConnector(unittest.IsolatedAsyncioTestCase):
 
     async def test_service_http_5xx_keeps_fqdn_cache(self):
         connector, _, service = self._build()
-        request = httpx.Request("POST", "http://sandbox.agents.svc:8080/v1/files/a.txt")
+        request = httpx2.Request("POST", "http://sandbox.agents.svc:8080/v1/files/a.txt")
         connector.client.request = AsyncMock(
-            return_value=httpx.Response(500, request=request)
+            return_value=httpx2.Response(500, request=request)
         )
         try:
             with self.assertRaises(SandboxRequestError):
@@ -814,8 +814,8 @@ class TestAsyncSandboxdInClusterConnector(unittest.IsolatedAsyncioTestCase):
         first, second = MagicMock(), MagicMock()
         first.close = AsyncMock()
         second.close = AsyncMock()
-        response = httpx.Response(
-            200, request=httpx.Request("GET", "http://old.agents.svc:8080/v1/files/a.txt")
+        response = httpx2.Response(
+            200, request=httpx2.Request("GET", "http://old.agents.svc:8080/v1/files/a.txt")
         )
         connector.client.send = AsyncMock(return_value=response)
         fake_grpc = SimpleNamespace(aio=SimpleNamespace(

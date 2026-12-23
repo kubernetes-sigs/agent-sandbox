@@ -37,7 +37,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, patch
 import pytest
 import certifi
 
-httpx = pytest.importorskip("httpx")
+httpx2 = pytest.importorskip("httpx2")
 pytest.importorskip("kubernetes_asyncio")
 
 from kubernetes import client as sync_client
@@ -1006,7 +1006,7 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
         response = MagicMock()
         response.status_code = 503
         response.is_redirect = False
-        response.raise_for_status.side_effect = httpx.HTTPStatusError(
+        response.raise_for_status.side_effect = httpx2.HTTPStatusError(
             "503 Service Unavailable",
             request=MagicMock(),
             response=response,
@@ -1186,7 +1186,7 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
             connection_config=config,
             k8s_helper=MagicMock(),
         )
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx2.Response)
         mock_response.status_code = 200
         mock_response.is_redirect = False
         mock_response.raise_for_status.return_value = None
@@ -1206,13 +1206,13 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
             connection_config=config,
             k8s_helper=MagicMock(),
         )
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx2.Response)
         mock_response.status_code = 200
         mock_response.is_redirect = False
         mock_response.raise_for_status.return_value = None
         connector.client.request = AsyncMock(return_value=mock_response)
 
-        await connector.send_request("GET", "health", timeout=httpx.Timeout(123.0))
+        await connector.send_request("GET", "health", timeout=httpx2.Timeout(123.0))
 
         _, call_kwargs = connector.client.request.call_args
         sent_headers = call_kwargs.get("headers", {})
@@ -1226,13 +1226,13 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
             connection_config=config,
             k8s_helper=MagicMock(),
         )
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx2.Response)
         mock_response.status_code = 200
         mock_response.is_redirect = False
         mock_response.raise_for_status.return_value = None
         connector.client.request = AsyncMock(return_value=mock_response)
 
-        await connector.send_request("GET", "health", timeout=httpx.Timeout(None))
+        await connector.send_request("GET", "health", timeout=httpx2.Timeout(None))
 
         _, call_kwargs = connector.client.request.call_args
         sent_headers = call_kwargs.get("headers", {})
@@ -1246,7 +1246,7 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
             connection_config=config,
             k8s_helper=MagicMock(),
         )
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx2.Response)
         mock_response.status_code = 200
         mock_response.is_redirect = False
         mock_response.raise_for_status.return_value = None
@@ -1266,7 +1266,7 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
             connection_config=config,
             k8s_helper=MagicMock(),
         )
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx2.Response)
         mock_response.status_code = 200
         mock_response.is_redirect = False
         mock_response.raise_for_status.return_value = None
@@ -1286,7 +1286,7 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
             connection_config=config,
             k8s_helper=MagicMock(),
         )
-        mock_response = AsyncMock(spec=httpx.Response)
+        mock_response = AsyncMock(spec=httpx2.Response)
         mock_response.status_code = 200
         mock_response.is_redirect = False
         mock_response.raise_for_status.return_value = None
@@ -1349,8 +1349,8 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
             "k8s_agent_sandbox.async_connector.ssl.create_default_context",
             return_value=context,
         ) as create_context, patch(
-            "k8s_agent_sandbox.async_connector.httpx.AsyncHTTPTransport",
-            wraps=httpx.AsyncHTTPTransport,
+            "k8s_agent_sandbox.async_connector.httpx2.AsyncHTTPTransport",
+            wraps=httpx2.AsyncHTTPTransport,
         ) as transport:
             connector = AsyncSandboxConnector(
                 sandbox_id="my-sandbox",
@@ -1372,7 +1372,7 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
         )
         context = MagicMock(spec=ssl.SSLContext)
         with patch(
-            "k8s_agent_sandbox.async_connector.httpx.create_ssl_context",
+            "k8s_agent_sandbox.async_connector.httpx2.create_ssl_context",
             return_value=context,
         ) as create_context, patch(
             "k8s_agent_sandbox.async_connector.ssl.create_default_context"
@@ -1393,8 +1393,8 @@ class TestAsyncConnector(unittest.IsolatedAsyncioTestCase):
 
     async def test_default_context_verifies_certificates_and_hostnames(self):
         with patch(
-            "k8s_agent_sandbox.async_connector.httpx.AsyncHTTPTransport",
-            wraps=httpx.AsyncHTTPTransport,
+            "k8s_agent_sandbox.async_connector.httpx2.AsyncHTTPTransport",
+            wraps=httpx2.AsyncHTTPTransport,
         ) as transport:
             connector = AsyncSandboxConnector(
                 sandbox_id="my-sandbox",
@@ -1470,14 +1470,14 @@ class TestAsyncTLSContextReuse(unittest.IsolatedAsyncioTestCase):
 
     async def test_close_releases_default_trust(self):
         contexts = []
-        create_context = httpx.create_ssl_context
+        create_context = httpx2.create_ssl_context
 
         def create():
             context = create_context()
             contexts.append(weakref.ref(context))
             return context
 
-        with patch("httpx.create_ssl_context", side_effect=create):
+        with patch("httpx2.create_ssl_context", side_effect=create):
             handle = await self.client.get_sandbox("attached")
             handle.connector._ensure_client()
             await self.client.close()
@@ -1545,14 +1545,14 @@ class TestAsyncTLSContextReuse(unittest.IsolatedAsyncioTestCase):
             for environment, expected in cases:
                 with self.subTest(environment=environment), patch.dict(os.environ, environment):
                     with patch("ssl.create_default_context", wraps=ssl.create_default_context) as create:
-                        httpx.create_ssl_context()
+                        httpx2.create_ssl_context()
                     create.assert_called_once_with(**expected)
 
     def test_missing_ca_uses_httpx_error_path(self):
         with tempfile.TemporaryDirectory() as directory:
             os.environ["SSL_CERT_FILE"] = str(Path(directory) / "missing.pem")
             with self.assertRaises(FileNotFoundError) as expected:
-                httpx.create_ssl_context()
+                httpx2.create_ssl_context()
             with self.assertRaises(FileNotFoundError) as actual:
                 self.client._default_ssl_context()
             self.assertEqual(actual.exception.args, expected.exception.args)
@@ -1577,10 +1577,10 @@ class TestAsyncTLSContextReuse(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_context_creation_can_be_retried(self):
         handle = await self.client.create_sandbox("pool")
-        with patch("httpx.create_ssl_context", side_effect=OSError("cannot load CA")):
+        with patch("httpx2.create_ssl_context", side_effect=OSError("cannot load CA")):
             with self.assertRaisesRegex(OSError, "cannot load CA"):
                 handle.connector._ensure_client()
-        self.assertIsInstance(handle.connector.client, httpx.AsyncClient)
+        self.assertIsInstance(handle.connector.client, httpx2.AsyncClient)
 
     async def test_closed_unused_handle_cannot_open_http_client(self):
         handle = await self.client.create_sandbox("pool")
@@ -1796,7 +1796,7 @@ class TestAsyncConnectorHTTP(unittest.IsolatedAsyncioTestCase):
         response.status_code = 200
         response.is_redirect = False
         response.raise_for_status = MagicMock()
-        auth = httpx.BasicAuth("user", "password")
+        auth = httpx2.BasicAuth("user", "password")
         connector.client.request = AsyncMock(return_value=response)
 
         try:
@@ -1831,7 +1831,7 @@ class TestAsyncConnectorHTTP(unittest.IsolatedAsyncioTestCase):
             connector.client.build_request.assert_called_once()
             connector.client.send.assert_awaited_once_with(
                 request,
-                auth=httpx.USE_CLIENT_DEFAULT,
+                auth=httpx2.USE_CLIENT_DEFAULT,
                 follow_redirects=False,
                 stream=True,
             )
@@ -1847,7 +1847,7 @@ class TestAsyncConnectorHTTP(unittest.IsolatedAsyncioTestCase):
         response.is_redirect = False
         response.raise_for_status = MagicMock()
         response.aclose = AsyncMock()
-        auth = httpx.BasicAuth("user", "password")
+        auth = httpx2.BasicAuth("user", "password")
         connector.client.build_request = MagicMock(return_value=request)
         connector.client.send = AsyncMock(return_value=response)
 
@@ -1879,7 +1879,7 @@ class TestAsyncConnectorHTTP(unittest.IsolatedAsyncioTestCase):
         success_response.is_redirect = False
         success_response.raise_for_status = MagicMock()
         success_response.aclose = AsyncMock()
-        auth = httpx.BasicAuth("user", "password")
+        auth = httpx2.BasicAuth("user", "password")
         connector.client.build_request = MagicMock(return_value=request)
         connector.client.send = AsyncMock(
             side_effect=[retry_response, success_response]
@@ -1908,7 +1908,7 @@ class TestAsyncConnectorHTTP(unittest.IsolatedAsyncioTestCase):
         response.status_code = 404
         response.is_redirect = False
         response.aclose = AsyncMock()
-        response.raise_for_status.side_effect = httpx.HTTPStatusError(
+        response.raise_for_status.side_effect = httpx2.HTTPStatusError(
             "404 Not Found", request=request, response=response
         )
         connector.client.build_request = MagicMock(return_value=request)
@@ -1924,13 +1924,13 @@ class TestAsyncConnectorHTTP(unittest.IsolatedAsyncioTestCase):
 
     async def test_streaming_error_preserves_response_body(self):
         connector = self._make_connector()
-        request = httpx.Request("GET", "http://sandbox/missing")
+        request = httpx2.Request("GET", "http://sandbox/missing")
 
-        class SingleChunkStream(httpx.AsyncByteStream):
+        class SingleChunkStream(httpx2.AsyncByteStream):
             async def __aiter__(self):
                 yield b"missing file"
 
-        response = httpx.Response(
+        response = httpx2.Response(
             404, stream=SingleChunkStream(), request=request
         )
         connector.client.build_request = MagicMock(return_value=request)
@@ -1959,7 +1959,7 @@ class TestAsyncConnectorHTTP(unittest.IsolatedAsyncioTestCase):
             yield b"unreachable"
 
         response.aiter_bytes = cancelled_body
-        response.raise_for_status.side_effect = httpx.HTTPStatusError(
+        response.raise_for_status.side_effect = httpx2.HTTPStatusError(
             "404 Not Found", request=request, response=response
         )
         connector.client.build_request = MagicMock(return_value=request)
@@ -2264,11 +2264,11 @@ class TestAsyncConnectorCacheInvalidation(unittest.IsolatedAsyncioTestCase):
             get_pod_ip=mock_get_pod_ip,
         )
 
-        # Mock httpx client to return 503 on first request
+        # Mock httpx2 client to return 503 on first request
         mock_response = MagicMock()
         mock_response.status_code = 503
         mock_response.is_redirect = False
-        mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
+        mock_response.raise_for_status.side_effect = httpx2.HTTPStatusError(
             "503 Service Unavailable",
             request=MagicMock(),
             response=mock_response
@@ -2328,7 +2328,7 @@ class TestAsyncConnectorCacheInvalidation(unittest.IsolatedAsyncioTestCase):
         mock_response = MagicMock()
         mock_response.status_code = 404
         mock_response.is_redirect = False
-        mock_response.raise_for_status.side_effect = httpx.HTTPStatusError(
+        mock_response.raise_for_status.side_effect = httpx2.HTTPStatusError(
             "404 Not Found",
             request=MagicMock(),
             response=mock_response
@@ -2374,9 +2374,9 @@ class TestAsyncConnectorCacheInvalidation(unittest.IsolatedAsyncioTestCase):
             get_pod_ip=mock_get_pod_ip,
         )
 
-        # Mock httpx client to raise connection error
+        # Mock httpx2 client to raise connection error
         connector.client.request = AsyncMock(
-            side_effect=httpx.ConnectError("Connection refused")
+            side_effect=httpx2.ConnectError("Connection refused")
         )
 
         try:
@@ -2425,7 +2425,7 @@ class TestAsyncConnectorCacheInvalidation(unittest.IsolatedAsyncioTestCase):
         mock_response_error = MagicMock()
         mock_response_error.status_code = 503
         mock_response_error.is_redirect = False
-        mock_response_error.raise_for_status.side_effect = httpx.HTTPStatusError(
+        mock_response_error.raise_for_status.side_effect = httpx2.HTTPStatusError(
             "503 Service Unavailable",
             request=MagicMock(),
             response=mock_response_error

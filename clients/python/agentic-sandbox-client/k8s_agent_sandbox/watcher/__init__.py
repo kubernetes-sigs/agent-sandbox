@@ -25,7 +25,7 @@ Requires the ``grpc`` extra::
 """
 
 # This package intentionally has no top-level imports. The async module
-# pulls in httpx (via async_connector), which is only installed with the
+# pulls in httpx2 (via async_connector), which is only installed with the
 # ``async`` extra. Eagerly importing AsyncFileWatcher here would break
 # base installs that only need the synchronous FileWatcher — sandbox.py
 # and async_sandbox.py import the submodules directly to stay lazy.

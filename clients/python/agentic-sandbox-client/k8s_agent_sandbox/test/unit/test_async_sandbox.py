@@ -22,7 +22,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
 
-pytest.importorskip("httpx")
+pytest.importorskip("httpx2")
 pytest.importorskip("kubernetes_asyncio")
 
 from pydantic import ValidationError
@@ -492,9 +492,9 @@ class TestAsyncSandbox(unittest.IsolatedAsyncioTestCase):
 
 
 def _mock_json_response(payload):
-    """Build a MagicMock shaped like an httpx.Response for /health & /metadata.
+    """Build a MagicMock shaped like an httpx2.Response for /health & /metadata.
 
-    ``.json()`` on httpx is synchronous even on an async response, so a plain
+    ``.json()`` on httpx2 is synchronous even on an async response, so a plain
     MagicMock (not AsyncMock) with ``return_value`` matches the real API.
     """
     response = MagicMock()

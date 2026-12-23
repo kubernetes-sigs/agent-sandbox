@@ -110,6 +110,12 @@ const (
 	// the template. Open fails when Status.ServiceFQDN is empty rather than
 	// falling back to the pod IP, so the safety property cannot be lost
 	// silently.
+	//
+	// The Sandbox controller's per-Sandbox NetworkPolicy admits ingress only
+	// from the sandbox-router Pods. A client that dials this Service from
+	// another Pod needs an additional NetworkPolicy that allows its own
+	// namespace or Pods. Without one, use ConnectivityRouterPortForward with
+	// RuntimeSandboxd so the router enforces authorization.
 	ConnectivityInClusterService Connectivity = "in-cluster-service"
 
 	// ConnectivityInClusterPodIP dials Status.PodIP. It needs no Service, so
@@ -119,6 +125,10 @@ const (
 	// pod was rescheduled, so requests can continue to a stale address that
 	// Kubernetes may have since reassigned to an unrelated pod. Use
 	// ConnectivityInClusterService where that matters.
+	//
+	// Like ConnectivityInClusterService, it is subject to the controller's
+	// router-only ingress policy on standalone Sandboxes; direct clients need
+	// an additional NetworkPolicy.
 	ConnectivityInClusterPodIP Connectivity = "in-cluster-pod-ip"
 )
 

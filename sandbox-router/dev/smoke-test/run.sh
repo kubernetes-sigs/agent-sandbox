@@ -335,6 +335,35 @@ echo "PASS: missing token → 401"
 log "Test: tokenreview accepts the smoke-curl pod's projected SA token"
 # kubectl create token mints a fresh projected ServiceAccount token.
 SMOKE_TOKEN=$(kubectl create token default --duration=10m)
+# Target authorization checks that the caller may get the named Sandbox.
+# RBAC does not require the object to exist, so a Role on the smoke name
+# is enough for a fixture that creates only the backing Pod.
+kubectl apply -f - <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: smoke-router-client
+  namespace: ${SANDBOX_NAMESPACE}
+rules:
+- apiGroups: ["agents.x-k8s.io"]
+  resources: ["sandboxes"]
+  resourceNames: ["${SANDBOX_NAME}"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: smoke-router-client
+  namespace: ${SANDBOX_NAMESPACE}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: smoke-router-client
+subjects:
+- kind: ServiceAccount
+  name: default
+  namespace: ${SANDBOX_NAMESPACE}
+EOF
 # Recreate a sandbox pod so the call has somewhere to land (we deleted
 # the original above). Use the same UID so any cache logic still works.
 kubectl apply -f - <<EOF

@@ -31,6 +31,14 @@ import (
 	"strings"
 )
 
+// SandboxPodIPHeader lets a caller override the upstream address with a
+// raw IP. Authorizers that bind a request to a named Sandbox must reject
+// it: an address outside the named Sandbox is not part of the authorized
+// target, and dialing it would turn the router into an SSRF gadget.
+// Mirrors proxy.HeaderSandboxPodIP; duplicated here because the proxy
+// depends on this package.
+const SandboxPodIPHeader = "X-Sandbox-Pod-Ip"
+
 // AuthorizationTarget is the canonical request identity an Authorizer
 // evaluates. The proxy constructs it only after routing has selected the
 // sandbox and stripped any path-routing prefix, so Path is the path the

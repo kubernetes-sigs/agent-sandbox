@@ -232,13 +232,16 @@ The manifests come from your checkout and the image comes from the installed
 release. Run the add-on from a checkout that has the
 `manifests/router/kustomization.yaml` file. The `v1.0.13` tag and earlier tags
 do not have it. They have an earlier version of the add-on, which builds the
-Python router. The `v1.0.13` router image accepts every flag that the overlay
-passes.
+Python router.
 
-A later checkout can pass a flag that the installed router image rejects. The
-router Pods then fail to start, and the script prints the last lines of their
-logs. Set `ROUTER_IMAGE` to a newer image, or check out the tag of the installed
-release when that tag has the `kustomization.yaml` file.
+The overlay requires a router image with target authorization: a build that
+includes this change, or a release after `v1.0.14`. The `v1.0.13` and earlier
+router images accept `--authz-mode=tokenreview` but not
+`--authz-tokenreview-authorize-target`, so the overlay's explicit
+`--authz-tokenreview-authorize-target=true` makes those router Pods fail to
+start instead of running authenticate-only. The script prints the last lines of
+their logs. Set `ROUTER_IMAGE` to a compatible image, or check out the tag of
+the installed release when that tag has the `kustomization.yaml` file.
 
 Run the add-on on a cluster that has no other sandbox-router. The router's
 namespace and cluster-scoped RBAC are shared, so the script stops when it finds a
@@ -261,17 +264,18 @@ version of this add-on left in `sandbox-demo`.
 > `sandbox-router-client` ServiceAccount and sends it. The script also sends a
 > token for another audience and expects `401`.
 >
-> TokenReview only authenticates the caller. The router does not check which
-> ServiceAccount the token belongs to or which sandbox the caller names. A token
-> with the `sandbox-router` audience from any ServiceAccount in any namespace
-> therefore reaches any sandbox Pod that the router can reach, on any port. Anyone
-> who can create ServiceAccount tokens, or Pods that mount a projected token, can
-> mint such a token. The remaining limits are the router's header validation and
-> its NetworkPolicy. The router refuses loopback, link-local, and multicast
-> addresses in `X-Sandbox-Pod-IP`. The NetworkPolicy lets the router connect to
-> Pods that carry the `agents.x-k8s.io/sandbox-name-hash` label in any namespace
-> on any TCP port. It also lets the router connect to any destination on port 53
-> and on TCP ports 443 and 6443, and to any Pod on TCP port 4317.
+> TokenReview establishes who the caller is. Target authorization, which is on
+> by default in `tokenreview` mode, then issues a `SubjectAccessReview` for
+> `get` on the Sandbox named by `X-Sandbox-ID` in `X-Sandbox-Namespace`. The
+> `sandbox-router-client` Role grants that permission only on
+> `sandbox-team-a` and `sandbox-team-b`; a token for any other Sandbox gets
+> `403`. The router resolves the authorized Sandbox to its Pod IP from the
+> informer cache and rejects `X-Sandbox-Pod-IP`, so a caller cannot redirect
+> the upstream to another Pod. It does not restrict the port: the caller still
+> chooses it with `X-Sandbox-Port`, and the NetworkPolicy permits any TCP port
+> on the authorized Sandbox Pod. The router's own egress to port 53, TCP
+> 443/6443, and 4317 serves its API access and telemetry, separate from the
+> Sandbox traffic.
 >
 > The Gateway listener is plain HTTP, so the token crosses the internet
 > unencrypted. Use a throwaway demo cluster and tear it down when finished

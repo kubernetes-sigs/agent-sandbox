@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	yamlutil "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
@@ -216,12 +217,17 @@ func writeCRDKustomization(basesDir string) error {
 
 // writeResourcesKustomization writes a kustomization that only lists resources,
 // matching config/crd/kustomization.yaml. Image remaps belong on a parent
-// overlay that copy-k8s-config does not regenerate (config/default).
-func writeResourcesKustomization(path string, resources []string) error {
+// overlay that copy-k8s-config does not regenerate (config/default). Trailer
+// lines are written verbatim after the resource list so callers can document
+// optional resources.
+func writeResourcesKustomization(path string, resources []string, trailer ...string) error {
 	var buf bytes.Buffer
 	buf.WriteString("resources:\n")
 	for _, r := range resources {
 		fmt.Fprintf(&buf, "- %s\n", r)
+	}
+	for _, line := range trailer {
+		fmt.Fprintf(&buf, "%s\n", line)
 	}
 	return os.WriteFile(path, buf.Bytes(), 0o644)
 }
@@ -231,15 +237,68 @@ func writeResourcesKustomization(path string, resources []string) error {
 // that would drop comments and reorder keys.
 var nsDefaultRe = regexp.MustCompile(`(?m)^(\s*namespace:\s+)default\s*$`)
 
+// deploymentEnablesTokenReview reports whether the router Deployment starts
+// with --authz-mode=tokenreview. Parsing the arguments, rather than matching
+// their YAML spelling, accepts quoted values, trailing comments, and the
+// separate-argument form (-authz-mode tokenreview).
+func deploymentEnablesTokenReview(data []byte) (bool, error) {
+	var dep struct {
+		Spec struct {
+			Template struct {
+				Spec struct {
+					Containers []struct {
+						Args []string `json:"args"`
+					} `json:"containers"`
+				} `json:"spec"`
+			} `json:"template"`
+		} `json:"spec"`
+	}
+	if err := yaml.Unmarshal(data, &dep); err != nil {
+		return false, err
+	}
+	for _, c := range dep.Spec.Template.Spec.Containers {
+		if authzModeFromArgs(c.Args) == "tokenreview" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// authzModeFromArgs returns the effective --authz-mode value. The flag package
+// uses the last occurrence, so repeated flags resolve the same way here.
+func authzModeFromArgs(args []string) string {
+	mode := ""
+	for i := 0; i < len(args); i++ {
+		name, value, hasValue := strings.Cut(args[i], "=")
+		if name != "--authz-mode" && name != "-authz-mode" {
+			continue
+		}
+		if !hasValue {
+			if i+1 >= len(args) {
+				continue
+			}
+			i++
+			value = args[i]
+		}
+		mode = value
+	}
+	return mode
+}
+
 func rewriteRouterNamespace(dir, namespace string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("read router dir %s: %w", dir, err)
 	}
+	// rbac-tokenreview.yaml is copied for reference. The resource list
+	// includes it when deployment.yaml enables --authz-mode=tokenreview, and
+	// otherwise lists it as a commented resource. networkpolicy.yaml is
+	// included — the OLM default ships a working policy.
 	excludeFromResources := map[string]bool{
 		"kustomization.yaml":    true,
 		"rbac-tokenreview.yaml": true,
 	}
+	tokenReview := false
 	resources := make([]string, 0, len(entries))
 	for _, e := range entries {
 		if e.IsDir() || filepath.Ext(e.Name()) != ".yaml" {
@@ -250,6 +309,13 @@ func rewriteRouterNamespace(dir, namespace string) error {
 		if err != nil {
 			return fmt.Errorf("read %s: %w", e.Name(), err)
 		}
+		if e.Name() == "deployment.yaml" {
+			enabled, err := deploymentEnablesTokenReview(data)
+			if err != nil {
+				return fmt.Errorf("parse %s: %w", e.Name(), err)
+			}
+			tokenReview = enabled
+		}
 		data = nsDefaultRe.ReplaceAll(data, []byte("${1}"+namespace))
 		if err := os.WriteFile(path, data, 0o644); err != nil {
 			return fmt.Errorf("write %s: %w", e.Name(), err)
@@ -258,7 +324,18 @@ func rewriteRouterNamespace(dir, namespace string) error {
 			resources = append(resources, e.Name())
 		}
 	}
-	return writeResourcesKustomization(filepath.Join(dir, "kustomization.yaml"), resources)
+	if tokenReview {
+		resources = append(resources, "rbac-tokenreview.yaml")
+		return writeResourcesKustomization(filepath.Join(dir, "kustomization.yaml"), resources)
+	}
+	return writeResourcesKustomization(
+		filepath.Join(dir, "kustomization.yaml"),
+		resources,
+		"# rbac-tokenreview.yaml grants the router create on TokenReview and",
+		"# SubjectAccessReview. The sync tool adds it when deployment.yaml",
+		"# enables --authz-mode=tokenreview.",
+		"# - rbac-tokenreview.yaml",
+	)
 }
 
 func writeMultiDoc(path string, docs []map[string]any) error {

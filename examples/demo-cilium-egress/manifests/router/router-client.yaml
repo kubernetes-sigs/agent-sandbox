@@ -1,10 +1,38 @@
 # Identity for callers of the public Gateway. scripts/test-ingress.sh mints a
 # short-lived token for this ServiceAccount with the sandbox-router audience.
-# The ServiceAccount has no RBAC bindings. The router accepts only tokens minted
-# for the sandbox-router audience, and the Kubernetes API server does not accept
-# such a token as a credential for its own API.
+#
+# The router authenticates the token with TokenReview and then authorizes the
+# caller against the Sandbox named in the request with a SubjectAccessReview.
+# This Role is that authorization boundary: the client may get these two demo
+# Sandboxes by name, and no others. The Kubernetes API server does not accept a
+# token minted for the sandbox-router audience as a credential for its own API.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
+  name: sandbox-router-client
+  namespace: sandbox-demo
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sandbox-router-client
+  namespace: sandbox-demo
+rules:
+- apiGroups: ["agents.x-k8s.io"]
+  resources: ["sandboxes"]
+  resourceNames: ["sandbox-team-a", "sandbox-team-b"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sandbox-router-client
+  namespace: sandbox-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sandbox-router-client
+subjects:
+- kind: ServiceAccount
   name: sandbox-router-client
   namespace: sandbox-demo

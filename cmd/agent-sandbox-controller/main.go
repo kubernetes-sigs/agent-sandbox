@@ -98,6 +98,8 @@ func main() {
 	var tlsMinVersion string
 	var tlsCipherSuites string
 	var watchNamespace string
+	var sandboxRouterNamespace string
+	var sandboxRouterPodSelector string
 
 	flag.BoolVar(&printVersion, "version", false, "Print version information and exit.")
 	flag.StringVar(&clusterDomain, "cluster-domain", "cluster.local", "Kubernetes cluster domain for service FQDN generation")
@@ -197,6 +199,15 @@ func main() {
 			"using Go cipher-suite names (e.g. TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256). "+
 			"If not set, the Go default applies. TLS 1.3 cipher suites are not configurable. "+
 			"A downstream operator can use this flag to inject the cluster TLS profile.")
+	flag.StringVar(&sandboxRouterNamespace, "sandbox-router-namespace", controllers.DefaultSandboxRouterNamespace,
+		"Namespace that hosts the sandbox-router Pods. The Sandbox controller creates a per-Sandbox NetworkPolicy "+
+			"for standalone Sandboxes that allows ingress only from these Pods, so callers cannot bypass the router "+
+			"by dialing the Sandbox Service or Pod IP. Set it when the router is installed in another namespace. "+
+			"Empty disables the policy for standalone Sandboxes.")
+	flag.StringVar(&sandboxRouterPodSelector, "sandbox-router-pod-selector",
+		controllers.DefaultSandboxRouterLabelKey+"="+controllers.DefaultSandboxRouterLabelValue,
+		"Comma-separated key=value labels that identify the sandbox-router Pods in --sandbox-router-namespace. "+
+			"Every generated NetworkPolicy allows ingress only from Pods matching this selector.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -253,6 +264,21 @@ func main() {
 		setupLog.Error(err, "invalid namespace configuration")
 		os.Exit(1)
 	}
+	if sandboxRouterNamespace != "" {
+		if errs := validation.IsDNS1123Label(sandboxRouterNamespace); len(errs) > 0 {
+			setupLog.Error(nil, "--sandbox-router-namespace is not a valid namespace", "value", sandboxRouterNamespace, "errors", strings.Join(errs, "; "))
+			os.Exit(1)
+		}
+	}
+	routerPodLabels, err := parseSandboxRouterPodSelector(sandboxRouterPodSelector)
+	if err != nil {
+		setupLog.Error(err, "invalid --sandbox-router-pod-selector")
+		os.Exit(1)
+	}
+	if sandboxRouterNamespace != "" && len(routerPodLabels) == 0 {
+		setupLog.Error(nil, "--sandbox-router-pod-selector must contain at least one key=value pair when --sandbox-router-namespace is set")
+		os.Exit(1)
+	}
 
 	setupLog.Info("Concurrency settings",
 		"sandbox", sandboxConcurrentWorkers,
@@ -261,6 +287,14 @@ func main() {
 		"sandboxTemplate", sandboxTemplateConcurrentWorkers,
 		"sandboxWarmPoolMaxBatchSize", sandboxWarmPoolMaxBatchSize,
 	)
+	if sandboxRouterNamespace == "" {
+		setupLog.Info("WARNING: --sandbox-router-namespace is empty; standalone Sandboxes get no controller-managed ingress policy, so callers can bypass the router")
+	} else {
+		setupLog.Info("standalone Sandboxes will admit ingress only from the sandbox-router",
+			"namespace", sandboxRouterNamespace,
+			"pod_selector", sandboxRouterPodSelector,
+		)
+	}
 
 	// Validation checks for concurrency flags
 	if sandboxConcurrentWorkers <= 0 || sandboxClaimConcurrentWorkers <= 0 || sandboxWarmPoolConcurrentWorkers <= 0 {
@@ -536,6 +570,8 @@ func main() {
 		Tracer:            instrumenter,
 		ClusterDomain:     clusterDomain,
 		WriteBehindWindow: sandboxWriteBehindWindow,
+		RouterNamespace:   sandboxRouterNamespace,
+		RouterPodLabels:   routerPodLabels,
 	}).SetupWithManager(mgr, sandboxConcurrentWorkers); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Sandbox")
 		os.Exit(1)
@@ -598,10 +634,12 @@ func main() {
 		}
 
 		if err = (&extensionscontrollers.SandboxTemplateReconciler{
-			Client:   mgr.GetClient(),
-			Scheme:   mgr.GetScheme(),
-			Recorder: mgr.GetEventRecorder("sandboxtemplate-controller"),
-			Tracer:   instrumenter,
+			Client:          mgr.GetClient(),
+			Scheme:          mgr.GetScheme(),
+			Recorder:        mgr.GetEventRecorder("sandboxtemplate-controller"),
+			Tracer:          instrumenter,
+			RouterNamespace: sandboxRouterNamespace,
+			RouterPodLabels: routerPodLabels,
 		}).SetupWithManager(mgr, sandboxTemplateConcurrentWorkers); err != nil {
 			setupLog.Error(err, "unable to create controller", "controller", "SandboxTemplate")
 			os.Exit(1)
@@ -676,6 +714,42 @@ func validateLeaderElectionNamespace(inClusterConfigErr error) error {
 		return errors.New("--leader-election-namespace must be set when running in namespaced mode outside a cluster")
 	}
 	return fmt.Errorf("check in-cluster configuration for automatic namespace detection: %w", inClusterConfigErr)
+}
+
+// parseSandboxRouterPodSelector parses a comma-separated key=value list into
+// the label set used by generated NetworkPolicies. An empty string returns a
+// nil map; the caller decides whether that is valid for its namespace.
+func parseSandboxRouterPodSelector(value string) (map[string]string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, nil
+	}
+	out := make(map[string]string)
+	for pair := range strings.SplitSeq(value, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		key, val, ok := strings.Cut(pair, "=")
+		if !ok {
+			return nil, fmt.Errorf("selector entry %q must be key=value", pair)
+		}
+		key, val = strings.TrimSpace(key), strings.TrimSpace(val)
+		if key == "" {
+			return nil, fmt.Errorf("selector entry %q must be key=value", pair)
+		}
+		if errs := validation.IsQualifiedName(key); len(errs) > 0 {
+			return nil, fmt.Errorf("selector key %q is invalid: %s", key, strings.Join(errs, "; "))
+		}
+		if errs := validation.IsValidLabelValue(val); len(errs) > 0 {
+			return nil, fmt.Errorf("selector value %q for key %q is invalid: %s", val, key, strings.Join(errs, "; "))
+		}
+		if _, exists := out[key]; exists {
+			return nil, fmt.Errorf("selector key %q appears more than once", key)
+		}
+		out[key] = val
+	}
+	return out, nil
 }
 
 // parseWatchNamespaces returns the list of namespaces to watch, following the

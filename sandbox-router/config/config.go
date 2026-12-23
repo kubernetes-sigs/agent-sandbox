@@ -72,8 +72,9 @@ const (
 	// AuthzAllowAll permits every request (Python router default).
 	AuthzAllowAll AuthzMode = "allow-all"
 	// AuthzTokenReview authenticates each request via the K8s
-	// TokenReview API. Per-sandbox authorization beyond authentication
-	// is out of v1 scope.
+	// TokenReview API and, unless
+	// AuthzTokenReviewAuthorizeTarget is disabled, authorizes the
+	// caller against the target Sandbox with a SubjectAccessReview.
 	AuthzTokenReview AuthzMode = "tokenreview"
 	// AuthzScopedToken authorizes each request against a signed,
 	// per-sandbox token instead of a cluster-verifiable K8s
@@ -255,7 +256,8 @@ type Config struct {
 	// AuthzMode selects how every inbound request is authorized.
 	// Defaults to allow-all (Python compatibility); set to tokenreview
 	// to enforce Bearer-token authentication via the K8s TokenReview
-	// API.
+	// API and, by default, a SubjectAccessReview for the target
+	// Sandbox.
 	AuthzMode AuthzMode
 	// legacyAuthTokenSet records that ROUTER_AUTH_TOKEN is set. Set by
 	// applyEnvDefaults and checked by Validate.
@@ -276,6 +278,13 @@ type Config struct {
 	// Projected ServiceAccount tokens carry an aud claim that must
 	// match. Empty disables the audience check.
 	AuthzTokenReviewAudiences []string
+	// AuthzTokenReviewAuthorizeTarget, when true (the default), makes
+	// tokenreview mode check that the authenticated caller may get the
+	// Sandbox named by the request. The check is a SubjectAccessReview
+	// for get on sandboxes.agents.x-k8s.io in the target namespace.
+	// Disable only to preserve the old authenticate-only behavior; any
+	// authenticated caller can then reach any sandbox.
+	AuthzTokenReviewAuthorizeTarget bool
 
 	// AuthzScopedTokenSecretFile is the path to the shared HMAC-SHA256
 	// secret used to verify legacy v1 tokens. It is required when
@@ -370,24 +379,25 @@ type Config struct {
 // flag overrides are present.
 func Defaults() Config {
 	return Config{
-		PathRoutingRewriteResponses: true,
-		HTTPAddr:                    ":8080",
-		HTTPSAddr:                   "",
-		MetricsAddr:                 ":9090",
-		ProbeAddr:                   ":8081",
-		MTLSMode:                    MTLSOff,
-		ClusterDomain:               "cluster.local",
-		ProxyTimeout:                180 * time.Second,
-		ResponseHeaderTimeout:       30 * time.Second,
-		ShutdownTimeout:             30 * time.Second,
-		UpstreamMaxRetries:          3,
-		UpstreamRetryInitialDelay:   200 * time.Millisecond,
-		UpstreamRetryMaxDelay:       800 * time.Millisecond,
-		AccessLog:                   true,
-		AuthzMode:                   AuthzAllowAll,
-		AuthzTokenReviewTTL:         30 * time.Second,
-		AuthzTokenReviewCacheSize:   2048,
-		AuthzCookieSameSite:         CookieSameSiteLax,
+		PathRoutingRewriteResponses:     true,
+		HTTPAddr:                        ":8080",
+		HTTPSAddr:                       "",
+		MetricsAddr:                     ":9090",
+		ProbeAddr:                       ":8081",
+		MTLSMode:                        MTLSOff,
+		ClusterDomain:                   "cluster.local",
+		ProxyTimeout:                    180 * time.Second,
+		ResponseHeaderTimeout:           30 * time.Second,
+		ShutdownTimeout:                 30 * time.Second,
+		UpstreamMaxRetries:              3,
+		UpstreamRetryInitialDelay:       200 * time.Millisecond,
+		UpstreamRetryMaxDelay:           800 * time.Millisecond,
+		AccessLog:                       true,
+		AuthzMode:                       AuthzAllowAll,
+		AuthzTokenReviewTTL:             30 * time.Second,
+		AuthzTokenReviewCacheSize:       2048,
+		AuthzTokenReviewAuthorizeTarget: true,
+		AuthzCookieSameSite:             CookieSameSiteLax,
 	}
 }
 
@@ -491,7 +501,7 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("invalid --authz-mode %q (want allow-all, tokenreview, or scoped-token)", c.AuthzMode)
 	}
 	if c.legacyAuthTokenSet && (c.AuthzMode == AuthzAllowAll ||
-		c.AuthzMode == AuthzTokenReview && !c.AuthzTokenReviewRequireToken) {
+		c.AuthzMode == AuthzTokenReview && !c.AuthzTokenReviewRequireToken && !c.AuthzTokenReviewAuthorizeTarget) {
 		return fmt.Errorf("%s is set but this router does not enforce it and --authz-mode=%s would accept requests without credentials; "+
 			"use --authz-mode=scoped-token, or tokenreview with --authz-tokenreview-require-token, or unset %s",
 			EnvAuthToken, c.AuthzMode, EnvAuthToken)
@@ -501,6 +511,9 @@ func (c *Config) Validate() error {
 	}
 	if c.AuthzTokenReviewCacheSize <= 0 {
 		return fmt.Errorf("--authz-tokenreview-cache-size must be positive, got %d", c.AuthzTokenReviewCacheSize)
+	}
+	if c.AuthzMode == AuthzTokenReview && c.AuthzTokenReviewAuthorizeTarget && !c.CacheEnabled {
+		return errors.New("--authz-tokenreview-authorize-target requires --cache-enabled so the router dials the authorized Sandbox's Pod IP instead of a caller-influenced DNS name")
 	}
 	if c.AuthzMode == AuthzScopedToken && c.AuthzScopedTokenSecretFile == "" && c.AuthzScopedTokenVerificationKeysFile == "" {
 		return errors.New("--authz-mode=scoped-token requires --authz-scoped-token-secret-file or --authz-scoped-token-verification-keys-file")

@@ -120,3 +120,32 @@ func TestParseWatchNamespaces(t *testing.T) {
 		})
 	}
 }
+
+func TestParseSandboxRouterPodSelector(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    map[string]string
+		wantErr string
+	}{
+		{name: "empty disables", value: "", want: nil},
+		{name: "single label", value: "app=sandbox-router", want: map[string]string{"app": "sandbox-router"}},
+		{name: "multiple labels and whitespace", value: " app = sandbox-router , component = proxy ",
+			want: map[string]string{"app": "sandbox-router", "component": "proxy"}},
+		{name: "missing equals", value: "app", wantErr: "must be key=value"},
+		{name: "empty key", value: "=value", wantErr: "must be key=value"},
+		{name: "invalid value", value: "app=bad value", wantErr: "is invalid"},
+		{name: "duplicate key", value: "app=a,app=b", wantErr: "more than once"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseSandboxRouterPodSelector(tt.value)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}

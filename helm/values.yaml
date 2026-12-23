@@ -39,6 +39,8 @@ podLabels: {}
 controller:
   ##### Unset flags are omitted
   # clusterDomain: "cluster.local"
+  # sandboxRouterNamespace: "agent-sandbox-system"  # namespace hosting the sandbox-router Pods; empty disables the per-Sandbox ingress policy
+  # sandboxRouterPodSelector: "app=sandbox-router"   # comma-separated key=value labels of the router Pods
   leaderElect: true
   # leaderElectionNamespace: ""
   # watchNamespace: ""  # Namespace(s) to watch. Comma-separated for multi-namespace mode. Empty means cluster-scoped.

@@ -41,7 +41,28 @@ router:
 authz:
   # mode is one of allow-all, tokenreview or scoped-token. tokenreview also binds
   # the stock system:auth-delegator ClusterRole to the router ServiceAccount.
+  # allow-all performs no authorization: every caller that reaches the router
+  # can reach any Sandbox it names. Use it only for development or a single
+  # trust domain.
   mode: allow-all
+  # Per-Sandbox authorization is off by default. To enable it, set mode to
+  # tokenreview above. The chart then adds these flags; the values below are
+  # their defaults and are commented out here:
+  # - --authz-tokenreview-require-token=true
+  # - --authz-tokenreview-authorize-target=true
+  #
+  # tokenreview configures the tokenreview mode. The router authenticates the
+  # caller's Bearer token and, by default, authorizes the caller against the
+  # target Sandbox with a SubjectAccessReview. Callers need get on
+  # sandboxes.agents.x-k8s.io in the target namespace.
+  # tokenreview:
+  #   # requireToken rejects requests without a Bearer token with 401. Target
+  #   # authorization implies this even when false.
+  #   requireToken: true
+  #   # authorizeTarget checks that the caller may get the target Sandbox.
+  #   # Disabling it restores authenticate-only behavior, where any
+  #   # authenticated caller can reach any Sandbox it names.
+  #   authorizeTarget: true
 
 tls:
   # enabled adds the HTTPS listener (8443), mounts the Secret below at /tls and

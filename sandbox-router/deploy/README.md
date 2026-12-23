@@ -45,11 +45,11 @@ kubectl apply -k sandbox-router/deploy/
 kubectl apply -f sandbox-router/deploy/examples/gateway-gke.yaml
 ```
 
-To run `--authz-mode=tokenreview`, also apply `rbac-tokenreview.yaml`; the kustomization leaves it out so default installs carry no TokenReview grant.
+To run `--authz-mode=tokenreview`, uncomment the authorization flags in `deployment.yaml` and apply `rbac-tokenreview.yaml`. The kustomization leaves that binding out so default installs carry no TokenReview grant. Target authorization is on by default in that mode: callers need `get` on `sandboxes.agents.x-k8s.io` in the target namespace. The base Deployment already sets `--cache-enabled=true`, which target authorization requires.
 
 **Upgrading from `kubectl apply -f`.** Earlier revisions of this README applied the whole directory with `kubectl apply -f sandbox-router/deploy/`. That command now fails on `kustomization.yaml`, and it also applied `rbac-tokenreview.yaml` whether or not TokenReview was in use. Switch to `kubectl apply -k`. Apply does not delete resources it no longer lists, so a cluster that does not run `--authz-mode=tokenreview` can drop the leftover grant with `kubectl delete clusterrolebinding sandbox-router-auth-delegator`.
 
-The base Deployment keeps `--authz-mode=allow-all` for compatibility. To run scoped-token v2, apply the [`../examples/scoped-token-v2/`](../examples/scoped-token-v2/README.md) overlay with `kubectl apply -k` in place of this directory. It uses this directory as its base and adds a plain strategic merge patch that mounts a versioned Ed25519 public-key set, so the first router Pods already require scoped tokens. Its README carries the reader-first key-rotation runbook. Downstream Helm and GitOps systems can model the same Pod contract without inheriting an upstream release policy.
+The base Deployment keeps `--authz-mode=allow-all` for compatibility. That mode performs no authorization: any caller that reaches the router can reach any Sandbox it names, and the router logs a warning at startup. Multi-tenant installs should select `tokenreview` or `scoped-token`. To run scoped-token v2, apply the [`../examples/scoped-token-v2/`](../examples/scoped-token-v2/README.md) overlay with `kubectl apply -k` in place of this directory. It uses this directory as its base and adds a plain strategic merge patch that mounts a versioned Ed25519 public-key set, so the first router Pods already require scoped tokens. Its README carries the reader-first key-rotation runbook. Downstream Helm and GitOps systems can model the same Pod contract without inheriting an upstream release policy.
 
 ## Things to change before production
 

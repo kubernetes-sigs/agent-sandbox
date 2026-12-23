@@ -5,3 +5,7 @@ resources:
 - rbac.yaml
 - service.yaml
 - serviceaccount.yaml
+# rbac-tokenreview.yaml grants the router create on TokenReview and
+# SubjectAccessReview. The sync tool adds it when deployment.yaml
+# enables --authz-mode=tokenreview.
+# - rbac-tokenreview.yaml

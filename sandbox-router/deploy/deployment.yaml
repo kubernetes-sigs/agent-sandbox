@@ -81,6 +81,14 @@ spec:
         # the ClusterRole granted in rbac.yaml. Set to false (and skip
         # rbac.yaml) to fall back to DNS-only routing.
         - --cache-enabled=true
+        # Authorization is off by default: the binary's allow-all mode lets
+        # any caller reach any Sandbox it names. Uncomment these three flags,
+        # and apply rbac-tokenreview.yaml, to authenticate every request and
+        # require the caller to get the target Sandbox. Target authorization
+        # needs the Pod-IP cache above.
+        # - --authz-mode=tokenreview
+        # - --authz-tokenreview-require-token=true
+        # - --authz-tokenreview-authorize-target=true
         ports:
         - name: proxy
           containerPort: 8080

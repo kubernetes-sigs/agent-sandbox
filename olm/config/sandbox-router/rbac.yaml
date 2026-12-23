@@ -67,8 +67,8 @@ subjects:
 #
 # The ClusterRoleBinding granting system:auth-delegator (needed for
 # --authz-mode=tokenreview) lives in a separate file —
-# rbac-tokenreview.yaml — so the default-mode deployment (which is
+# rbac-tokenreview.yaml — so the generic deploy base (which is
 # --authz-mode=allow-all) doesn't carry the broader create permissions
 # on tokenreviews.authentication.k8s.io and
-# subjectaccessreviews.authorization.k8s.io. Apply that file in
-# addition to this one only when you enable --authz-mode=tokenreview.
+# subjectaccessreviews.authorization.k8s.io. Apply that file in addition to
+# this one when you enable --authz-mode=tokenreview.

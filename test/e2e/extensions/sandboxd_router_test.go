@@ -30,6 +30,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -53,8 +54,31 @@ func TestRunSandboxdViaGoRouter(t *testing.T) {
 	sb.Spec.Service = new(true)
 	require.NoError(t, tc.CreateWithCleanup(t.Context(), sb))
 	tc.MustWaitForObject(sb, predicates.ReadyConditionIsTrue)
+
+	// The Sandbox controller creates a NetworkPolicy that admits ingress
+	// only from the configured sandbox-router Pods (by default, the ones
+	// in agent-sandbox-system). This fixture runs its own router in the
+	// Sandbox namespace to exercise the second hop, so add an allow rule.
+	// NetworkPolicies are additive; this does not alter the controller's.
+	routerPolicy := &networkingv1.NetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "allow-test-router", Namespace: ns.Name},
+		Spec: networkingv1.NetworkPolicySpec{
+			PodSelector: metav1.LabelSelector{},
+			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress},
+			Ingress: []networkingv1.NetworkPolicyIngressRule{{
+				From: []networkingv1.NetworkPolicyPeer{{
+					PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "test-router"}},
+				}},
+			}},
+		},
+	}
+	require.NoError(t, tc.CreateWithCleanup(t.Context(), routerPolicy))
+
 	router := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "grpc-router", Namespace: ns.Name},
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "grpc-router", Namespace: ns.Name,
+			Labels: map[string]string{"app": "test-router"},
+		},
 		Spec: corev1.PodSpec{
 			AutomountServiceAccountToken: new(false),
 			Containers: []corev1.Container{{

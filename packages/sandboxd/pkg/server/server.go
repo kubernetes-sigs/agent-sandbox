@@ -144,17 +144,20 @@ func (s *Server) SetReady(ready bool) {
 	s.restServer.SetReady(ready)
 }
 
-// ShutdownProcesses terminates every command sandboxd started: SIGTERM, a
-// grace period, then SIGKILL for stragglers. Ending them also ends their Start
-// streams and Execute calls, unblocking a subsequent grpc GracefulStop.
+// ShutdownProcesses stops accepting new commands. If any children remain,
+// it sends SIGTERM, waits for the grace period, then sends SIGKILL to
+// stragglers so Start streams and Execute calls can finish.
 func (s *Server) ShutdownProcesses(ctx context.Context) {
+	if !s.registry.BeginShutdown() {
+		return
+	}
 	s.registry.SignalAll(syscall.SIGTERM)
 
-	select {
-	case <-time.After(processShutdownGrace):
-	case <-ctx.Done():
+	graceCtx, cancel := context.WithTimeout(ctx, processShutdownGrace)
+	defer cancel()
+	if !s.registry.WaitForChildren(graceCtx) {
+		s.registry.SignalAll(syscall.SIGKILL)
 	}
-	s.registry.SignalAll(syscall.SIGKILL)
 }
 
 // RunReaper collects orphaned grandchildren until ctx is done. Run it only when

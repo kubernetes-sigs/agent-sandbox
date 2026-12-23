@@ -34,6 +34,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from agents.sandbox.errors import ExecTimeoutError, ExecTransportError
 from agents.sandbox.types import ExecResult
+from k8s_agent_sandbox.exceptions import SandboxRequestError
 
 from .options import FileTransfer
 
@@ -279,6 +280,9 @@ class K8sHttpTransport:
 
     @staticmethod
     def _is_timeout(exc: BaseException) -> bool:
+        # The SDK wraps HTTP client errors, so a request timeout is only visible as the cause.
+        if isinstance(exc, SandboxRequestError) and exc.__cause__ is not None:
+            exc = exc.__cause__
         if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
             return True
         if httpx is not None and isinstance(exc, httpx.TimeoutException):

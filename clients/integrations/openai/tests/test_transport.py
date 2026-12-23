@@ -26,9 +26,11 @@ import os
 import shlex
 from pathlib import Path
 
+import httpx
 import pytest
 from agents.sandbox.errors import ExecTimeoutError, ExecTransportError
 from agents.sandbox.manifest import Manifest
+from k8s_agent_sandbox.exceptions import SandboxRequestError
 
 from fake_k8s import FakeAsyncSandboxClient
 from openai_agents_k8s_sandbox import K8sHttpTransport, K8sSandboxClient
@@ -326,6 +328,37 @@ async def test_timeout_error_without_a_result_is_marked_client_side(
         sandbox.fail_commands_with = None
 
     await client.delete(session)
+
+
+def _sdk_request_error(cause: Exception) -> SandboxRequestError:
+    """Build the error the way the SDK raises it: the httpx error is only the cause."""
+
+    try:
+        raise SandboxRequestError("Failed to communicate with the sandbox.") from cause
+    except SandboxRequestError as e:
+        return e
+
+
+@pytest.mark.parametrize(
+    ("cause", "expected"),
+    [
+        (httpx.ReadTimeout("no response"), ExecTimeoutError),
+        (httpx.ConnectError("refused"), ExecTransportError),
+    ],
+)
+async def test_sdk_request_error_is_classified_by_its_cause(
+    fake_client: FakeAsyncSandboxClient,
+    cause: Exception,
+    expected: type[Exception],
+) -> None:
+    sandbox = await fake_client.create_sandbox("python-sandbox-pool", namespace=NAMESPACE)
+    error = _sdk_request_error(cause)
+    sandbox.fail_commands_with = error
+
+    with pytest.raises(expected) as excinfo:
+        await K8sHttpTransport(sandbox).exec_command(["true"], timeout=1)
+
+    assert excinfo.value.__cause__ is error
 
 
 async def test_timeout_error_reports_the_default_when_none_was_requested(

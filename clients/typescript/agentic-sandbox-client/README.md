@@ -79,7 +79,9 @@ requires permission to get the SandboxClaim.
 deletion and wait after local cleanup, so raise it above the Pod's termination
 grace period. A timeout rejects with `SandboxTimeoutError`. If Kubernetes
 already accepted deletion, it can continue after the timeout. Call `close()`
-again to resume waiting without deleting again. `deleteSandbox()` on a claim
+again to resume waiting without deleting again. The client keeps tracking a
+handle until its claim is deleted, so `deleteSandbox()` and `deleteAll()` also
+resume a close that failed or timed out. `deleteSandbox()` on a claim
 the client does not track deletes it without waiting, and handles opened
 directly with `getSandboxByName()` release local resources only.
 
@@ -207,8 +209,8 @@ adopted claim must not be terminating and must use the same warm pool; other
 options are not reapplied.
 
 A named claim belongs to the caller: a failed `createSandbox()` never deletes
-it, and `enableAutoCleanup()` only closes its handle. `deleteSandbox()` and
-`deleteAll()` still delete it.
+it, and `enableAutoCleanup()` and `await using` only close its handle.
+`sandbox.close()`, `deleteSandbox()` and `deleteAll()` still delete it.
 
 ### Sandboxes without a claim
 

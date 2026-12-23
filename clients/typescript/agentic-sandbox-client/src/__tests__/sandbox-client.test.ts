@@ -88,7 +88,14 @@ import { SandboxClient } from "../sandbox-client.js";
 // ---------- helpers ----------
 
 /** The private method that auto-cleanup runs for each client. */
-type ExitCleanup = { releaseOnExit: () => Promise<void> };
+type ExitCleanup = {
+  releaseOnExit: () => Promise<void>;
+  releaseBeforeExit: () => Promise<void>;
+};
+
+function k8sError(code: number): Error {
+  return Object.assign(new Error(`HTTP ${code}`), { code });
+}
 
 /**
  * Sets up two sequential Watch calls:
@@ -2019,7 +2026,7 @@ describe("SandboxClient (registry)", () => {
   // ===== listActiveSandboxes =====
 
   describe("listActiveSandboxes()", () => {
-    it("returns active sandboxes and prunes closed ones", async () => {
+    it("returns active sandboxes and omits closed ones", async () => {
       mockCreateNamespacedCustomObject.mockResolvedValue({});
       mockDeleteNamespacedCustomObject.mockResolvedValue({});
 
@@ -2246,7 +2253,7 @@ describe("SandboxClient (registry)", () => {
         client.deleteSandbox(sandbox.claimName),
       ).rejects.toBeInstanceOf(SandboxError);
 
-      // ...the handle was evicted, so a retry takes the untracked-delete path.
+      // ...the client still tracks the handle, so a retry closes it again.
       mockDeleteNamespacedCustomObject.mockResolvedValueOnce({});
       await expect(
         client.deleteSandbox(sandbox.claimName),
@@ -2423,10 +2430,123 @@ describe("SandboxClient (registry)", () => {
     });
   });
 
+  // ===== tracking until the claim is deleted =====
+
+  describe("tracking a claim until it is deleted", () => {
+    const deletedNames = () =>
+      mockDeleteNamespacedCustomObject.mock.calls.map(([arg]) => arg.name);
+
+    it.each([
+      "close",
+      "deleteSandbox",
+      "deleteAll",
+    ])("deleteAll() retries a claim that %s failed to delete", async (method) => {
+      mockCreateNamespacedCustomObject.mockResolvedValue({});
+      mockSandboxReadyFlow("sb");
+      const client = new SandboxClient();
+      const sandbox = await client.createSandbox("tpl");
+
+      mockDeleteNamespacedCustomObject.mockRejectedValueOnce(k8sError(503));
+      if (method === "close") {
+        await expect(sandbox.close()).rejects.toBeInstanceOf(SandboxError);
+      } else if (method === "deleteSandbox") {
+        await expect(
+          client.deleteSandbox(sandbox.claimName),
+        ).rejects.toBeInstanceOf(SandboxError);
+      } else {
+        await client.deleteAll();
+      }
+      // Listing must not make the client forget the closed handle.
+      expect(client.listActiveSandboxes()).toEqual([]);
+
+      mockDeleteNamespacedCustomObject.mockResolvedValue({});
+      await client.deleteAll();
+      expect(deletedNames()).toEqual([sandbox.claimName, sandbox.claimName]);
+    });
+
+    it("deleteAll() retries a claim that createSandbox() could not roll back", async () => {
+      mockCreateNamespacedCustomObject.mockRejectedValueOnce(k8sError(500));
+      mockDeleteNamespacedCustomObject.mockRejectedValueOnce(k8sError(503));
+      const client = new SandboxClient();
+      await expect(client.createSandbox("tpl")).rejects.toThrow();
+
+      mockDeleteNamespacedCustomObject.mockResolvedValue({});
+      await client.deleteAll();
+      await client.deleteAll();
+      const names = deletedNames();
+      expect(names).toHaveLength(2);
+      expect(names[1]).toBe(names[0]);
+    });
+
+    it.each([
+      { name: "keeps the handle when the claim read fails", uid: undefined },
+      { name: "keeps the handle when the claim is unchanged", uid: "uid-1" },
+      { name: "drops the handle when the claim was replaced", uid: "uid-2" },
+    ])("a failed re-attach $name", async ({ uid }) => {
+      mockCreateNamespacedCustomObject.mockResolvedValueOnce({
+        metadata: { uid: "uid-1" },
+      });
+      mockSandboxReadyFlow("sb");
+      const client = new SandboxClient();
+      const sandbox = await client.createSandbox("tpl");
+      await sandbox.closeLocal();
+
+      mockGetNamespacedCustomObject.mockReset();
+      if (uid === undefined) {
+        mockGetNamespacedCustomObject.mockRejectedValue(k8sError(500));
+      } else {
+        mockGetNamespacedCustomObject.mockResolvedValue({ metadata: { uid } });
+      }
+      mockWatchFn.mockReset();
+      mockWatchFn.mockImplementation((_path, _query, callback) => {
+        callback("DELETED", { metadata: { uid } });
+        return Promise.resolve(new AbortController());
+      });
+      await expect(client.getSandbox(sandbox.claimName)).rejects.toThrow();
+
+      mockDeleteNamespacedCustomObject.mockResolvedValue({});
+      await client.deleteAll();
+      expect(deletedNames()).toEqual(
+        uid === "uid-2" ? [] : [sandbox.claimName],
+      );
+    });
+
+    it("beforeExit cleanup tries a failing delete only once", async () => {
+      mockCreateNamespacedCustomObject.mockResolvedValue({});
+      mockSandboxReadyFlow("sb");
+      const client = new SandboxClient();
+      await client.createSandbox("tpl");
+      mockDeleteNamespacedCustomObject.mockRejectedValue(k8sError(503));
+
+      const cleanup = client as unknown as ExitCleanup;
+      await cleanup.releaseBeforeExit();
+      await cleanup.releaseBeforeExit();
+      expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
+    });
+  });
+
   // ===== [Symbol.asyncDispose] =====
 
   describe("[Symbol.asyncDispose]()", () => {
-    it("calls deleteAll()", async () => {
+    it.each([
+      "client",
+      "handle",
+    ])("disposing the %s keeps a named claim", async (target) => {
+      mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
+      mockDeleteNamespacedCustomObject.mockResolvedValue({});
+      mockSandboxReadyFlow("sb");
+      const client = new SandboxClient();
+      const sandbox = await client.createSandbox("tpl", "default", {
+        claimName: "my-claim",
+      });
+
+      await (target === "client" ? client : sandbox)[Symbol.asyncDispose]();
+
+      expect(sandbox.isActive).toBe(false);
+      expect(mockDeleteNamespacedCustomObject).not.toHaveBeenCalled();
+    });
+
+    it("deletes a generated claim", async () => {
       mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
       mockDeleteNamespacedCustomObject.mockResolvedValue({});
       mockSandboxReadyFlow("sandbox-dispose");
@@ -2437,6 +2557,7 @@ describe("SandboxClient (registry)", () => {
       await client[Symbol.asyncDispose]();
 
       expect(sandbox.isActive).toBe(false);
+      expect(mockDeleteNamespacedCustomObject).toHaveBeenCalledOnce();
     });
   });
 

@@ -633,6 +633,10 @@ export interface SandboxInit {
   /** Latency histograms; defaults to a no-op manager when omitted. */
   metricsManager?: MetricsManager | null;
   logger?: Logger;
+  /** Reports whether the caller chose the claim's name. */
+  isCallerNamed?: () => boolean;
+  /** Called when close() has deleted the claim. */
+  onClaimDeleted?: (sandbox: Sandbox) => void;
 }
 
 /**
@@ -685,6 +689,8 @@ export class Sandbox {
   private readonly waitForTermination: boolean;
   private readonly terminationTimeoutMs: number;
   private readonly claimUid?: string;
+  private readonly isCallerNamed?: () => boolean;
+  private readonly onClaimDeleted?: (sandbox: Sandbox) => void;
   private readonly sandboxUid?: string;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
   private lastModePatch: Promise<unknown> = Promise.resolve();
@@ -697,6 +703,8 @@ export class Sandbox {
   constructor(init: SandboxInit) {
     this.claimName = init.claimName;
     this.claimUid = init.claimUid;
+    this.isCallerNamed = init.isCallerNamed;
+    this.onClaimDeleted = init.onClaimDeleted;
     this.sandboxName = init.sandboxName;
     this.sandboxUid = init.sandboxUid;
     this.waitForTermination = init.waitForTermination ?? false;
@@ -1310,9 +1318,10 @@ export class Sandbox {
    * resumes the wait without deleting again.
    *
    * A missing claim (404) is treated as success. Any other failure — including
-   * the cleanup timeout — is re-thrown as a {@link SandboxError} so callers can
-   * retry; the handle is still marked closed and the claim may be re-deleted
-   * via {@link SandboxClient.deleteSandbox}.
+   * the cleanup timeout — is re-thrown as a {@link SandboxError}. The handle is
+   * still marked closed, and the client keeps tracking it, so calling close(),
+   * {@link SandboxClient.deleteSandbox} or {@link SandboxClient.deleteAll} again
+   * retries the delete.
    */
   async close(): Promise<void> {
     const wait = this.claimName !== "" && this.waitForTermination;
@@ -1357,6 +1366,7 @@ export class Sandbox {
         );
       });
     }
+    this.onClaimDeleted?.(this);
   }
 
   private async readClaim(): Promise<
@@ -1473,8 +1483,13 @@ export class Sandbox {
     }
   }
 
+  /**
+   * Closes the handle and deletes its claim, like {@link close}. A claim created
+   * or adopted with `claimName` belongs to the caller, so disposing its handle
+   * only releases local resources, like {@link closeLocal}.
+   */
   async [Symbol.asyncDispose](): Promise<void> {
-    await this.close();
+    await (this.isCallerNamed?.() ? this.closeLocal() : this.close());
   }
 
   /**

@@ -105,7 +105,11 @@ def _coerce_config(value: Any, config_cls: type[Any]) -> Any:
 
 def _is_timeout_failure(exc: BaseException) -> bool:
     import httpx
+    from k8s_agent_sandbox.exceptions import SandboxRequestError
 
+    # The SDK wraps HTTP client errors, so a request timeout is only visible as the cause.
+    if isinstance(exc, SandboxRequestError) and exc.__cause__ is not None:
+        exc = exc.__cause__
     return isinstance(exc, (httpx.TimeoutException, TimeoutError))
 
 
@@ -583,10 +587,10 @@ class AgentSandboxProvider:
         effective_timeout = timeout_s if timeout_s is not None else self._exec_config.default_timeout_s
         timeout = max(1, math.ceil(effective_timeout)) if effective_timeout is not None else None
         try:
-            result = await commands.run(wrapped_command, timeout=timeout)
+            result = await commands.run(wrapped_command, timeout=timeout, command_timeout=timeout)
         except Exception as e:
-            # The runtime server has no server-side timeout: a timed-out HTTP request
-            # abandons the request but the process may keep running in the pod.
+            # No result arrived in time, for example because the runtime is too old to
+            # enforce command_timeout. The process may keep running in the pod.
             if _is_timeout_failure(e):
                 return SandboxExecResult(
                     stdout=None, stderr=str(e), return_code=SANDBOX_RUNTIME_RETURN_CODE, error_type="timeout"
@@ -599,6 +603,13 @@ class AgentSandboxProvider:
                     stdout=None, stderr=str(e), return_code=SANDBOX_RUNTIME_RETURN_CODE, error_type="sandbox"
                 )
             raise
+        if result.timed_out:
+            return SandboxExecResult(
+                stdout=result.stdout,
+                stderr=result.stderr,
+                return_code=SANDBOX_RUNTIME_RETURN_CODE,
+                error_type="timeout",
+            )
         return SandboxExecResult(stdout=result.stdout, stderr=result.stderr, return_code=result.exit_code)
 
     async def exec(

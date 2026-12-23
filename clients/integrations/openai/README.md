@@ -93,6 +93,13 @@ intends to `resume()`. Pass `cleanup=False` and rely on `shutdown_after_seconds`
 **`timeout=None`.** The SDK's "no timeout" becomes `exec_timeout_default_s` (300s), since
 the HTTP API has no unbounded mode.
 
+**Timeouts.** The sandbox stops a command that exceeds its timeout, and `exec()` raises
+`ExecTimeoutError` without the command's partial output. A runtime too old to enforce the limit
+may leave the command running in the pod after the client raises `ExecTimeoutError`. In that case
+the client waits `timeout` plus 10 seconds before it gives up. Through the
+sandbox router, a legacy runtime request is also bounded by the router's `--proxy-timeout` (180s
+by default), so a longer timeout ends in a 502/504 error instead.
+
 ## Tests
 
 ```bash

@@ -54,6 +54,7 @@ def _truncate_output(output: str, max_chars: int) -> str:
 
 class ExecuteCommandOutputSchema(BaseModel):
     exit_code: int = Field(description="The exit code of the executed process.")
+    timed_out: bool = Field(description="Whether the sandbox stopped the command for exceeding the timeout.")
     stdout: str = Field(description="The stdout of the executed process, possibly truncated with an omission marker.")
     stderr: str = Field(description="The stderr of the executed process, possibly truncated with an omission marker.")
     stdout_total_chars: int = Field(description="Unicode character count of stdout received from the SDK before truncation.")
@@ -94,7 +95,9 @@ async def execute_command(
     sandbox = await get_sandbox(ctx, sandbox_claim_name, namespace)
 
     try:
-        execution_result = await sandbox.commands.run(command, timeout=timeout)
+        execution_result = await sandbox.commands.run(
+            command, timeout=timeout, command_timeout=timeout
+        )
     except Exception as e:
         raise RuntimeError(f"Failed to execute command in sandbox: {e}") from e
 
@@ -108,6 +111,7 @@ async def execute_command(
 
     return ExecuteCommandOutputSchema(
         exit_code=execution_result.exit_code,
+        timed_out=execution_result.timed_out,
         stdout=_truncate_output(stdout, stdout_budget),
         stderr=_truncate_output(stderr, stderr_budget),
         stdout_total_chars=len(stdout),

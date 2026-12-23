@@ -32,7 +32,7 @@ from deepagents_k8s_agent_sandbox import (
 
 
 @pytest.mark.parametrize("method", ["execute", "aexecute"])
-@pytest.mark.parametrize("exit_code", [0, 42, -1])
+@pytest.mark.parametrize("exit_code", [0, 42, -1, 124])
 def test_execute(lifecycle_manager, mock_sandbox, method, exit_code):
     backend = K8sAgentSandbox(
         lifecycle_manager,
@@ -56,6 +56,10 @@ def test_execute(lifecycle_manager, mock_sandbox, method, exit_code):
         exit_code=exit_code,
         truncated=False
     )
+    assert mock_sandbox.commands.run.call_args.kwargs == {
+        "timeout": 180,
+        "command_timeout": 180,
+    }
 
 
 @pytest.mark.parametrize("method", ["execute", "aexecute"])

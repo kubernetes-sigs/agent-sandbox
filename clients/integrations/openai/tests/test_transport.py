@@ -26,9 +26,11 @@ import os
 import shlex
 from pathlib import Path
 
+import httpx
 import pytest
 from agents.sandbox.errors import ExecTimeoutError, ExecTransportError
 from agents.sandbox.manifest import Manifest
+from k8s_agent_sandbox.exceptions import SandboxRequestError
 
 from fake_k8s import FakeAsyncSandboxClient
 from openai_agents_k8s_sandbox import K8sHttpTransport, K8sSandboxClient
@@ -108,6 +110,7 @@ async def test_unbounded_timeout_becomes_the_configured_default(
         await session.exec("true", timeout=None)
 
         assert sandbox.commands_timeouts == [42]
+        assert sandbox.commands_command_timeouts[-1] == 42
 
     await client.delete(session)
 
@@ -290,7 +293,7 @@ async def test_timeout_error_reports_the_requested_budget(
     await client.delete(session)
 
 
-async def test_timeout_error_marks_the_budget_as_client_side(
+async def test_timeout_error_marks_the_budget_as_server_side(
     client: K8sSandboxClient, workspace: Path
 ) -> None:
     """The error records which side enforced the budget."""
@@ -303,9 +306,59 @@ async def test_timeout_error_marks_the_budget_as_client_side(
         with pytest.raises(ExecTimeoutError) as excinfo:
             await session.exec("sleep 5", timeout=1)
 
-        assert excinfo.value.context["enforced_by"] == "client"
+        assert excinfo.value.context["enforced_by"] == "server"
 
     await client.delete(session)
+
+
+async def test_timeout_error_without_a_result_is_marked_client_side(
+    client: K8sSandboxClient, fake_client: FakeAsyncSandboxClient, workspace: Path
+) -> None:
+    session = await client.create(
+        manifest=Manifest(root=str(workspace)), options=make_options()
+    )
+
+    async with session:
+        sandbox = await fake_client.get_sandbox(session.state.claim_name, namespace=NAMESPACE)
+        sandbox.fail_commands_with = TimeoutError("no response")
+        with pytest.raises(ExecTimeoutError) as excinfo:
+            await session.exec("true", timeout=1)
+
+        assert excinfo.value.context["enforced_by"] == "client"
+        sandbox.fail_commands_with = None
+
+    await client.delete(session)
+
+
+def _sdk_request_error(cause: Exception) -> SandboxRequestError:
+    """Build the error the way the SDK raises it: the httpx error is only the cause."""
+
+    try:
+        raise SandboxRequestError("Failed to communicate with the sandbox.") from cause
+    except SandboxRequestError as e:
+        return e
+
+
+@pytest.mark.parametrize(
+    ("cause", "expected"),
+    [
+        (httpx.ReadTimeout("no response"), ExecTimeoutError),
+        (httpx.ConnectError("refused"), ExecTransportError),
+    ],
+)
+async def test_sdk_request_error_is_classified_by_its_cause(
+    fake_client: FakeAsyncSandboxClient,
+    cause: Exception,
+    expected: type[Exception],
+) -> None:
+    sandbox = await fake_client.create_sandbox("python-sandbox-pool", namespace=NAMESPACE)
+    error = _sdk_request_error(cause)
+    sandbox.fail_commands_with = error
+
+    with pytest.raises(expected) as excinfo:
+        await K8sHttpTransport(sandbox).exec_command(["true"], timeout=1)
+
+    assert excinfo.value.__cause__ is error
 
 
 async def test_timeout_error_reports_the_default_when_none_was_requested(

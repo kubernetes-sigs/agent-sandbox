@@ -85,6 +85,9 @@ var ErrWarmPoolNotFound = errors.New("SandboxWarmPool not found")
 // AdoptionConflict reason instead of ReconcilerError.
 var errAdoptionConflict = errors.New("adoption write conflict")
 
+// errClaimTerminating stops reconciliation without status writes when the claim is deleting or gone.
+var errClaimTerminating = errors.New("sandbox claim is terminating or gone")
+
 type warmCandidatesPendingError struct {
 	pendingCandidates int
 	retryAfter        time.Duration
@@ -344,6 +347,10 @@ func (r *SandboxClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	if err := r.initializeAnnotations(ctx, claim); err != nil {
 		return ctrl.Result{}, err
 	}
+	// initializeAnnotations patches the claim and can reload a newly set DeletionTimestamp.
+	if !claim.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, nil
+	}
 
 	originalClaimStatus := claim.Status.DeepCopy()
 
@@ -398,6 +405,12 @@ func (r *SandboxClaimReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	} else {
 		// Ensure Sandbox exists and is configured.
 		sandbox, reconcileErr = r.reconcileActive(ctx, claim)
+	}
+
+	// Stop before status calculation so a terminating or gone claim keeps its last binding.
+	if errors.Is(reconcileErr, errClaimTerminating) || !claim.DeletionTimestamp.IsZero() {
+		logger.V(1).Info("SandboxClaim is terminating or gone; skipping status update", "claim", claim.Name)
+		return ctrl.Result{}, nil
 	}
 
 	// Pending warm candidates are expected transient state, not a claim failure.
@@ -675,22 +688,31 @@ func (r *SandboxClaimReconciler) reconcileActive(ctx context.Context, claim *ext
 	// Need template to create from scratch.
 	logger.V(1).Info("Cold path: no sandbox found, creating from template", "claim", claim.Name)
 
-	// The cached claim can predate an adoption an earlier pass committed, and no
-	// later pass removes a Sandbox created here. Confirm on a fresh read first.
-	// A claim that forces a cold start never adopts, so it skips the read: its
-	// only Sandbox is named after it and AlreadyExists catches a second create.
-	// A failed read doesn't block the create and falls back to that same guard.
-	if !claimForcesColdStart(claim) {
+	if !claim.DeletionTimestamp.IsZero() {
+		return nil, errClaimTerminating
+	}
+
+	// Confirm on a fresh read that the claim is still active (and unassigned unless forcing cold start).
+	if claimForcesColdStart(claim) {
+		if activeErr := r.ensureClaimActive(ctx, claim); errors.Is(activeErr, errClaimTerminating) {
+			logger.V(1).Info("Claim terminating or gone before cold create; skipping", "claim", claim.Name)
+			return nil, errClaimTerminating
+		} else if activeErr != nil {
+			logger.V(1).Info("Fresh claim read before cold create failed; creating anyway", "claim", claim.Name, "error", activeErr)
+		}
+	} else {
 		fresh := &extensionsv1beta1.SandboxClaim{}
 		err := r.authoritativeReader().Get(ctx, client.ObjectKeyFromObject(claim), fresh)
 		switch {
 		case k8errors.IsNotFound(err):
 			logger.V(1).Info("Claim deleted before cold create; skipping", "claim", claim.Name)
-			return nil, nil
+			return nil, errClaimTerminating
 		case err != nil:
 			logger.V(1).Info("Fresh claim read before cold create failed; creating anyway", "claim", claim.Name, "error", err)
-		case fresh.UID != claim.UID ||
-			fresh.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation] != "":
+		case fresh.UID != claim.UID || !fresh.DeletionTimestamp.IsZero():
+			logger.V(1).Info("Claim terminating or replaced before cold create; skipping", "claim", claim.Name)
+			return nil, errClaimTerminating
+		case fresh.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation] != "":
 			logger.V(1).Info("Cached claim is behind the API server; skipping cold create", "claim", claim.Name)
 			return nil, fmt.Errorf("%w: claim %s is already assigned", errSandboxAlreadyExists, claim.Name)
 		case fresh.Status.SandboxStatus.Name != "":
@@ -715,6 +737,11 @@ func (r *SandboxClaimReconciler) reconcileActive(ctx context.Context, claim *ext
 				}
 				return named, nil
 			case k8errors.IsNotFound(getErr):
+				// Re-check liveness in case the claim and its Sandbox were deleted after reading fresh.
+				if activeErr := r.ensureClaimActive(ctx, claim); activeErr != nil {
+					claim.Status.SandboxStatus = fresh.Status.SandboxStatus
+					return nil, activeErr
+				}
 				logger.V(1).Info("Sandbox named by claim status is gone, proceeding with replacement create", "claim", claim.Name, "sandbox", fresh.Status.SandboxStatus.Name)
 			default:
 				// Existence unknown. Do not create. Restore the binding if this
@@ -793,6 +820,9 @@ func (r *SandboxClaimReconciler) reconcileExpired(ctx context.Context, claim *ex
 // record Ready-transition metrics).
 func (r *SandboxClaimReconciler) updateStatus(ctx context.Context, oldStatus *extensionsv1beta1.SandboxClaimStatus, claim *extensionsv1beta1.SandboxClaim) (bool, error) {
 	logger := log.FromContext(ctx)
+	if !claim.DeletionTimestamp.IsZero() {
+		return false, nil
+	}
 
 	slices.SortFunc(oldStatus.Conditions, func(a, b metav1.Condition) int {
 		if a.Type < b.Type {
@@ -921,7 +951,7 @@ func (r *SandboxClaimReconciler) retryStatusPatchOnFreshBase(
 	if err := reader.Get(ctx, key, fresh); err != nil {
 		return false, err
 	}
-	if fresh.UID != claim.UID || fresh.Generation != claim.Generation {
+	if fresh.UID != claim.UID || fresh.Generation != claim.Generation || !fresh.DeletionTimestamp.IsZero() {
 		return false, nil
 	}
 
@@ -1426,6 +1456,9 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 
 	// Keep trying until we successfully adopt a sandbox, or run out of candidates
 	for range 3 {
+		if !claim.DeletionTimestamp.IsZero() {
+			return nil, 0, errClaimTerminating
+		}
 		adopted, adoptedKey, pendingNetworkCandidates, err := r.getCandidate(ctx, claim)
 		if err != nil {
 			return nil, 0, err
@@ -1458,6 +1491,9 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 			if err := r.Update(ctx, claim); err != nil {
 				if !k8errors.IsConflict(err) {
 					r.WarmSandboxQueue.Add(namespacedWarmPoolNameForQueue, adoptedKey)
+					if k8errors.IsNotFound(err) {
+						return false, errClaimTerminating
+					}
 					logger.Error(err, "Failed to update claim for adoption", "claim", claim.Name, "sandbox", adopted.Name)
 					return false, err
 				}
@@ -1478,6 +1514,11 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 				}
 			}
 
+			if !claim.DeletionTimestamp.IsZero() {
+				r.WarmSandboxQueue.Add(namespacedWarmPoolNameForQueue, adoptedKey)
+				return false, errClaimTerminating
+			}
+
 			// Call helper to complete adoption (patch sandbox)
 			if err := r.completeAdoption(ctx, claim, adopted); err != nil {
 				if !k8errors.IsNotFound(err) && !k8errors.IsConflict(err) {
@@ -1490,6 +1531,11 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 				// another candidate; resolve THIS assignment authoritatively.
 				resolved, resolveErr := r.resolveAdoptionCompletion(ctx, claim, adopted.Name)
 				if resolveErr != nil {
+					if errors.Is(resolveErr, errClaimTerminating) {
+						// Re-queue if the claim terminated before handover; getCandidate drops gone or owned keys.
+						r.WarmSandboxQueue.Add(namespacedWarmPoolNameForQueue, adoptedKey)
+						return false, resolveErr
+					}
 					// Terminal for this pass; the workqueue rate limiter paces
 					// the retry. The candidate key is deliberately not re-queued.
 					return false, resolveErr
@@ -1682,6 +1728,50 @@ func (r *SandboxClaimReconciler) authoritativeReader() client.Reader {
 	return r.Client
 }
 
+// ensureClaimActive verifies on the API server that claim exists with the same UID and is not terminating.
+func (r *SandboxClaimReconciler) ensureClaimActive(ctx context.Context, claim *extensionsv1beta1.SandboxClaim) error {
+	if !claim.DeletionTimestamp.IsZero() {
+		return errClaimTerminating
+	}
+	live := &extensionsv1beta1.SandboxClaim{}
+	if err := r.authoritativeReader().Get(ctx, client.ObjectKeyFromObject(claim), live); err != nil {
+		if k8errors.IsNotFound(err) {
+			return errClaimTerminating
+		}
+		return fmt.Errorf("failed to read sandbox claim %q: %w", claim.Name, err)
+	}
+	if live.UID != claim.UID || !live.DeletionTimestamp.IsZero() {
+		return errClaimTerminating
+	}
+	return nil
+}
+
+// clearAssignedSandboxReference removes a stale sandbox reference with an optimistic lock if claim is active.
+func (r *SandboxClaimReconciler) clearAssignedSandboxReference(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, fromLabel bool) error {
+	if err := r.ensureClaimActive(ctx, claim); err != nil {
+		return err
+	}
+	patch := client.MergeFromWithOptions(claim.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	if fromLabel {
+		delete(claim.Labels, extensionsv1beta1.DeprecatedAssignedSandboxNameLabel)
+	} else {
+		delete(claim.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
+	}
+	if err := r.Patch(ctx, claim, patch); err != nil {
+		if k8errors.IsNotFound(err) {
+			return errClaimTerminating
+		}
+		if k8errors.IsConflict(err) && errors.Is(r.ensureClaimActive(ctx, claim), errClaimTerminating) {
+			return errClaimTerminating
+		}
+		return err
+	}
+	if !claim.DeletionTimestamp.IsZero() {
+		return errClaimTerminating
+	}
+	return nil
+}
+
 // updateClaimOnFreshBase applies a guarded mutation to the claim in the
 // shared fetch-fresh/guard/mutate/copy-back shape: inside a
 // retry.RetryOnConflict loop, re-read the claim from the authoritative reader
@@ -1743,9 +1833,12 @@ func retryOnConflictKeepingAttemptErr(fn func() error) error {
 // object the server accepted.
 func (r *SandboxClaimReconciler) retryAdoptionAnnotation(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, candidate *v1beta1.Sandbox) error {
 	sandboxName := candidate.Name
-	return r.updateClaimOnFreshBase(ctx, claim, func(fresh *extensionsv1beta1.SandboxClaim) (bool, error) {
+	err := r.updateClaimOnFreshBase(ctx, claim, func(fresh *extensionsv1beta1.SandboxClaim) (bool, error) {
 		if fresh.UID != claim.UID {
 			return false, fmt.Errorf("%w: claim %s was deleted and recreated during adoption", errAdoptionConflict, claim.Name)
+		}
+		if !fresh.DeletionTimestamp.IsZero() {
+			return false, errClaimTerminating
 		}
 		if assigned := fresh.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation]; assigned != "" && assigned != sandboxName {
 			// A different sandbox is already recorded on the authoritative
@@ -1762,6 +1855,10 @@ func (r *SandboxClaimReconciler) retryAdoptionAnnotation(ctx context.Context, cl
 		fresh.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation] = sandboxName
 		return true, nil
 	})
+	if k8errors.IsNotFound(err) {
+		return errClaimTerminating
+	}
+	return err
 }
 
 // resolveAdoptionCompletion resolves a completeAdoption 404/409 against
@@ -1791,6 +1888,9 @@ func (r *SandboxClaimReconciler) resolveAdoptionCompletion(ctx context.Context, 
 		if err := verifySandboxCandidate(fresh, claim); err != nil {
 			return fmt.Errorf("%w: sandbox %s is no longer adoptable by claim %s: %s", errAdoptionConflict, sandboxName, claim.Name, err.Error())
 		}
+		if err := r.ensureClaimActive(ctx, claim); err != nil {
+			return err
+		}
 		// Still pool-owned and adoptable: re-patch on the fresh base; a
 		// further 409 re-runs this closure with another fresh read.
 		if err := r.completeAdoption(ctx, claim, fresh); err != nil {
@@ -1810,6 +1910,9 @@ func (r *SandboxClaimReconciler) resolveAdoptionCompletion(ctx context.Context, 
 		// pass re-enters adoption cleanly.
 		logger.V(4).Info("Assigned sandbox unrecoverable; clearing reference", "sandbox", sandboxName, "claim", claim.Name, "reason", err.Error())
 		if cleanupErr := r.removeAssignedSandboxReference(ctx, claim, sandboxName); cleanupErr != nil {
+			if errors.Is(cleanupErr, errClaimTerminating) {
+				return nil, errClaimTerminating
+			}
 			// Cancellation/timeout is shutdown, not contention: propagate it
 			// instead of classifying it as a benign adoption conflict.
 			if errors.Is(cleanupErr, context.Canceled) || errors.Is(cleanupErr, context.DeadlineExceeded) {
@@ -1842,12 +1945,11 @@ func (r *SandboxClaimReconciler) resolveAdoptionCompletion(ctx context.Context, 
 // the label as the assigned reference) on a fresh claim base, guarded to the
 // exact reference being cleaned.
 func (r *SandboxClaimReconciler) removeAssignedSandboxReference(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, sandboxName string) error {
-	// A deleted or recreated claim leaves nothing to clean and must not be
-	// copied back over this pass's object.
-	errClaimGone := errors.New("claim gone")
+	// A deleted, terminating, or recreated claim leaves nothing to clean and must
+	// not be copied back over this pass's object.
 	err := r.updateClaimOnFreshBase(ctx, claim, func(fresh *extensionsv1beta1.SandboxClaim) (bool, error) {
-		if fresh.UID != claim.UID {
-			return false, errClaimGone
+		if fresh.UID != claim.UID || !fresh.DeletionTimestamp.IsZero() {
+			return false, errClaimTerminating
 		}
 		annotationMatches := fresh.Annotations[extensionsv1beta1.AssignedSandboxNameAnnotation] == sandboxName
 		labelMatches := fresh.Labels[extensionsv1beta1.DeprecatedAssignedSandboxNameLabel] == sandboxName
@@ -1862,8 +1964,8 @@ func (r *SandboxClaimReconciler) removeAssignedSandboxReference(ctx context.Cont
 		}
 		return true, nil
 	})
-	if k8errors.IsNotFound(err) || errors.Is(err, errClaimGone) {
-		return nil
+	if k8errors.IsNotFound(err) {
+		return errClaimTerminating
 	}
 	return err
 }
@@ -2360,6 +2462,9 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 			// Confirm with the API server. A cached 404 can lag a just-created Sandbox.
 			err = r.authoritativeReader().Get(ctx, key, sandbox)
 			if k8errors.IsNotFound(err) {
+				if activeErr := r.ensureClaimActive(ctx, claim); activeErr != nil {
+					return nil, activeErr
+				}
 				// Drop the dead binding in memory (name and serviceFQDN) so the
 				// end-of-pass status write persists the clear and cold create can run.
 				logger.Info("Sandbox recorded in claim status not found, clearing stale binding", "claim", claim.Name, "sandbox", statusName)
@@ -2424,16 +2529,13 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 				logger.Info("Sandbox found in claim metadata still in warm pool, trying to complete adoption", "sandbox", sbName, "claim", claim.Name)
 				if err := verifySandboxCandidate(sandbox, claim); err != nil {
 					logger.Info("Sandbox recorded in claim metadata cannot be adopted, removing stale reference", "sandboxName", sbName, "fromLabel", fromLabel, "claim", claim.Name, "reason", err.Error())
-					patch := client.MergeFrom(claim.DeepCopy())
-					if fromLabel {
-						delete(claim.Labels, extensionsv1beta1.DeprecatedAssignedSandboxNameLabel)
-					} else {
-						delete(claim.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
-					}
-					if err := r.Patch(ctx, claim, patch); err != nil {
+					if err := r.clearAssignedSandboxReference(ctx, claim, fromLabel); err != nil {
 						return nil, fmt.Errorf("failed to remove invalid sandbox reference: %w", err)
 					}
 				} else {
+					if err := r.ensureClaimActive(ctx, claim); err != nil {
+						return nil, err
+					}
 					if err := r.completeAdoption(ctx, claim, sandbox); err != nil {
 						if !k8errors.IsNotFound(err) && !k8errors.IsConflict(err) {
 							return nil, fmt.Errorf("failed to complete adoption of %q: %w", sbName, err)
@@ -2466,13 +2568,7 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 					gv.Group == extensionsv1beta1.GroupVersion.Group &&
 					controllerRef.Kind == "SandboxClaim" {
 					logger.Info("Sandbox recorded in claim metadata belongs to another claim, removing stale reference", "sandboxName", sbName, "fromLabel", fromLabel, "claim", claim.Name, "ownerClaim", controllerRef.Name, "ownerUID", controllerRef.UID)
-					patch := client.MergeFrom(claim.DeepCopy())
-					if fromLabel {
-						delete(claim.Labels, extensionsv1beta1.DeprecatedAssignedSandboxNameLabel)
-					} else {
-						delete(claim.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
-					}
-					if err := r.Patch(ctx, claim, patch); err != nil {
+					if err := r.clearAssignedSandboxReference(ctx, claim, fromLabel); err != nil {
 						return nil, fmt.Errorf("failed to remove sandbox reference owned by another claim: %w", err)
 					}
 				}
@@ -2480,13 +2576,7 @@ func (r *SandboxClaimReconciler) getOrCreateSandbox(ctx context.Context, claim *
 			logger.V(4).Info("Sandbox recorded in claim metadata belongs to another claim, falling through", "sandbox", sbName, "claim", claim.Name)
 		} else if k8errors.IsNotFound(err) {
 			logger.Info("Sandbox recorded in claim metadata not found, removing stale reference", "sandboxName", sbName, "claim", claim.Name)
-			patch := client.MergeFrom(claim.DeepCopy())
-			if fromLabel {
-				delete(claim.Labels, extensionsv1beta1.DeprecatedAssignedSandboxNameLabel)
-			} else {
-				delete(claim.Annotations, extensionsv1beta1.AssignedSandboxNameAnnotation)
-			}
-			if err := r.Patch(ctx, claim, patch); err != nil {
+			if err := r.clearAssignedSandboxReference(ctx, claim, fromLabel); err != nil {
 				return nil, fmt.Errorf("failed to remove stale sandbox reference from claim metadata: %w", err)
 			}
 			logger.Info("Successfully removed stale sandbox reference from claim metadata", "sandbox", sbName, "claim", claim.Name)

@@ -11,7 +11,7 @@ spec:
   # This avoids the need to build a custom Ray Docker image just for one dependency.
   runtimeEnvYAML: |
     pip:
-      - k8s-agent-sandbox
+      - k8s-agent-sandbox>=1.0.6
       
   rayClusterSpec:
     # 1. Ray Head Node
@@ -24,7 +24,7 @@ spec:
         spec:
           serviceAccountName: ray-sandbox-manager
           containers:
-          - image: rayproject/ray:2.49.0-py310
+          - image: rayproject/ray:2.49.0-py311
             name: ray-head
             ports:
             - containerPort: 6379
@@ -87,7 +87,7 @@ spec:
         spec:
           serviceAccountName: ray-sandbox-manager
           containers:
-          - image: rayproject/ray:2.49.0-py310
+          - image: rayproject/ray:2.49.0-py311
             name: ray-worker
             
             # Ensure the combined CPU requests of the Head (2) + Worker (0.5) 

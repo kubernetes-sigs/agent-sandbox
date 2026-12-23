@@ -22,6 +22,12 @@ import time
 from dev.tools.shared import utils as tools_utils
 
 class TestRunner:
+    # A failed job exports the kind cluster's logs to $ARTIFACTS, which Prow
+    # publishes. The containerd log includes the environment variables of every
+    # container. A job that gives a container a real credential must set this to
+    # False to keep the credential out of the published logs.
+    export_logs_on_failure = True
+
     def __init__(self, name, description):
         self.name = name
         self.description = description
@@ -107,15 +113,47 @@ class TestRunner:
     def copy_artifacts(self):
         pass
 
+    def export_cluster_logs(self):
+        """Saves the kind cluster's logs under $ARTIFACTS after a failure.
+
+        The kubelet and containerd logs often hold the only explanation for a
+        failed step, such as a Pod that never becomes Ready.
+        """
+        if not self.export_logs_on_failure:
+            return
+        artifact_dir = os.getenv("ARTIFACTS") or os.path.join(self.repo_root, "bin")
+        log_dir = os.path.join(artifact_dir, "kind-logs")
+        try:
+            result = subprocess.run(
+                ["kind", "export", "logs", log_dir, "--name", self.name],
+                env=tools_utils.kind_env(os.getenv("CONTAINER_ENGINE", "docker")),
+            )
+        except OSError as e:
+            print(f"cannot run kind export logs: {e}", file=sys.stderr)
+            return
+        if result.returncode != 0:
+            # kind deletes the nodes of a cluster that it fails to create, so a
+            # failed creation leaves no logs to export. The job must exit with
+            # the original failure, so this only warns.
+            print(
+                f"kind export logs failed with exit code {result.returncode}; "
+                f"{log_dir} may be missing or incomplete",
+                file=sys.stderr,
+            )
+
     def main(self):
         args = self.parser.parse_args()
-        result = self.setup_cluster(args)
-        if result.returncode != 0:
-            sys.exit(result.returncode)
-        
-        result = self.run_tests(args)
-        self.copy_artifacts()
+        try:
+            result = self.setup_cluster(args)
+            if result.returncode == 0:
+                result = self.run_tests(args)
+                self.copy_artifacts()
+        except Exception:
+            self.export_cluster_logs()
+            raise
         if result:
+            if result.returncode != 0:
+                self.export_cluster_logs()
             sys.exit(result.returncode)
         else:
             sys.exit(0)

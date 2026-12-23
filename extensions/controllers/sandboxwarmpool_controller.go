@@ -113,6 +113,11 @@ const (
 // SandboxWarmPoolReconciler reconciles a SandboxWarmPool object.
 type SandboxWarmPoolReconciler struct {
 	client.Client
+	// APIReader reads directly from the API server, bypassing the informer
+	// cache. Used only to confirm that a WarmPool still exists and is not
+	// being deleted before it adopts or deletes an unowned Sandbox. When
+	// unset, the in-memory WarmPool is used.
+	APIReader              client.Reader
 	Scheme                 *runtime.Scheme
 	MaxBatchSize           int
 	EnableWarmPoolEviction bool
@@ -532,7 +537,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	// inactiveReplicas counts members that cannot enter active status or delete
 	// paths but still occupy capacity: terminating members and unadopted
 	// orphans.
-	activeSandboxes, inactiveReplicas, allErrors := r.filterActiveSandboxes(ctx, poolKey, warmPool, sandboxList.Items, template, currentSandboxBlueprintHash, tmplErr)
+	activeSandboxes, inactiveReplicas, allErrors := r.filterActiveSandboxes(ctx, poolKey, warmPool, sandboxList.Items, template, currentPodTemplateHash, currentSandboxBlueprintHash, tmplErr)
 
 	now := r.clockNow()
 	var healthySandboxes []sandboxv1beta1.Sandbox
@@ -1003,6 +1008,26 @@ func (r *SandboxWarmPoolReconciler) adoptSandbox(ctx context.Context, warmPool *
 	return r.Update(ctx, sb)
 }
 
+// poolCanAdopt reports whether the WarmPool may take ownership of an
+// unowned Sandbox. It reads the WarmPool from the API server because the
+// informer cache can show a Sandbox released by an orphan delete before it
+// shows the WarmPool's deletionTimestamp. The garbage collector orphans
+// dependents only after the deletion is recorded, so a read made after the
+// child was seen unowned observes it.
+func (r *SandboxWarmPoolReconciler) poolCanAdopt(ctx context.Context, warmPool *extensionsv1beta1.SandboxWarmPool) (bool, error) {
+	if r.APIReader == nil {
+		return warmPool.DeletionTimestamp.IsZero(), nil
+	}
+	live := &extensionsv1beta1.SandboxWarmPool{}
+	if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(warmPool), live); err != nil {
+		if k8serrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to read WarmPool before adopting a Sandbox: %w", err)
+	}
+	return live.UID == warmPool.UID && live.DeletionTimestamp.IsZero(), nil
+}
+
 func setWarmLaunchTypeLabelIfNeeded(sb *sandboxv1beta1.Sandbox) bool {
 	if sb.Labels == nil {
 		sb.Labels = make(map[string]string)
@@ -1015,19 +1040,27 @@ func setWarmLaunchTypeLabelIfNeeded(sb *sandboxv1beta1.Sandbox) bool {
 }
 
 // filterActiveSandboxes filters the list of sandboxes, deleting stale ones and adopting orphans.
+// Under the Recreate strategy it also syncs the pod labels and annotations of the pool's
+// sandboxes with the template.
 // It returns the pool's active sandboxes plus a count of members that are not
 // active but still occupy capacity: terminating sandboxes, ones this controller
 // deleted but whose deletion the cache has not observed yet, stale members that
 // could not be deleted, and orphans that could not be adopted. Non-active
 // members are excluded from status and delete paths, but the create path must
 // count them against spec.replicas (#1215).
-func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, poolKey types.NamespacedName, warmPool *extensionsv1beta1.SandboxWarmPool, sandboxes []sandboxv1beta1.Sandbox, template *extensionsv1beta1.SandboxTemplate, currentSandboxBlueprintHash string, tmplErr error) ([]sandboxv1beta1.Sandbox, int32, error) {
+func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, poolKey types.NamespacedName, warmPool *extensionsv1beta1.SandboxWarmPool, sandboxes []sandboxv1beta1.Sandbox, template *extensionsv1beta1.SandboxTemplate, currentPodTemplateHash, currentSandboxBlueprintHash string, tmplErr error) ([]sandboxv1beta1.Sandbox, int32, error) {
 	logger := log.FromContext(ctx)
 	var activeSandboxes []sandboxv1beta1.Sandbox
 	inactiveReplicas := int32(0)
 	var allErrors error
 
 	vettedHashes := make(map[string]bool)
+
+	var (
+		adoptChecked bool
+		canAdopt     bool
+		adoptErr     error
+	)
 
 	// Determine the update strategy, defaulting to OnReplenish if not specified or unknown.
 	updateStrategy := resolveUpdateStrategy(warmPool)
@@ -1036,6 +1069,12 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 		raw.Type != extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType &&
 		raw.Type != extensionsv1beta1.OnReplenishSandboxWarmPoolUpdateStrategyType {
 		logger.Info("Unknown update strategy, defaulting to OnReplenish", "strategy", raw.Type)
+	}
+
+	var desiredPodMetadata *sandboxv1beta1.PodMetadata
+	if tmplErr == nil && updateStrategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType {
+		desiredPodMetadata = template.Spec.PodTemplate.ObjectMeta.DeepCopy()
+		r.applyPoolPodMetadata(desiredPodMetadata, warmPool, sandboxcontrollers.NameHash(warmPool.Name), currentPodTemplateHash, currentSandboxBlueprintHash)
 	}
 
 	for _, sb := range sandboxes {
@@ -1065,6 +1104,26 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 		if !isOrphan && !isControlledByPool {
 			logger.Info("Ignoring sandbox with different controller", "sandbox", sb.Name, "controller", controllerRef.Name)
 			continue
+		}
+
+		if isOrphan {
+			if !adoptChecked {
+				canAdopt, adoptErr = r.poolCanAdopt(ctx, warmPool)
+				adoptChecked = true
+				if adoptErr != nil {
+					allErrors = errors.Join(allErrors, adoptErr)
+				}
+			}
+			if adoptErr != nil {
+				inactiveReplicas++
+				continue
+			}
+			if !canAdopt {
+				logger.V(4).Info("Refusing to adopt unowned sandbox: WarmPool is gone or being deleted",
+					"sandbox", sb.Name)
+				inactiveReplicas++
+				continue
+			}
 		}
 
 		if tmplErr == nil && (updateStrategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType || isOrphan) {
@@ -1118,6 +1177,16 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 			}
 		}
 
+		// Under Recreate, a sandbox that reaches this point is not stale, so its blueprint
+		// differs from the template at most in labels and annotations.
+		if desiredPodMetadata != nil && isControlledByPool &&
+			sb.Labels[sandboxv1beta1.SandboxTemplateHashLabel] != currentSandboxBlueprintHash {
+			if err := r.syncPoolPodMetadata(ctx, &sb, desiredPodMetadata); err != nil {
+				logger.Error(err, "Failed to update pool sandbox pod metadata", "sandbox", sb.Name)
+				allErrors = errors.Join(allErrors, err)
+			}
+		}
+
 		if isOrphan {
 			logger.Info("Adopting orphaned sandbox", "sandbox", sb.Name)
 			if err := r.adoptSandbox(ctx, warmPool, &sb); err != nil {
@@ -1137,6 +1206,69 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 		activeSandboxes = append(activeSandboxes, sb)
 	}
 	return activeSandboxes, inactiveReplicas, allErrors
+}
+
+// applyPoolPodMetadata adds the labels and annotations the pool sets on every pool sandbox
+// to podMeta.
+func (r *SandboxWarmPoolReconciler) applyPoolPodMetadata(
+	podMeta *sandboxv1beta1.PodMetadata,
+	warmPool *extensionsv1beta1.SandboxWarmPool,
+	poolNameHash string,
+	currentPodTemplateHash string,
+	currentSandboxBlueprintHash string,
+) {
+	// Propagate pool and template labels to pod template for consistency and targeting
+	if podMeta.Labels == nil {
+		podMeta.Labels = make(map[string]string)
+	}
+	podMeta.Labels[warmPoolSandboxLabel] = poolNameHash
+	podMeta.Labels[sandboxTemplateRefHash] = SandboxTemplateRefHash(warmPool.Spec.TemplateRef.Name)
+	podMeta.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel] = currentPodTemplateHash
+	podMeta.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = currentSandboxBlueprintHash
+
+	// Respect the template's custom eviction annotation if explicitly specified.
+	// Only apply the default eviction behavior if the annotation is not defined.
+	if _, exists := podMeta.Annotations[autoscalerSafeToEvictAnnotation]; !exists {
+		if r.EnableWarmPoolEviction {
+			if podMeta.Annotations == nil {
+				podMeta.Annotations = make(map[string]string)
+			}
+			podMeta.Annotations[autoscalerSafeToEvictAnnotation] = "true"
+		}
+	}
+}
+
+// syncPoolPodMetadata applies the pool's current pod template metadata to an existing pool
+// sandbox and stamps the current blueprint hash on it. The Sandbox controller then updates
+// the existing Pod's labels and annotations without restarting it.
+func (r *SandboxWarmPoolReconciler) syncPoolPodMetadata(ctx context.Context, sb *sandboxv1beta1.Sandbox, desired *sandboxv1beta1.PodMetadata) error {
+	// Ignore the hash labels so that a hash change alone, such as one caused by a
+	// controller upgrade, does not rewrite every sandbox.
+	if podMetadataEqualIgnoreHash(desired, &sb.Spec.PodTemplate.ObjectMeta) {
+		return nil
+	}
+	desired.DeepCopyInto(&sb.Spec.PodTemplate.ObjectMeta)
+	sb.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel] = desired.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel]
+	sb.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = desired.Labels[sandboxv1beta1.SandboxTemplateHashLabel]
+	if err := r.Update(ctx, sb); err != nil {
+		// A conflict means a newer version of the sandbox exists, for example because a claim
+		// adopted it. The watch event for that version requeues the pool.
+		if k8serrors.IsConflict(err) {
+			return nil
+		}
+		return err
+	}
+	log.FromContext(ctx).Info("Updated pool sandbox pod metadata from template", "sandbox", sb.Name)
+	return nil
+}
+
+func podMetadataEqualIgnoreHash(a, b *sandboxv1beta1.PodMetadata) bool {
+	a, b = a.DeepCopy(), b.DeepCopy()
+	for _, m := range []map[string]string{a.Labels, b.Labels} {
+		delete(m, sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel)
+		delete(m, sandboxv1beta1.SandboxTemplateHashLabel)
+	}
+	return equality.Semantic.DeepEqual(a, b)
 }
 
 // computePodTemplateHash computes a hash of the sandbox template's Spec.PodTemplate.
@@ -1216,25 +1348,12 @@ func (r *SandboxWarmPoolReconciler) buildSandboxCR(
 		},
 	}
 
-	// Propagate pool and template labels to pod template for consistency and targeting
-	if sandbox.Spec.PodTemplate.ObjectMeta.Labels == nil {
-		sandbox.Spec.PodTemplate.ObjectMeta.Labels = make(map[string]string)
-	}
-	sandbox.Spec.PodTemplate.ObjectMeta.Labels[warmPoolSandboxLabel] = poolNameHash
-	sandbox.Spec.PodTemplate.ObjectMeta.Labels[sandboxTemplateRefHash] = SandboxTemplateRefHash(warmPool.Spec.TemplateRef.Name)
-	sandbox.Spec.PodTemplate.ObjectMeta.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel] = currentPodTemplateHash
-	sandbox.Spec.PodTemplate.ObjectMeta.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = currentSandboxBlueprintHash
+	// A pool member holds no user data until a SandboxClaim takes it, so it
+	// keeps the default Delete policy and its PVCs go with it when the pool
+	// removes it. The claim controller applies the template's policy at handover.
+	sandbox.Spec.PersistentVolumeClaimRetentionPolicy = nil
 
-	// Respect the template's custom eviction annotation if explicitly specified.
-	// Only apply the default eviction behavior if the annotation is not defined.
-	if _, exists := sandbox.Spec.PodTemplate.ObjectMeta.Annotations[autoscalerSafeToEvictAnnotation]; !exists {
-		if r.EnableWarmPoolEviction {
-			if sandbox.Spec.PodTemplate.ObjectMeta.Annotations == nil {
-				sandbox.Spec.PodTemplate.ObjectMeta.Annotations = make(map[string]string)
-			}
-			sandbox.Spec.PodTemplate.ObjectMeta.Annotations[autoscalerSafeToEvictAnnotation] = "true"
-		}
-	}
+	r.applyPoolPodMetadata(&sandbox.Spec.PodTemplate.ObjectMeta, warmPool, poolNameHash, currentPodTemplateHash, currentSandboxBlueprintHash)
 
 	// Apply secure defaults to the sandbox pod spec
 	ApplySandboxSecureDefaults(template, &sandbox.Spec.PodTemplate.Spec)
@@ -1400,6 +1519,8 @@ func compareVolumeClaimTemplates(template *extensionsv1beta1.SandboxTemplate, ac
 
 // compareSandboxBlueprint checks if the sandbox blueprint in the sandbox is semantically equal to the template,
 // ignoring metadata differences and only comparing the fields that are relevant for staleness detection.
+// It skips persistentVolumeClaimRetentionPolicy: a pool member doesn't carry the template's
+// policy, and the claim controller applies it at handover.
 func compareSandboxBlueprint(template *extensionsv1beta1.SandboxTemplate, actualSandboxSpec *sandboxv1beta1.SandboxBlueprint) bool {
 	return comparePodSpecs(template, &actualSandboxSpec.PodTemplate.Spec) &&
 		compareVolumeClaimTemplates(template, actualSandboxSpec.VolumeClaimTemplates) &&

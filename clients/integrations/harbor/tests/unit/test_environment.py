@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 from harbor.environments.base import BaseEnvironment
+from harbor.environments.capabilities import EnvironmentCapabilities
 from harbor.models.task.config import EnvironmentConfig
 from harbor.models.trial.config import ResourceMode
 
@@ -40,11 +41,51 @@ def make_env(task_dir: Path, trial_paths, env_config, **kwargs) -> AgentSandboxE
 def test_is_a_harbor_environment_with_static_capabilities(task_dir, trial_paths, env_config):
     env = make_env(task_dir, trial_paths, env_config, namespace="harbor")
     assert isinstance(env, BaseEnvironment) and env.type() == "agent-sandbox"
-    assert env.capabilities.stream is False and env.capabilities.docker_compose is False
+    assert env.capabilities == EnvironmentCapabilities(
+        disable_internet=True, network_allowlist=True, network_allowlist_ipv4_addresses=True,
+        network_allowlist_ipv6_addresses=True, network_allowlist_ipv4_cidrs=True,
+        network_allowlist_ipv6_cidrs=True)
     assert env.resource_capabilities().fractional_cpus is True
     assert env.options.namespace == "harbor"
     assert env.image == "alexgshaw/hello-world:v1"
     assert env.claim_name.startswith("hb-trial-") and len(env.claim_name) <= 63
+
+
+async def test_ip_allowlist_becomes_ipblock_egress_and_hostnames_are_rejected(
+        task_dir, trial_paths, env_config, fake_clients):
+    from harbor.models.task.config import NetworkMode, NetworkPolicy
+
+    policy = NetworkPolicy(network_mode=NetworkMode.ALLOWLIST,
+                           allowed_hosts=["10.1.2.3", "192.168.0.0/16", "2001:db8::1"])
+    env = make_env(task_dir, trial_paths, env_config, network_policy=policy,
+                   allowed_cidrs="10.1.2.3/32,192.168.0.0/16")
+    await env.start(force_build=False)
+    template = fake_clients["custom"].objects[(TEMPLATES, env._pool)]
+    # Only the listed addresses, no DNS and no public egress.
+    assert template["spec"]["networkPolicy"] == {"ingress": [], "egress": [{"to": [
+        {"ipBlock": {"cidr": "10.1.2.3/32"}}, {"ipBlock": {"cidr": "192.168.0.0/16"}},
+        {"ipBlock": {"cidr": "2001:db8::1/128"}}]}]}
+
+    # A private range the operator did not list is refused before a claim exists.
+    with pytest.raises(ValueError, match="reaches private"):
+        make_env(task_dir, trial_paths, env_config, network_policy=policy)
+
+    # A NetworkPolicy cannot express hostnames, so Harbor refuses them at construction.
+    with pytest.raises(ValueError, match="hostnames"):
+        make_env(task_dir, trial_paths, env_config, network_policy=NetworkPolicy(
+            network_mode=NetworkMode.ALLOWLIST, allowed_hosts=["pypi.org"]))
+
+
+async def test_no_network_task_gets_a_template_with_no_egress(
+        task_dir, trial_paths, env_config, fake_clients):
+    from harbor.models.task.config import NetworkMode, NetworkPolicy
+
+    policy = NetworkPolicy(network_mode=NetworkMode.NO_NETWORK)
+    env = make_env(task_dir, trial_paths, env_config, network_policy=policy)
+    assert env.capabilities.disable_internet is True
+    await env.start(force_build=False)
+    template = fake_clients["custom"].objects[(TEMPLATES, env._pool)]
+    assert template["spec"]["networkPolicy"] == {"ingress": [], "egress": []}
 
 
 def test_validate_definition_rejects_compose_and_imageless_tasks(task_dir, trial_paths, env_config):
@@ -267,6 +308,15 @@ def test_preflight_passes_with_the_crds_and_bounds_the_call(monkeypatch):
     assert calls == {"context": "prod", "timeout": 15}
 
 
+def test_preflight_honors_kube_context_from_kwargs(monkeypatch):
+    calls = _patch_kube(monkeypatch, groups=["extensions.agents.x-k8s.io"])
+    monkeypatch.delenv("K8S_SANDBOX_HARBOR_KUBE_CONTEXT", raising=False)
+    kwargs = {"kube_context": "staging"}
+    AgentSandboxEnvironment.preflight(kwargs=kwargs)
+    assert calls["context"] == "staging"
+    assert kwargs == {"kube_context": "staging"}
+
+
 def test_preflight_fails_without_the_crds(monkeypatch):
     _patch_kube(monkeypatch, groups=["apps"])
     with pytest.raises(SystemExit, match="extensions.agents.x-k8s.io"):
@@ -282,6 +332,12 @@ def test_preflight_unreachable_named_context_fails_but_current_context_only_warn
     monkeypatch.setenv("K8S_SANDBOX_HARBOR_KUBE_CONTEXT", "prod")
     with pytest.raises(SystemExit, match="cannot reach the API server of prod"):
         AgentSandboxEnvironment.preflight()
+
+
+def test_preflight_in_cluster_error_names_the_in_cluster_server(monkeypatch):
+    _patch_kube(monkeypatch, error=TimeoutError("connect timeout"), incluster=True)
+    with pytest.raises(SystemExit, match="cannot reach the in-cluster API server"):
+        AgentSandboxEnvironment.preflight(kwargs={"kube_context": "staging"})
 
 
 async def test_root_session_skips_su_for_root_requests(task_dir, trial_paths, env_config, fake_clients):

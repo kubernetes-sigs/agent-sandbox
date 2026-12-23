@@ -278,7 +278,7 @@ func (cl *ClusterClient) PollUntilObjectMatches(obj client.Object, p ...predicat
 // It will wait for the object to be created, but if the object is deleted,
 // it will return an error.
 // When the context carries a deadline, that deadline controls the timeout.
-// Otherwise DefaultTimeout (1 minute) is applied.
+// Otherwise DefaultTimeout is applied.
 // It uses a watch for more precise timing than polling.
 // It uses a shared WatchSet to avoid per-call watch setup latency.
 func (cl *ClusterClient) WaitForObject(ctx context.Context, obj client.Object, p ...predicates.ObjectPredicate) error {
@@ -493,11 +493,12 @@ func (cl *ClusterClient) MustWaitForObject(obj client.Object, p ...predicates.Ob
 // WaitForObjectNotFound waits for the specified object to not exist.
 func (cl *ClusterClient) WaitForObjectNotFound(ctx context.Context, obj client.Object) error {
 	cl.Helper()
-	// Static 1 minute timeout, this can be adjusted if needed
 	timeout := DefaultTimeout
 	// Namespaces can take a while to clean up due to cascading deletion of resources.
+	// Keep at least 3 minutes, but let a larger SANDBOX_DEFAULT_TIMEOUT win for
+	// runtimes such as kata-remote, where each pod deletion tears down a cloud VM.
 	if _, isNamespace := obj.(*corev1.Namespace); isNamespace {
-		timeout = 3 * time.Minute
+		timeout = max(3*time.Minute, DefaultTimeout)
 	}
 
 	timeoutCtx, cancel := context.WithTimeout(ctx, timeout)

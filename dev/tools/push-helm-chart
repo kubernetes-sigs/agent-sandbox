@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+# Copyright 2026 The Kubernetes Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Packages the helm/ chart and optionally pushes it as an OCI artifact.
+
+Only publishes for exact stable vX.Y.Z release tags; other refs (main commits,
+rc/post/dev pre-releases) exit 0 immediately without downloading Helm or pushing.
+The release tag is passed via --tag (as in cloudbuild.yaml) or auto-detected
+from an exact stable tag on HEAD.
+
+The chart is packaged with a prebuilt, version-pinned helm binary (or HELM_BIN
+when set) with `--version X.Y.Z --app-version vX.Y.Z`, leaving the committed
+helm/Chart.yaml unchanged. With `--push`, the resulting .tgz is pushed to
+`${IMAGE_PREFIX}/charts` as an OCI artifact.
+"""
+
+import argparse
+import hashlib
+import io
+import os
+import platform
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+
+from shared import utils
+from shared.git_ops import is_stable_release_tag
+
+DEFAULT_IMAGE_PREFIX = "us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox"
+
+# Keep aligned with helm.sh/helm/v3 in dev/tools/go.mod.
+HELM_VERSION = "v3.22.0"
+HELM_SHA256 = {
+    (
+        "linux",
+        "amd64",
+    ): "1e4ab49e429626cf6c6958d914248b78c9730803c2751b87627e171dc800e7bb",
+    (
+        "linux",
+        "arm64",
+    ): "f14e804dfee240f55525b667488fe9adca349e63e00c9af634c0beb1421ac310",
+    (
+        "darwin",
+        "amd64",
+    ): "bd1d09f316558dda23698527859600936fed1371021ce0f2272d66b2fdcfa69c",
+    (
+        "darwin",
+        "arm64",
+    ): "4c9982a6cdeb458b60258df66b55398ca5b19293f6877faffe2909ad6f23dfe0",
+}
+
+CHART_NAME_RE = re.compile(r"^name:\s*(.+?)\s*$", re.MULTILINE)
+
+
+def parse_chart_name(chart_yaml):
+    """Parses the chart name from Chart.yaml contents."""
+    match = CHART_NAME_RE.search(chart_yaml)
+    if not match:
+        raise ValueError("Chart.yaml has no 'name:' field")
+    return match.group(1).strip()
+
+
+def find_head_release_tags(repo_root):
+    """Returns sorted stable vX.Y.Z tags pointing at HEAD."""
+    result = subprocess.run(
+        ["git", "tag", "--points-at", "HEAD"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return sorted({t for t in result.stdout.split() if is_stable_release_tag(t)})
+
+
+def check_release_tag(tag, repo_root):
+    """Verifies that the release tag points at the checked-out HEAD commit."""
+    head = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    try:
+        tagged_commit = subprocess.run(
+            ["git", "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or "").strip()
+        suffix = f": {detail}" if detail else ""
+        raise ValueError(f"release tag {tag} could not be resolved{suffix}") from exc
+    if tagged_commit != head:
+        raise ValueError(f"release tag {tag} does not point at HEAD")
+
+
+def check_chart_source(repo_root):
+    """Rejects dirty helm/ trees when publishing."""
+    status = subprocess.run(
+        [
+            "git",
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+            "--",
+            "helm/",
+        ],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    if status:
+        raise ValueError(
+            "helm/ has local changes or extra files; use a clean checkout to publish"
+        )
+
+
+def registry_host(image_prefix):
+    """The registry host of an image prefix (its first path component)."""
+    return image_prefix.split("/", 1)[0]
+
+
+def oci_charts_repo(image_prefix):
+    """The OCI repository URI passed to `helm push`.
+
+    helm push appends "/${chart_name}:${version}" to this reference.
+    """
+    return f"oci://{image_prefix}/charts"
+
+
+def retry(fn, description, attempts=3, initial_delay=2.0):
+    """Runs fn up to attempts times with exponential backoff on transient failures."""
+    delay = initial_delay
+    for attempt in range(1, attempts + 1):
+        try:
+            return fn()
+        except (subprocess.CalledProcessError, OSError) as exc:
+            if attempt == attempts:
+                raise
+            print(
+                f"{description} failed (attempt {attempt}/{attempts}): {exc}; "
+                f"retrying in {delay:.1f}s..."
+            )
+            time.sleep(delay)
+            delay *= 2
+
+
+def host_platform():
+    """Returns normalized (os_name, arch) for fetching prebuilt Helm binaries."""
+    os_name = platform.system().lower()
+    machine = platform.machine().lower()
+    arch_map = {
+        "x86_64": "amd64",
+        "amd64": "amd64",
+        "aarch64": "arm64",
+        "arm64": "arm64",
+    }
+    arch = arch_map.get(machine, machine)
+    if (os_name, arch) not in HELM_SHA256:
+        raise RuntimeError(f"Unsupported platform for pinned helm: {os_name}/{arch}")
+    return os_name, arch
+
+
+def ensure_helm(repo_root):
+    """Returns path to a pinned prebuilt helm binary, downloading if needed."""
+    env_bin = os.getenv("HELM_BIN")
+    if env_bin:
+        return env_bin
+
+    os_name, arch = host_platform()
+    expected_sha = HELM_SHA256[(os_name, arch)]
+    cache_dir = os.path.join(
+        repo_root, "dev", "tools", "tmp", f"helm-{HELM_VERSION}-{os_name}-{arch}"
+    )
+    helm_path = os.path.join(cache_dir, "helm")
+    if os.path.isfile(helm_path) and os.access(helm_path, os.X_OK):
+        return helm_path
+
+    url = f"https://get.helm.sh/helm-{HELM_VERSION}-{os_name}-{arch}.tar.gz"
+    print(f"downloading pinned helm {HELM_VERSION} for {os_name}/{arch}...")
+
+    def download():
+        with urllib.request.urlopen(url, timeout=60) as resp:
+            return resp.read()
+
+    data = retry(download, f"download {url}")
+    actual_sha = hashlib.sha256(data).hexdigest()
+    if actual_sha != expected_sha:
+        raise RuntimeError(
+            f"SHA-256 mismatch for {url}: expected {expected_sha}, got {actual_sha}"
+        )
+
+    member_name = f"{os_name}-{arch}/helm"
+    os.makedirs(cache_dir, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        member = tf.extractfile(member_name)
+        if member is None:
+            raise RuntimeError(f"{member_name} not found in {url}")
+        fd, tmp_path = tempfile.mkstemp(prefix=".helm-", dir=cache_dir)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(member.read())
+            os.chmod(tmp_path, 0o755)
+            os.replace(tmp_path, helm_path)
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+
+    return helm_path
+
+
+def package_chart(
+    repo_root, chart_dir, out_dir, chart_version, app_version, helm_bin=None
+):
+    """Packages the chart into out_dir."""
+    helm = helm_bin or ensure_helm(repo_root)
+    cmd = [
+        helm,
+        "package",
+        chart_dir,
+        "--destination",
+        out_dir,
+        "--version",
+        chart_version,
+        "--app-version",
+        app_version,
+    ]
+    subprocess.check_call(cmd, cwd=repo_root)
+
+
+def configure_gcloud_for_registry(image_prefix):
+    """Authenticates the Docker credential helper for the artifact registry."""
+    subprocess.check_call(
+        ["gcloud", "auth", "configure-docker", registry_host(image_prefix), "--quiet"],
+    )
+
+
+def push_chart(
+    repo_root, out_dir, image_prefix, chart_name, chart_version, helm_bin=None
+):
+    """Pushes the packaged .tgz as an OCI artifact."""
+    helm = helm_bin or ensure_helm(repo_root)
+    tgz = os.path.join(out_dir, f"{chart_name}-{chart_version}.tgz")
+    repo = oci_charts_repo(image_prefix)
+    retry(
+        lambda: subprocess.check_call([helm, "push", tgz, repo], cwd=repo_root),
+        description=f"helm push {chart_name}-{chart_version}",
+    )
+
+
+def main(args):
+    repo_root = utils.get_repo_root()
+    if args.tag and args.tag.strip():
+        tag = args.tag.strip()
+    else:
+        candidates = find_head_release_tags(repo_root)
+        if not candidates:
+            print(
+                "push-helm-chart: HEAD is not tagged with a stable vX.Y.Z release; skipping chart publish."
+            )
+            return 0
+        if len(candidates) > 1:
+            print(
+                f"push-helm-chart: multiple stable release tags point at HEAD ({candidates}); "
+                "skipping chart publish.",
+                file=sys.stderr,
+            )
+            return 0
+        tag = candidates[0]
+
+    if not is_stable_release_tag(tag):
+        print(
+            f"push-helm-chart: {tag!r} is not a stable vX.Y.Z release tag; skipping chart publish."
+        )
+        return 0
+
+    chart_dir = os.path.join(repo_root, "helm")
+    chart_path = os.path.join(chart_dir, "Chart.yaml")
+    if not os.path.isfile(chart_path):
+        sys.exit(f"ERROR: {chart_path} does not exist.")
+
+    try:
+        with open(chart_path) as f:
+            chart_name = parse_chart_name(f.read())
+    except ValueError as exc:
+        sys.exit(f"ERROR: {exc}")
+
+    if args.push:
+        try:
+            check_release_tag(tag, repo_root)
+            check_chart_source(repo_root)
+        except (ValueError, subprocess.CalledProcessError) as exc:
+            sys.exit(f"ERROR: {exc}")
+
+    chart_version = tag[1:]
+    app_version = tag
+    image_prefix = (args.image_prefix or DEFAULT_IMAGE_PREFIX).rstrip("/")
+    oci_ref = f"{oci_charts_repo(image_prefix)}/{chart_name}:{chart_version}"
+    helm_bin = ensure_helm(repo_root)
+
+    with tempfile.TemporaryDirectory(prefix="agent-sandbox-chart-") as out_dir:
+        print(
+            f"packaging chart {chart_name}-{chart_version} (appVersion={app_version})..."
+        )
+        package_chart(
+            repo_root,
+            chart_dir,
+            out_dir,
+            chart_version=chart_version,
+            app_version=app_version,
+            helm_bin=helm_bin,
+        )
+
+        if not args.push:
+            print(
+                f"dry run: validated package {chart_name}-{chart_version}.tgz "
+                f"(temp dir cleaned up); not pushing {oci_ref}."
+            )
+            return 0
+
+        print(f"authenticating docker for {registry_host(image_prefix)}...")
+        configure_gcloud_for_registry(image_prefix)
+        push_chart(
+            repo_root,
+            out_dir,
+            image_prefix,
+            chart_name,
+            chart_version,
+            helm_bin=helm_bin,
+        )
+        print(f"pushed chart to {oci_ref}")
+
+    return 0
+
+
+def make_parser():
+    """Argument parser for push-helm-chart."""
+    parser = argparse.ArgumentParser(
+        description="Package and optionally push the helm chart as an OCI artifact "
+        "for stable vX.Y.Z release tags only."
+    )
+    parser.add_argument(
+        "--image-prefix",
+        dest="image_prefix",
+        type=str,
+        default=os.getenv("IMAGE_PREFIX"),
+        help=f"Registry path under which the chart is stored "
+        f"(defaults to {DEFAULT_IMAGE_PREFIX}; a trailing slash is ignored).",
+    )
+    parser.add_argument(
+        "--tag",
+        dest="tag",
+        type=str,
+        default=None,
+        help="Release tag (e.g. v1.2.3). Must point at HEAD when --push is set. "
+        "Defaults to an exact stable tag on HEAD.",
+    )
+    parser.add_argument(
+        "--push",
+        dest="push",
+        action="store_true",
+        default=os.getenv("PUSH_CHART", "false").lower() in ("1", "true", "yes", "on"),
+        help="Push the packaged chart to --image-prefix instead of only packaging "
+        "it. Also read from the PUSH_CHART environment variable.",
+    )
+    return parser
+
+
+if __name__ == "__main__":
+    sys.exit(main(make_parser().parse_args()))

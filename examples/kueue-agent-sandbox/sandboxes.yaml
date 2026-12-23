@@ -1,0 +1,62 @@
+apiVersion: agents.x-k8s.io/v1beta1
+kind: Sandbox
+metadata:
+  name: kueue-sandbox-1
+  namespace: default
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        kueue.x-k8s.io/queue-name: user-queue
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: hello
+        image: busybox
+        command: ["sh", "-c", "echo 'Hello from Kueue sandbox' && sleep infinity"]
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "512Mi"
+---
+apiVersion: agents.x-k8s.io/v1beta1
+kind: Sandbox
+metadata:
+  name: kueue-sandbox-2
+  namespace: default
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        kueue.x-k8s.io/queue-name: user-queue
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: hello
+        image: busybox
+        command: ["sh", "-c", "echo 'Hello from Kueue sandbox' && sleep infinity"]
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "512Mi"
+---
+apiVersion: agents.x-k8s.io/v1beta1
+kind: Sandbox
+metadata:
+  name: kueue-sandbox-3
+  namespace: default
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        kueue.x-k8s.io/queue-name: user-queue
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: hello
+        image: busybox
+        command: ["sh", "-c", "echo 'Hello from Kueue sandbox' && sleep infinity"]
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "512Mi"

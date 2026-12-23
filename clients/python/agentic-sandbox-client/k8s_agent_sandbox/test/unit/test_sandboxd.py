@@ -350,6 +350,7 @@ class TestSandboxdFilesystem(unittest.TestCase):
             lambda: self._fs.mkdir("/"),
             lambda: self._fs.move(".", "b"),
             lambda: self._fs.copy("/", "b"),
+            lambda: self._fs.delete("//", recursive=True),
         ):
             with self.subTest(), self.assertRaisesRegex(ValueError, "sandbox root"):
                 call()

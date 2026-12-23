@@ -3375,7 +3375,7 @@ func TestDisconnect_ThenReconnect(t *testing.T) {
 	// Wire reactors for reconnect: get claim, get sandbox, watch.
 	extensionsCS.PrependReactor("get", "sandboxclaims", func(_ ktesting.Action) (bool, runtime.Object, error) {
 		return true, &extv1beta1.SandboxClaim{
-			ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default"},
+			ObjectMeta: metav1.ObjectMeta{Name: claimName, Namespace: "default", UID: testClaimUID(claimName)},
 		}, nil
 	})
 	agentsCS.PrependReactor("get", "sandboxes", func(_ ktesting.Action) (bool, runtime.Object, error) {
@@ -3615,6 +3615,26 @@ func TestClose_WaitForTermination_CancelledContextStopsWait(t *testing.T) {
 		t.Errorf("Close kept waiting after the context was cancelled: %v", time.Since(start))
 	}
 	requireForegroundDeletes(t, deletes())
+}
+
+func TestClose_WaitForTermination_DeadlineReportsTimeout(t *testing.T) {
+	c, agentsCS, extensionsCS := newWaitingSandbox()
+	setupWatchWithReactor(agentsCS, extensionsCS, readySandbox("sb"))
+	if err := c.Open(context.Background()); err != nil {
+		t.Fatalf("Open() error: %v", err)
+	}
+	c.opts.CleanupTimeout = 30 * time.Second
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	err := c.Close(ctx)
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("expected ErrTimeout, got: %v", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Errorf("Close kept waiting after the context deadline: %v", time.Since(start))
+	}
 }
 
 func TestClose_WaitForTermination_DuringOpen(t *testing.T) {

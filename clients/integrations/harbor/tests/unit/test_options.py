@@ -47,3 +47,11 @@ def test_env_vars_are_defaults_and_kwargs_win(monkeypatch):
     monkeypatch.setenv("K8S_SANDBOX_HARBOR_RUNTIME_CLASS", "gvisor")
     opts = EnvironmentOptions.from_kwargs({"namespace": "from-ek"})
     assert opts.namespace == "from-ek" and opts.runtime_class == "gvisor"
+
+
+def test_allowed_cidrs_parse_and_normalize():
+    assert EnvironmentOptions.from_kwargs({}).allowed_cidrs == []
+    opts = EnvironmentOptions.from_kwargs({"allowed_cidrs": "10.1.0.0/16, fd00::/8"})
+    assert opts.allowed_cidrs == ["10.1.0.0/16", "fd00::/8"]
+    with pytest.raises(ValueError, match="allowed_cidrs"):
+        EnvironmentOptions.from_kwargs({"allowed_cidrs": "10.1.0.1/16"})

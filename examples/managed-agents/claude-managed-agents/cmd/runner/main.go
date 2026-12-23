@@ -24,8 +24,8 @@ import (
 	"log"
 	"net"
 
-	"sigs.k8s.io/agent-sandbox/examples/managed-agents/claude-managed-agents/internal/ports"
 	"sigs.k8s.io/agent-sandbox/examples/managed-agents/claude-managed-agents/internal/runner"
+	"sigs.k8s.io/agent-sandbox/examples/managed-agents/common/ports"
 )
 
 func main() {

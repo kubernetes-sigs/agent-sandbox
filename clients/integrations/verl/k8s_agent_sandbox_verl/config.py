@@ -16,11 +16,23 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import re
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ModelWrapValidatorHandler,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+from pydantic_core import InitErrorDetails
 
 from k8s_agent_sandbox.models import (
     SandboxConnectionConfig,
@@ -34,12 +46,27 @@ from k8s_agent_sandbox.pod_metadata import validate_labels
 
 _DNS_LABEL_PATTERN = r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
 _POSIX_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_BEARER_TOKEN_RE = re.compile(r"^[\x21-\x7e]+$")
 _SANDBOXD_MODES = frozenset({
     "in-cluster-pod-ip",
     "in-cluster-service",
     "router-tunnel",
     "pod-tunnel",
 })
+
+
+def validate_string_labels(labels: Any) -> dict[str, str]:
+    """Validate that ``labels`` is a ``dict[str, str]`` with valid Kubernetes keys and values."""
+    if not isinstance(labels, dict):
+        raise ValueError("claim_labels must be a dict[str, str]")
+    normalized: dict[str, str] = {}
+    for key, value in labels.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError("claim_labels keys and values must be strings")
+        normalized[key] = value
+    if normalized:
+        validate_labels(normalized)
+    return normalized
 
 ConnectionMode = Literal[
     "in-cluster-pod-ip",
@@ -125,20 +152,24 @@ class VerlSandboxToolConfig(BaseModel):
     reward_timeout_s: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     reward_parse_stdout: bool = False
 
-    @field_validator("claim_labels")
+    @field_validator("claim_labels", mode="before")
     @classmethod
-    def _validate_claim_labels(cls, labels: dict[str, str]) -> dict[str, str]:
-        if labels:
-            validate_labels(labels)
-        return dict(labels)
+    def _validate_claim_labels(cls, labels: Any) -> dict[str, str]:
+        if labels is None:
+            return {}
+        return validate_string_labels(labels)
 
     @field_validator("default_env")
     @classmethod
     def _validate_default_env(cls, env: dict[str, str]) -> dict[str, str]:
-        for name in env:
+        for name, value in env.items():
             if not _POSIX_ENV_NAME_RE.fullmatch(name):
                 raise ValueError(
                     f"Invalid environment variable name {name!r}: must match ^[A-Za-z_][A-Za-z0-9_]*$"
+                )
+            if "\x00" in value:
+                raise ValueError(
+                    f"Invalid environment variable {name!r}: value must not contain NUL bytes"
                 )
         return dict(env)
 
@@ -148,13 +179,71 @@ class VerlSandboxToolConfig(BaseModel):
             raise ValueError("max_command_timeout_s must be >= command_timeout_s")
         if self.max_file_read_bytes < self.max_output_bytes:
             raise ValueError("max_file_read_bytes must be >= max_output_bytes")
+        try:
+            _ = datetime.now(timezone.utc) + timedelta(seconds=self.ttl_s)
+        except OverflowError as exc:
+            raise ValueError(f"ttl_s is too large: {self.ttl_s}") from exc
         if self.connection_mode in _SANDBOXD_MODES and self.rest_port == self.grpc_port:
             raise ValueError("rest_port and grpc_port must be different for sandboxd modes")
-        if self.connection_mode == "direct" and not self.api_url:
-            raise ValueError("api_url is required when connection_mode is 'direct'")
+        if self.connection_mode not in _SANDBOXD_MODES and self.auth_token is not None:
+            raise ValueError("auth_token is only supported in sandboxd connection modes")
+        if self.connection_mode not in ("router-tunnel", "direct") and self.router_auth_token is not None:
+            raise ValueError(
+                "router_auth_token is only supported when connection_mode is 'router-tunnel' or 'direct'"
+            )
+        if self.connection_mode == "direct":
+            if not self.api_url:
+                raise ValueError("api_url is required when connection_mode is 'direct'")
+            if any(
+                ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F
+                for ch in self.api_url
+            ):
+                raise ValueError("api_url must not contain whitespace or control characters")
+            parsed_url = urlsplit(self.api_url)
+            try:
+                url_port = parsed_url.port
+            except ValueError as exc:
+                raise ValueError("api_url has an invalid port") from exc
+            if url_port is not None and url_port < 1:
+                raise ValueError("api_url port must be >= 1")
+            if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
+                raise ValueError("api_url must be a valid http:// or https:// URL")
+            if self.router_auth_token is not None and not _BEARER_TOKEN_RE.fullmatch(
+                self.router_auth_token.get_secret_value()
+            ):
+                raise ValueError("router_auth_token must be non-empty printable ASCII with no spaces")
         if self.connection_mode == "gateway" and not self.gateway_name:
             raise ValueError("gateway_name is required when connection_mode is 'gateway'")
+        # Eagerly validate the underlying SDK connection config (including token format).
+        _ = self.build_connection_config()
         return self
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _redact_validation_errors(
+        cls,
+        value: Any,
+        handler: ModelWrapValidatorHandler[VerlSandboxToolConfig],
+    ) -> VerlSandboxToolConfig:
+        try:
+            return handler(value)
+        except ValidationError as error:
+            # Declared after mode="after" so Pydantic wraps outer model validators too,
+            # stripping raw input dicts from structured error.errors() payloads.
+            details = [
+                InitErrorDetails(
+                    type=item["type"],
+                    loc=item["loc"],
+                    input=None,
+                    ctx=item.get("ctx", {}),
+                )
+                for item in error.errors(include_input=False, include_url=False)
+            ]
+            raise ValidationError.from_exception_data(
+                cls.__name__,
+                details,
+                hide_input=True,
+            ) from None
 
     @property
     def uses_sandboxd(self) -> bool:

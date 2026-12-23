@@ -16,14 +16,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
+from datetime import datetime, timedelta, timezone
+import logging
 import math
 import re
 import shlex
 from typing import Any
 from uuid import uuid4
 
-from k8s_agent_sandbox.exceptions import SandboxError
 from k8s_agent_sandbox.models import ExecutionResult, FileEntry
 
 from ._compat import (
@@ -34,7 +36,7 @@ from ._compat import (
     OpenAIFunctionToolSchema,
     ToolResponse,
 )
-from .config import VerlSandboxToolConfig
+from .config import VerlSandboxToolConfig, validate_string_labels
 from .session import (
     AGENT_DATA_SESSION_KEY,
     ClientFactory,
@@ -42,6 +44,8 @@ from .session import (
     SessionRecord,
     resolve_trajectory_session_id,
 )
+
+logger = logging.getLogger(__name__)
 
 _TRUNCATION_SUFFIX = "\n...[truncated]"
 _DETERMINISTIC_REQUEST_ID_RE = re.compile(r"^det-\d+$")
@@ -62,10 +66,10 @@ class _InvocationState:
 
 
 def _cap_utf8_text(text: str, max_bytes: int) -> tuple[str, bool]:
-    """Bound ``text`` (including any truncation marker) to ``max_bytes`` of UTF-8."""
+    """Bound ``text`` (including any truncation marker) to valid UTF-8 of ``<= max_bytes``."""
     encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
-        return text, False
+        return (text if text.isascii() else encoded.decode("utf-8")), False
     suffix_bytes = _TRUNCATION_SUFFIX.encode("utf-8")
     if max_bytes <= len(suffix_bytes):
         return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
@@ -202,7 +206,10 @@ class AgentSandboxBaseTool(BaseTool):
             return self.sandbox_config.command_timeout_s
         if isinstance(requested, bool):
             raise ValueError("timeout must be a positive number, not a boolean")
-        value = float(requested)
+        try:
+            value = float(requested)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("timeout must be a finite positive number") from exc
         if not math.isfinite(value) or value <= 0:
             raise ValueError("timeout must be a finite positive number")
         return min(value, self.sandbox_config.max_command_timeout_s)
@@ -213,10 +220,15 @@ class AgentSandboxBaseTool(BaseTool):
             return None
         if isinstance(value, bool):
             raise ValueError(f"{field_name} must be an integer, not a boolean")
-        parsed = int(value)
-        if parsed <= 0:
+        if not isinstance(value, int):
+            raise ValueError(f"{field_name} must be an integer")
+        if value <= 0:
             raise ValueError(f"{field_name} must be positive")
-        return parsed
+        try:
+            _ = datetime.now(timezone.utc) + timedelta(seconds=value)
+        except OverflowError as exc:
+            raise ValueError(f"{field_name} is too large: {value}") from exc
+        return value
 
     async def execute(
         self, instance_id: str, parameters: dict[str, Any], **kwargs: Any
@@ -242,18 +254,25 @@ class AgentSandboxBaseTool(BaseTool):
 
         try:
             ttl_override = self._coerce_positive_int(ttl_raw, "ttl_s")
-            if warm_pool_override is not None and not isinstance(warm_pool_override, str):
-                raise ValueError("warm_pool_name must be a string")
-            if labels_override is not None and not isinstance(labels_override, dict):
-                raise ValueError("claim_labels must be a dict")
+            if warm_pool_override is not None and (
+                not isinstance(warm_pool_override, str) or not warm_pool_override
+            ):
+                raise ValueError("warm_pool_name must be a non-empty string")
+            validated_labels = (
+                validate_string_labels(labels_override)
+                if labels_override is not None
+                else None
+            )
             async with self.session_manager.checkout(
                 session_id,
                 warm_pool_name=warm_pool_override,
-                claim_labels=labels_override,
+                claim_labels=validated_labels,
                 ttl_s=ttl_override,
             ) as record:
                 return await self._execute_in_sandbox(record, parameters)
-        except (SandboxError, TimeoutError, OSError, RuntimeError, ValueError, TypeError) as exc:
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
             error_msg = f"Sandbox tool '{self.name}' error ({type(exc).__name__}): {exc}"
             bounded_msg, truncated = _cap_utf8_text(
                 error_msg,
@@ -284,6 +303,10 @@ class AgentSandboxBaseTool(BaseTool):
         effective_cwd = cwd if cwd is not None else self.sandbox_config.default_cwd
         merged_env = {**self.sandbox_config.default_env, **(extra_env or {})}
 
+        commands = record.sandbox.commands
+        if commands is None:
+            raise RuntimeError("Sandbox commands interface is unavailable")
+
         # The legacy python-runtime rejects non-None env/cwd kwargs; fold them
         # into the shell invocation when not connected to sandboxd. Exit immediately
         # on a failed cd so later semicolon-separated statements do not run in
@@ -293,15 +316,18 @@ class AgentSandboxBaseTool(BaseTool):
                 f"export {shlex.quote(k)}={shlex.quote(v)};"
                 for k, v in merged_env.items()
             )
-            cd_prefix = f"cd -- {shlex.quote(effective_cwd)} || exit 125; " if effective_cwd else ""
+            cd_prefix = ""
+            if effective_cwd:
+                safe_cwd = "./-" if effective_cwd == "-" else effective_cwd
+                cd_prefix = f"CDPATH='' cd -- {shlex.quote(safe_cwd)} || exit 125; "
             wrapped = f"{exports} {cd_prefix}{command}".strip()
-            return await record.sandbox.commands.run(
+            return await commands.run(
                 wrapped,
                 timeout=max(60, int(timeout_s) + 15),
                 command_timeout=timeout_s,
             )
 
-        return await record.sandbox.commands.run(
+        return await commands.run(
             command,
             timeout=max(60, int(timeout_s) + 15),
             command_timeout=timeout_s,
@@ -332,7 +358,10 @@ class AgentSandboxBaseTool(BaseTool):
                     reward_cmd,
                     timeout_s=self.sandbox_config.reward_timeout_s,
                 )
-        except (SandboxError, TimeoutError, OSError, RuntimeError, ValueError):
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("calc_reward failed for session '%s': %s", session_id, exc)
             return 0.0
 
         if result.timed_out or result.exit_code != 0:
@@ -349,8 +378,10 @@ class AgentSandboxBaseTool(BaseTool):
 
     async def release(self, instance_id: str, **kwargs: Any) -> None:
         """Release a per-call handle or delete the trajectory's ``SandboxClaim``."""
+        force = kwargs.get("force", False)
+        if not isinstance(force, bool):
+            raise ValueError("'force' must be a boolean when provided")
         state = self._invocations.pop(instance_id, None)
-        force = bool(kwargs.get("force", False))
 
         if state is None:
             # Direct release by trajectory request_id / session_id.
@@ -562,8 +593,12 @@ class AgentSandboxFileTool(AgentSandboxBaseTool):
             "sandbox_id": record.sandbox_id,
         }
 
+        files = record.sandbox.files
+        if files is None:
+            raise RuntimeError("Sandbox files interface is unavailable")
+
         if action == "read":
-            raw_bytes = await record.sandbox.files.read(path, timeout=op_timeout)
+            raw_bytes = await files.read(path, timeout=op_timeout)
             decoded = raw_bytes.decode("utf-8", errors="replace")
             bounded, truncated = _cap_utf8_text(decoded, self.sandbox_config.max_output_bytes)
             return (
@@ -576,14 +611,17 @@ class AgentSandboxFileTool(AgentSandboxBaseTool):
             content = parameters.get("content")
             if not isinstance(content, str):
                 raise ValueError("'content' must be a string when action is 'write'")
-            append = bool(parameters.get("append", False))
-            await record.sandbox.files.write(
+            append = parameters.get("append", False)
+            if not isinstance(append, bool):
+                raise ValueError("'append' must be a boolean when provided")
+            encoded_content = content.encode("utf-8")
+            await files.write(
                 path,
-                content,
+                encoded_content,
                 timeout=op_timeout,
                 append=append,
             )
-            byte_len = len(content.encode("utf-8"))
+            byte_len = len(encoded_content)
             ack, truncated = _cap_utf8_text(
                 f"Wrote {byte_len} bytes to {path}.",
                 self.sandbox_config.max_output_bytes,
@@ -594,7 +632,7 @@ class AgentSandboxFileTool(AgentSandboxBaseTool):
                 {**base_metrics, "bytes_written": byte_len, "append": append, "truncated": truncated},
             )
 
-        entries: list[FileEntry] = await record.sandbox.files.list(path, timeout=op_timeout)
+        entries: list[FileEntry] = await files.list(path, timeout=op_timeout)
         lines = [f"{entry.type}\t{entry.size}\t{entry.name}" for entry in entries]
         listing = "\n".join(lines) if lines else "(empty directory)"
         bounded, truncated = _cap_utf8_text(listing, self.sandbox_config.max_output_bytes)

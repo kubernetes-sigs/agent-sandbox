@@ -12,7 +12,7 @@ Install from a tagged release of this repository onto your veRL rollout workers:
 pip install 'git+https://github.com/kubernetes-sigs/agent-sandbox.git@<tag>#subdirectory=clients/integrations/verl'
 ```
 
-Replace `<tag>` with an `agent-sandbox` release tag that includes `k8s-agent-sandbox>=1.0.12` (for example `v1.0.15`). Trajectory reuse requires `verl>=0.7.0` (where `ToolAgentLoop` passes `agent_data` into `tool.execute()`). When installing into an environment that does not already carry `verl`, pass the `[verl]` extra if you want `pip` to pull `verl>=0.7.0` alongside the adapter.
+Replace `<tag>` with an `agent-sandbox` release tag that includes `clients/integrations/verl` (requires `k8s-agent-sandbox>=1.0.12`). Trajectory reuse requires `verl>=0.7.0` (where `ToolAgentLoop` passes `agent_data` into `tool.execute()`, with `agent_data.extra_fields` initialized as a `dict`). When installing into an environment that does not already carry `verl`, pass the `[verl]` extra if you want `pip` to pull `verl>=0.7.0` alongside the adapter.
 
 ## Quick Start
 
@@ -67,10 +67,10 @@ tools:
 
 The service account or kubeconfig used by rollout workers needs:
 
-- `extensions.agents.x-k8s.io` (in `namespace`): `sandboxclaims` (`create`, `get`, `list`, `watch`, `delete`)
-- `agents.x-k8s.io` (in `namespace`): `sandboxes` (`get`, `list`, `watch`)
+- `extensions.agents.x-k8s.io` (in `namespace`): `sandboxclaims` (`create`, `list`, `watch`, `delete`)
+- `agents.x-k8s.io` (in `namespace`): `sandboxes` (`get`)
 - Core (`""`), for `pod-tunnel` (in `namespace`): `pods` (`get`) and `pods/portforward` (`create`)
-- Core (`""`), for `router-tunnel` (in `router_namespace`): `services` (`get`, `list`), `pods` (`get`, `list`), and `pods/portforward` (`create`)
+- Core (`""`), for `router-tunnel` (in `router_namespace`): `services` (`get`), `pods` (`get`, `list`), and `pods/portforward` (`create`)
 - `gateway.networking.k8s.io`, for `gateway` (in `gateway_namespace`): `gateways` (`list`, `watch`)
 
 ## Testing

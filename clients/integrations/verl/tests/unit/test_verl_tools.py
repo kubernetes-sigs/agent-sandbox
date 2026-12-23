@@ -1493,5 +1493,332 @@ async def test_expired_calc_reward_does_not_create_replacement_and_legacy_cd_fai
     assert manager.active_session_ids == []
 
 
+async def test_transport_and_numeric_exceptions_contained_and_strict_types_enforced(
+    tmp_path: Path,
+) -> None:
+    import aiohttp
+    import httpx
+    from kubernetes_asyncio.client import ApiException
+
+    from k8s_agent_sandbox_verl.tools import _cap_utf8_text
+
+    # 1. Unpaired UTF-16 surrogates never escape _cap_utf8_text across all limits.
+    for limit in (1, 4, 15, 16, 64):
+        sanitized, _ = _cap_utf8_text("hi\ud800there", limit)
+        assert len(sanitized.encode("utf-8")) <= limit
+
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    cfg_dict = {"warm_pool_name": "verl-pool", "reward_command": "echo 1"}
+    manager = SandboxSessionManager(VerlSandboxToolConfig.model_validate(cfg_dict), client_factory=factory)
+    bash_tool = AgentSandboxBashTool(cfg_dict, session_manager=manager)
+    file_tool = AgentSandboxFileTool({"warm_pool_name": "verl-pool"}, session_manager=manager)
+    agent = FakeAgentData("req-hostile")
+
+    # 2. Overflow / float ttl_s, non-string label values, string append="false", and surrogate paths.
+    for bad_create_kwargs in (
+        {"ttl_s": float("inf")},
+        {"ttl_s": 1.9},
+        {"ttl_s": 10**20},
+        {"claim_labels": {"app": None}},
+        {"warm_pool_name": ""},
+    ):
+        _, _, bad_m = await _simulate_agent_loop_call(
+            bash_tool,
+            {"command": "echo hi"},
+            FakeAgentData(f"bad-{id(bad_create_kwargs)}"),
+            create_kwargs=bad_create_kwargs,
+        )
+        assert bad_m["error"] == "ValueError"
+
+    _, _, overflow_timeout_m = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "echo hi", "timeout": 10**400},
+        agent,
+    )
+    assert overflow_timeout_m["error"] == "ValueError"
+
+    _, _, bad_append_m = await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "write", "path": "flag.txt", "content": "x", "append": "false"},
+        agent,
+    )
+    assert bad_append_m["error"] == "ValueError"
+
+    surrogate_resp, _, surrogate_m = await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "write", "path": "bad_utf8.txt", "content": "a\ud800b"},
+        agent,
+    )
+    assert surrogate_m["error"] == "UnicodeEncodeError"
+    assert (surrogate_resp.text or "").encode("utf-8")
+    # Unencodable UTF-8 must fail BEFORE touching the remote sandbox filesystem.
+    rec_check = manager.get_record("req-hostile")
+    assert rec_check is not None
+    assert not (tmp_path / rec_check.sandbox_id / "bad_utf8.txt").exists()
+
+    surrogate_path_resp, _, surrogate_path_m = await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "read", "path": "../a\ud800b"},
+        agent,
+    )
+    assert surrogate_path_m["error"] in ("ValueError", "UnicodeEncodeError")
+    assert (surrogate_path_resp.text or "").encode("utf-8")
+
+    # Non-boolean force="false" in release() must raise ValueError instead of deleting active claim.
+    iid_force, _ = await bash_tool.create()
+    await bash_tool.execute(iid_force, {"command": "echo keep"}, agent_data=agent)
+    with pytest.raises(ValueError, match="force"):
+        await bash_tool.release(iid_force, force="false")
+    assert "req-hostile" in manager.active_session_ids
+
+    # 3. Third-party transport exceptions (ApiException, httpx.HTTPError, aiohttp.ClientError)
+    #    are contained into ToolResponse / 0.0 reward, whereas CancelledError still propagates.
+    for transport_exc in (
+        ApiException(status=403, reason="Forbidden"),
+        httpx.ReadTimeout("sandboxd read timed out"),
+        aiohttp.ClientConnectionError("apiserver disconnected"),
+    ):
+        err_client = FakeAsyncSandboxClient(tmp_path, fail_create=transport_exc)
+
+        async def err_factory(
+            _: VerlSandboxToolConfig,
+            _c: FakeAsyncSandboxClient = err_client,
+        ) -> FakeAsyncSandboxClient:
+            return _c
+
+        err_mgr = SandboxSessionManager(
+            VerlSandboxToolConfig.model_validate(cfg_dict),
+            client_factory=err_factory,
+        )
+        err_tool = AgentSandboxBashTool(cfg_dict, session_manager=err_mgr)
+        resp, _, m = await _simulate_agent_loop_call(
+            err_tool,
+            {"command": "echo hi"},
+            FakeAgentData("req-transport"),
+        )
+        assert m["error"] == type(transport_exc).__name__
+        assert (resp.text or "").encode("utf-8")
+
+    rec = manager.get_record("req-hostile")
+    assert rec is not None
+
+    async def raise_http_error(*_args: Any, **_kwargs: Any) -> ExecutionResult:
+        raise httpx.ConnectError("connection reset")
+
+    rec.sandbox.commands.run = raise_http_error  # type: ignore[method-assign]
+    assert await bash_tool.calc_reward("req-hostile") == 0.0
+
+    async def raise_cancelled(*_args: Any, **_kwargs: Any) -> ExecutionResult:
+        raise asyncio.CancelledError
+
+    rec.sandbox.commands.run = raise_cancelled  # type: ignore[method-assign]
+    with pytest.raises(asyncio.CancelledError):
+        await _simulate_agent_loop_call(bash_tool, {"command": "echo cancel"}, agent)
+
+
+async def test_release_return_truthfulness_post_close_pending_and_concurrent_max_sessions(
+    tmp_path: Path,
+) -> None:
+    failing_claims: set[str] = set()
+
+    class SelectiveFailDeleteClient(FakeAsyncSandboxClient):
+        async def create_sandbox(self, *args: Any, **kwargs: Any) -> FakeAsyncSandbox:
+            await asyncio.sleep(0.02)
+            return await super().create_sandbox(*args, **kwargs)
+
+        async def delete_sandbox(self, claim_name: str, namespace: str = "default") -> None:
+            if claim_name in failing_claims:
+                raise RuntimeError(f"cannot delete {claim_name}")
+            await super().delete_sandbox(claim_name, namespace=namespace)
+
+    client = SelectiveFailDeleteClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> SelectiveFailDeleteClient:
+        return client
+
+    manager = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="verl-pool"),
+        client_factory=factory,
+    )
+    async with manager.checkout("A") as rec_a1:
+        claim_a1 = rec_a1.claim_name
+    async with manager.checkout("B") as rec_b1:
+        claim_b1 = rec_b1.claim_name
+
+    # 1. Another session's failed pending delete must NOT make release_session("A", force=True) return False.
+    failing_claims.add(claim_b1)
+    assert await manager.release_session("B") is False
+    assert await manager.release_session("A", force=True) is True
+
+    # 2. Same session having an older failed pending delete AND a new deletable record must return False.
+    async with manager.checkout("A") as rec_a2:
+        claim_a2 = rec_a2.claim_name
+    failing_claims.add(claim_a2)
+    assert await manager.release_session("A") is False
+    async with manager.checkout("A") as rec_a3:
+        assert rec_a3.claim_name != claim_a2
+    assert await manager.release_session("A") is False
+    assert ("default", claim_a2) in manager.pending_delete_claims
+
+    # 3. After close() clears _client, unresolved pending deletes stay recorded and return False,
+    #    while idle _session_locks never leak.
+    await manager.close()
+    assert manager._session_locks == {}
+    assert ("default", claim_a2) in manager.pending_delete_claims
+    assert await manager.release_session("A") is False
+    assert ("default", claim_a2) in manager.pending_delete_claims
+    assert claim_a1 not in [c for _, c in manager.pending_delete_claims]
+
+    # 4. Concurrent checkouts with max_active_sessions=1 converge back to <= 1 cached session on exit.
+    cap_client = SelectiveFailDeleteClient(tmp_path / "cap")
+
+    async def cap_factory(_: VerlSandboxToolConfig) -> SelectiveFailDeleteClient:
+        return cap_client
+
+    cap_mgr = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="verl-pool", max_active_sessions=1),
+        client_factory=cap_factory,
+    )
+
+    async def run_one(sid: str) -> None:
+        async with cap_mgr.checkout(sid) as r:
+            await r.sandbox.commands.run("echo concurrent")
+
+    await asyncio.gather(run_one("s1"), run_one("s2"))
+    assert len(cap_mgr.active_session_ids) <= 1
+
+    # 4b. Multiple parallel checkouts for the SAME new session_id count as 1 pending session
+    #     and must NOT prematurely evict healthy idle sessions when within max_active_sessions.
+    dedup_client = SelectiveFailDeleteClient(tmp_path / "dedup")
+
+    async def dedup_factory(_: VerlSandboxToolConfig) -> SelectiveFailDeleteClient:
+        return dedup_client
+
+    dedup_mgr = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="verl-pool", max_active_sessions=3),
+        client_factory=dedup_factory,
+    )
+    async with dedup_mgr.checkout("s0") as r0:
+        s0_claim = r0.claim_name
+    await asyncio.gather(
+        *(dedup_mgr.checkout("s1").__aenter__() for _ in range(3)),
+        dedup_mgr.checkout("s2").__aenter__(),
+    )
+    assert "s0" in dedup_mgr.active_session_ids
+    assert ("default", s0_claim) not in dedup_client.deleted
+    await dedup_mgr.close()
+
+    # 5. close_all_shared() still closes remaining managers if an earlier manager raises on close().
+    await SandboxSessionManager.close_all_shared()
+    m1 = SandboxSessionManager.for_config(
+        VerlSandboxToolConfig(warm_pool_name="p1"),
+        client_factory=cap_factory,
+    )
+    m2 = SandboxSessionManager.for_config(
+        VerlSandboxToolConfig(warm_pool_name="p2"),
+        client_factory=cap_factory,
+    )
+    await m2.checkout("s-m2").__aenter__()
+    await m2.release_session("s-m2", force=True)
+
+    async def boom_close() -> None:
+        raise RuntimeError("m1 close boom")
+
+    m1.close = boom_close  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="m1 close boom"):
+        await SandboxSessionManager.close_all_shared()
+    assert m2._closed is True
+
+
+async def test_eager_config_validation_and_legacy_cdpath_dash_hardening(
+    tmp_path: Path,
+) -> None:
+    from k8s_agent_sandbox_verl import resolve_trajectory_session_id
+
+    with pytest.raises(ValueError):
+        resolve_trajectory_session_id("")
+
+    for invalid_cfg in (
+        {"warm_pool_name": "p", "auth_token": "bad token with spaces"},
+        {"warm_pool_name": "p", "auth_token": "tok\ninjection"},
+        {"warm_pool_name": "p", "ttl_s": 10**20, "auth_token": "TOP_SECRET_TOKEN_99"},
+        {"warm_pool_name": "p", "rest_port": 8080, "grpc_port": 8080, "auth_token": "TOP_SECRET_TOKEN_99"},
+        {"warm_pool_name": "p", "default_env": {"OK_NAME": "bad\x00val"}},
+        {"warm_pool_name": "p", "claim_labels": {"app": None}},
+        {"warm_pool_name": "p", "connection_mode": "direct", "api_url": "not-a-url"},
+        {"warm_pool_name": "p", "connection_mode": "direct", "api_url": "http://:8080"},
+        {"warm_pool_name": "p", "connection_mode": "direct", "api_url": "http://router:0"},
+        {"warm_pool_name": "p", "connection_mode": "direct", "api_url": "http://router:8080\r\nX-Inj: 1"},
+        {
+            "warm_pool_name": "p",
+            "connection_mode": "direct",
+            "api_url": "http://router:8080",
+            "auth_token": "TOP_SECRET_TOKEN_99",
+        },
+        {
+            "warm_pool_name": "p",
+            "connection_mode": "direct",
+            "api_url": "http://router:8080",
+            "router_auth_token": "TOP_SECRET_TOKEN_99\r\nheader",
+        },
+        {
+            "warm_pool_name": "p",
+            "connection_mode": "gateway",
+            "gateway_name": "gw",
+            "router_auth_token": "TOP_SECRET_TOKEN_99",
+        },
+    ):
+        with pytest.raises(ValidationError) as exc_info:
+            VerlSandboxToolConfig.model_validate(invalid_cfg)
+        assert "TOP_SECRET_TOKEN_99" not in str(exc_info.value)
+        assert "TOP_SECRET_TOKEN_99" not in repr(exc_info.value.errors())
+
+    # Legacy HTTP wrapper ignores CDPATH and treats cwd="-" as literal directory "./-".
+    fake_client = FakeAsyncSandboxClient(tmp_path, allow_process_options=False)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    cfg_dict = {
+        "warm_pool_name": "verl-pool",
+        "connection_mode": "direct",
+        "api_url": "http://legacy-router.internal:8080",
+        "default_env": {"CDPATH": "/"},
+    }
+    manager = SandboxSessionManager(VerlSandboxToolConfig.model_validate(cfg_dict), client_factory=factory)
+    bash_tool = AgentSandboxBashTool(cfg_dict, session_manager=manager)
+    file_tool = AgentSandboxFileTool(cfg_dict, session_manager=manager)
+    agent = FakeAgentData("req-cdpath")
+
+    await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "write", "path": "tmp/local.txt", "content": "inside_sandbox"},
+        agent,
+    )
+    await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "write", "path": "-/dash.txt", "content": "dash_dir"},
+        agent,
+    )
+    r_cdpath, _, _ = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "cat local.txt", "cwd": "tmp"},
+        agent,
+    )
+    assert r_cdpath.text == "inside_sandbox"
+
+    r_dash, _, _ = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "OLDPWD=/tmp; cat dash.txt", "cwd": "-"},
+        agent,
+    )
+    assert r_dash.text == "dash_dir"
+
+
+
 
 

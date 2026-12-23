@@ -57,6 +57,9 @@ const (
 	warmPoolSandboxLabel            = sandboxv1beta1.SandboxWarmPoolLabel
 	sandboxCreateDeleteMaxBatchSize = 300
 	autoscalerSafeToEvictAnnotation = "cluster-autoscaler.kubernetes.io/safe-to-evict"
+	// poolPriorityClassAnnotation marks a pool sandbox built with the pool's
+	// priorityClassName, so that adoption restores the template's.
+	poolPriorityClassAnnotation = "extensions.agents.x-k8s.io/pool-priority-class"
 	// sandboxWarmPoolLabelIndex is the cache field index over the warmPoolSandboxLabel
 	// value on warm sandboxes, so reconcilePool's member lookup is O(pool members) instead
 	// of O(sandboxes-in-namespace).
@@ -1333,6 +1336,9 @@ func (r *SandboxWarmPoolReconciler) buildSandboxCR(
 	// Build annotations for the Sandbox CR
 	sandboxAnnotations := map[string]string{
 		sandboxv1beta1.SandboxTemplateRefAnnotation: warmPool.Spec.TemplateRef.Name,
+	}
+	if warmPool.Spec.PriorityClassName != "" {
+		sandboxAnnotations[poolPriorityClassAnnotation] = warmPool.Spec.PriorityClassName
 	}
 
 	sandbox := &sandboxv1beta1.Sandbox{

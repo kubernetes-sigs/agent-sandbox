@@ -2650,6 +2650,10 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 		sb.Spec.PodTemplate.Spec.PriorityClassName = "warm-low"
 		sb.Spec.PodTemplate.Spec.Priority = new(int32(-10))
 		sb.Spec.PodTemplate.Spec.PreemptionPolicy = new(corev1.PreemptNever)
+		if sb.Annotations == nil {
+			sb.Annotations = map[string]string{}
+		}
+		sb.Annotations[poolPriorityClassAnnotation] = "warm-low"
 		return sb
 	}
 
@@ -3032,19 +3036,16 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 			expectNewSandboxCreated: false,
 		},
 		{
-			name:             "keeps the candidate's priority when the pool leaves priorityClassName unset",
+			name:             "restores the template's priority after the pool unsets priorityClassName",
 			warmPoolStrategy: onReplenishStrategy,
 			existingObjects: []client.Object{
 				template,
 				claim,
 				withPoolPriority(withBlueprintHash(createWarmPoolSandbox("stale-priority", metav1.Now(), true), "stale-hash")),
 			},
-			expectSandboxAdoption:    true,
-			expectedAdoptedSandbox:   "stale-priority",
-			expectedPriorityClass:    "warm-low",
-			expectedPriority:         new(int32(-10)),
-			expectedPreemptionPolicy: new(corev1.PreemptNever),
-			expectNewSandboxCreated:  false,
+			expectSandboxAdoption:   true,
+			expectedAdoptedSandbox:  "stale-priority",
+			expectNewSandboxCreated: false,
 		},
 		{
 			name:             "adopts stale candidate when warm pool strategy unset (defaults to OnReplenish)",
@@ -3507,7 +3508,7 @@ func TestSandboxClaimAdoptionFailsWhenPriorityLookupFails(t *testing.T) {
 		},
 	}
 	adopted := &sandboxv1beta1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{Name: "pool-sb", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-sb", Namespace: "default", Annotations: map[string]string{poolPriorityClassAnnotation: "warm-low"}},
 		Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
 			Spec: corev1.PodSpec{PriorityClassName: "warm-low"},
 		}}},
@@ -3555,24 +3556,16 @@ func TestSandboxClaimAdoptionIgnoresUnreadablePoolWithoutPriorityClass(t *testin
 	require.True(t, metav1.IsControlledBy(&got, claim))
 }
 
-func TestSandboxClaimAdoptionIgnoresUnreadablePoolWhenTemplateSetsPriorityClass(t *testing.T) {
+func TestSandboxClaimAdoptionIgnoresUnreadableLookupsWhenTemplateSetsPriorityClass(t *testing.T) {
 	scheme := newScheme(t)
 	claim := &extensionsv1beta1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "claim-uid"},
 		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-pool"}},
 	}
-	template := &extensionsv1beta1.SandboxTemplate{ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"}}
-	template.Spec.PodTemplate.Spec.PriorityClassName = "high"
-	adopted := &sandboxv1beta1.Sandbox{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        "pool-sb",
-			Namespace:   "default",
-			Annotations: map[string]string{sandboxv1beta1.SandboxTemplateRefAnnotation: template.Name},
-		},
-	}
+	adopted := &sandboxv1beta1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "pool-sb", Namespace: "default"}}
 	adopted.Spec.PodTemplate.Spec.PriorityClassName = "high"
 
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim, template, adopted).Build()
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim, adopted).Build()
 	r := &SandboxClaimReconciler{Client: c, Scheme: scheme, Tracer: asmetrics.NewNoOp()}
 
 	require.NoError(t, r.completeAdoption(context.Background(), claim, adopted.DeepCopy()))

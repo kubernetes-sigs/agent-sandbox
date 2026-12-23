@@ -2676,6 +2676,7 @@ func TestReconcilePool_PriorityClassName(t *testing.T) {
 	require.Equal(t, "warm-low", items[0].Spec.PodTemplate.Spec.PriorityClassName, "pool class replaces the template's")
 	require.Nil(t, items[0].Spec.PodTemplate.Spec.Priority, "admission resolves priority from the pool class")
 	require.Nil(t, items[0].Spec.PodTemplate.Spec.PreemptionPolicy, "admission resolves preemption policy from the pool class")
+	require.Equal(t, "warm-low", items[0].Annotations[poolPriorityClassAnnotation])
 	name := items[0].Name
 
 	// A metadata-only template edit changes the hash but is not drift.

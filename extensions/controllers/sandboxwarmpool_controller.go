@@ -241,8 +241,9 @@ type replenishDeferState struct {
 
 // observeMembersForReplenish records the pool's current active member count
 // and returns how long replacement creation should be deferred (zero means
-// create immediately). It must be called exactly once per reconcile so the
-// baseline stays fresh.
+// create immediately). Call it only when expectations were satisfied before
+// the List. A List taken while our creates are in flight can miss some of
+// them, and the lower count looks like a drop.
 func (r *SandboxWarmPoolReconciler) observeMembersForReplenish(key types.NamespacedName, currentReplicas, desiredReplicas int32, now time.Time) time.Duration {
 	if r.ReplenishDelay <= 0 {
 		return 0
@@ -283,11 +284,10 @@ func (r *SandboxWarmPoolReconciler) observeMembersForReplenish(key types.Namespa
 }
 
 // noteReplenishCreates raises the pool's member baseline by the number of
-// replacements just created. Until the informer cache catches up, subsequent
-// reconciles may not see these creates; counting them in the baseline keeps
-// drop detection accurate — a stale low count registers as a drop (deferring
-// briefly) instead of re-arming nothing. (Duplicate creates off the stale
-// count are separately prevented by the expectations gate.)
+// replacements just created. While those creates are in flight,
+// reconcilePool skips observeMembersForReplenish until expectations settle;
+// once all add events are observed, comparing the cache count against this
+// baseline still catches members adopted during the batch.
 func (r *SandboxWarmPoolReconciler) noteReplenishCreates(key types.NamespacedName, created int32) {
 	if r.ReplenishDelay <= 0 || created <= 0 {
 		return
@@ -654,7 +654,10 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	// Record the observed member count and check whether replacement creation
 	// should yield to a recent member drop (claim adoption burst). No-op when
 	// ReplenishDelay is zero.
-	replenishHold := r.observeMembersForReplenish(poolKey, currentReplicas, desiredReplicas, now)
+	var replenishHold time.Duration
+	if expectationsSatisfiedBeforeList {
+		replenishHold = r.observeMembersForReplenish(poolKey, currentReplicas, desiredReplicas, now)
+	}
 
 	// Create new sandboxes if we need more.
 	// Hard invariant: never create while the existing population (active,

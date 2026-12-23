@@ -237,6 +237,16 @@ func buildDefaultNetworkPolicySpec(templateName string) networkingv1.NetworkPoli
 								"172.16.0.0/12",  // Block Private Class B
 								"192.168.0.0/16", // Block Private Class C
 								"169.254.0.0/16", // Block Link-Local (Metadata Server)
+								// Special-purpose ranges that IANA marks not globally reachable and
+								// that clusters can number pods, nodes or Services with (cloud
+								// providers accept them for subnets; AWS and Google recommend
+								// 100.64.0.0/10 for pods).
+								"100.64.0.0/10",   // Shared Address Space (RFC 6598)
+								"192.0.2.0/24",    // Documentation, TEST-NET-1 (RFC 5737)
+								"198.18.0.0/15",   // Benchmarking (RFC 2544)
+								"198.51.100.0/24", // Documentation, TEST-NET-2 (RFC 5737)
+								"203.0.113.0/24",  // Documentation, TEST-NET-3 (RFC 5737)
+								"240.0.0.0/4",     // Reserved (RFC 1112)
 							},
 						},
 					},

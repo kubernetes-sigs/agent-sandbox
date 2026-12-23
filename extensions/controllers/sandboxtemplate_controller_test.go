@@ -176,6 +176,19 @@ func TestSandboxTemplateReconcileNetworkPolicy(t *testing.T) {
 				if np.Spec.Egress[0].To[0].IPBlock == nil || np.Spec.Egress[0].To[0].IPBlock.CIDR != "0.0.0.0/0" {
 					t.Fatalf("Expected Default Egress IPBlock 0.0.0.0/0")
 				}
+				// Clusters may number pods outside RFC 1918, so the IPv4 excepts must be
+				// exactly these ranges: none missing, none extra, no duplicates.
+				wantIPv4Except := []string{
+					"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+					"100.64.0.0/10", "192.0.2.0/24", "198.18.0.0/15", "198.51.100.0/24",
+					"203.0.113.0/24", "240.0.0.0/4",
+				}
+				gotIPv4Except := slices.Clone(np.Spec.Egress[0].To[0].IPBlock.Except)
+				slices.Sort(wantIPv4Except)
+				slices.Sort(gotIPv4Except)
+				if !slices.Equal(gotIPv4Except, wantIPv4Except) {
+					t.Errorf("IPv4 Egress Except list = %v, want %v", gotIPv4Except, wantIPv4Except)
+				}
 				ipv6Peer := np.Spec.Egress[0].To[1]
 				if ipv6Peer.IPBlock == nil || ipv6Peer.IPBlock.CIDR != "::/0" {
 					t.Fatalf("Expected Default Egress IPv6 IPBlock ::/0")

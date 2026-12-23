@@ -115,7 +115,8 @@ Implementation notes:
   runtime image (both come from its `SANDBOX_BASE_DIR`, default `/app`).
 - The runtime stops a command that exceeds its timeout. The result carries
   `error_type="timeout"`, return code 125, and the output the runtime kept. A runtime too
-  old to enforce the limit may leave the process running in the pod.
+  old to enforce the limit may leave the process running in the pod, and the client waits the
+  timeout plus 10 seconds before it gives up.
 
 ## Development
 

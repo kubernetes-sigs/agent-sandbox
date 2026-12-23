@@ -26,7 +26,7 @@ httpx = pytest.importorskip("httpx")
 
 from nemo_gym.sandbox.providers.base import SandboxHandle, SandboxSpec, SandboxStatus  # noqa: E402
 
-from k8s_agent_sandbox.exceptions import SandboxNotReadyError  # noqa: E402
+from k8s_agent_sandbox.exceptions import SandboxNotReadyError, SandboxRequestError  # noqa: E402
 
 from nemo_gym_k8s_agent_sandbox.provider import (  # noqa: E402
     MANAGED_BY_LABEL,
@@ -399,6 +399,24 @@ async def test_exec_timeout_and_runtime_failures_return_sentinel():
     sandbox._commands.error = ZeroDivisionError("bug in caller land")
     with pytest.raises(ZeroDivisionError):
         await provider.exec(handle, "true")
+
+
+@pytest.mark.parametrize(
+    ("cause", "error_type"),
+    [(httpx.ReadTimeout("no response"), "timeout"), (httpx.ConnectError("refused"), "sandbox")],
+)
+async def test_exec_classifies_sdk_request_error_by_its_cause(cause, error_type):
+    # Build the error the way the SDK raises it: the httpx error is only the cause.
+    try:
+        raise SandboxRequestError("Failed to communicate with the sandbox.") from cause
+    except SandboxRequestError as e:
+        error = e
+    sandbox = FakeAsyncSandbox()
+    sandbox._commands.error = error
+
+    result = await make_provider().exec(make_handle(sandbox), "sleep 999")
+
+    assert (result.return_code, result.error_type) == (SANDBOX_RUNTIME_RETURN_CODE, error_type)
 
 
 async def test_exec_server_side_timeout_returns_sentinel_with_output():

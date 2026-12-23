@@ -105,7 +105,11 @@ def _coerce_config(value: Any, config_cls: type[Any]) -> Any:
 
 def _is_timeout_failure(exc: BaseException) -> bool:
     import httpx
+    from k8s_agent_sandbox.exceptions import SandboxRequestError
 
+    # The SDK wraps HTTP client errors, so a request timeout is only visible as the cause.
+    if isinstance(exc, SandboxRequestError) and exc.__cause__ is not None:
+        exc = exc.__cause__
     return isinstance(exc, (httpx.TimeoutException, TimeoutError))
 
 

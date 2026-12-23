@@ -10311,3 +10311,57 @@ func TestExpiredSandboxLeavesAnotherSandboxPVC(t *testing.T) {
 		})
 	}
 }
+
+func TestReconcileSuspendingSandboxWithConcurrentPodDeletion(t *testing.T) {
+	const name, namespace = "suspend-concurrent-deletion", "default"
+	tests := []struct {
+		name      string
+		deleteErr error
+	}{
+		{name: "vanished pod"},
+		{name: "failed delete", deleteErr: errors.New("temporary delete failure")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sandbox := &sandboxv1beta1.Sandbox{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, UID: sandboxUID, Generation: 1},
+				Spec:       sandboxv1beta1.SandboxSpec{OperatingMode: sandboxv1beta1.SandboxOperatingModeSuspended},
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: namespace,
+				OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(name)},
+			}}
+			fc := newFakeClientWithInterceptor(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, isPod := obj.(*corev1.Pod); !isPod {
+						return c.Delete(ctx, obj, opts...)
+					}
+					if tt.deleteErr != nil {
+						return tt.deleteErr
+					}
+					// Simulate the Pod being removed after the controller read it
+					// but before its own DELETE reaches the API server.
+					require.NoError(t, c.Delete(ctx, obj, opts...))
+					return c.Delete(ctx, obj, opts...)
+				},
+			}, sandbox, pod)
+			r := &SandboxReconciler{Client: fc, Scheme: Scheme, Tracer: asmetrics.NewNoOp()}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sandbox)}
+
+			_, err := r.Reconcile(t.Context(), req)
+			live := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, r.Get(t.Context(), req.NamespacedName, live))
+			suspended := meta.FindStatusCondition(live.Status.Conditions, string(sandboxv1beta1.SandboxConditionSuspended))
+			require.NotNil(t, suspended)
+			if tt.deleteErr != nil {
+				require.ErrorIs(t, err, tt.deleteErr)
+				require.Equal(t, metav1.ConditionFalse, suspended.Status)
+				require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), &corev1.Pod{}))
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, metav1.ConditionTrue, suspended.Status)
+				require.Equal(t, sandboxv1beta1.SandboxReasonSuspendedPodTerminated, suspended.Reason)
+			}
+		})
+	}
+}

@@ -147,6 +147,8 @@ class SessionRecord:
     ttl_s: int
     in_flight: int = 0
     invalidated: bool = False
+    release_requested: bool = False
+    deleted: bool = False
 
     def is_expired(self, now: float, idle_ttl_s: float | None) -> bool:
         if self.invalidated or now - self.created_at >= self.ttl_s:
@@ -277,6 +279,10 @@ class SandboxSessionManager:
         self._state_lock = asyncio.Lock()
         self._session_locks: dict[str, _SessionLockEntry] = {}
         self._sessions: dict[str, SessionRecord] = {}
+        # Detached records still executing in-flight checkouts after release was requested.
+        self._closing_records: dict[str, SessionRecord] = {}
+        # Failed deletions kept outside _sessions so they are retried without being reused.
+        self._pending_deletes: dict[tuple[str, str], str] = {}
         self._closed = False
 
     @classmethod
@@ -315,12 +321,12 @@ class SandboxSessionManager:
         return manager
 
     @classmethod
-    async def release_request(cls, target: Any) -> int:
+    async def release_request(cls, target: Any, *, force: bool = False) -> int:
         """Release ``target`` (session ID or ``AgentData``) across shared managers."""
         session_id = resolve_trajectory_session_id(target)
         released = 0
         for manager in cls._all_shared_managers():
-            if await manager.release_session(session_id):
+            if await manager.release_session(session_id, force=force):
                 released += 1
         return released
 
@@ -337,6 +343,11 @@ class SandboxSessionManager:
     def active_session_ids(self) -> list[str]:
         """Return currently cached session IDs."""
         return list(self._sessions.keys())
+
+    @property
+    def pending_delete_claims(self) -> list[tuple[str, str]]:
+        """Return ``(namespace, claim_name)`` pairs awaiting deletion retry."""
+        return list(self._pending_deletes.keys())
 
     def get_record(self, session_id: str) -> SessionRecord | None:
         """Return the active ``SessionRecord`` for ``session_id``, if any."""
@@ -368,9 +379,17 @@ class SandboxSessionManager:
         finally:
             async with self._state_lock:
                 entry.waiters -= 1
+                has_pending = any(
+                    sid == session_id for sid in self._pending_deletes.values()
+                )
+                has_closing = any(
+                    rec.session_id == session_id for rec in self._closing_records.values()
+                )
                 if (
                     entry.waiters == 0
                     and session_id not in self._sessions
+                    and not has_pending
+                    and not has_closing
                     and self._session_locks.get(session_id) is entry
                 ):
                     self._session_locks.pop(session_id, None)
@@ -393,9 +412,16 @@ class SandboxSessionManager:
                 raise RuntimeError("SandboxSessionManager is closed")
             now = self._clock()
             record = self._sessions.get(session_id)
-            if record is not None and record.is_expired(now, self._config.idle_ttl_s):
+            if record is not None and (
+                record.release_requested
+                or record.is_expired(now, self._config.idle_ttl_s)
+            ):
                 self._sessions.pop(session_id, None)
-                await self._delete_claim_quietly(record)
+                if record.in_flight == 0:
+                    await self._delete_record_claim(record)
+                else:
+                    record.release_requested = True
+                    self._closing_records[record.claim_name] = record
                 record = None
 
             if record is not None and warm_pool_name and record.warm_pool_name != warm_pool_name:
@@ -412,7 +438,7 @@ class SandboxSessionManager:
                     ttl_s=ttl_s,
                 )
                 if self._closed:
-                    await self._delete_claim_quietly(record)
+                    await self._delete_record_claim(record)
                     raise RuntimeError("SandboxSessionManager is closed")
                 self._sessions[session_id] = record
 
@@ -425,13 +451,58 @@ class SandboxSessionManager:
             record.invalidated = True
             raise
         finally:
-            async with self._hold_session_lock(session_id):
-                record.in_flight = max(0, record.in_flight - 1)
-                record.last_used_at = self._clock()
-                if record.invalidated and record.in_flight == 0:
-                    if self._sessions.get(session_id) is record:
+            await self._finish_checkout(session_id, record)
+
+    @contextlib.asynccontextmanager
+    async def checkout_existing(
+        self,
+        session_id: str,
+    ) -> AsyncIterator[SessionRecord | None]:
+        """Check out an active, unexpired session without creating a replacement."""
+        if self._closed:
+            yield None
+            return
+        record: SessionRecord | None = None
+        async with self._hold_session_lock(session_id):
+            if not self._closed:
+                now = self._clock()
+                candidate = self._sessions.get(session_id)
+                if candidate is not None:
+                    if candidate.release_requested or candidate.is_expired(
+                        now, self._config.idle_ttl_s
+                    ):
                         self._sessions.pop(session_id, None)
-                    await self._delete_claim_quietly(record)
+                        if candidate.in_flight == 0:
+                            await self._delete_record_claim(candidate)
+                        else:
+                            candidate.release_requested = True
+                            self._closing_records[candidate.claim_name] = candidate
+                    else:
+                        candidate.in_flight += 1
+                        candidate.last_used_at = now
+                        record = candidate
+
+        if record is None:
+            yield None
+            return
+
+        try:
+            yield record
+        except SandboxNotFoundError:
+            record.invalidated = True
+            raise
+        finally:
+            await self._finish_checkout(session_id, record)
+
+    async def _finish_checkout(self, session_id: str, record: SessionRecord) -> None:
+        async with self._hold_session_lock(session_id):
+            record.in_flight = max(0, record.in_flight - 1)
+            record.last_used_at = self._clock()
+            if (record.invalidated or record.release_requested) and record.in_flight == 0:
+                if self._sessions.get(session_id) is record:
+                    self._sessions.pop(session_id, None)
+                self._closing_records.pop(record.claim_name, None)
+                await self._delete_record_claim(record)
 
     async def _create_record(
         self,
@@ -478,20 +549,23 @@ class SandboxSessionManager:
         )
 
     async def _reap_stale_or_excess(self, *, exclude_session_id: str) -> None:
+        await self._retry_pending_deletes(exclude_session_id=exclude_session_id)
         now = self._clock()
-        candidates: list[str] = []
+        candidates: list[SessionRecord] = []
+        candidate_ids: set[str] = set()
         for sid, rec in list(self._sessions.items()):
             if sid == exclude_session_id or rec.in_flight > 0:
                 continue
             if rec.is_expired(now, self._config.idle_ttl_s):
-                candidates.append(sid)
+                candidates.append(rec)
+                candidate_ids.add(sid)
 
         max_sessions = self._config.max_active_sessions
         if max_sessions is not None:
             remaining_idle = [
                 rec
                 for sid, rec in self._sessions.items()
-                if sid != exclude_session_id and sid not in candidates and rec.in_flight == 0
+                if sid != exclude_session_id and sid not in candidate_ids and rec.in_flight == 0
             ]
             active_total = len(self._sessions) - len(candidates)
             if exclude_session_id not in self._sessions:
@@ -500,45 +574,150 @@ class SandboxSessionManager:
                 overflow = active_total - max_sessions
             if overflow > 0 and remaining_idle:
                 remaining_idle.sort(key=lambda r: r.last_used_at)
-                candidates.extend(r.session_id for r in remaining_idle[:overflow])
+                candidates.extend(remaining_idle[:overflow])
 
-        for sid in candidates:
-            await self.release_session(sid, only_if_idle=True)
-
-    async def release_session(self, session_id: str, *, only_if_idle: bool = False) -> bool:
-        """Delete the ``SandboxClaim`` for ``session_id``; return True if removed."""
-        async with self._hold_session_lock(session_id):
-            record = self._sessions.get(session_id)
-            if record is None:
-                return False
-            if only_if_idle and record.in_flight > 0:
-                return False
-            self._sessions.pop(session_id, None)
-            await self._delete_claim_quietly(record)
-            return True
-
-    async def _delete_claim_quietly(self, record: SessionRecord) -> None:
-        if self._client is None:
-            return
-        try:
-            await self._client.delete_sandbox(record.claim_name, namespace=record.namespace)
-        except SandboxNotFoundError:
-            return
-        except Exception as exc:
-            logger.warning(
-                "Failed to delete SandboxClaim '%s' in namespace '%s': %s",
-                record.claim_name,
-                record.namespace,
-                exc,
+        for cand in candidates:
+            await self.release_session(
+                cand.session_id,
+                only_if_idle=True,
+                expected_record=cand,
             )
 
+    async def release_session(
+        self,
+        session_id: str,
+        *,
+        only_if_idle: bool = False,
+        expected_record: SessionRecord | None = None,
+        force: bool = False,
+    ) -> bool:
+        """Delete the ``SandboxClaim`` for ``session_id``; return True once deleted.
+
+        When ``record.in_flight > 0`` and ``force`` is False, deletion is
+        deferred until the final active checkout exits so parallel tool calls
+        in the same turn are not interrupted mid-command. Failed Kubernetes
+        deletions remain queued for retry and return False until a retry
+        succeeds.
+        """
+        async with self._hold_session_lock(session_id):
+            record = self._sessions.get(session_id)
+            if expected_record is not None and record is not expected_record:
+                return False
+
+            retried_ok = False
+            if expected_record is None:
+                retried_ok = await self._retry_pending_for_session(session_id)
+
+            forced_closing_ok = False
+            if force and expected_record is None:
+                closing_matches = [
+                    rec
+                    for rec in list(self._closing_records.values())
+                    if rec.session_id == session_id
+                ]
+                if closing_matches:
+                    forced_closing_ok = True
+                    for closing_rec in closing_matches:
+                        self._closing_records.pop(closing_rec.claim_name, None)
+                        if not await self._delete_record_claim(closing_rec):
+                            forced_closing_ok = False
+
+            if record is None:
+                return retried_ok or forced_closing_ok
+
+            if record.in_flight > 0:
+                if only_if_idle:
+                    return False
+                if not force:
+                    self._sessions.pop(session_id, None)
+                    record.release_requested = True
+                    self._closing_records[record.claim_name] = record
+                    return False
+
+            self._sessions.pop(session_id, None)
+            self._closing_records.pop(record.claim_name, None)
+            deleted_ok = await self._delete_record_claim(record)
+            return deleted_ok and (not force or forced_closing_ok or not self._pending_deletes)
+
+    async def _delete_record_claim(self, record: SessionRecord) -> bool:
+        if record.deleted:
+            return True
+        deleted = await self._delete_claim_by_key(
+            record.namespace,
+            record.claim_name,
+            record.session_id,
+        )
+        if deleted:
+            record.deleted = True
+        return deleted
+
+    async def _delete_claim_by_key(
+        self,
+        namespace: str,
+        claim_name: str,
+        session_id: str,
+    ) -> bool:
+        key = (namespace, claim_name)
+        if self._client is None:
+            self._pending_deletes.pop(key, None)
+            return True
+        try:
+            await self._client.delete_sandbox(claim_name, namespace=namespace)
+        except SandboxNotFoundError:
+            self._pending_deletes.pop(key, None)
+            return True
+        except Exception as exc:
+            self._pending_deletes[key] = session_id
+            logger.warning(
+                "Failed to delete SandboxClaim '%s' in namespace '%s': %s",
+                claim_name,
+                namespace,
+                exc,
+            )
+            return False
+        self._pending_deletes.pop(key, None)
+        return True
+
+    async def _retry_pending_for_session(self, session_id: str) -> bool:
+        matching = [
+            key for key, sid in list(self._pending_deletes.items()) if sid == session_id
+        ]
+        if not matching:
+            return False
+        all_deleted = True
+        for namespace, claim_name in matching:
+            if not await self._delete_claim_by_key(namespace, claim_name, session_id):
+                all_deleted = False
+        return all_deleted
+
+    async def _retry_pending_deletes(self, *, exclude_session_id: str | None = None) -> None:
+        items = [
+            (key, sid)
+            for key, sid in list(self._pending_deletes.items())
+            if sid != exclude_session_id
+        ]
+        for (namespace, claim_name), sid in items:
+            async with self._hold_session_lock(sid):
+                if (namespace, claim_name) in self._pending_deletes:
+                    await self._delete_claim_by_key(namespace, claim_name, sid)
+
     async def close(self) -> None:
-        """Delete all tracked sessions and close the underlying SDK client."""
+        """Delete all tracked sessions, retry pending deletes, and close the SDK client."""
         self._closed = True
         async with self._state_lock:
-            known_sids = set(self._sessions.keys()) | set(self._session_locks.keys())
+            known_sids = (
+                set(self._sessions.keys())
+                | set(self._session_locks.keys())
+                | set(self._pending_deletes.values())
+                | {rec.session_id for rec in self._closing_records.values()}
+            )
         for sid in known_sids:
-            await self.release_session(sid)
+            await self.release_session(sid, force=True)
+        for closing_rec in list(self._closing_records.values()):
+            async with self._hold_session_lock(closing_rec.session_id):
+                self._closing_records.pop(closing_rec.claim_name, None)
+                await self._delete_record_claim(closing_rec)
+        await self._retry_pending_deletes()
         async with self._client_lock:
             client = self._client
             self._client = None

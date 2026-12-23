@@ -435,6 +435,13 @@ def test_config_connection_modes_and_validation() -> None:
             max_file_read_bytes=512,
         )
 
+    for inf_field in ("idle_ttl_s", "command_timeout_s", "max_command_timeout_s", "reward_timeout_s"):
+        with pytest.raises(ValidationError):
+            VerlSandboxToolConfig(
+                warm_pool_name="pool-a",
+                **{inf_field: float("inf")},  # type: ignore[arg-type]
+            )
+
 
 def test_bundled_yaml_configs_load_cleanly() -> None:
     package_root = Path(__file__).resolve().parents[2]
@@ -650,7 +657,7 @@ async def test_timeout_truncation_and_batch_safe_errors(tmp_path: Path) -> None:
     assert timeout_metrics["exit_code"] == 124
     assert "Command timed out" in (timeout_resp.text or "")
 
-    # 2. Multi-byte UTF-8 output exceeding max_output_bytes truncates on a valid code-point boundary.
+    # 2. Multi-byte UTF-8 output exceeding max_output_bytes truncates within total byte budget.
     utf8_resp, _, utf8_metrics = await _simulate_agent_loop_call(
         py_tool,
         {"code": "print('∑∏∫√' * 30)"},
@@ -659,6 +666,27 @@ async def test_timeout_truncation_and_batch_safe_errors(tmp_path: Path) -> None:
     assert utf8_metrics["truncated"] is True
     assert (utf8_resp.text or "").endswith("...[truncated]")
     assert "\ufffd" not in (utf8_resp.text or "")
+    assert len((utf8_resp.text or "").encode("utf-8")) <= 48
+
+    # 3. Error messages and file write acknowledgements also obey max_output_bytes=48.
+    long_bad_path = "../" + ("x" * 500)
+    long_err_resp, _, long_err_m = await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "read", "path": long_bad_path},
+        agent,
+    )
+    assert long_err_m["error"] == "ValueError"
+    assert long_err_m["truncated"] is True
+    assert len((long_err_resp.text or "").encode("utf-8")) <= 48
+
+    long_ok_path = "dir/" + ("a" * 80) + ".txt"
+    write_ack_resp, _, write_ack_m = await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "write", "path": long_ok_path, "content": "ok"},
+        agent,
+    )
+    assert write_ack_m["truncated"] is True
+    assert len((write_ack_resp.text or "").encode("utf-8")) <= 48
 
     # 3. Path traversal and missing file return ToolResponse errors without crashing the batch.
     traversal_resp, _, traversal_metrics = await _simulate_agent_loop_call(
@@ -675,7 +703,17 @@ async def test_timeout_truncation_and_batch_safe_errors(tmp_path: Path) -> None:
         agent,
     )
     assert missing_metrics["error"] == "SandboxRequestError"
-    assert "404" in (missing_resp.text or "") or "File not found" in (missing_resp.text or "")
+    assert missing_metrics["truncated"] is True
+    assert len((missing_resp.text or "").encode("utf-8")) <= 48
+
+    full_file_tool = AgentSandboxFileTool({"warm_pool_name": "verl-pool"}, session_manager=manager)
+    full_missing_resp, _, full_missing_m = await _simulate_agent_loop_call(
+        full_file_tool,
+        {"action": "read", "path": "nonexistent.txt"},
+        agent,
+    )
+    assert full_missing_m["error"] == "SandboxRequestError"
+    assert "404" in (full_missing_resp.text or "") or "File not found" in (full_missing_resp.text or "")
 
     # 4. Claim creation failure surfaces as ToolResponse and leaves no leaked session record.
     failing_client = FakeAsyncSandboxClient(
@@ -830,7 +868,13 @@ async def test_per_sample_create_kwargs_overrides_and_explicit_release(tmp_path:
         create_kwargs={"session_id": "custom-traj-99"},
     )
     assert resp2.text == "step1"
-    assert await bash_tool.release_session("custom-traj-99") is True
+    # Overridden session_id is recorded in agent_data.extra_fields so release_request(agent) finds it.
+    assert await manager.release_session(
+        __import__(
+            "k8s_agent_sandbox_verl",
+            fromlist=["resolve_trajectory_session_id"],
+        ).resolve_trajectory_session_id(agent)
+    ) is True
     assert manager.active_session_ids == []
     assert len(fake_client.deleted) == 1
 
@@ -1085,7 +1129,20 @@ async def test_real_async_filesystem_truncates_within_download_cap_and_rejects_o
         agent,
     )
     assert big_m["error"] == "SandboxResponseTooLargeError"
-    assert "exceeds limit of 256 bytes" in (big_resp.text or "")
+    assert big_m["truncated"] is True
+    assert len((big_resp.text or "").encode("utf-8")) <= 64
+
+    wide_file_tool = AgentSandboxFileTool(
+        {"warm_pool_name": "p", "max_output_bytes": 256, "max_file_read_bytes": 256},
+        session_manager=manager,
+    )
+    wide_big_resp, _, wide_big_m = await _simulate_agent_loop_call(
+        wide_file_tool,
+        {"action": "read", "path": "huge.bin"},
+        agent,
+    )
+    assert wide_big_m["error"] == "SandboxResponseTooLargeError"
+    assert "exceeds limit of 256 bytes" in (wide_big_resp.text or "")
 
 
 async def test_release_and_concurrent_checkouts_do_not_split_session_lock(
@@ -1249,6 +1306,192 @@ async def test_non_dict_parameters_and_tool_response_schema_parity(tmp_path: Pat
 
     with pytest.raises(ValidationError):
         ToolResponse(image=None)
+
+
+async def test_reaper_checks_record_identity_against_aba_replacement(tmp_path: Path) -> None:
+    now = [100.0]
+    delete_a_started = asyncio.Event()
+    resume_delete_a = asyncio.Event()
+
+    class ABAClient(FakeAsyncSandboxClient):
+        async def delete_sandbox(self, claim_name: str, namespace: str = "default") -> None:
+            if claim_name == "sandbox-claim-0001":
+                delete_a_started.set()
+                await resume_delete_a.wait()
+            await super().delete_sandbox(claim_name, namespace=namespace)
+
+    client = ABAClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> ABAClient:
+        return client
+
+    cfg = VerlSandboxToolConfig(warm_pool_name="verl-pool", idle_ttl_s=20.0)
+    manager = SandboxSessionManager(cfg, client_factory=factory, clock=lambda: now[0])
+    bash_tool = AgentSandboxBashTool({"warm_pool_name": "verl-pool", "idle_ttl_s": 20.0}, session_manager=manager)
+
+    # Create sessions A (claim-0001) and B (claim-0002), then advance past idle_ttl_s.
+    await _simulate_agent_loop_call(bash_tool, {"command": "echo a"}, FakeAgentData("A"))
+    await _simulate_agent_loop_call(bash_tool, {"command": "echo b_old"}, FakeAgentData("B"))
+    now[0] += 25.0
+
+    # Session C triggers reaping of [A, B]; reaping blocks while deleting A.
+    task_c = asyncio.create_task(
+        _simulate_agent_loop_call(bash_tool, {"command": "echo c"}, FakeAgentData("C"))
+    )
+    await delete_a_started.wait()
+
+    # While A's delete is suspended, B checks out, replaces its own expired claim-0002 with claim-0003, and finishes.
+    _, _, m_b_new = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "printf 'fresh_state' > keep.txt"},
+        FakeAgentData("B"),
+    )
+    assert m_b_new["claim_name"] == "sandbox-claim-0003"
+
+    resume_delete_a.set()
+    await task_c
+
+    # Reaping must NOT delete B's fresh replacement claim-0003!
+    verify_b, _, verify_m = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "cat keep.txt"},
+        FakeAgentData("B"),
+    )
+    assert verify_m["claim_name"] == "sandbox-claim-0003"
+    assert verify_b.text == "fresh_state"
+
+
+async def test_deferred_release_waits_for_parallel_checkouts_and_failed_delete_retries(
+    tmp_path: Path,
+) -> None:
+    fail_next_delete = [False]
+
+    class FlakyDeleteClient(FakeAsyncSandboxClient):
+        async def delete_sandbox(self, claim_name: str, namespace: str = "default") -> None:
+            if fail_next_delete[0]:
+                raise RuntimeError("apiserver 503 transient failure")
+            await super().delete_sandbox(claim_name, namespace=namespace)
+
+    client = FlakyDeleteClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FlakyDeleteClient:
+        return client
+
+    # 1. With reuse_across_turns=False, two parallel calls sharing one session must both finish
+    #    before the SandboxClaim is deleted.
+    cfg_dict = {"warm_pool_name": "verl-pool", "reuse_across_turns": False}
+    manager = SandboxSessionManager(VerlSandboxToolConfig.model_validate(cfg_dict), client_factory=factory)
+    bash_tool = AgentSandboxBashTool(cfg_dict, session_manager=manager)
+    agent = FakeAgentData("req-parallel-stateless")
+
+    slow_entered = asyncio.Event()
+
+    async def slow_call() -> str:
+        async with manager.checkout("shared-turn") as rec:
+            slow_entered.set()
+            await asyncio.sleep(0.08)
+            assert rec.claim_name in client.sandboxes
+            res = await rec.sandbox.commands.run("echo still_alive")
+            return res.stdout.strip()
+
+    t_slow = asyncio.create_task(slow_call())
+    await slow_entered.wait()
+    # Ordinary release while in_flight=1 defers deletion instead of killing the active sandbox.
+    assert await manager.release_session("shared-turn") is False
+    assert "sandbox-claim-0001" in client.sandboxes
+    assert await t_slow == "still_alive"
+    # Once slow_call exits checkout, the deferred deletion runs immediately.
+    assert "sandbox-claim-0001" not in client.sandboxes
+
+    # Forced release deletes an in-flight deferred claim immediately without double-deleting on exit.
+    slow_entered_2 = asyncio.Event()
+    allow_exit_2 = asyncio.Event()
+
+    async def slow_forced_call() -> None:
+        async with manager.checkout("forced-turn"):
+            slow_entered_2.set()
+            await allow_exit_2.wait()
+
+    t_forced = asyncio.create_task(slow_forced_call())
+    await slow_entered_2.wait()
+    assert await manager.release_session("forced-turn") is False
+    assert "sandbox-claim-0002" in client.sandboxes
+    deleted_before = len(client.deleted)
+    assert await manager.release_session("forced-turn", force=True) is True
+    assert "sandbox-claim-0002" not in client.sandboxes
+    allow_exit_2.set()
+    await t_forced
+    assert len(client.deleted) == deleted_before + 1
+
+    # 2. Failed deletion stays in pending_delete_claims, returns False, and succeeds on retry.
+    await _simulate_agent_loop_call(
+        AgentSandboxBashTool({"warm_pool_name": "verl-pool"}, session_manager=manager),
+        {"command": "echo retry_me"},
+        agent,
+    )
+    fail_next_delete[0] = True
+    assert await manager.release_session("req-parallel-stateless") is False
+    assert manager.active_session_ids == []
+    assert manager.pending_delete_claims == [("default", "sandbox-claim-0003")]
+
+    fail_next_delete[0] = False
+    assert await manager.release_session("req-parallel-stateless") is True
+    assert manager.pending_delete_claims == []
+
+    # 3. Limits shorter than the 15-byte truncation marker still obey max_bytes strictly.
+    from k8s_agent_sandbox_verl.tools import _cap_utf8_text
+
+    tiny_out, tiny_trunc = _cap_utf8_text("abcdef" * 10, 8)
+    assert tiny_trunc is True
+    assert len(tiny_out.encode("utf-8")) <= 8
+
+
+async def test_expired_calc_reward_does_not_create_replacement_and_legacy_cd_failure_aborts(
+    tmp_path: Path,
+) -> None:
+    now = [100.0]
+    fake_client = FakeAsyncSandboxClient(tmp_path, allow_process_options=False)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    cfg_dict = {
+        "warm_pool_name": "verl-pool",
+        "connection_mode": "direct",
+        "api_url": "http://legacy-router.internal:8080",
+        "idle_ttl_s": 10.0,
+        "reward_command": "test ! -f failure.txt",
+    }
+    manager = SandboxSessionManager(
+        VerlSandboxToolConfig.model_validate(cfg_dict),
+        client_factory=factory,
+        clock=lambda: now[0],
+    )
+    bash_tool = AgentSandboxBashTool(cfg_dict, session_manager=manager)
+    agent = FakeAgentData("req-exp-reward")
+
+    # 1. Failed cd in legacy HTTP mode aborts before semicolon-chained commands execute.
+    cd_resp, _, cd_m = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "printf first; printf leaked > marker.txt", "cwd": "missing_subdir"},
+        agent,
+    )
+    assert cd_m["exit_code"] == 125
+    check_no_leak, _, _ = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "test ! -f marker.txt && touch failure.txt && echo clean"},
+        agent,
+    )
+    assert check_no_leak.text == "clean"
+    assert await bash_tool.calc_reward("req-exp-reward") == 0.0
+    assert len(fake_client.created) == 1
+
+    # 2. After idle expiry, calc_reward must return 0.0 without creating an empty replacement sandbox.
+    now[0] += 15.0
+    assert await bash_tool.calc_reward("req-exp-reward") == 0.0
+    assert len(fake_client.created) == 1
+    assert manager.active_session_ids == []
+
 
 
 

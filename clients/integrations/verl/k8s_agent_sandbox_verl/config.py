@@ -104,15 +104,15 @@ class VerlSandboxToolConfig(BaseModel):
 
     # Claim lifecycle and session reuse bounds.
     ttl_s: int = Field(default=1800, gt=0)
-    idle_ttl_s: float | None = Field(default=None, gt=0)
+    idle_ttl_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     max_active_sessions: int | None = Field(default=None, gt=0)
     ready_timeout_s: int = Field(default=180, gt=0)
     reuse_across_turns: bool = True
     claim_labels: dict[str, str] = Field(default_factory=dict)
 
     # Execution limits and defaults.
-    command_timeout_s: float = Field(default=30.0, gt=0)
-    max_command_timeout_s: float = Field(default=300.0, gt=0)
+    command_timeout_s: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    max_command_timeout_s: float = Field(default=300.0, gt=0, allow_inf_nan=False)
     max_output_bytes: int = Field(default=65536, gt=0)
     max_file_read_bytes: int = Field(default=4 * 1024 * 1024, gt=0)
     default_cwd: str | None = None
@@ -122,7 +122,7 @@ class VerlSandboxToolConfig(BaseModel):
     python_executable: str = Field(default="python3", min_length=1)
     strip_markdown_fences: bool = True
     reward_command: str | None = None
-    reward_timeout_s: float = Field(default=60.0, gt=0)
+    reward_timeout_s: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     reward_parse_stdout: bool = False
 
     @field_validator("claim_labels")

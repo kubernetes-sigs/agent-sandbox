@@ -12,7 +12,7 @@ Install from a tagged release of this repository onto your veRL rollout workers:
 pip install 'git+https://github.com/kubernetes-sigs/agent-sandbox.git@<tag>#subdirectory=clients/integrations/verl'
 ```
 
-Replace `<tag>` with an `agent-sandbox` release tag that includes `k8s-agent-sandbox>=1.0.12` (for example `v1.0.15`). When installing into an environment that does not already carry `verl`, pass the `[verl]` extra if you want `pip` to pull `verl` alongside the adapter.
+Replace `<tag>` with an `agent-sandbox` release tag that includes `k8s-agent-sandbox>=1.0.12` (for example `v1.0.15`). Trajectory reuse requires `verl>=0.7.0` (where `ToolAgentLoop` passes `agent_data` into `tool.execute()`). When installing into an environment that does not already carry `verl`, pass the `[verl]` extra if you want `pip` to pull `verl>=0.7.0` alongside the adapter.
 
 ## Quick Start
 
@@ -59,7 +59,7 @@ tools:
 ## Trajectory Lifecycle and Cleanup
 
 - **Multi-turn reuse (`reuse_across_turns: true`, default)**: Calls arriving through `ToolAgentLoop` share one `SandboxClaim` per trajectory, including concurrent tool calls (`asyncio.gather`) within the same turn. When `full_determinism=True` causes veRL to emit fixed `det-<priority>` request IDs, the integration stamps a unique trajectory token into `agent_data.extra_fields` so consecutive rollouts never contaminate each other. If you override `session_id` via `tools_kwargs[*].create_kwargs`, pass the same `session_id` to every tool in the trajectory.
-- **Explicit release and reward verification**: Call `await SandboxSessionManager.release_request(agent_data)` (or pass the `request_id` string) when a trajectory completes to free the pod immediately. Custom reward verifiers can call `await tool.calc_reward(session_id, agent_data=agent_data)` before releasing (`ToolAgentLoop` itself does not invoke `calc_reward()` automatically).
+- **Explicit release and reward verification**: Call `await SandboxSessionManager.release_request(agent_data)` (or pass `resolve_trajectory_session_id(agent_data)`) when a trajectory completes to free the pod immediately. Raw `request_id` strings work only when they equal the stored session ID (unsuffixed non-deterministic rollouts without `session_id` overrides); deterministic rollouts (`full_determinism=True`) and overridden sessions must pass `agent_data` or the resolved session ID. Custom reward verifiers can call `await tool.calc_reward(session_id, agent_data=agent_data)` before releasing (`ToolAgentLoop` itself does not invoke `calc_reward()` automatically).
 - **Idle, download, and output bounds**: `max_file_read_bytes` (default `4 MiB`) bounds raw `sandboxd` file downloads via `SandboxFileConfig(max_download_size=...)`, while `max_output_bytes` (default `64 KiB`) truncates decoded text returned in `ToolResponse`. Set `idle_ttl_s` or `max_active_sessions` to reap idle claims on long-lived rollout workers.
 - **Controller-side TTL backstop**: Every `SandboxClaim` sets `spec.lifecycle.shutdownTime` (`now + ttl_s`) with `shutdownPolicy: Delete`, so the controller deletes orphaned sandboxes even if a rollout worker process crashes.
 
@@ -69,8 +69,9 @@ The service account or kubeconfig used by rollout workers needs:
 
 - `extensions.agents.x-k8s.io` (in `namespace`): `sandboxclaims` (`create`, `get`, `list`, `watch`, `delete`)
 - `agents.x-k8s.io` (in `namespace`): `sandboxes` (`get`, `list`, `watch`)
-- Core (`""`), for `pod-tunnel` (in `namespace`): `pods` (`get`) and `pods/portforward` (`create`, `get`)
-- Core (`""`), for `router-tunnel` (in `router_namespace`): `services` (`get`, `list`), `pods` (`list`), and `pods/portforward` (`create`, `get`)
+- Core (`""`), for `pod-tunnel` (in `namespace`): `pods` (`get`) and `pods/portforward` (`create`)
+- Core (`""`), for `router-tunnel` (in `router_namespace`): `services` (`get`, `list`), `pods` (`get`, `list`), and `pods/portforward` (`create`)
+- `gateway.networking.k8s.io`, for `gateway` (in `gateway_namespace`): `gateways` (`list`, `watch`)
 
 ## Testing
 

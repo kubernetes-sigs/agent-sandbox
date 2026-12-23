@@ -28,7 +28,8 @@ Documentation = "https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clie
 
 [project.optional-dependencies]
 verl = [
-    "verl>=0.3.0",
+    # ToolAgentLoop._call_tool passes agent_data to BaseTool.execute() starting in 0.7.0.
+    "verl>=0.7.0",
 ]
 test = [
     "pytest",

@@ -62,11 +62,15 @@ class _InvocationState:
 
 
 def _cap_utf8_text(text: str, max_bytes: int) -> tuple[str, bool]:
-    """Bound ``text`` to ``max_bytes`` of UTF-8 without splitting code points."""
+    """Bound ``text`` (including any truncation marker) to ``max_bytes`` of UTF-8."""
     encoded = text.encode("utf-8", errors="replace")
     if len(encoded) <= max_bytes:
         return text, False
-    clipped = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    suffix_bytes = _TRUNCATION_SUFFIX.encode("utf-8")
+    if max_bytes <= len(suffix_bytes):
+        return encoded[:max_bytes].decode("utf-8", errors="ignore"), True
+    budget = max_bytes - len(suffix_bytes)
+    clipped = encoded[:budget].decode("utf-8", errors="ignore")
     return clipped + _TRUNCATION_SUFFIX, True
 
 
@@ -153,17 +157,19 @@ class AgentSandboxBaseTool(BaseTool):
         agent_data: Any,
     ) -> str:
         has_agent_loop = agent_data is not None
+        extra_fields = getattr(agent_data, "extra_fields", None)
         if state is not None:
             for key in ("session_id", "trajectory_id"):
                 val = state.create_kwargs.get(key)
                 if isinstance(val, str) and val:
-                    if not state.explicit_instance_id:
+                    if has_agent_loop and not state.explicit_instance_id:
                         state.via_agent_loop = True
+                    if isinstance(extra_fields, dict):
+                        extra_fields[AGENT_DATA_SESSION_KEY] = val
                     return val
             if state.explicit_instance_id:
                 return instance_id
 
-        extra_fields = getattr(agent_data, "extra_fields", None)
         if isinstance(extra_fields, dict):
             existing = extra_fields.get(AGENT_DATA_SESSION_KEY)
             if isinstance(existing, str) and existing:
@@ -223,13 +229,11 @@ class AgentSandboxBaseTool(BaseTool):
             state.bound_session_id = session_id
 
         if not isinstance(parameters, dict):
-            return (
-                ToolResponse(
-                    text=f"Sandbox tool '{self.name}' error (TypeError): parameters must be a JSON object"
-                ),
-                0.0,
-                {"error": "TypeError"},
+            bounded_err, _ = _cap_utf8_text(
+                f"Sandbox tool '{self.name}' error (TypeError): parameters must be a JSON object",
+                self.sandbox_config.max_output_bytes,
             )
+            return ToolResponse(text=bounded_err), 0.0, {"error": "TypeError"}
 
         create_kwargs = state.create_kwargs if state is not None else {}
         warm_pool_override = create_kwargs.get("warm_pool_name")
@@ -251,7 +255,15 @@ class AgentSandboxBaseTool(BaseTool):
                 return await self._execute_in_sandbox(record, parameters)
         except (SandboxError, TimeoutError, OSError, RuntimeError, ValueError, TypeError) as exc:
             error_msg = f"Sandbox tool '{self.name}' error ({type(exc).__name__}): {exc}"
-            return ToolResponse(text=error_msg), 0.0, {"error": type(exc).__name__}
+            bounded_msg, truncated = _cap_utf8_text(
+                error_msg,
+                self.sandbox_config.max_output_bytes,
+            )
+            return (
+                ToolResponse(text=bounded_msg),
+                0.0,
+                {"error": type(exc).__name__, "truncated": truncated},
+            )
 
     async def _execute_in_sandbox(
         self,
@@ -273,13 +285,15 @@ class AgentSandboxBaseTool(BaseTool):
         merged_env = {**self.sandbox_config.default_env, **(extra_env or {})}
 
         # The legacy python-runtime rejects non-None env/cwd kwargs; fold them
-        # into the shell invocation when not connected to sandboxd.
+        # into the shell invocation when not connected to sandboxd. Exit immediately
+        # on a failed cd so later semicolon-separated statements do not run in
+        # the wrong directory.
         if not self.sandbox_config.uses_sandboxd and (effective_cwd or merged_env):
             exports = " ".join(
                 f"export {shlex.quote(k)}={shlex.quote(v)};"
                 for k, v in merged_env.items()
             )
-            cd_prefix = f"cd {shlex.quote(effective_cwd)} && " if effective_cwd else ""
+            cd_prefix = f"cd -- {shlex.quote(effective_cwd)} || exit 125; " if effective_cwd else ""
             wrapped = f"{exports} {cd_prefix}{command}".strip()
             return await record.sandbox.commands.run(
                 wrapped,
@@ -308,12 +322,11 @@ class AgentSandboxBaseTool(BaseTool):
             if state is not None and state.bound_session_id is not None
             else self._resolve_session_id(instance_id, state, agent_data)
         )
-        record = self.session_manager.get_record(session_id)
-        if record is None:
-            return 0.0
 
         try:
-            async with self.session_manager.checkout(session_id) as checked_out:
+            async with self.session_manager.checkout_existing(session_id) as checked_out:
+                if checked_out is None:
+                    return 0.0
                 result = await self._run_shell_command(
                     checked_out,
                     reward_cmd,
@@ -341,7 +354,7 @@ class AgentSandboxBaseTool(BaseTool):
 
         if state is None:
             # Direct release by trajectory request_id / session_id.
-            await self.session_manager.release_session(instance_id)
+            await self.session_manager.release_session(instance_id, force=force)
             return
 
         session_id = state.bound_session_id or instance_id
@@ -351,12 +364,13 @@ class AgentSandboxBaseTool(BaseTool):
             or not state.via_agent_loop
         )
         if should_delete:
-            await self.session_manager.release_session(session_id)
+            await self.session_manager.release_session(session_id, force=force)
 
-    async def release_session(self, target: Any) -> bool:
+    async def release_session(self, target: Any, *, force: bool = False) -> bool:
         """Explicitly delete the ``SandboxClaim`` for a session ID or ``AgentData``."""
         return await self.session_manager.release_session(
-            resolve_trajectory_session_id(target)
+            resolve_trajectory_session_id(target),
+            force=force,
         )
 
 
@@ -570,10 +584,14 @@ class AgentSandboxFileTool(AgentSandboxBaseTool):
                 append=append,
             )
             byte_len = len(content.encode("utf-8"))
+            ack, truncated = _cap_utf8_text(
+                f"Wrote {byte_len} bytes to {path}.",
+                self.sandbox_config.max_output_bytes,
+            )
             return (
-                ToolResponse(text=f"Wrote {byte_len} bytes to {path}."),
+                ToolResponse(text=ack),
                 0.0,
-                {**base_metrics, "bytes_written": byte_len, "append": append},
+                {**base_metrics, "bytes_written": byte_len, "append": append, "truncated": truncated},
             )
 
         entries: list[FileEntry] = await record.sandbox.files.list(path, timeout=op_timeout)

@@ -18,13 +18,17 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	fakecore "k8s.io/client-go/kubernetes/fake"
 	ktesting "k8s.io/client-go/testing"
@@ -334,6 +338,202 @@ func TestRestore_SpecificSnapshot(t *testing.T) {
 	}
 	if !res.RestoredFromSnapshot || res.SnapshotUID != "snap-a" {
 		t.Fatalf("result = %+v, want restored from snap-a", res)
+	}
+}
+
+func TestSnapshotResumeAndRestore_WatchForbidden(t *testing.T) {
+	const target = "snapshot"
+	ready := newCR(sandboxv1beta1.SandboxOperatingModeRunning, readyCond())
+	ready.Status.LabelSelector = "agents.x-k8s.io/sandbox-name-hash=hash-1"
+	ready.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{restoreAnnotation: target}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: ready.Name, Namespace: ready.Namespace, UID: "new-pod",
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(ready, sandboxGVR.GroupVersion().WithKind("Sandbox"))},
+		Annotations:     map[string]string{restoreAnnotation: target},
+	}}
+	old, deleting, foreign := pod.DeepCopy(), pod.DeepCopy(), pod.DeepCopy()
+	old.UID = "old"
+	now := metav1.Now()
+	deleting.UID, deleting.DeletionTimestamp = "deleting", &now
+	foreign.UID, foreign.OwnerReferences[0].UID = "foreign", "replacement-sandbox"
+	// A metadata update can put the target on a Pod that started without it.
+	other := old.DeepCopy()
+	other.Annotations[restoreAnnotation] = "snap-b"
+	forbidden := k8serrors.NewForbidden(sandboxGVR.GroupResource(), "", errors.New("watch denied"))
+	unavailable := k8serrors.NewServiceUnavailable("retry")
+
+	for _, tc := range []struct {
+		name         string
+		restore      bool
+		noSnapshot   bool
+		before       []*corev1.Pod
+		preReadErr   error
+		watchCtxErr  error
+		newerTarget  string
+		replaceClaim bool
+		getErr       error
+		cancel       bool
+		timeout      time.Duration
+		wantPin      string
+	}{
+		{name: "Resume"},
+		{name: "Restore", restore: true},
+		{name: "NoReadySnapshot", noSnapshot: true},
+		{name: "OldPod", restore: true, before: []*corev1.Pod{old}},
+		{name: "UnknownOldPod", before: []*corev1.Pod{old}, preReadErr: unavailable},
+		{name: "DeletingPod", before: []*corev1.Pod{deleting}},
+		{name: "ForeignOwner", before: []*corev1.Pod{foreign}},
+		{name: "UpdatedPod", before: []*corev1.Pod{other, old}},
+		{name: "CanceledDuringWatch", watchCtxErr: context.Canceled, wantPin: target},
+		{name: "DeadlineDuringWatch", watchCtxErr: sandbox.ErrTimeout, wantPin: target},
+		{name: "SupersededRestore", restore: true, newerTarget: "snap-b", wantPin: "snap-b"},
+		{name: "ReplacedClaim", restore: true, replaceClaim: true, wantPin: target},
+		{name: "NoPodPermission", getErr: k8serrors.NewForbidden(corev1.Resource("pods"), ready.Name, errors.New("get denied")), wantPin: target},
+		{name: "PersistentFailure", restore: true, before: []*corev1.Pod{old}, getErr: unavailable, wantPin: target},
+		{name: "UnknownPodOnReconnect", before: []*corev1.Pod{old}, preReadErr: unavailable, getErr: unavailable, wantPin: target},
+		{name: "NewTargetOnReconnect", getErr: unavailable, newerTarget: "snap-b", wantPin: target},
+		{name: "NewClaimOnReconnect", getErr: unavailable, replaceClaim: true, wantPin: target},
+		{name: "Canceled", cancel: true, wantPin: target},
+		{name: "Deadline", timeout: 750 * time.Millisecond, wantPin: target},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cr := ready.DeepCopy()
+			if tc.noSnapshot {
+				cr.Spec.PodTemplate.ObjectMeta.Annotations = nil
+			}
+			sb, agentsCS, extCS, dyn, coreCS, h := newOpenedSandboxExt(t, cr)
+			w := newSandbox(sb, h, cr.Namespace, logr.Discard())
+			ctx := context.Background()
+
+			cr.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+			cr.Status.Conditions = []metav1.Condition{suspendedCond()}
+			if len(tc.before) > 0 && tc.before[0] == old {
+				cr.Status.Conditions[0].ObservedGeneration--
+			}
+			sandboxes := h.AgentsClient.Sandboxes(cr.Namespace)
+			if _, err := sandboxes.Update(ctx, cr, metav1.UpdateOptions{}); err != nil {
+				t.Fatal(err)
+			}
+			require.NoError(t, dyn.Tracker().Add(newPodSnapshot(target, "hash-1", !tc.noSnapshot, time.Now())))
+			claims := h.ExtensionsClient.SandboxClaims(cr.Namespace)
+			changeClaim := func(t *testing.T, claim *extv1beta1.SandboxClaim) {
+				t.Helper()
+				if tc.replaceClaim {
+					require.NoError(t, claims.Delete(ctx, claim.Name, metav1.DeleteOptions{}))
+					claim.UID, claim.ResourceVersion = "replacement-claim", ""
+					require.NoError(t, extCS.Tracker().Add(claim))
+				}
+				if tc.newerTarget != "" {
+					claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation] = tc.newerTarget
+					_, err := claims.Update(ctx, claim, metav1.UpdateOptions{})
+					require.NoError(t, err)
+				}
+			}
+			attempt, created := 0, false
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+				defer cancel()
+				agentsCS.PrependWatchReactor("sandboxes", func(ktesting.Action) (bool, watch.Interface, error) {
+					switch tc.watchCtxErr {
+					case context.Canceled:
+						cancel()
+					case sandbox.ErrTimeout:
+						<-ctx.Done()
+					}
+					return true, nil, forbidden
+				})
+				coreCS.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+					current, err := sandboxes.Get(ctx, cr.Name, metav1.GetOptions{})
+					require.NoError(t, err)
+					if current.Spec.OperatingMode != sandboxv1beta1.SandboxOperatingModeRunning {
+						return true, old, tc.preReadErr
+					}
+					attempt++
+					switch {
+					case tc.cancel && attempt == 1:
+						cancel()
+						return true, nil, ctx.Err()
+					case tc.getErr != nil && (attempt == 1 || k8serrors.IsServiceUnavailable(tc.getErr)):
+						return true, nil, tc.getErr
+					case attempt <= len(tc.before):
+						return true, tc.before[attempt-1], nil
+					case attempt == 1:
+						return true, nil, k8serrors.NewNotFound(corev1.Resource("pods"), cr.Name)
+					case attempt == 2:
+						return true, nil, unavailable
+					}
+					claim, err := claims.Get(ctx, w.ClaimName(), metav1.GetOptions{})
+					require.NoError(t, err)
+					require.Equal(t, target, claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation])
+					created = true
+					changeClaim(t, claim)
+					return true, pod, nil
+				})
+				start := time.Now()
+				var err error
+				if tc.restore {
+					_, err = w.Restore(ctx, target)
+				} else {
+					_, err = w.Resume(ctx, WithTimeout(tc.timeout))
+				}
+				if tc.watchCtxErr != nil {
+					require.ErrorIs(t, err, tc.watchCtxErr)
+					require.False(t, k8serrors.IsForbidden(err))
+					return
+				}
+				require.ErrorIs(t, err, forbidden)
+				require.True(t, k8serrors.IsForbidden(err))
+				require.NotErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+				require.LessOrEqual(t, time.Since(start), 5*time.Second)
+			})
+			claim, err := claims.Get(ctx, w.ClaimName(), metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, tc.wantPin, claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation], "restore pin after first call")
+			if tc.noSnapshot {
+				require.Zero(t, attempt, "an unpinned resume must not poll the Pod")
+				return
+			}
+			if tc.watchCtxErr == nil {
+				require.Positive(t, attempt, "expected Pod polling after requesting Running")
+			}
+			if tc.wantPin == "" {
+				require.True(t, created, "cleared the target before Pod creation")
+			}
+			if tc.getErr == nil {
+				return
+			}
+
+			// The Pod becomes readable only after the first call returned.
+			_, err = sandboxes.UpdateStatus(ctx, ready.DeepCopy(), metav1.UpdateOptions{})
+			require.NoError(t, err)
+			reconnect := func(current *corev1.Pod, restoredFrom, want string) {
+				t.Helper()
+				restored := current.DeepCopy()
+				restored.Status.Conditions = []corev1.PodCondition{{
+					Type: "PodRestored", Status: corev1.ConditionTrue, Message: "restored from snapshot " + restoredFrom,
+				}}
+				coreCS.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+					return true, restored, nil
+				})
+				_, err := w.Resume(ctx)
+				require.NoError(t, err)
+				claim, err := claims.Get(ctx, w.ClaimName(), metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Equal(t, want, claim.Spec.AdditionalPodMetadata.Annotations[restoreAnnotation], "restore pin after reconnect")
+			}
+			if len(tc.before) > 0 {
+				reconnect(old, target, target)
+			}
+			reconnect(pod, target+"-2", target)
+			reconnect(foreign, target, target)
+			reconnect(deleting, target, target)
+			changeClaim(t, claim)
+			want := tc.newerTarget
+			if tc.replaceClaim {
+				want = target
+			}
+			reconnect(pod, target, want)
+		})
 	}
 }
 

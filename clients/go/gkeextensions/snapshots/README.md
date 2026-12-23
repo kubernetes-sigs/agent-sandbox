@@ -121,15 +121,18 @@ completes), plus the core SDK's `sandbox.ErrTimeout` and
 ## Differences from the Python SDK
 
 - `Resume` pins the restore annotation to the latest snapshot's UID and
-  removes it best-effort when it returns, on success and on failure.
-  Cleanup failures are logged without changing the operation's result, so
-  the annotation can remain on the claim; operators may need to inspect it.
+  `Restore` pins the requested snapshot. Both attempt cleanup before returning.
   Python clears the annotation and lets the controller choose the snapshot.
-- `Restore` also removes the restore annotation best-effort when it returns,
-  with the same logged-failure caveat. Python leaves the annotation on the
-  claim.
-- Suspend/Resume wait on Sandbox conditions (generation-gated) instead of
-  polling pods, reusing the core Go SDK lifecycle.
+  Python `Restore` leaves the annotation on the claim.
+- `Suspend` and `Resume` wait on Sandbox conditions. If Kubernetes denies the
+  Sandbox watch while a snapshot is pinned, the SDK polls for a new Pod for
+  up to five seconds within the call deadline. With no Ready snapshots,
+  `Resume` skips Pod polling. The SDK clears the pin only when a new Pod
+  owned by the Sandbox carries the target and the same claim still pins it.
+  If the pin remains, a successful `Resume` reconnect on the same handle
+  retries cleanup only after verifying the restored snapshot.
+  The SDK logs cleanup failures and returns Forbidden unless cancellation
+  or a timeout already ended the wait. Check the claim before resuming externally.
 - Operations return `(result, error)` with sentinel errors instead of
   response models with `success`/`error_code` fields.
 - The core SDK lifecycle operations (Suspend/Resume) carry OpenTelemetry

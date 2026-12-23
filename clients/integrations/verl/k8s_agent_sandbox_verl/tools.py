@@ -63,6 +63,7 @@ class _InvocationState:
     create_kwargs: dict[str, Any]
     bound_session_id: str | None = None
     via_agent_loop: bool = False
+    checked_out: bool = False
 
 
 def _cap_utf8_text(text: str, max_bytes: int) -> tuple[str, bool]:
@@ -102,9 +103,9 @@ def _format_execution_result(
 
 
 def _strip_code_fences(code: str) -> str:
-    """Strip an enclosing Markdown code fence when a model wraps Python snippets."""
+    """Strip a single enclosing Markdown fence when a model wraps a Python snippet."""
     match = _FENCED_CODE_RE.match(code)
-    if match is not None:
+    if match is not None and "```" not in match.group(1):
         return match.group(1)
     return code
 
@@ -187,15 +188,14 @@ class AgentSandboxBaseTool(BaseTool):
                 state.via_agent_loop = True
             # veRL's full_determinism=True sets request_id to "det-<priority>"
             # across trajectories. Stamp a per-AgentData unique suffix in
-            # extra_fields so turns within one trajectory share a sandbox while
-            # distinct trajectories never contaminate one another.
+            # extra_fields only for deterministic IDs so normal unique request_ids
+            # leave empty extra_fields untouched for veRL's first-turn merge check.
             if _DETERMINISTIC_REQUEST_ID_RE.match(request_id):
                 resolved = f"{request_id}-{uuid4().hex[:12]}"
-            else:
-                resolved = request_id
-            if isinstance(extra_fields, dict):
-                extra_fields[AGENT_DATA_SESSION_KEY] = resolved
-            return resolved
+                if isinstance(extra_fields, dict):
+                    extra_fields[AGENT_DATA_SESSION_KEY] = resolved
+                return resolved
+            return request_id
 
         if state is not None and has_agent_loop and not state.explicit_instance_id:
             state.via_agent_loop = True
@@ -212,6 +212,10 @@ class AgentSandboxBaseTool(BaseTool):
             raise ValueError("timeout must be a finite positive number") from exc
         if not math.isfinite(value) or value <= 0:
             raise ValueError("timeout must be a finite positive number")
+        try:
+            _ = timedelta(seconds=value)
+        except OverflowError as exc:
+            raise ValueError("timeout is too large") from exc
         return min(value, self.sandbox_config.max_command_timeout_s)
 
     @staticmethod
@@ -234,12 +238,6 @@ class AgentSandboxBaseTool(BaseTool):
         self, instance_id: str, parameters: dict[str, Any], **kwargs: Any
     ) -> tuple[ToolResponse, float, dict[str, Any]]:
         """Execute the tool inside the trajectory's ``SandboxClaim``."""
-        agent_data = kwargs.get("agent_data")
-        state = self._invocations.get(instance_id)
-        session_id = self._resolve_session_id(instance_id, state, agent_data)
-        if state is not None:
-            state.bound_session_id = session_id
-
         if not isinstance(parameters, dict):
             bounded_err, _ = _cap_utf8_text(
                 f"Sandbox tool '{self.name}' error (TypeError): parameters must be a JSON object",
@@ -247,6 +245,8 @@ class AgentSandboxBaseTool(BaseTool):
             )
             return ToolResponse(text=bounded_err), 0.0, {"error": "TypeError"}
 
+        agent_data = kwargs.get("agent_data")
+        state = self._invocations.get(instance_id)
         create_kwargs = state.create_kwargs if state is not None else {}
         warm_pool_override = create_kwargs.get("warm_pool_name")
         labels_override = create_kwargs.get("claim_labels")
@@ -263,12 +263,16 @@ class AgentSandboxBaseTool(BaseTool):
                 if labels_override is not None
                 else None
             )
+            session_id = self._resolve_session_id(instance_id, state, agent_data)
             async with self.session_manager.checkout(
                 session_id,
                 warm_pool_name=warm_pool_override,
                 claim_labels=validated_labels,
                 ttl_s=ttl_override,
             ) as record:
+                if state is not None:
+                    state.bound_session_id = session_id
+                    state.checked_out = True
                 return await self._execute_in_sandbox(record, parameters)
         except asyncio.CancelledError:
             raise
@@ -368,12 +372,13 @@ class AgentSandboxBaseTool(BaseTool):
             return 0.0
         if self.sandbox_config.reward_parse_stdout:
             lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-            if lines:
-                try:
-                    score = float(lines[-1])
-                except ValueError:
-                    return 0.0
-                return score if math.isfinite(score) else 0.0
+            if not lines:
+                return 0.0
+            try:
+                score = float(lines[-1])
+            except ValueError:
+                return 0.0
+            return score if math.isfinite(score) else 0.0
         return 1.0
 
     async def release(self, instance_id: str, **kwargs: Any) -> None:
@@ -388,7 +393,14 @@ class AgentSandboxBaseTool(BaseTool):
             await self.session_manager.release_session(instance_id, force=force)
             return
 
-        session_id = state.bound_session_id or instance_id
+        if not state.checked_out and not force:
+            return
+
+        session_id = (
+            state.bound_session_id
+            if state.bound_session_id is not None
+            else self._resolve_session_id(instance_id, state, None)
+        )
         should_delete = (
             force
             or not self.sandbox_config.reuse_across_turns

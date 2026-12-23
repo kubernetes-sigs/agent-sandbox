@@ -1396,11 +1396,21 @@ async def test_deferred_release_waits_for_parallel_checkouts_and_failed_delete_r
 
     t_slow = asyncio.create_task(slow_call())
     await slow_entered.wait()
-    # Ordinary release while in_flight=1 defers deletion instead of killing the active sandbox.
+    # Ordinary release while in_flight=1 marks release_requested without popping _sessions,
+    # so another parallel call (or calc_reward) in the same turn still shares the sandbox.
     assert await manager.release_session("shared-turn") is False
     assert "sandbox-claim-0001" in client.sandboxes
+    async with manager.checkout("shared-turn") as sibling_rec:
+        assert sibling_rec.claim_name == "sandbox-claim-0001"
+        await sibling_rec.sandbox.files.write("sibling.txt", "shared_state")
+    async with manager.checkout_existing("shared-turn") as reward_rec:
+        assert reward_rec is not None
+        assert reward_rec.claim_name == "sandbox-claim-0001"
+        assert (await reward_rec.sandbox.files.read("sibling.txt")) == b"shared_state"
+    # Still alive because t_slow has not exited yet.
+    assert "sandbox-claim-0001" in client.sandboxes
     assert await t_slow == "still_alive"
-    # Once slow_call exits checkout, the deferred deletion runs immediately.
+    # Once the final checkout exits, the deferred deletion runs immediately.
     assert "sandbox-claim-0001" not in client.sandboxes
 
     # Forced release deletes an in-flight deferred claim immediately without double-deleting on exit.
@@ -1548,6 +1558,28 @@ async def test_transport_and_numeric_exceptions_contained_and_strict_types_enfor
     )
     assert bad_append_m["error"] == "ValueError"
 
+    # Confirm FakeAsyncSandbox maps writes onto tmp_path / claim_name, then verify
+    # unencodable UTF-8 fails BEFORE calling files.write() or touching that directory.
+    await _simulate_agent_loop_call(
+        file_tool,
+        {"action": "write", "path": "good_utf8.txt", "content": "ok"},
+        agent,
+    )
+    rec_check = manager.get_record("req-hostile")
+    assert rec_check is not None
+    workspace_dir = tmp_path / rec_check.claim_name
+    assert (workspace_dir / "good_utf8.txt").exists()
+
+    write_invocations = 0
+    orig_write = rec_check.sandbox.files.write  # type: ignore[union-attr]
+
+    async def counting_write(*args: Any, **kwargs: Any) -> None:
+        nonlocal write_invocations
+        write_invocations += 1
+        await orig_write(*args, **kwargs)
+
+    rec_check.sandbox.files.write = counting_write  # type: ignore[union-attr,method-assign]
+
     surrogate_resp, _, surrogate_m = await _simulate_agent_loop_call(
         file_tool,
         {"action": "write", "path": "bad_utf8.txt", "content": "a\ud800b"},
@@ -1555,10 +1587,8 @@ async def test_transport_and_numeric_exceptions_contained_and_strict_types_enfor
     )
     assert surrogate_m["error"] == "UnicodeEncodeError"
     assert (surrogate_resp.text or "").encode("utf-8")
-    # Unencodable UTF-8 must fail BEFORE touching the remote sandbox filesystem.
-    rec_check = manager.get_record("req-hostile")
-    assert rec_check is not None
-    assert not (tmp_path / rec_check.sandbox_id / "bad_utf8.txt").exists()
+    assert write_invocations == 0
+    assert not (workspace_dir / "bad_utf8.txt").exists()
 
     surrogate_path_resp, _, surrogate_path_m = await _simulate_agent_loop_call(
         file_tool,
@@ -1819,6 +1849,252 @@ async def test_eager_config_validation_and_legacy_cdpath_dash_hardening(
     assert r_dash.text == "dash_dir"
 
 
+async def test_closing_records_accounting_cancellation_retention_and_state_invariants(
+    tmp_path: Path,
+) -> None:
+    now = [100.0]
+    delete_behavior: list[str] = ["ok"]  # "ok" | "error" | "cancel"
 
+    class FaultInjectingClient(FakeAsyncSandboxClient):
+        async def delete_sandbox(self, claim_name: str, namespace: str = "default") -> None:
+            mode = delete_behavior[0]
+            if mode == "error":
+                raise RuntimeError("transient apiserver 503")
+            if mode == "cancel":
+                raise asyncio.CancelledError
+            await super().delete_sandbox(claim_name, namespace=namespace)
 
+    client = FaultInjectingClient(tmp_path)
 
+    async def factory(_: VerlSandboxToolConfig) -> FaultInjectingClient:
+        return client
+
+    manager = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="verl-pool", ttl_s=20, idle_ttl_s=10.0),
+        client_factory=factory,
+        clock=lambda: now[0],
+    )
+
+    def assert_accounting_invariants() -> None:
+        tracked = (
+            {rec.claim_name for rec in manager._sessions.values() if not rec.deleted}
+            | {rec.claim_name for rec in manager._closing_records.values() if not rec.deleted}
+            | {claim_name for _, claim_name in manager.pending_delete_claims}
+        )
+        assert set(client.sandboxes.keys()) == tracked
+        assert manager._session_locks == {}
+        assert manager._creating_sessions == {}
+
+    # 1. Hard-TTL expiry while old checkout is still in-flight moves old record to _closing_records
+    #    and creates a replacement. Releasing the idle replacement MUST return False while the old
+    #    closing record is still running, and clean up completely once the old checkout exits.
+    old_entered = asyncio.Event()
+    release_old = asyncio.Event()
+
+    async def hold_old_checkout() -> str:
+        async with manager.checkout("traj-1") as rec:
+            old_entered.set()
+            await release_old.wait()
+            return rec.claim_name
+
+    old_task = asyncio.create_task(hold_old_checkout())
+    await old_entered.wait()
+    assert_accounting_invariants()
+
+    # Advance past hard ttl_s=20 so next checkout parks claim-0001 in _closing_records and creates claim-0002.
+    now[0] += 25.0
+    async with manager.checkout("traj-1") as replacement_rec:
+        assert replacement_rec.claim_name == "sandbox-claim-0002"
+    assert "sandbox-claim-0001" in client.sandboxes
+    assert "sandbox-claim-0002" in client.sandboxes
+    assert_accounting_invariants()
+
+    # Releasing traj-1 deletes idle claim-0002, MUST return False because claim-0001 is still closing.
+    assert await manager.release_session("traj-1") is False
+    assert "sandbox-claim-0002" not in client.sandboxes
+    assert "sandbox-claim-0001" in client.sandboxes
+    assert_accounting_invariants()
+
+    # 2. If asyncio.CancelledError interrupts deferred cleanup in _finish_checkout, the claim key
+    #    MUST remain in pending_delete_claims so a subsequent release_session retries and deletes it.
+    delete_behavior[0] = "cancel"
+    release_old.set()
+    with pytest.raises(asyncio.CancelledError):
+        await old_task
+    assert ("default", "sandbox-claim-0001") in manager.pending_delete_claims
+    assert "sandbox-claim-0001" in client.sandboxes
+    assert_accounting_invariants()
+
+    delete_behavior[0] = "ok"
+    assert await manager.release_session("traj-1") is True
+    assert client.sandboxes == {}
+    assert manager.pending_delete_claims == []
+    assert_accounting_invariants()
+
+    # 3. Force-deleting an in-flight claim that fails first, gets retried cleanly in the
+    #    background, and later exits checkout during a 503 outage must NOT resurrect the deleted key.
+    f_entered = asyncio.Event()
+    f_exit = asyncio.Event()
+
+    async def hold_forced() -> None:
+        async with manager.checkout("traj-ghost") as rec:
+            assert rec.claim_name == "sandbox-claim-0003"
+            f_entered.set()
+            await f_exit.wait()
+            raise SandboxNotFoundError("already force-deleted")
+
+    f_task = asyncio.create_task(hold_forced())
+    await f_entered.wait()
+
+    delete_behavior[0] = "error"
+    assert await manager.release_session("traj-ghost", force=True) is False
+    assert ("default", "sandbox-claim-0003") in manager.pending_delete_claims
+    assert_accounting_invariants()
+
+    # Background checkout retries and deletes claim-0003 cleanly.
+    delete_behavior[0] = "ok"
+    async with manager.checkout("traj-other"):
+        pass
+    assert ("default", "sandbox-claim-0003") not in manager.pending_delete_claims
+    assert "sandbox-claim-0003" not in client.sandboxes
+    assert await manager.release_session("traj-other") is True
+    assert_accounting_invariants()
+
+    # Now the old forced checkout exits during another transient 503; claim-0003 must NOT come back.
+    delete_behavior[0] = "error"
+    f_exit.set()
+    with pytest.raises(SandboxNotFoundError):
+        await f_task
+    assert manager.pending_delete_claims == []
+    assert client.sandboxes == {}
+    assert_accounting_invariants()
+
+    # 4. Contradictory release flags, premature eviction on invalid checkout args,
+    #    empty stdout with reward_parse_stdout=True, failed-validation release preservation,
+    #    clean extra_fields on unique request_ids, multi-fence code preservation, and close()
+    #    waiting for in-flight delete_sandbox calls before closing client.
+    with pytest.raises(ValueError, match="only_if_idle and force"):
+        await manager.release_session("traj-1", only_if_idle=True, force=True)
+
+    delete_behavior[0] = "ok"
+    cap1_mgr = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="verl-pool", max_active_sessions=1),
+        client_factory=factory,
+    )
+    async with cap1_mgr.checkout("healthy"):
+        pass
+    with pytest.raises(ValueError):
+        async with cap1_mgr.checkout("bad-ttl", ttl_s=-5):
+            pass
+    assert cap1_mgr.active_session_ids == ["healthy"]
+
+    # Non-det request_id leaves empty extra_fields untouched; bad parameters before checkout do not release session.
+    stateless_tool = AgentSandboxBashTool(
+        {"warm_pool_name": "verl-pool", "reuse_across_turns": False},
+        session_manager=cap1_mgr,
+    )
+    normal_agent = FakeAgentData("unique-req-42")
+    bad_iid, _ = await stateless_tool.create(session_id="healthy")
+    await stateless_tool.execute(bad_iid, "not-a-dict", agent_data=normal_agent)  # type: ignore[arg-type]
+    await stateless_tool.release(bad_iid)
+    assert cap1_mgr.active_session_ids == ["healthy"]
+
+    keep_mgr = SandboxSessionManager(VerlSandboxToolConfig(warm_pool_name="verl-pool"), client_factory=factory)
+    empty_reward_tool = AgentSandboxBashTool(
+        {"warm_pool_name": "verl-pool", "reward_command": "true", "reward_parse_stdout": True},
+        session_manager=keep_mgr,
+    )
+    await _simulate_agent_loop_call(empty_reward_tool, {"command": "echo hi"}, normal_agent)
+    assert normal_agent.extra_fields == {}
+    assert await empty_reward_tool.calc_reward("unique-req-42") == 0.0
+
+    from k8s_agent_sandbox_verl.tools import _strip_code_fences
+
+    multi_block = "```python\na = 1\n```\n```python\nb = 2\n```"
+    assert _strip_code_fences(multi_block) == multi_block
+
+    with pytest.raises(ValidationError):
+        VerlSandboxToolConfig.model_validate({"warm_pool_name": "p", "command_timeout_s": 1e308})
+
+    # 5. Pure public-API schedule: close() waits for an in-flight _finish_checkout delete_sandbox
+    #    before calling client.close(), and cancelling close() mid-drain preserves _closing_client
+    #    so retrying close() cleanly closes the underlying client once deletes finish.
+    del_started = asyncio.Event()
+    unblock_del = asyncio.Event()
+    s2_retry_started = asyncio.Event()
+    s2_retry_finish = asyncio.Event()
+    attempts: dict[str, int] = {}
+    close_calls = 0
+
+    class DrainCheckClient(FakeAsyncSandboxClient):
+        async def delete_sandbox(self, claim_name: str, namespace: str = "default") -> None:
+            attempts[claim_name] = attempts.get(claim_name, 0) + 1
+            attempt = attempts[claim_name]
+            if claim_name == "sandbox-claim-0001":
+                if not s1_exit.is_set():
+                    raise RuntimeError("transient 503 on claim-1 while s1 active")
+                del_started.set()
+                await unblock_del.wait()
+                assert not self.closed
+                await super().delete_sandbox(claim_name, namespace=namespace)
+                return
+            if claim_name == "sandbox-claim-0002":
+                if attempt == 1:
+                    raise RuntimeError("transient 503 on claim-2")
+                if attempt == 2:
+                    s2_retry_started.set()
+                    await s2_retry_finish.wait()
+            await super().delete_sandbox(claim_name, namespace=namespace)
+
+        async def close(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+            await super().close()
+
+    drain_client = DrainCheckClient(tmp_path / "drain")
+
+    async def drain_factory(_: VerlSandboxToolConfig) -> DrainCheckClient:
+        return drain_client
+
+    drain_mgr = SandboxSessionManager(
+        VerlSandboxToolConfig(warm_pool_name="verl-pool"),
+        client_factory=drain_factory,
+    )
+    s1_ready = asyncio.Event()
+    s1_exit = asyncio.Event()
+
+    async def run_s1() -> None:
+        async with drain_mgr.checkout("s1"):
+            s1_ready.set()
+            await s1_exit.wait()
+
+    t1 = asyncio.create_task(run_s1())
+    await asyncio.wait_for(s1_ready.wait(), timeout=2.0)
+    assert await drain_mgr.release_session("s1") is False
+    async with drain_mgr.checkout("s2"):
+        pass
+
+    close_task = asyncio.create_task(drain_mgr.close())
+    await asyncio.wait_for(s2_retry_started.wait(), timeout=2.0)
+    s1_exit.set()
+    await asyncio.wait_for(del_started.wait(), timeout=2.0)
+    s2_retry_finish.set()
+    await asyncio.sleep(0.02)
+    # close_task is now parked inside await self._deletes_drained.wait() with close_calls == 0.
+    assert not close_task.done()
+    assert close_calls == 0
+
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+    assert close_calls == 0
+
+    retry_close = asyncio.create_task(drain_mgr.close())
+    await asyncio.sleep(0.02)
+    assert not retry_close.done()
+    assert close_calls == 0
+
+    unblock_del.set()
+    await asyncio.wait_for(asyncio.gather(retry_close, t1), timeout=2.0)
+    assert drain_client.closed is True
+    assert close_calls == 1

@@ -181,8 +181,16 @@ class VerlSandboxToolConfig(BaseModel):
             raise ValueError("max_file_read_bytes must be >= max_output_bytes")
         try:
             _ = datetime.now(timezone.utc) + timedelta(seconds=self.ttl_s)
+            for timeout_field, timeout_val in (
+                ("idle_ttl_s", self.idle_ttl_s),
+                ("command_timeout_s", self.command_timeout_s),
+                ("max_command_timeout_s", self.max_command_timeout_s),
+                ("reward_timeout_s", self.reward_timeout_s),
+            ):
+                if timeout_val is not None:
+                    _ = timedelta(seconds=timeout_val)
         except OverflowError as exc:
-            raise ValueError(f"ttl_s is too large: {self.ttl_s}") from exc
+            raise ValueError(f"timeout or ttl value is too large: {exc}") from exc
         if self.connection_mode in _SANDBOXD_MODES and self.rest_port == self.grpc_port:
             raise ValueError("rest_port and grpc_port must be different for sandboxd modes")
         if self.connection_mode not in _SANDBOXD_MODES and self.auth_token is not None:

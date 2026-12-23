@@ -15,7 +15,7 @@
 # Deep Agents framework (Anthropic default model; ANTHROPIC_API_KEY required).
 deepagents>=0.7.10,<0.8.0
 # Python SDK for agent-sandbox, with gRPC support for sandboxd.
-# >=1.0.12: the DeepAgents backend integration below requires it.
-k8s-agent-sandbox[grpc]>=1.0.12,<2.0.0
+# >=1.0.6: the DeepAgents backend integration below requires it.
+k8s-agent-sandbox[grpc]>=1.0.6,<2.0.0
 # The DeepAgents backend integration from this repo (local checkout).
 ../../clients/integrations/deepagents

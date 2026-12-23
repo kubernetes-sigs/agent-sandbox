@@ -188,11 +188,11 @@ PYTHON_TEST_SUITES = [
         ]
     },
     {
-        "name": "integrations-deepagents-0.7.10-sdk-1.0.12",
+        "name": "integrations-deepagents-0.7.10-sdk-1.0.6",
         "dir": os.path.join("clients", "integrations", "deepagents"),
         "resolver_requirements": [
             "deepagents==0.7.10",
-            "k8s-agent-sandbox==1.0.12",
+            "k8s-agent-sandbox==1.0.6",
         ],
         "editable_installs": [
             (os.path.join("clients", "integrations", "deepagents"), "[test]"),

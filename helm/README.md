@@ -139,6 +139,9 @@ The following table lists the configurable parameters and their defaults. For fl
 | `controller.leaderElect` | Enable leader election | `true` |
 | `controller.leaderElectionNamespace` | Namespace for the leader election resource (auto-detected if empty). The chart does not generate namespace-specific leader-election RBAC; advanced users must configure it when using namespace-scoped RBAC. | `""` |
 | `controller.watchNamespace` | Namespace(s) to watch; comma-separated for multi-namespace mode. Falls back to `WATCH_NAMESPACE` env var. Empty means cluster-scoped. When set, the chart injects `--leader-election-namespace=<release-namespace>`. ClusterRoles and ClusterRoleBindings are not rendered, and NOTES leaves workload and leader-election Roles and RoleBindings to advanced users. See [configuration](../docs/configuration.md#helm-behavior) for details. | `""` |
+| `controller.leaderElectLeaseDuration` | How long other candidates wait after the last Lease renewal before taking over leadership | unset (controller default `15s`) |
+| `controller.leaderElectRenewDeadline` | How long the leader retries a Lease renewal before it gives up leadership and exits | unset (controller default `10s`) |
+| `controller.leaderElectRetryPeriod` | How long leader-election clients wait between attempts to acquire or renew the Lease | unset (controller default `2s`) |
 | `controller.clusterDomain` | Kubernetes cluster domain for service FQDN generation | `"cluster.local"` |
 | `controller.kubeApiQps` | Client-side QPS limit for the Kubernetes API client (`-1` = unlimited) | `-1.0` |
 | `controller.kubeApiBurst` | Burst limit for the Kubernetes API client | `10` |

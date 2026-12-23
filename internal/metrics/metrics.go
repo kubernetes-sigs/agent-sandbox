@@ -137,7 +137,8 @@ var (
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - launch_type: "warm" | "cold" (defaults to cold when the launch-type label is absent)
-	// - sandbox_template: the SandboxTemplateRef, or "__unknown__" when the Sandbox carries no template annotation.
+	// - sandbox_template: the SandboxTemplateRef, or "__unknown__" when the Sandbox carries no template annotation
+	//   or has no SandboxClaim or SandboxWarmPool owner.
 	//
 	// Recorded once by the core Sandbox reconciler for newly observed Sandboxes
 	// outside its initial inventory. In-memory UID eligibility prevents readiness

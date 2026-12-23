@@ -28,7 +28,10 @@ type RollingUpdateSandboxWarmPoolApplyConfiguration struct {
 	// maxUnavailable is the maximum number of sandboxes that can be unavailable
 	// during the update. Value can be an absolute number (ex: 5) or a percentage
 	// of desired replicas (ex: 10%). Absolute number is calculated from percentage
-	// by rounding down. This cannot be 0 if maxSurge is 0.
+	// by rounding down. This cannot be 0 if maxSurge is 0; if both maxSurge and
+	// maxUnavailable resolve to 0 for a positive desired replica count (for example,
+	// maxSurge: 0 with a small percentage that rounds down to 0), the controller
+	// clamps effective maxUnavailable to 1 to prevent rollout deadlock.
 	// Defaults to 0 so warm capacity is preserved during rollouts.
 	MaxUnavailable *intstr.IntOrString `json:"maxUnavailable,omitempty"`
 	// maxSurge is the maximum number of sandboxes that can be created above the

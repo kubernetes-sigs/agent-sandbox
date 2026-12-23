@@ -22,6 +22,7 @@ same signatures for CPU-only unit-test and standalone environments.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -113,7 +114,7 @@ class _FallbackBaseTool:
         return resolved, _FallbackToolResponse()
 
     async def execute(
-        self, instance_id: str, parameters: dict[str, Any], **kwargs: Any
+        self, instance_id: str, parameters: Mapping[str, Any], **kwargs: Any
     ) -> tuple[_FallbackToolResponse, float, dict[str, Any]]:
         return _FallbackToolResponse(text=""), 0.0, {}
 

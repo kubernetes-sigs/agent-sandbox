@@ -17,6 +17,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
+from collections.abc import Mapping
 import dataclasses
 from datetime import datetime, timedelta, timezone
 import logging
@@ -38,16 +40,18 @@ from ._compat import (
 )
 from .config import VerlSandboxToolConfig, validate_string_labels
 from .session import (
-    AGENT_DATA_SESSION_KEY,
     ClientFactory,
     SandboxSessionManager,
     SessionRecord,
+    bind_trajectory_session_id,
+    get_bound_trajectory_session_id,
     resolve_trajectory_session_id,
 )
 
 logger = logging.getLogger(__name__)
 
 _TRUNCATION_SUFFIX = "\n...[truncated]"
+_MAX_TRACKED_INVOCATIONS = 4096
 _DETERMINISTIC_REQUEST_ID_RE = re.compile(r"^det-\d+$")
 _FENCED_CODE_RE = re.compile(
     r"^\s*```(?:python|py)?\s*\n(.*?)\n```\s*$",
@@ -64,6 +68,8 @@ class _InvocationState:
     bound_session_id: str | None = None
     via_agent_loop: bool = False
     checked_out: bool = False
+    in_execute: bool = False
+    invalid_create_kwargs_type: str | None = None
 
 
 def _cap_utf8_text(text: str, max_bytes: int) -> tuple[str, bool]:
@@ -115,17 +121,18 @@ class AgentSandboxBaseTool(BaseTool):
 
     def __init__(
         self,
-        config: dict[str, Any],
+        config: Mapping[str, Any],
         tool_schema: OpenAIFunctionToolSchema | None = None,
         *,
         session_manager: SandboxSessionManager | None = None,
         client_factory: ClientFactory | None = None,
     ) -> None:
-        self.sandbox_config = VerlSandboxToolConfig.model_validate(config)
+        normalized_cfg = dict(config) if isinstance(config, Mapping) else config
+        self.sandbox_config = VerlSandboxToolConfig.model_validate(normalized_cfg)
         self._session_manager = session_manager
         self._client_factory = client_factory
-        self._invocations: dict[str, _InvocationState] = {}
-        super().__init__(config, tool_schema or self.get_openai_tool_schema())
+        self._invocations: OrderedDict[str, _InvocationState] = OrderedDict()
+        super().__init__(normalized_cfg, tool_schema or self.get_openai_tool_schema())
 
     @property
     def session_manager(self) -> SandboxSessionManager:
@@ -144,14 +151,32 @@ class AgentSandboxBaseTool(BaseTool):
         explicit = instance_id is not None
         resolved_id = instance_id if instance_id is not None else f"call-{uuid4().hex}"
         raw_create_kwargs = kwargs.get("create_kwargs")
-        create_kwargs = dict(raw_create_kwargs) if isinstance(raw_create_kwargs, dict) else {}
+        invalid_ck_type: str | None = None
+        if raw_create_kwargs is None:
+            create_kwargs: dict[str, Any] = {}
+        elif isinstance(raw_create_kwargs, Mapping):
+            create_kwargs = dict(raw_create_kwargs)
+        else:
+            create_kwargs = {}
+            invalid_ck_type = type(raw_create_kwargs).__name__
         for passthrough_key in ("session_id", "trajectory_id", "warm_pool_name", "claim_labels", "ttl_s"):
             if passthrough_key in kwargs and passthrough_key not in create_kwargs:
                 create_kwargs[passthrough_key] = kwargs[passthrough_key]
 
+        if resolved_id in self._invocations:
+            self._invocations.pop(resolved_id, None)
+        elif len(self._invocations) >= _MAX_TRACKED_INVOCATIONS:
+            evict_key = next(
+                (k for k, st in self._invocations.items() if not st.in_execute),
+                None,
+            )
+            if evict_key is not None:
+                self._invocations.pop(evict_key, None)
+
         self._invocations[resolved_id] = _InvocationState(
             explicit_instance_id=explicit,
             create_kwargs=create_kwargs,
+            invalid_create_kwargs_type=invalid_ck_type,
         )
         return resolved_id, ToolResponse()
 
@@ -162,38 +187,34 @@ class AgentSandboxBaseTool(BaseTool):
         agent_data: Any,
     ) -> str:
         has_agent_loop = agent_data is not None
-        extra_fields = getattr(agent_data, "extra_fields", None)
         if state is not None:
             for key in ("session_id", "trajectory_id"):
                 val = state.create_kwargs.get(key)
                 if isinstance(val, str) and val:
                     if has_agent_loop and not state.explicit_instance_id:
                         state.via_agent_loop = True
-                    if isinstance(extra_fields, dict):
-                        extra_fields[AGENT_DATA_SESSION_KEY] = val
+                    bind_trajectory_session_id(agent_data, val)
                     return val
             if state.explicit_instance_id:
                 return instance_id
 
-        if isinstance(extra_fields, dict):
-            existing = extra_fields.get(AGENT_DATA_SESSION_KEY)
-            if isinstance(existing, str) and existing:
-                if state is not None:
-                    state.via_agent_loop = True
-                return existing
+        existing = get_bound_trajectory_session_id(agent_data)
+        if existing is not None:
+            if state is not None:
+                state.via_agent_loop = True
+            return existing
 
         request_id = getattr(agent_data, "request_id", None)
         if isinstance(request_id, str) and request_id:
             if state is not None:
                 state.via_agent_loop = True
             # veRL's full_determinism=True sets request_id to "det-<priority>"
-            # across trajectories. Stamp a per-AgentData unique suffix in
-            # extra_fields only for deterministic IDs so normal unique request_ids
-            # leave empty extra_fields untouched for veRL's first-turn merge check.
+            # across trajectories. Bind a per-AgentData unique suffix in a
+            # process-local weak map without mutating agent_data.extra_fields
+            # (which would desynchronize DataProto.concat keys across workers).
             if _DETERMINISTIC_REQUEST_ID_RE.match(request_id):
                 resolved = f"{request_id}-{uuid4().hex[:12]}"
-                if isinstance(extra_fields, dict):
-                    extra_fields[AGENT_DATA_SESSION_KEY] = resolved
+                bind_trajectory_session_id(agent_data, resolved)
                 return resolved
             return request_id
 
@@ -235,24 +256,31 @@ class AgentSandboxBaseTool(BaseTool):
         return value
 
     async def execute(
-        self, instance_id: str, parameters: dict[str, Any], **kwargs: Any
+        self, instance_id: str, parameters: Mapping[str, Any], **kwargs: Any
     ) -> tuple[ToolResponse, float, dict[str, Any]]:
         """Execute the tool inside the trajectory's ``SandboxClaim``."""
-        if not isinstance(parameters, dict):
+        if not isinstance(parameters, Mapping):
             bounded_err, _ = _cap_utf8_text(
                 f"Sandbox tool '{self.name}' error (TypeError): parameters must be a JSON object",
                 self.sandbox_config.max_output_bytes,
             )
             return ToolResponse(text=bounded_err), 0.0, {"error": "TypeError"}
+        params_dict = dict(parameters) if not isinstance(parameters, dict) else parameters
 
         agent_data = kwargs.get("agent_data")
         state = self._invocations.get(instance_id)
+        if state is not None:
+            state.in_execute = True
         create_kwargs = state.create_kwargs if state is not None else {}
         warm_pool_override = create_kwargs.get("warm_pool_name")
         labels_override = create_kwargs.get("claim_labels")
         ttl_raw = create_kwargs.get("ttl_s")
 
         try:
+            if state is not None and state.invalid_create_kwargs_type is not None:
+                raise TypeError(
+                    f"create_kwargs must be a mapping, got {state.invalid_create_kwargs_type}"
+                )
             ttl_override = self._coerce_positive_int(ttl_raw, "ttl_s")
             if warm_pool_override is not None and (
                 not isinstance(warm_pool_override, str) or not warm_pool_override
@@ -273,7 +301,7 @@ class AgentSandboxBaseTool(BaseTool):
                 if state is not None:
                     state.bound_session_id = session_id
                     state.checked_out = True
-                return await self._execute_in_sandbox(record, parameters)
+                return await self._execute_in_sandbox(record, params_dict)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -287,6 +315,9 @@ class AgentSandboxBaseTool(BaseTool):
                 0.0,
                 {"error": type(exc).__name__, "truncated": truncated},
             )
+        finally:
+            if state is not None:
+                state.in_execute = False
 
     async def _execute_in_sandbox(
         self,

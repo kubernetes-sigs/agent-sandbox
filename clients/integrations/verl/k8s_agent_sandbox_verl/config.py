@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import hashlib
 import re
@@ -56,9 +57,9 @@ _SANDBOXD_MODES = frozenset({
 
 
 def validate_string_labels(labels: Any) -> dict[str, str]:
-    """Validate that ``labels`` is a ``dict[str, str]`` with valid Kubernetes keys and values."""
-    if not isinstance(labels, dict):
-        raise ValueError("claim_labels must be a dict[str, str]")
+    """Validate that ``labels`` is a ``Mapping[str, str]`` with valid Kubernetes keys and values."""
+    if not isinstance(labels, Mapping):
+        raise ValueError("claim_labels must be a mapping of string keys and values")
     normalized: dict[str, str] = {}
     for key, value in labels.items():
         if not isinstance(key, str) or not isinstance(value, str):
@@ -159,10 +160,17 @@ class VerlSandboxToolConfig(BaseModel):
             return {}
         return validate_string_labels(labels)
 
-    @field_validator("default_env")
+    @field_validator("default_env", mode="before")
     @classmethod
-    def _validate_default_env(cls, env: dict[str, str]) -> dict[str, str]:
+    def _validate_default_env(cls, env: Any) -> dict[str, str]:
+        if env is None:
+            return {}
+        if not isinstance(env, Mapping):
+            raise ValueError("default_env must be a mapping of string keys and values")
+        normalized: dict[str, str] = {}
         for name, value in env.items():
+            if not isinstance(name, str) or not isinstance(value, str):
+                raise ValueError("default_env keys and values must be strings")
             if not _POSIX_ENV_NAME_RE.fullmatch(name):
                 raise ValueError(
                     f"Invalid environment variable name {name!r}: must match ^[A-Za-z_][A-Za-z0-9_]*$"
@@ -171,7 +179,8 @@ class VerlSandboxToolConfig(BaseModel):
                 raise ValueError(
                     f"Invalid environment variable {name!r}: value must not contain NUL bytes"
                 )
-        return dict(env)
+            normalized[name] = value
+        return normalized
 
     @model_validator(mode="after")
     def _validate_mode_constraints(self) -> VerlSandboxToolConfig:
@@ -199,6 +208,8 @@ class VerlSandboxToolConfig(BaseModel):
             raise ValueError(
                 "router_auth_token is only supported when connection_mode is 'router-tunnel' or 'direct'"
             )
+        if self.connection_mode != "direct" and self.api_url is not None:
+            raise ValueError("api_url is only supported when connection_mode is 'direct'")
         if self.connection_mode == "direct":
             if not self.api_url:
                 raise ValueError("api_url is required when connection_mode is 'direct'")
@@ -216,6 +227,10 @@ class VerlSandboxToolConfig(BaseModel):
                 raise ValueError("api_url port must be >= 1")
             if parsed_url.scheme not in ("http", "https") or not parsed_url.hostname:
                 raise ValueError("api_url must be a valid http:// or https:// URL")
+            if parsed_url.username is not None or parsed_url.password is not None:
+                raise ValueError(
+                    "api_url must not embed userinfo credentials; use router_auth_token instead"
+                )
             if self.router_auth_token is not None and not _BEARER_TOKEN_RE.fullmatch(
                 self.router_auth_token.get_secret_value()
             ):
@@ -233,6 +248,8 @@ class VerlSandboxToolConfig(BaseModel):
         value: Any,
         handler: ModelWrapValidatorHandler[VerlSandboxToolConfig],
     ) -> VerlSandboxToolConfig:
+        if isinstance(value, Mapping) and not isinstance(value, dict):
+            value = dict(value)
         try:
             return handler(value)
         except ValidationError as error:

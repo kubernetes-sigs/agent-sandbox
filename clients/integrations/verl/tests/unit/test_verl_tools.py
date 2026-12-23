@@ -216,6 +216,7 @@ class FakeAsyncSandbox:
         self.root = root
         self._commands = LocalProcessCommands(root, allow_process_options=allow_process_options)
         self._files = LocalDirectoryFiles(root)
+        self.k8s_status: tuple[str, str] = ("SandboxReady", "")
 
     @property
     def commands(self) -> LocalProcessCommands:
@@ -224,6 +225,9 @@ class FakeAsyncSandbox:
     @property
     def files(self) -> LocalDirectoryFiles:
         return self._files
+
+    async def status(self) -> tuple[str, str]:
+        return self.k8s_status
 
 
 class FakeAsyncSandboxClient:
@@ -2098,3 +2102,241 @@ async def test_closing_records_accounting_cancellation_retention_and_state_invar
     await asyncio.wait_for(asyncio.gather(retry_close, t1), timeout=2.0)
     assert drain_client.closed is True
     assert close_calls == 1
+
+
+async def test_zero_extra_fields_mutation_cross_loop_isolation_not_ready_eviction_and_bounds(
+    tmp_path: Path,
+) -> None:
+    from collections.abc import Iterator, Mapping
+    import threading
+
+    from k8s_agent_sandbox.exceptions import SandboxNotReadyError
+
+    from k8s_agent_sandbox_verl import resolve_trajectory_session_id
+    from k8s_agent_sandbox_verl.tools import _MAX_TRACKED_INVOCATIONS
+
+    class CustomMapping(Mapping[str, Any]):
+        def __init__(self, data: dict[str, Any]) -> None:
+            self._data = data
+
+        def __getitem__(self, key: str) -> Any:
+            return self._data[key]
+
+        def __iter__(self) -> Iterator[str]:
+            return iter(self._data)
+
+        def __len__(self) -> int:
+            return len(self._data)
+
+    fake_client = FakeAsyncSandboxClient(tmp_path)
+
+    async def factory(_: VerlSandboxToolConfig) -> FakeAsyncSandboxClient:
+        return fake_client
+
+    # 1. Custom Mapping (such as OmegaConf DictConfig) works across config, create_kwargs, and parameters;
+    #    non-mapping create_kwargs returns a structured TypeError instead of silently dropping session_id.
+    mapped_cfg = CustomMapping({
+        "warm_pool_name": "verl-pool",
+        "claim_labels": CustomMapping({"env": "rl"}),
+        "default_env": CustomMapping({"STAGE": "rollout"}),
+    })
+    bash_tool = AgentSandboxBashTool(mapped_cfg, client_factory=factory)
+
+    # 2. Both full_determinism=True ("det-0") and overridden session_id leave agent_data.extra_fields
+    #    completely untouched (preventing multi-worker DataProto.concat key mismatches and Turn 1->2
+    #    extra_fields merge skips) while resolving consistently across turns and release_request().
+    det_agent = FakeAgentData("det-0")
+    override_agent = FakeAgentData("req-orig")
+
+    r_det, _, m_det = await _simulate_agent_loop_call(
+        bash_tool,
+        CustomMapping({"command": "echo det_ok"}),
+        det_agent,
+    )
+    assert r_det.text == "det_ok"
+    assert det_agent.extra_fields == {}
+    assert resolve_trajectory_session_id(det_agent).startswith("det-0-")
+
+    r_ov, _, _ = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "echo ov_ok"},
+        override_agent,
+        create_kwargs=CustomMapping({"session_id": "custom-s99"}),
+    )
+    assert r_ov.text == "ov_ok"
+    assert override_agent.extra_fields == {}
+    assert resolve_trajectory_session_id(override_agent) == "custom-s99"
+
+    _, _, bad_ck_m = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "echo x"},
+        FakeAgentData("req-bad-ck"),
+        create_kwargs="not-a-mapping",  # type: ignore[arg-type]
+    )
+    assert bad_ck_m["error"] == "TypeError"
+
+    # 3. Real tunnel dead-pod error modes: SandboxNotReadyError, SandboxPortForwardError,
+    #    and router-tunnel gRPC RuntimeError / REST 502 SandboxRequestError paired with
+    #    sandbox.status() != "SandboxReady" invalidate and self-heal, while healthy 404s stay cached.
+    from k8s_agent_sandbox.exceptions import SandboxPortForwardError, SandboxRequestError
+
+    rec_det = bash_tool.session_manager.get_record(resolve_trajectory_session_id(det_agent))
+    assert rec_det is not None
+    old_claim = m_det["claim_name"]
+
+    async def raise_not_ready(*_a: Any, **_kw: Any) -> ExecutionResult:
+        raise SandboxNotReadyError("sandbox pod IP not resolved yet")
+
+    rec_det.sandbox.commands.run = raise_not_ready  # type: ignore[union-attr,method-assign]
+    _, _, nr_m = await _simulate_agent_loop_call(bash_tool, {"command": "echo lost"}, det_agent)
+    assert nr_m["error"] == "SandboxNotReadyError"
+    r_recov, _, m_recov = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "echo healed"},
+        det_agent,
+    )
+    assert r_recov.text == "healed"
+    assert m_recov["claim_name"] != old_claim
+
+    # When gRPC raises bare RuntimeError (StatusCode.UNAVAILABLE) or REST raises SandboxRequestError (502),
+    # healthy status() == "SandboxReady" keeps the session, whereas "SandboxNotFound" evicts and heals.
+    rec_router = bash_tool.session_manager.get_record(resolve_trajectory_session_id(det_agent))
+    assert rec_router is not None
+    claim_before_transient = rec_router.claim_name
+    orig_run = rec_router.sandbox.commands.run  # type: ignore[union-attr]
+
+    async def raise_grpc_unavailable(*_a: Any, **_kw: Any) -> ExecutionResult:
+        raise RuntimeError("sandboxd process service failed (StatusCode.UNAVAILABLE): backend gone")
+
+    rec_router.sandbox.commands.run = raise_grpc_unavailable  # type: ignore[union-attr,method-assign]
+    _, _, blip_m = await _simulate_agent_loop_call(bash_tool, {"command": "echo blip"}, det_agent)
+    assert blip_m["error"] == "RuntimeError"
+    assert bash_tool.session_manager.get_record(resolve_trajectory_session_id(det_agent)) is rec_router
+
+    rec_router.sandbox.k8s_status = ("SandboxNotFound", "Sandbox object not found")  # type: ignore[attr-defined]
+    _, _, dead_m = await _simulate_agent_loop_call(bash_tool, {"command": "echo dead"}, det_agent)
+    assert dead_m["error"] == "RuntimeError"
+    assert bash_tool.session_manager.get_record(resolve_trajectory_session_id(det_agent)) is None
+
+    rec_router.sandbox.commands.run = orig_run  # type: ignore[union-attr,method-assign]
+    r_healed2, _, m_healed2 = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "echo healed_after_router_unavailable"},
+        det_agent,
+    )
+    assert r_healed2.text == "healed_after_router_unavailable"
+    assert m_healed2["claim_name"] != claim_before_transient
+
+    # SandboxPortForwardError (pod-tunnel dead pod) invalidates directly.
+    rec_pf = bash_tool.session_manager.get_record(resolve_trajectory_session_id(det_agent))
+    assert rec_pf is not None
+    claim_before_pf = rec_pf.claim_name
+
+    async def raise_pf_dead(*_a: Any, **_kw: Any) -> ExecutionResult:
+        raise SandboxPortForwardError("port-forward exited before ready")
+
+    rec_pf.sandbox.commands.run = raise_pf_dead  # type: ignore[union-attr,method-assign]
+    _, _, pf_m = await _simulate_agent_loop_call(bash_tool, {"command": "echo pf_dead"}, det_agent)
+    assert pf_m["error"] == "SandboxPortForwardError"
+    r_healed3, _, m_healed3 = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "echo healed_after_pf"},
+        det_agent,
+    )
+    assert r_healed3.text == "healed_after_pf"
+    assert m_healed3["claim_name"] != claim_before_pf
+
+    # REST 502 SandboxRequestError with SandboxNotFound also evicts and heals, whereas a 404
+    # SandboxRequestError (missing file inside a live sandbox) skips status() probing altogether.
+    rec_502 = bash_tool.session_manager.get_record(resolve_trajectory_session_id(det_agent))
+    assert rec_502 is not None
+    claim_before_502 = rec_502.claim_name
+    status_probe_calls = 0
+
+    async def tracked_status() -> tuple[str, str]:
+        nonlocal status_probe_calls
+        status_probe_calls += 1
+        return ("SandboxNotFound", "gone")
+
+    rec_502.sandbox.status = tracked_status  # type: ignore[method-assign]
+
+    async def raise_404(*_a: Any, **_kw: Any) -> ExecutionResult:
+        raise SandboxRequestError("404 File not found", status_code=404)
+
+    rec_502.sandbox.commands.run = raise_404  # type: ignore[union-attr,method-assign]
+    _, _, m_404 = await _simulate_agent_loop_call(bash_tool, {"command": "echo 404"}, det_agent)
+    assert m_404["error"] == "SandboxRequestError"
+    assert status_probe_calls == 0
+    assert bash_tool.session_manager.get_record(resolve_trajectory_session_id(det_agent)) is rec_502
+
+    async def raise_502(*_a: Any, **_kw: Any) -> ExecutionResult:
+        raise SandboxRequestError("502 Bad Gateway", status_code=502)
+
+    rec_502.sandbox.commands.run = raise_502  # type: ignore[union-attr,method-assign]
+    _, _, m_502 = await _simulate_agent_loop_call(bash_tool, {"command": "echo 502"}, det_agent)
+    assert m_502["error"] == "SandboxRequestError"
+    assert status_probe_calls == 1
+    r_healed4, _, m_healed4 = await _simulate_agent_loop_call(
+        bash_tool,
+        {"command": "echo healed_after_502"},
+        det_agent,
+    )
+    assert r_healed4.text == "healed_after_502"
+    assert m_healed4["claim_name"] != claim_before_502
+
+    # 4. api_url is rejected outside direct mode and rejects embedded userinfo credentials with 0 leak.
+    for bad_url_cfg in (
+        {"warm_pool_name": "p", "api_url": "http://unused:8080"},
+        {
+            "warm_pool_name": "p",
+            "connection_mode": "direct",
+            "api_url": "http://admin:SUPER_SECRET_PW_77@router:8080",
+        },
+    ):
+        with pytest.raises(ValidationError) as exc_info:
+            VerlSandboxToolConfig.model_validate(bad_url_cfg)
+        assert "SUPER_SECRET_PW_77" not in str(exc_info.value)
+        assert "SUPER_SECRET_PW_77" not in repr(exc_info.value.errors())
+
+    # 5. Abandoned create() calls stay bounded at _MAX_TRACKED_INVOCATIONS.
+    for idx in range(_MAX_TRACKED_INVOCATIONS + 128):
+        await bash_tool.create(f"abandoned-{idx}")
+    assert len(bash_tool._invocations) == _MAX_TRACKED_INVOCATIONS
+
+    # 6. Cross-event-loop release_request() / close_all_shared() never touches another thread's loop.
+    other_loop_error: list[BaseException] = []
+    other_started = threading.Event()
+    allow_other_exit = threading.Event()
+
+    def run_other_loop() -> None:
+        loop2 = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop2)
+
+        async def body() -> None:
+            t_other = AgentSandboxBashTool({"warm_pool_name": "verl-pool"}, client_factory=factory)
+            await _simulate_agent_loop_call(
+                t_other,
+                {"command": "echo loop2"},
+                FakeAgentData("shared-cross-loop-id"),
+            )
+            other_started.set()
+            await asyncio.to_thread(allow_other_exit.wait)
+            assert t_other.session_manager.active_session_ids == ["shared-cross-loop-id"]
+            await SandboxSessionManager.close_all_shared()
+
+        try:
+            loop2.run_until_complete(body())
+        except BaseException as exc:
+            other_loop_error.append(exc)
+        finally:
+            loop2.close()
+
+    worker_thread = threading.Thread(target=run_other_loop)
+    worker_thread.start()
+    assert other_started.wait(timeout=5.0)
+    # Calling release_request and close_all_shared on the main loop must NOT touch loop2's manager.
+    assert await SandboxSessionManager.release_request("shared-cross-loop-id") == 0
+    await SandboxSessionManager.close_all_shared()
+    allow_other_exit.set()
+    worker_thread.join(timeout=5.0)
+    assert other_loop_error == []

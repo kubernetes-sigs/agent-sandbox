@@ -17,22 +17,29 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 import contextlib
 import dataclasses
 from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
+import threading
 import time
-import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Literal, Protocol, cast
+import weakref
 
 from kubernetes_asyncio import client as async_k8s_client
 from kubernetes_asyncio import config as async_k8s_config
 
 from k8s_agent_sandbox.async_sandbox import AsyncSandbox
 from k8s_agent_sandbox.async_sandbox_client import AsyncSandboxClient
-from k8s_agent_sandbox.exceptions import SandboxNotFoundError
+from k8s_agent_sandbox.exceptions import (
+    SandboxNotFoundError,
+    SandboxNotReadyError,
+    SandboxPortForwardError,
+    SandboxRequestError,
+    SandboxResponseTooLargeError,
+)
 from k8s_agent_sandbox.models import ExecutionResult, FileEntry, SandboxFileConfig
 
 from .config import VerlSandboxToolConfig, validate_string_labels
@@ -43,6 +50,9 @@ MANAGED_BY_LABEL_KEY = "app.kubernetes.io/managed-by"
 MANAGED_BY_LABEL_VALUE = "k8s-agent-sandbox-verl"
 SESSION_HASH_LABEL_KEY = "verl.agents.x-k8s.io/session-hash"
 AGENT_DATA_SESSION_KEY = "_k8s_agent_sandbox_session_id"
+_AGENT_SESSION_ATTR = "_k8s_agent_sandbox_bound_session_id"
+_AGENT_SESSION_LOCK = threading.Lock()
+_AGENT_SESSION_IDS: weakref.WeakKeyDictionary[Any, str] = weakref.WeakKeyDictionary()
 
 
 class AsyncCommandsProtocol(Protocol):
@@ -98,6 +108,8 @@ class AsyncSandboxProtocol(Protocol):
 
     @property
     def files(self) -> AsyncFilesProtocol | None: ...
+
+    async def status(self) -> tuple[str, str]: ...
 
 
 class AsyncSandboxClientProtocol(Protocol):
@@ -164,17 +176,57 @@ def session_label_hash(session_id: str) -> str:
     return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:16]
 
 
+def bind_trajectory_session_id(agent_data: Any, session_id: str) -> None:
+    """Bind ``session_id`` to ``agent_data`` without mutating ``agent_data.extra_fields``."""
+    if agent_data is None:
+        return
+    try:
+        with _AGENT_SESSION_LOCK:
+            _AGENT_SESSION_IDS[agent_data] = session_id
+        return
+    except TypeError:
+        pass
+    try:
+        setattr(agent_data, _AGENT_SESSION_ATTR, session_id)
+    except (AttributeError, TypeError):
+        logger.debug(
+            "Cannot bind trajectory session '%s' onto slotted object %s",
+            session_id,
+            type(agent_data).__name__,
+        )
+
+
+def get_bound_trajectory_session_id(agent_data: Any) -> str | None:
+    """Return a previously bound session ID for ``agent_data``, if any."""
+    if agent_data is None:
+        return None
+    try:
+        with _AGENT_SESSION_LOCK:
+            bound = _AGENT_SESSION_IDS.get(agent_data)
+        if isinstance(bound, str) and bound:
+            return bound
+    except TypeError:
+        pass
+    attr_val = getattr(agent_data, _AGENT_SESSION_ATTR, None)
+    if isinstance(attr_val, str) and attr_val:
+        return attr_val
+    extra_fields = getattr(agent_data, "extra_fields", None)
+    if isinstance(extra_fields, Mapping):
+        stored = extra_fields.get(AGENT_DATA_SESSION_KEY)
+        if isinstance(stored, str) and stored:
+            return stored
+    return None
+
+
 def resolve_trajectory_session_id(target: Any) -> str:
     """Extract the session ID from a non-empty ``str`` or a veRL ``AgentData`` instance."""
     if isinstance(target, str):
         if not target:
             raise ValueError("session_id must be a non-empty string")
         return target
-    extra_fields = getattr(target, "extra_fields", None)
-    if isinstance(extra_fields, dict):
-        stored = extra_fields.get(AGENT_DATA_SESSION_KEY)
-        if isinstance(stored, str) and stored:
-            return stored
+    bound = get_bound_trajectory_session_id(target)
+    if bound is not None:
+        return bound
     request_id = getattr(target, "request_id", None)
     if isinstance(request_id, str) and request_id:
         return request_id
@@ -262,6 +314,7 @@ class SandboxSessionManager:
     the same trajectory and run parallel tool calls safely.
     """
 
+    _registry_lock = threading.Lock()
     _loop_managers: weakref.WeakKeyDictionary[
         asyncio.AbstractEventLoop, dict[_ManagerCacheKey, SandboxSessionManager]
     ] = weakref.WeakKeyDictionary()
@@ -277,6 +330,10 @@ class SandboxSessionManager:
         self._config = config
         self._client_factory = client_factory or _default_client_factory
         self._clock = clock
+        try:
+            self._owner_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            self._owner_loop = None
         self._client: AsyncSandboxClientProtocol | None = None
         self._closing_client: AsyncSandboxClientProtocol | None = None
         self._client_lock = asyncio.Lock()
@@ -294,23 +351,45 @@ class SandboxSessionManager:
         self._closed = False
 
     @classmethod
-    def _registry_for_current_loop(cls) -> dict[_ManagerCacheKey, SandboxSessionManager]:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return cls._fallback_managers
-        bucket = cls._loop_managers.get(loop)
-        if bucket is None:
-            bucket = {}
-            cls._loop_managers[loop] = bucket
-        return bucket
+    def _prune_stale_fallbacks_locked(cls) -> None:
+        stale_keys = [
+            key
+            for key, mgr in cls._fallback_managers.items()
+            if mgr._closed or (mgr._owner_loop is not None and mgr._owner_loop.is_closed())
+        ]
+        for key in stale_keys:
+            cls._fallback_managers.pop(key, None)
 
     @classmethod
-    def _all_shared_managers(cls) -> list[SandboxSessionManager]:
-        managers = list(cls._fallback_managers.values())
-        for bucket in list(cls._loop_managers.values()):
-            managers.extend(bucket.values())
-        return managers
+    def _managers_for_current_loop(
+        cls,
+        *,
+        pop_current: bool = False,
+    ) -> list[SandboxSessionManager]:
+        loop = asyncio.get_running_loop()
+        with cls._registry_lock:
+            cls._prune_stale_fallbacks_locked()
+            selected: list[SandboxSessionManager] = []
+            seen_ids: set[int] = set()
+            bucket = (
+                cls._loop_managers.pop(loop, None)
+                if pop_current
+                else cls._loop_managers.get(loop)
+            )
+            if bucket is not None:
+                for mgr in list(bucket.values()):
+                    selected.append(mgr)
+                    seen_ids.add(id(mgr))
+            for key, mgr in list(cls._fallback_managers.items()):
+                if mgr._owner_loop is None:
+                    mgr._owner_loop = loop
+                if mgr._owner_loop is loop:
+                    if pop_current:
+                        cls._fallback_managers.pop(key, None)
+                    if id(mgr) not in seen_ids:
+                        selected.append(mgr)
+                        seen_ids.add(id(mgr))
+            return selected
 
     @classmethod
     def for_config(
@@ -320,30 +399,49 @@ class SandboxSessionManager:
         client_factory: ClientFactory | None = None,
     ) -> SandboxSessionManager:
         """Return the shared manager for ``config`` on the current event loop."""
-        registry = cls._registry_for_current_loop()
+        try:
+            loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
         key: _ManagerCacheKey = (config.pool_cache_key(), client_factory)
-        manager = registry.get(key)
-        if manager is None or manager._closed:
-            manager = cls(config, client_factory=client_factory)
-            registry[key] = manager
-        return manager
+        with cls._registry_lock:
+            cls._prune_stale_fallbacks_locked()
+            if loop is not None:
+                bucket = cls._loop_managers.get(loop)
+                if bucket is None:
+                    bucket = {}
+                    cls._loop_managers[loop] = bucket
+            else:
+                bucket = cls._fallback_managers
+            manager = bucket.get(key)
+            if (
+                manager is None
+                or manager._closed
+                or (
+                    loop is not None
+                    and manager._owner_loop not in (None, loop)
+                )
+            ):
+                manager = cls(config, client_factory=client_factory)
+                bucket[key] = manager
+            elif loop is not None and manager._owner_loop is None:
+                manager._owner_loop = loop
+            return manager
 
     @classmethod
     async def release_request(cls, target: Any, *, force: bool = False) -> int:
-        """Release ``target`` (session ID or ``AgentData``) across shared managers."""
+        """Release ``target`` (session ID or ``AgentData``) on the current event loop."""
         session_id = resolve_trajectory_session_id(target)
         released = 0
-        for manager in cls._all_shared_managers():
+        for manager in cls._managers_for_current_loop():
             if await manager.release_session(session_id, force=force):
                 released += 1
         return released
 
     @classmethod
     async def close_all_shared(cls) -> None:
-        """Close and clear all shared session managers."""
-        managers = cls._all_shared_managers()
-        cls._fallback_managers.clear()
-        cls._loop_managers.clear()
+        """Close and clear shared session managers bound to the current event loop."""
+        managers = cls._managers_for_current_loop(pop_current=True)
         first_error: Exception | None = None
         for manager in managers:
             try:
@@ -368,7 +466,17 @@ class SandboxSessionManager:
         """Return the active ``SessionRecord`` for ``session_id``, if any."""
         return self._sessions.get(session_id)
 
+    def _bind_or_check_loop(self) -> asyncio.AbstractEventLoop:
+        loop = asyncio.get_running_loop()
+        with self._registry_lock:
+            if self._owner_loop is None:
+                self._owner_loop = loop
+            elif self._owner_loop is not loop:
+                raise RuntimeError("SandboxSessionManager is bound to a different event loop")
+        return loop
+
     async def _get_client(self) -> AsyncSandboxClientProtocol:
+        self._bind_or_check_loop()
         if self._closed:
             raise RuntimeError("SandboxSessionManager is closed")
         if self._client is not None:
@@ -405,6 +513,7 @@ class SandboxSessionManager:
         ttl_s: int | None = None,
     ) -> AsyncIterator[SessionRecord]:
         """Acquire or reuse the sandbox for ``session_id`` for one tool operation."""
+        self._bind_or_check_loop()
         if not session_id:
             raise ValueError("session_id must be a non-empty string")
         if self._closed:
@@ -487,8 +596,9 @@ class SandboxSessionManager:
 
         try:
             yield record
-        except SandboxNotFoundError:
-            record.invalidated = True
+        except Exception as exc:
+            if await self._should_invalidate_on_error(record, exc):
+                record.invalidated = True
             raise
         finally:
             await self._finish_checkout(session_id, record)
@@ -499,6 +609,7 @@ class SandboxSessionManager:
         session_id: str,
     ) -> AsyncIterator[SessionRecord | None]:
         """Check out an active, unexpired session without creating a replacement."""
+        self._bind_or_check_loop()
         if self._closed:
             yield None
             return
@@ -528,11 +639,71 @@ class SandboxSessionManager:
 
         try:
             yield record
-        except SandboxNotFoundError:
-            record.invalidated = True
+        except Exception as exc:
+            if await self._should_invalidate_on_error(record, exc):
+                record.invalidated = True
             raise
         finally:
             await self._finish_checkout(session_id, record)
+
+    async def _should_invalidate_on_error(
+        self,
+        record: SessionRecord,
+        exc: Exception,
+    ) -> bool:
+        """Return True when ``exc`` indicates the underlying Sandbox is gone or unready.
+
+        Over ``router-tunnel`` and ``pod-tunnel``, a deleted Sandbox or Pod can
+        surface as ``SandboxPortForwardError``, ``SandboxRequestError`` (HTTP 502),
+        or a gRPC ``RuntimeError`` (``StatusCode.UNAVAILABLE``) rather than
+        ``SandboxNotFoundError``. Querying ``record.sandbox.status()`` against
+        Kubernetes avoids string matching and preserves healthy sandboxes on
+        ordinary command/file errors (such as a missing file 404).
+        """
+        if record.invalidated:
+            return True
+        if isinstance(
+            exc,
+            (
+                SandboxNotFoundError,
+                SandboxNotReadyError,
+                SandboxPortForwardError,
+            ),
+        ):
+            return True
+        if isinstance(
+            exc,
+            (
+                ValueError,
+                TypeError,
+                NotImplementedError,
+                SandboxResponseTooLargeError,
+            ),
+        ):
+            return False
+        if (
+            isinstance(exc, SandboxRequestError)
+            and exc.status_code is not None
+            and 400 <= exc.status_code < 500
+        ):
+            return False
+        status_fn = getattr(record.sandbox, "status", None)
+        if not callable(status_fn):
+            return False
+        probe_timeout = min(10.0, float(self._config.ready_timeout_s))
+        try:
+            state, _ = await asyncio.wait_for(status_fn(), timeout=probe_timeout)
+        except asyncio.CancelledError:
+            raise
+        except Exception as probe_exc:
+            logger.debug(
+                "Sandbox status probe failed for '%s' in namespace '%s': %s",
+                record.sandbox_id,
+                record.namespace,
+                probe_exc,
+            )
+            return False
+        return isinstance(state, str) and state != "SandboxReady"
 
     async def _finish_checkout(self, session_id: str, record: SessionRecord) -> None:
         async with self._hold_session_lock(session_id):
@@ -658,6 +829,7 @@ class SandboxSessionManager:
         """
         if only_if_idle and force:
             raise ValueError("only_if_idle and force cannot both be True")
+        self._bind_or_check_loop()
         async with self._hold_session_lock(session_id):
             if expected_record is not None:
                 record = self._sessions.get(session_id)
@@ -812,6 +984,7 @@ class SandboxSessionManager:
 
     async def close(self) -> None:
         """Delete all tracked sessions, retry pending deletes, and close the SDK client."""
+        self._bind_or_check_loop()
         self._closed = True
         known_sids = (
             set(self._sessions.keys())

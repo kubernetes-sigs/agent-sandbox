@@ -108,12 +108,27 @@ controllers fail to acquire leadership and therefore do not reconcile.
 ### Helm behavior
 
 When `controller.watchNamespace` is set, the chart does not render controller
-`ClusterRole` or `ClusterRoleBinding` resources and does not generate workload
-or leader-election `Role` or `RoleBinding` resources. Installation NOTES leave
-those namespace-scoped permissions to advanced users. They must create workload
-permissions in every watched namespace and, when leader election is enabled,
-leader-election permissions in the effective leader namespace, all bound to the
-controller ServiceAccount.
+`ClusterRole` or `ClusterRoleBinding` resources. Instead, it renders
+namespace-scoped RBAC in the controller namespace (`namespace.name`):
+
+* A workload `Role` and `RoleBinding`, if the controller namespace is one of
+  the watched namespaces.
+* A leader-election `Role` and `RoleBinding` (Leases and Events), if leader
+  election is enabled and its effective namespace is the controller namespace.
+
+The chart does not create RBAC in any other namespace. For each watched
+namespace other than the controller namespace, and for a leader-election
+namespace set elsewhere through `controller.leaderElectionNamespace`, the
+install NOTES print the `Role` and `RoleBinding` YAML to apply. The controller
+waits for its informer caches in every watched namespace to sync before it
+starts leader election, so it reconciles nothing, in any namespace, until every
+watched namespace has that RBAC.
+
+`go generate` derives the Role rules from the controller-gen `ClusterRole`
+output. `dev/tools/generate-namespaced-rbac` splits those rules into the
+`helm/files/*.namespaced.generated.yaml` (workload) and
+`helm/files/*.le.generated.yaml` (leader election) files, using the
+classification in `dev/tools/shared/rbac_scopes.py`.
 
 ### Single-namespace mode
 
@@ -128,7 +143,7 @@ controller ServiceAccount.
 
 When `--leader-election-namespace` is not set and the controller is running in-cluster, controller-runtime resolves the lease namespace from the pod's own service-account namespace (typically `agent-sandbox-system`). When running out-of-cluster you must set `--leader-election-namespace` explicitly.
 
-By default, the Helm chart injects `--leader-election-namespace=<release-namespace>` in namespaced mode. Advanced users must create the required leader-election Role and RoleBinding in that namespace, or in the namespace selected by `controller.leaderElectionNamespace`.
+By default, the Helm chart injects `--leader-election-namespace=<release-namespace>` in namespaced mode and creates the leader-election Role and RoleBinding there. If `controller.leaderElectionNamespace` selects a different namespace, apply the leader-election RBAC that the install NOTES print.
 
 ### Multi-namespace mode
 

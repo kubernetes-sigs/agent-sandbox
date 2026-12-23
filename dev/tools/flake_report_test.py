@@ -41,6 +41,16 @@ def artifacts(**files):
     return data.get
 
 
+def failed_fetch(status):
+    # Prow records a working directory before the command in clone-records.json.
+    return {"failed": True, "commands": [{
+        "command": "PWD=/src  git fetch --filter=blob:none origin --tags --prune",
+        "output": "fatal: unable to access 'https://github.com/org/repo.git/': "
+                  f"The requested URL returned error: {status}\n",
+        "error": "exit status 128",
+    }]}
+
+
 class ClassifyRedRunTest(unittest.TestCase):
     def test_aborted_run_is_not_a_failure(self):
         cls = flake_report.classify_red_run(
@@ -113,6 +123,33 @@ class ClassifyRedRunTest(unittest.TestCase):
         cls = flake_report.classify_red_run(
             False, False, artifacts(finished={"result": "FAILURE"}))
         self.assertEqual(cls, "infra")
+
+    def test_fetch_server_error_is_separate_from_a_merge_conflict(self):
+        for status in (502, 503, 504):
+            with self.subTest(status=status):
+                fetch = artifacts(clone_records=[failed_fetch(status)])
+                self.assertEqual(flake_report.classify_red_run(False, False, fetch),
+                                 "clone_fetch_failure")
+
+    def test_only_a_failed_fetch_with_a_server_error_qualifies(self):
+        other = failed_fetch(503)
+        other["commands"][-1]["command"] = "git fetch-pack origin"
+        recovered = failed_fetch(503)
+        recovered["commands"].append({"command": "git checkout main",
+                                      "error": "unknown revision"})
+        for record in (failed_fetch(404), other, recovered):
+            with self.subTest(record=record):
+                fetch = artifacts(clone_records=[record])
+                self.assertEqual(flake_report.classify_red_run(False, False, fetch),
+                                 "infra")
+
+    def test_fetch_server_error_does_not_mask_another_clone_failure(self):
+        conflict = {"failed": True, "commands": [{"output": "Automatic merge failed"}]}
+        for other, expected in ((failed_fetch(404), "infra"), (conflict, "clone_failure")):
+            with self.subTest(expected=expected):
+                fetch = artifacts(clone_records=[failed_fetch(503), other])
+                self.assertEqual(flake_report.classify_red_run(False, False, fetch),
+                                 expected)
 
     def test_no_junit_clean_clone_is_infra(self):
         cls = flake_report.classify_red_run(
@@ -604,6 +641,25 @@ class AnalyzeTabTest(unittest.TestCase):
         self.assertIn("pre-test PR breakage", report)
         self.assertIn("were aborted", report)
         self.assertIn("1 of 5 red runs", report)
+
+    def test_fetch_outage_does_not_file_an_infra_issue_or_suggest_rebasing(self):
+        # Replace the only infra failure with a failed fetch, and the stale
+        # PR with a canceled run so there is no reason to suggest a rebase.
+        replacement = {
+            "b1": {"finished.json": {"result": "ABORTED"}},
+            "b3": {"clone-records.json": [failed_fetch(503)]},
+        }
+        with mock.patch.dict(self.ARTIFACTS, replacement):
+            _, _, infra = self.analyze()
+        self.assertEqual(infra["infra_runs"], 0)
+        self.assertEqual(infra["last_failure_ts"], 0)
+        self.assertEqual(infra["clone_fetch_failures"], 1)
+        report = flake_report.render_report("dash", [], [], [infra], 6)
+        self.assertIn("1 red run(s) failed during git fetch", report)
+        self.assertNotIn("rebase needed", report)
+        with mock.patch.object(flake_report, "list_issues", return_value=[]):
+            self.assertEqual(flake_report.update_issues("org/repo", [], [infra],
+                                                       dry_run=True), [])
 
 
 class ShouldSkipForClosedTest(unittest.TestCase):

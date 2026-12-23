@@ -56,6 +56,12 @@ PYTHON_TEST_SUITES = [
         "dir": os.path.join("dev", "ci", "presubmits", "shared"),
     },
     {
+        "name": "dev-ci-shared",
+        # Unit tests for the runner that the kind-based CI jobs share.
+        # Standard library only, runner installs pytest.
+        "dir": os.path.join("dev", "ci", "shared"),
+    },
+    {
         "name": "harbor-terminal-bench",
         # scripts/report.py and its test use the standard library only.
         "dir": os.path.join("examples", "harbor-terminal-bench"),

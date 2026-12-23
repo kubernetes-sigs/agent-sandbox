@@ -458,7 +458,7 @@ def test_source_paths(name):
 
     TestGrid reports every pytest test as "pytest.<name>" with no suite, and
     dev/tools/test-unit runs pytest suites from the Python SDK, the
-    integrations, the examples, three dev tooling directories and the
+    integrations, the examples, four dev tooling directories and the
     gke-swap benchmark, so a pytest name has to match all of those roots.
     Otherwise a PR that adds a
     failing test to an integration is reported as main-wide breakage. The
@@ -469,7 +469,9 @@ def test_source_paths(name):
     if name.startswith("pytest."):
         return ["test/e2e/clients/python/", "clients/python/",
                 "clients/integrations/", "examples/",
-                "dev/tools/", "dev/ci/presubmits/shared/",
+                "dev/tools/", "dev/ci/shared/", "dev/ci/presubmits/shared/",
+                # dev/ci/shared/test_runner.py loads this job.
+                "dev/ci/presubmits/test-e2e-gemini-cu-sandbox",
                 "dev/load-test/test-recipes/",
                 "test/benchmarks/gke-swap/"]
     if re.match(r"(.*?\.test\.ts)", name):

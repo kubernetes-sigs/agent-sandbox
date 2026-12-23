@@ -44,6 +44,10 @@ ROUTER_PLACEHOLDER_IMAGE = "registry.k8s.io/agent-sandbox/sandbox-router-go:late
 
 
 class GeminiCUSandboxTestRunner(TestRunner):
+    # The sandbox container gets the real GEMINI_API_KEY as an environment
+    # variable, so the exported containerd log would publish the key.
+    export_logs_on_failure = False
+
     def __init__(self):
         super().__init__("gemini-cu-test", "e2e test for the gemini-cu-sandbox example")
 

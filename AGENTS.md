@@ -30,6 +30,7 @@ Guidance for AI coding agents working in this repository. Human contributors sho
 | [clients/k8s/](clients/k8s/) | **Generated** Kubernetes-style clientset, listers, informers (output of `dev/tools/client-gen-go.sh`). Do not hand-edit. |
 | [clients/go/](clients/go/) | Hand-written high-level Go SDK that wraps the `SandboxClaim` lifecycle and exposes Gateway / port-forward / direct connectivity. Editable. |
 | [clients/python/agentic-sandbox-client/](clients/python/agentic-sandbox-client/) | Hand-written Python SDK. Directory is named `agentic-sandbox-client` but the package publishes to PyPI as **`k8s-agent-sandbox`** — that's the name to import in docs and examples. |
+| [clients/python/agent-sandbox-rl/](clients/python/agent-sandbox-rl/) | Hand-written Python extension to the SDK for reinforcement learning (RL) and batch evaluation runs. Distribution `k8s-agent-sandbox-rl`, importable package `agent_sandbox_rl`. It depends on `k8s-agent-sandbox` and is not published to PyPI yet. |
 | [clients/typescript/agentic-sandbox-client/](clients/typescript/agentic-sandbox-client/) | Hand-written TypeScript SDK (`Node >= 22`, ESM, `vitest`, Biome). |
 | [clients/integrations/](clients/integrations/) | Ecosystem adapters (`mcp-server`, `deepagents`, `gymnasium`, `nemo-gym`, `openhands`). |
 | [examples/](examples/) | Runnable sample manifests and demo apps. |
@@ -77,6 +78,7 @@ The Hugo site at [site/](site/) mounts these repo paths into `assets/additional/
 - [packages/sandboxd/USER_GUIDE.md](packages/sandboxd/USER_GUIDE.md) → `/docs/api/runtime/`
 - [clients/go/README.md](clients/go/README.md) → `/docs/go-client/`
 - [clients/python/agentic-sandbox-client/README.md](clients/python/agentic-sandbox-client/README.md) → `/docs/python-client/`
+- [clients/python/agent-sandbox-rl/README.md](clients/python/agent-sandbox-rl/README.md) → `/docs/use-cases/examples/agent-sandbox-rl/`
 - [clients/typescript/agentic-sandbox-client/README.md](clients/typescript/agentic-sandbox-client/README.md) → `/docs/typescript-client/`
 - [clients/integrations/nemo-gym/README.md](clients/integrations/nemo-gym/README.md) → `/docs/use-cases/examples/nemo-gym/` (the only `clients/integrations/` README currently mounted in [site/hugo.yaml](site/hugo.yaml))
 - Many `examples/*/README.md` files → pages under `/docs/use-cases/examples/`, `/docs/runtime-templates/`, and `/docs/getting_started/`

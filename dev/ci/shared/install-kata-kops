@@ -15,10 +15,8 @@
 
 # Install Kata Containers on a kOps GCE cluster with nested virtualization.
 #
-# kOps does not natively support GCE nested virtualization (see
-# https://github.com/kubernetes/kops/issues/13671), so this script
-# enables it on worker instances post-creation, then installs kata via
-# the official helm chart.
+# Enable nested virtualization on the worker instance group before
+# applying the cluster configuration.
 #
 # Reusable by any CI job that needs kata on kOps/GCE.
 #
@@ -70,86 +68,7 @@ echo "  project:       ${PROJECT}"
 echo "  runtime-class: ${RUNTIME_CLASS}"
 echo "  shims:         ${SHIMS}"
 
-# ─── Step 1: Enable nested virtualization on worker nodes ────────────────────
-# kOps creates GCE managed instance groups but does not expose the
-# advancedMachineFeatures.enableNestedVirtualization field. We enable it
-# per-instance after kOps creates the cluster, restarting each worker.
-
-echo ""
-echo "=== Enabling nested virtualization on worker nodes ==="
-
-WORK_TMPDIR="$(mktemp -d)"
-cleanup() { rm -rf "${WORK_TMPDIR}"; }
-trap cleanup EXIT
-
-# kOps on GCE creates managed instance groups with predictable names.
-# Worker nodes are in the "a-nodes-<zone>-<cluster>" MIG.
-WORKER_MIG="a-nodes-${ZONE}-${CLUSTER_NAME}"
-WORKER_INSTANCES=$(gcloud compute instance-groups managed list-instances "${WORKER_MIG}" \
-  --zone="${ZONE}" --project="${PROJECT}" \
-  --format="value(instance.basename())" 2>/dev/null || true)
-
-# Fallback: name-based filter if the MIG name doesn't match
-if [[ -z "${WORKER_INSTANCES}" ]]; then
-  echo "MIG '${WORKER_MIG}' not found, falling back to name filter..."
-  WORKER_INSTANCES=$(gcloud compute instances list \
-    --filter="name ~ 'nodes.*${CLUSTER_NAME}' AND zone:${ZONE}" \
-    --format="value(name)" \
-    --project="${PROJECT}" 2>/dev/null || true)
-fi
-
-if [[ -z "${WORKER_INSTANCES}" ]]; then
-  echo "ERROR: no worker instances found for kOps instance group 'nodes-${ZONE}'" >&2
-  exit 1
-fi
-
-echo "Found worker instances:"
-echo "${WORKER_INSTANCES}" | sed 's/^/  /'
-
-for instance in ${WORKER_INSTANCES}; do
-  config_file="${WORK_TMPDIR}/${instance}.yaml"
-  echo "Enabling nested virt on ${instance}..."
-
-  gcloud compute instances export "${instance}" \
-    --destination="${config_file}" \
-    --zone="${ZONE}" \
-    --project="${PROJECT}"
-
-  # Inject advancedMachineFeatures if not already present
-  if ! grep -q "enableNestedVirtualization: true" "${config_file}"; then
-    if grep -q "advancedMachineFeatures:" "${config_file}"; then
-      sed -i '/advancedMachineFeatures:/a\  enableNestedVirtualization: true' "${config_file}"
-    else
-      echo -e "\nadvancedMachineFeatures:\n  enableNestedVirtualization: true" >> "${config_file}"
-    fi
-  else
-    echo "  already enabled, skipping"
-    continue
-  fi
-
-  gcloud compute instances update-from-file "${instance}" \
-    --source="${config_file}" \
-    --zone="${ZONE}" \
-    --project="${PROJECT}" \
-    --most-disruptive-allowed-action=RESTART
-done
-
-# Two-phase wait: after gcloud restarts instances, the kubelet may still
-# report Ready for a few seconds before the node controller marks it
-# NotReady. Waiting only for Ready can pass before the reboot takes effect.
-echo "Waiting for worker nodes to go NotReady (reboot in progress)..."
-for i in $(seq 1 30); do
-  not_ready=$(kubectl get nodes --no-headers 2>/dev/null \
-    | grep -c "NotReady" || true)
-  if [[ "${not_ready}" -gt 0 ]]; then
-    echo "  ${not_ready} node(s) NotReady — reboot detected"
-    break
-  fi
-  sleep 2
-done
-
-echo "Waiting for all nodes to be Ready after restart..."
-kubectl wait --for=condition=Ready node --all --timeout=300s
+# ─── Step 1: Verify KVM on a worker node ──────────────────────────────────────
 
 # Verify /dev/kvm is available via a privileged pod (avoids SSH key
 # requirements; more reliable in CI than gcloud compute ssh).

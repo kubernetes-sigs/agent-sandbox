@@ -2445,11 +2445,13 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 					continue
 				}
 
-				if retainedForSandbox && !isAdoptablePool {
-					// Use a retained PVC without taking ownership of it. This Sandbox
-					// may show Delete only because a CRD downgrade dropped its Retain
-					// setting. Labeling the PVC adoptable opts in to adoption.
-					logger.V(4).Info("Using retained PVC without adopting it; label it adoptable to let this Sandbox take ownership",
+				// A downgrade to a controller without PVC retention support drops
+				// the whole policy. Only an explicit Delete, or the adoptable label,
+				// lets a Sandbox take ownership of a PVC retained for it.
+				explicitDelete := sandbox.Spec.PersistentVolumeClaimRetentionPolicy != nil &&
+					sandbox.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyDelete
+				if retainedForSandbox && !isAdoptablePool && !explicitDelete {
+					logger.V(4).Info("Using retained PVC without adopting it; set whenDeleted to Delete or label the PVC adoptable to let this Sandbox take ownership",
 						"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name, "AdoptableLabel", sandboxv1beta1.SandboxAdoptableLabel)
 					continue
 				}

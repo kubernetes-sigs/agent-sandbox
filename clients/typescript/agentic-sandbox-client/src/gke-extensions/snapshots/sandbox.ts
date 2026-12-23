@@ -189,8 +189,12 @@ export class SandboxWithSnapshotSupport {
     return this.core.closeLocal();
   }
 
+  /**
+   * Like {@link close}, but leaves a caller-named claim in the cluster, as
+   * disposing the core handle does. Its triggers are still cleaned up.
+   */
   async [Symbol.asyncDispose](): Promise<void> {
-    await this.close();
+    await this.release(() => this.core[Symbol.asyncDispose]());
   }
 
   /**
@@ -459,7 +463,12 @@ export class SandboxWithSnapshotSupport {
    * Deletes the manual triggers this handle created, then deletes the claim
    * through the core SDK. Cleanup failures are logged, not thrown.
    */
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    return this.release(() => this.core.close());
+  }
+
+  /** Cleans up this handle's triggers, then releases the core handle. */
+  private async release(releaseCore: () => Promise<void>): Promise<void> {
     this.released = true;
     this.releaseController.abort(
       new SandboxClosedError("Sandbox handle is closed."),
@@ -479,7 +488,7 @@ export class SandboxWithSnapshotSupport {
       this.logger.error(`Manual trigger cleanup failed before close: ${err}`);
     }
     try {
-      await this.core.close();
+      await releaseCore();
     } finally {
       // Reattachment may reopen the engine only once the teardown settled.
       this.engine.completeTeardown();

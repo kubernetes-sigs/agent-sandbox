@@ -1106,8 +1106,11 @@ func (r *SandboxReconciler) recordSandboxCreationMetrics(ctx context.Context, sa
 	}
 
 	templateName := "__unknown__"
-	if tmpl, ok := sandbox.Annotations[sandboxv1beta1.SandboxTemplateRefAnnotation]; ok && tmpl != "" {
-		templateName = tmpl
+	// On direct Sandboxes this annotation is user input, not a template name.
+	if asmetrics.SandboxOwnedByLabel(sandbox) != asmetrics.OwnedByNone {
+		if tmpl, ok := sandbox.Annotations[sandboxv1beta1.SandboxTemplateRefAnnotation]; ok && tmpl != "" {
+			templateName = tmpl
+		}
 	}
 
 	logger.V(1).Info("Sandbox reached Ready state", "sandbox", sandbox.Name, "launchType", launchType)

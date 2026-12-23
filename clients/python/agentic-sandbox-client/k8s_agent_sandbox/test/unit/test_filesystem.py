@@ -1129,6 +1129,7 @@ class TestAsyncFilesystemStreamingRead(unittest.IsolatedAsyncioTestCase):
     @patch("k8s_agent_sandbox.async_sandbox_client.AsyncK8sHelper")
     async def test_client_limit_survives_reattach(self, helper_class):
         helper = helper_class.return_value = AsyncMock()
+        helper.get_sandbox_claim.return_value = {"metadata": {}}
         helper.resolve_sandbox_name.return_value = "sandbox"
         helper.get_sandbox.return_value = {"metadata": {}}
         client = AsyncSandboxClient(

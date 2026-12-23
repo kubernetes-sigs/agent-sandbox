@@ -211,6 +211,25 @@ func (m *Metrics) Middleware(next http.Handler) http.Handler {
 			r.Body = reqBodyCounter
 		}
 
+		// ReverseProxy aborts incomplete streams with ErrAbortHandler. Record the
+		// bytes that moved in a defer, but count the request only on return so a
+		// broken stream is not counted under the status already sent.
+		defer func() {
+			ns := SandboxNamespaceFromContext(ctx)
+
+			// Record client byte-transfer metrics. The request-body counter
+			// is nil when the inbound request had no body (e.g. GET); in that
+			// case there's nothing to observe for the rx / size metrics.
+			if reqBodyCounter != nil {
+				rxBytes := float64(reqBodyCounter.bytes.Load())
+				m.ClientRxBytesTotal.WithLabelValues(ns).Add(rxBytes)
+				m.RequestSizeBytes.WithLabelValues(ns).Observe(rxBytes)
+			}
+			txBytes := float64(ww.bytesWritten)
+			m.ClientTxBytesTotal.WithLabelValues(ns).Add(txBytes)
+			m.ResponseSizeBytes.WithLabelValues(ns).Observe(txBytes)
+		}()
+
 		start := time.Now()
 		next.ServeHTTP(ww, r.WithContext(ctx))
 		dur := time.Since(start).Seconds()
@@ -222,18 +241,6 @@ func (m *Metrics) Middleware(next http.Handler) http.Handler {
 		code := strconv.Itoa(ww.status)
 		m.RequestsTotal.WithLabelValues(r.Method, code, ns).Inc()
 		m.RequestDurationSeconds.WithLabelValues(r.Method, code, ns).Observe(dur)
-
-		// Record client byte-transfer metrics. The request-body counter
-		// is nil when the inbound request had no body (e.g. GET); in that
-		// case there's nothing to observe for the rx / size metrics.
-		if reqBodyCounter != nil {
-			rxBytes := float64(reqBodyCounter.bytes.Load())
-			m.ClientRxBytesTotal.WithLabelValues(ns).Add(rxBytes)
-			m.RequestSizeBytes.WithLabelValues(ns).Observe(rxBytes)
-		}
-		txBytes := float64(ww.bytesWritten)
-		m.ClientTxBytesTotal.WithLabelValues(ns).Add(txBytes)
-		m.ResponseSizeBytes.WithLabelValues(ns).Observe(txBytes)
 	})
 }
 

@@ -81,6 +81,68 @@ func TestExecuteWithLimitsOutputBoundaries(t *testing.T) {
 	}
 }
 
+func TestExecuteWithLimitsOutputRetention(t *testing.T) {
+	client := newProcessClient(t, t.TempDir())
+	for _, tc := range []struct {
+		name      string
+		retention processv1.OutputRetention
+		want      string
+	}{
+		{"unspecified keeps head", processv1.OutputRetention_OUTPUT_RETENTION_UNSPECIFIED, "1\n2\n3\n4\n"},
+		{"head", processv1.OutputRetention_OUTPUT_RETENTION_HEAD, "1\n2\n3\n4\n"},
+		{"tail", processv1.OutputRetention_OUTPUT_RETENTION_TAIL, "9\n50000\n"},
+		{"head and tail", processv1.OutputRetention_OUTPUT_RETENTION_HEAD_AND_TAIL, "1\n2\n000\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := client.ExecuteWithLimits(testCtx(t), &processv1.ExecuteWithLimitsRequest{
+				Config:           &processv1.ProcessConfig{Command: []string{"seq", "1", "50000"}},
+				StdoutLimitBytes: proto.Uint64(8), OutputRetention: tc.retention,
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(resp.GetStdout()))
+			require.True(t, resp.GetStdoutTruncated())
+			applied := tc.retention
+			if applied == processv1.OutputRetention_OUTPUT_RETENTION_UNSPECIFIED {
+				applied = processv1.OutputRetention_OUTPUT_RETENTION_HEAD
+			}
+			require.Equal(t, applied, resp.GetOutputRetention())
+		})
+	}
+}
+
+func TestExecuteWithLimitsUnknownRetention(t *testing.T) {
+	client := newProcessClient(t, t.TempDir())
+	_, err := client.ExecuteWithLimits(testCtx(t), &processv1.ExecuteWithLimitsRequest{
+		Config:          &processv1.ProcessConfig{Command: []string{"true"}},
+		OutputRetention: processv1.OutputRetention(99),
+	})
+	require.Equal(t, codes.InvalidArgument, status.Code(err))
+}
+
+func TestExecutionStreamRetentionAcrossWrites(t *testing.T) {
+	for _, tc := range []struct {
+		retention processv1.OutputRetention
+		want      string
+		truncated bool
+	}{
+		{processv1.OutputRetention_OUTPUT_RETENTION_HEAD, "abcde", true},
+		{processv1.OutputRetention_OUTPUT_RETENTION_TAIL, "stuvw", true},
+		{processv1.OutputRetention_OUTPUT_RETENTION_HEAD_AND_TAIL, "abcvw", true},
+	} {
+		t.Run(tc.retention.String(), func(t *testing.T) {
+			b, err := newExecutionStream(5, tc.retention)
+			require.NoError(t, err)
+			defer b.close()
+			for _, chunk := range []string{"ab", "cdefg", "h", "ijklmnopqr", "stu", "vw"} {
+				_, err := b.Write([]byte(chunk))
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, string(b.retained()))
+			require.Equal(t, tc.truncated, b.truncated)
+		})
+	}
+}
+
 func TestExecuteWithLimitsDrainsOutput(t *testing.T) {
 	client := newProcessClient(t, t.TempDir())
 	resp, err := client.ExecuteWithLimits(testCtx(t), &processv1.ExecuteWithLimitsRequest{

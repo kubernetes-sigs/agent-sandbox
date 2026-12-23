@@ -12,7 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
-from datetime import timedelta
 from typing import Any, cast
 
 """Non-blocking command execution for legacy and sandboxd runtimes."""
@@ -21,10 +20,14 @@ from k8s_agent_sandbox.async_connector import AsyncSandboxConnector
 from k8s_agent_sandbox.commands._process_handle import AsyncProcessHandle
 from k8s_agent_sandbox.commands.command_executor import (
     _COMMAND_TIMEOUT_MARGIN_SECONDS,
+    StdoutRetention,
     _check_process_options,
+    _check_stdout_limit,
     _execute_request,
     _extract_executable,
+    _falls_back_to_execute,
     _limited_execution_result,
+    _limits_request,
     _process_config,
 )
 from k8s_agent_sandbox.models import ExecutionResult, PtySize
@@ -50,6 +53,8 @@ class AsyncCommandExecutor:
         *,
         env: dict[str, str] | None = None,
         cwd: str | None = None,
+        stdout_limit_bytes: int | None = None,
+        stdout_retention: StdoutRetention = "head",
     ) -> ExecutionResult:
         """Run a shell command and return its output and exit code.
 
@@ -75,9 +80,21 @@ class AsyncCommandExecutor:
             cwd: Working directory for the command, confined to the sandbox
                 root. Only the sandboxd runtime supports it; the legacy
                 runtime raises NotImplementedError.
+            stdout_limit_bytes: Optional cap on the stdout bytes returned.
+                ``stdout_retention`` picks which bytes are kept, and
+                ``stdout_truncated`` is set when output was dropped. Only
+                sandboxd versions with ExecuteWithLimits support it; the legacy
+                runtime and older sandboxd versions raise NotImplementedError.
+            stdout_retention: Which stdout bytes to keep past the limit: the
+                first (``"head"``), the last (``"tail"``), or half of each end
+                (``"head_and_tail"``). sandboxd applies the same retention to
+                stderr under its deployment stderr cap. Needs
+                ``stdout_limit_bytes``. Older sandboxd versions raise
+                NotImplementedError for the last two, after the command ran.
         """
         sandboxd = self.connector.is_sandboxd()
         _check_process_options(env, cwd, sandboxd)
+        _check_stdout_limit(stdout_limit_bytes, stdout_retention, sandboxd)
         span = trace.get_current_span()
         if span.is_recording():
             executable = _extract_executable(command)
@@ -85,7 +102,13 @@ class AsyncCommandExecutor:
 
         if sandboxd:
             result = await self._run_sandboxd(
-                command, timeout, command_timeout, env=env, cwd=cwd
+                command,
+                timeout,
+                command_timeout,
+                env=env,
+                cwd=cwd,
+                stdout_limit_bytes=stdout_limit_bytes,
+                stdout_retention=stdout_retention,
             )
             if span.is_recording():
                 span.set_attribute("sandbox.exit_code", result.exit_code)
@@ -120,11 +143,14 @@ class AsyncCommandExecutor:
         command_timeout: float | None = None,
         env: dict[str, str] | None = None,
         cwd: str | None = None,
+        stdout_limit_bytes: int | None = None,
+        stdout_retention: StdoutRetention = "head",
     ) -> ExecutionResult:
         """Execute through sandboxd while preserving the shell-string API.
 
         With command_timeout, an exceeded limit is returned as a timed-out
-        ExecutionResult instead of raising.
+        ExecutionResult instead of raising. With stdout_limit_bytes, output
+        past the limit is dropped and flagged on the result.
         """
         try:
             import grpc
@@ -143,30 +169,37 @@ class AsyncCommandExecutor:
         stub = process_pb2_grpc.ProcessServiceStub(channel)
         config = _process_config(process_pb2, command, env, cwd)
         try:
-            if command_timeout is not None:
+            if command_timeout is not None or stdout_limit_bytes is not None:
                 try:
                     response = await stub.ExecuteWithLimits(
-                        process_pb2.ExecuteWithLimitsRequest(
-                            config=config,
-                            time_limit=timedelta(seconds=command_timeout),
+                        _limits_request(
+                            process_pb2,
+                            config,
+                            command_timeout,
+                            stdout_limit_bytes,
+                            stdout_retention,
                         ),
-                        timeout=command_timeout + _COMMAND_TIMEOUT_MARGIN_SECONDS,
+                        timeout=(
+                            timeout
+                            if command_timeout is None
+                            else command_timeout + _COMMAND_TIMEOUT_MARGIN_SECONDS
+                        ),
                     )
                     return _limited_execution_result(
-                        process_pb2, response, command_timeout
+                        process_pb2,
+                        response,
+                        command_timeout,
+                        stdout_limited=stdout_limit_bytes is not None,
+                        stdout_retention=stdout_retention,
                     )
                 except grpc.RpcError as e:
-                    # sandboxd rejects these before running the command: older
-                    # versions lack the RPC, and a limit above the deployment
-                    # maximum is invalid. Execute then runs it as before this
-                    # RPC existed, without its output on timeout.
                     rpc_error = cast("grpc.aio.AioRpcError", e)
-                    if rpc_error.code() not in (
-                        grpc.StatusCode.UNIMPLEMENTED,
-                        grpc.StatusCode.INVALID_ARGUMENT,
+                    if not _falls_back_to_execute(
+                        grpc, rpc_error.code(), stdout_limit_bytes
                     ):
                         raise
-                timeout = command_timeout
+                if command_timeout is not None:
+                    timeout = command_timeout
             response = await stub.Execute(
                 process_pb2.ExecuteRequest(config=config), timeout=timeout
             )

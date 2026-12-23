@@ -67,6 +67,7 @@ async def test_call_execute_command_tool_with_default_args(
     mock_sandbox.commands.run.assert_called_once_with(
         "some command",
         timeout=60,
+        command_timeout=60,
     )
 
 @pytest.mark.anyio
@@ -109,6 +110,7 @@ async def test_call_execute_command_tool_with_non_default_args(
     mock_sandbox.commands.run.assert_called_once_with(
         "some command",
         timeout=20,
+        command_timeout=20,
     )
 
 
@@ -162,7 +164,7 @@ async def test_execute_command_bounds_output_by_default(mcp_client, mock_sandbox
     assert content["stderr_truncated"] is True
     assert content["exit_code"] == 7
     assert result.is_error is False
-    mock_sandbox.commands.run.assert_awaited_once_with("some command", timeout=60)
+    mock_sandbox.commands.run.assert_awaited_once_with("some command", timeout=60, command_timeout=60)
     _assert_output_excerpt(mock_sandbox.commands.run.return_value.stdout, content, "stdout", 15000)
     _assert_output_excerpt(mock_sandbox.commands.run.return_value.stderr, content, "stderr", 15000)
     # FastMCP also emits a text representation; it must not leak the full output.
@@ -237,7 +239,7 @@ async def test_execute_command_custom_output_budget(
     _assert_output_excerpt(stderr, content, "stderr", stderr_budget)
     assert content["exit_code"] == 0
     assert result.is_error is False
-    mock_sandbox.commands.run.assert_awaited_once_with("some command", timeout=20)
+    mock_sandbox.commands.run.assert_awaited_once_with("some command", timeout=20, command_timeout=20)
 
 
 @pytest.mark.anyio
@@ -279,7 +281,7 @@ async def test_execute_command_preserves_sdk_failure(mcp_client, mock_sandbox):
             },
         )
 
-    mock_sandbox.commands.run.assert_awaited_once_with("some command", timeout=60)
+    mock_sandbox.commands.run.assert_awaited_once_with("some command", timeout=60, command_timeout=60)
 
 
 @pytest.mark.anyio

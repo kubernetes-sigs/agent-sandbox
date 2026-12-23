@@ -125,7 +125,7 @@ def test_env_step(mock_client, mock_sandbox):
 
     obs, reward, terminated, truncated, info = env.step("echo hello")
 
-    mock_sandbox.commands.run.assert_called_once_with("echo hello", timeout=60)
+    mock_sandbox.commands.run.assert_called_once_with("echo hello", timeout=60, command_timeout=60)
 
     assert obs == "test output"
     assert reward == 1.0

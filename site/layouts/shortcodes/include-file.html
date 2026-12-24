@@ -26,24 +26,29 @@
 {{- end -}}
 {{- $sourceDir := path.Dir $sourcePath -}}
 
-{{/* Rewrite images first so a normal link to the same file cannot change its src. */}}
-{{- range slice true false -}}
-  {{- $images := . -}}
-  {{- range findRESubmatch `(!\[[^\]\n]*)?\]\(([^[:space:]<>)]+)\)` $content -}}
-    {{- $imageLabel := index . 1 -}}
+{{- $htmlAttribute := `(?i)(<[a-z][a-z0-9:-]*(?:"[^"]*"|'[^']*'|[^"'<>\n])*?\s+%s\s*=\s*["'])([^[:space:]<>"']+)(["'])` -}}
+{{/* Rewrite Markdown images before links so their destinations stay raw URLs. */}}
+{{- range slice
+  (dict "pattern" `(!\[[^\]\n]*\]\()([^[:space:]<>)]+)(\))` "raw" true)
+  (dict "pattern" `(\]\()([^[:space:]<>)]+)(\))` "raw" false)
+  (dict "pattern" (printf $htmlAttribute "src") "raw" true)
+  (dict "pattern" (printf $htmlAttribute "href") "raw" false)
+-}}
+  {{- $raw := .raw -}}
+  {{- range findRESubmatch .pattern $content -}}
     {{- $target := index . 2 -}}
-    {{- if and (eq (ne $imageLabel "") $images) (not (findRE `^([a-zA-Z][a-zA-Z0-9+.-]*:|/|#)` $target)) -}}
+    {{- if not (findRE `^([a-zA-Z][a-zA-Z0-9+.-]*:|/|#)` $target) -}}
       {{- $linkPath := replaceRE `[?#].*$` "" $target -}}
       {{- $suffix := strings.TrimPrefix $linkPath $target -}}
       {{- $repoPath := path.Join $sourceDir $linkPath -}}
       {{- $kind := "blob" -}}
-      {{- if $images -}}
+      {{- if $raw -}}
         {{- $kind = "raw" -}}
       {{- else if strings.HasSuffix $linkPath "/" -}}
         {{- $kind = "tree" -}}
       {{- end -}}
       {{- $url := printf "https://github.com/kubernetes-sigs/agent-sandbox/%s/main/%s%s" $kind $repoPath $suffix -}}
-      {{- $content = replace $content (index . 0) (printf "%s](%s)" $imageLabel $url) -}}
+      {{- $content = replace $content (index . 0) (printf "%s%s%s" (index . 1) $url (index . 3)) -}}
     {{- end -}}
   {{- end -}}
 {{- end -}}

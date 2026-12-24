@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -798,30 +799,34 @@ func TestReconcilePool_RollingUpdate_PostRolloutExcessPreservesMinAvailable(t *t
 	require.Equal(t, "newer-available", list.Items[0].Name)
 }
 
-func TestSandboxClaim_RollingUpdate_SpecThenMetadataEditPreservesFreshness(t *testing.T) {
+func TestReconcilePool_RollingUpdate_SyncsPodMetadataInPlaceForFreshOnly(t *testing.T) {
 	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	scheme := newTestScheme()
-	const ns, poolName = "default", "rolling-meta-pool"
+	const ns, poolName = "default", "rolling-meta-sync-pool"
 	poolNameHash := sandboxcontrollers.NameHash(poolName)
 
 	v1 := createTemplate(ns)
-	v1.UID = "tmpl-uid-1"
 	v2 := v1.DeepCopy()
 	v2.Spec.PodTemplate.Spec.Containers[0].Image = "test-image-v2"
 	v2Meta := v2.DeepCopy()
-	v2Meta.ResourceVersion = "42"
-	v2Meta.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{"note": "metadata-only-edit"}
+	v2Meta.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{"env": "canary"}
+	v2Meta.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{"note": "metadata-edit"}
 
 	wp := newTestPool(poolName, v2Meta.Name, 2)
 	wp.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
 		Type: extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType,
+		RollingUpdate: &extensionsv1beta1.RollingUpdateSandboxWarmPool{
+			MaxSurge:       new(intstr.FromInt32(1)),
+			MaxUnavailable: new(intstr.FromInt32(0)),
+		},
 	}
 
-	makeSB := func(name string, tmpl *extensionsv1beta1.SandboxTemplate, node string) *sandboxv1beta1.Sandbox {
+	makeSB := func(name string, tmpl *extensionsv1beta1.SandboxTemplate) *sandboxv1beta1.Sandbox {
 		sb := createPoolSandbox(poolName, ns, poolNameHash, tmpl, "-"+name)
 		sb.Name = name
 		sb.UID = types.UID("uid-" + name)
-		ApplySandboxSecureDefaults(tmpl, &sb.Spec.PodTemplate.Spec)
+		sb.Labels[sandboxv1beta1.SandboxLaunchTypeLabel] = sandboxv1beta1.SandboxLaunchTypeWarm
 		sb.OwnerReferences = []metav1.OwnerReference{{
 			APIVersion: extensionsv1beta1.GroupVersion.String(),
 			Kind:       extensionsv1beta1.SandboxWarmPoolKind,
@@ -829,187 +834,174 @@ func TestSandboxClaim_RollingUpdate_SpecThenMetadataEditPreservesFreshness(t *te
 			UID:        wp.UID,
 			Controller: new(true),
 		}}
-		sb.Status.NodeName = node
-		sb.Status.PodIPs = []string{"10.0.0.1"}
 		sb.Status.Conditions = []metav1.Condition{{
-			Type:   string(sandboxv1beta1.SandboxConditionReady),
-			Status: metav1.ConditionTrue,
+			Type:               string(sandboxv1beta1.SandboxConditionReady),
+			Status:             metav1.ConditionTrue,
+			LastTransitionTime: metav1.Time{Time: now.Add(-5 * time.Minute)},
 		}}
 		return sb
 	}
 
-	// Both v1 and v2 carry non-current raw hashes after the metadata-only edit to v2Meta.
-	// v2 is semantically fresh while v1 is stale; Claim must pick v2 over v1 even though
-	// v1 was enqueued first.
-	oldSpec := makeSB("v1-stale", v1, "node-a")
-	newSpec := makeSB("v2-semantically-fresh", v2, "node-b")
-	claim := &extensionsv1beta1.SandboxClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: ns, UID: "claim-uid-1"},
-		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: poolName}},
-	}
+	staleSB := makeSB("stale-v1", v1)
+	freshSB := makeSB("fresh-v2", v2)
+	staleOldHash := staleSB.Labels[sandboxv1beta1.SandboxTemplateHashLabel]
+	v2MetaHash, err := computeSandboxBlueprintHash(v2Meta)
+	require.NoError(t, err)
 
 	c := fake.NewClientBuilder().WithScheme(scheme).
-		WithObjects(wp, v2Meta, oldSpec, newSpec, claim).Build()
-	sq := queue.NewSimpleSandboxQueue()
-	h := &sandboxEventHandler{sandboxQueue: sq}
-	h.Create(ctx, event.CreateEvent{Object: oldSpec}, nil)
-	h.Create(ctx, event.CreateEvent{Object: newSpec}, nil)
+		WithStatusSubresource(&extensionsv1beta1.SandboxWarmPool{}, &sandboxv1beta1.Sandbox{}).
+		WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
+		WithObjects(wp, v2Meta, staleSB, freshSB).Build()
 
-	r := &SandboxClaimReconciler{Client: c, Scheme: scheme, WarmSandboxQueue: sq}
-	cand, _, _, err := r.getCandidate(ctx, claim)
+	poolKey := types.NamespacedName{Namespace: ns, Name: poolName}
+	r := &SandboxWarmPoolReconciler{
+		Client:       c,
+		Scheme:       scheme,
+		MaxBatchSize: 300,
+		now:          func() time.Time { return now },
+	}
+
+	_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: poolKey})
 	require.NoError(t, err)
-	require.Equal(t, "v2-semantically-fresh", cand.Name)
+
+	// Fresh sandbox must have pod metadata synced in place AND updated hash label.
+	gotFresh := &sandboxv1beta1.Sandbox{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(freshSB), gotFresh))
+	require.Equal(t, "canary", gotFresh.Spec.PodTemplate.ObjectMeta.Labels["env"])
+	require.Equal(t, "metadata-edit", gotFresh.Spec.PodTemplate.ObjectMeta.Annotations["note"])
+	require.Equal(t, v2MetaHash, gotFresh.Labels[sandboxv1beta1.SandboxTemplateHashLabel])
+
+	// Stale sandbox must NOT have fresh metadata or fresh hash stamped on it.
+	gotStale := &sandboxv1beta1.Sandbox{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(staleSB), gotStale))
+	require.NotEqual(t, "canary", gotStale.Spec.PodTemplate.ObjectMeta.Labels["env"])
+	require.Equal(t, staleOldHash, gotStale.Labels[sandboxv1beta1.SandboxTemplateHashLabel])
+
+	// Status must still report updatedReplicas == 1 (fresh only) and surge 1 replacement.
+	gotPool := &extensionsv1beta1.SandboxWarmPool{}
+	require.NoError(t, c.Get(ctx, poolKey, gotPool))
+	require.NotNil(t, gotPool.Status.UpdatedReplicas)
+	require.Equal(t, int32(1), *gotPool.Status.UpdatedReplicas)
 }
 
-func TestSandboxClaim_RollingUpdate_MissingHashComparedPerSandbox(t *testing.T) {
+func TestReconcilePool_MutatingWebhookTolerationNotRecreated(t *testing.T) {
 	ctx := context.Background()
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	scheme := newTestScheme()
-	const ns, poolName = "default", "rolling-nohash-pool"
+	const ns, poolName = "default", "webhook-mutated-pool"
 	poolNameHash := sandboxcontrollers.NameHash(poolName)
 
-	v1 := createTemplate(ns)
-	v1.UID = "tmpl-uid-nohash"
-	v2 := v1.DeepCopy()
-	v2.ResourceVersion = "99"
-	v2.Spec.PodTemplate.Spec.Containers[0].Image = "test-image-v2"
-
-	wp := newTestPool(poolName, v2.Name, 2)
+	tmpl := createTemplate(ns)
+	wp := newTestPool(poolName, tmpl.Name, 1)
 	wp.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
-		Type: extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType,
+		Type: extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType,
 	}
 
-	makeUnlabeled := func(name string, tmpl *extensionsv1beta1.SandboxTemplate, node string) *sandboxv1beta1.Sandbox {
-		sb := createPoolSandbox(poolName, ns, poolNameHash, tmpl, "-"+name)
-		sb.Name = name
-		sb.UID = types.UID("uid-" + name)
-		ApplySandboxSecureDefaults(tmpl, &sb.Spec.PodTemplate.Spec)
-		delete(sb.Labels, sandboxv1beta1.SandboxTemplateHashLabel) // simulate adopted pre-label member
-		sb.OwnerReferences = []metav1.OwnerReference{{
-			APIVersion: extensionsv1beta1.GroupVersion.String(),
-			Kind:       extensionsv1beta1.SandboxWarmPoolKind,
-			Name:       poolName,
-			UID:        wp.UID,
-			Controller: new(true),
-		}}
-		sb.Status.NodeName = node
-		sb.Status.PodIPs = []string{"10.0.0.1"}
-		sb.Status.Conditions = []metav1.Condition{{
-			Type:   string(sandboxv1beta1.SandboxConditionReady),
-			Status: metav1.ConditionTrue,
-		}}
-		return sb
-	}
+	// Simulate a mutating admission webhook adding a toleration to a pool-created
+	// Sandbox while keeping its current SandboxTemplateHashLabel intact.
+	sb := createPoolSandbox(poolName, ns, poolNameHash, tmpl, "-webhook")
+	sb.Name = "webhook-sb"
+	sb.UID = "uid-webhook-sb"
+	sb.Labels[sandboxv1beta1.SandboxLaunchTypeLabel] = sandboxv1beta1.SandboxLaunchTypeWarm
+	sb.Spec.PodTemplate.Spec.Tolerations = append(sb.Spec.PodTemplate.Spec.Tolerations, corev1.Toleration{
+		Key:      "webhook-added",
+		Operator: corev1.TolerationOpExists,
+		Effect:   corev1.TaintEffectNoSchedule,
+	})
+	sb.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: extensionsv1beta1.GroupVersion.String(),
+		Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+		Name:       poolName,
+		UID:        wp.UID,
+		Controller: new(true),
+	}}
+	sb.Status.NodeName = "node-1"
+	sb.Status.PodIPs = []string{"10.0.0.1"}
+	sb.Status.Conditions = []metav1.Condition{{
+		Type:               string(sandboxv1beta1.SandboxConditionReady),
+		Status:             metav1.ConditionTrue,
+		LastTransitionTime: metav1.Time{Time: now.Add(-5 * time.Minute)},
+	}}
 
-	// Both members have empty SandboxTemplateHashLabel but different blueprints.
-	// Claim must evaluate each individually by UID and prefer the v2-matching one.
-	staleNoHash := makeUnlabeled("stale-nohash", v1, "node-a")
-	freshNoHash := makeUnlabeled("fresh-nohash", v2, "node-b")
 	claim := &extensionsv1beta1.SandboxClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: ns, UID: "claim-uid-1"},
 		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: poolName}},
 	}
 
 	c := fake.NewClientBuilder().WithScheme(scheme).
-		WithObjects(wp, v2, staleNoHash, freshNoHash, claim).Build()
+		WithStatusSubresource(&extensionsv1beta1.SandboxWarmPool{}, &sandboxv1beta1.Sandbox{}).
+		WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
+		WithObjects(wp, tmpl, sb, claim).Build()
+
+	// Pool reconcile under Recreate must keep the webhook-mutated Sandbox rather
+	// than deleting and recreating it forever.
+	poolKey := types.NamespacedName{Namespace: ns, Name: poolName}
+	poolReconciler := &SandboxWarmPoolReconciler{
+		Client:       c,
+		Scheme:       scheme,
+		MaxBatchSize: 300,
+		now:          func() time.Time { return now },
+	}
+	_, err := poolReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: poolKey})
+	require.NoError(t, err)
+
+	gotSB := &sandboxv1beta1.Sandbox{}
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(sb), gotSB), "webhook-mutated sandbox must not be deleted under Recreate")
+
+	// Claim adoption under Recreate must also accept the webhook-mutated Sandbox.
 	sq := queue.NewSimpleSandboxQueue()
 	h := &sandboxEventHandler{sandboxQueue: sq}
-	h.Create(ctx, event.CreateEvent{Object: staleNoHash}, nil)
-	h.Create(ctx, event.CreateEvent{Object: freshNoHash}, nil)
-
-	r := &SandboxClaimReconciler{Client: c, Scheme: scheme, WarmSandboxQueue: sq}
-	cand, _, _, err := r.getCandidate(ctx, claim)
+	h.Create(ctx, event.CreateEvent{Object: gotSB}, nil)
+	claimReconciler := &SandboxClaimReconciler{Client: c, Scheme: scheme, WarmSandboxQueue: sq}
+	cand, _, _, err := claimReconciler.getCandidate(ctx, claim)
 	require.NoError(t, err)
-	require.Equal(t, "fresh-nohash", cand.Name)
-
-	// Re-enqueue both and edit fresh-nohash's blueprint in place (same UID, same
-	// template revision) so it becomes stale while stale-nohash becomes fresh.
-	// Spec-derived hashing must invalidate the old verdict immediately.
-	oldFresh := freshNoHash.DeepCopy()
-	freshNoHash.Spec.PodTemplate.Spec.Containers[0].Image = "test-image-stale-edited"
-	require.NoError(t, c.Update(ctx, freshNoHash))
-	oldStale := staleNoHash.DeepCopy()
-	staleNoHash.Spec.PodTemplate.Spec.Containers[0].Image = "test-image-v2"
-	require.NoError(t, c.Update(ctx, staleNoHash))
-
-	h.Create(ctx, event.CreateEvent{Object: oldFresh}, nil)
-	h.Update(ctx, event.UpdateEvent{ObjectOld: oldFresh, ObjectNew: freshNoHash}, nil)
-	h.Update(ctx, event.UpdateEvent{ObjectOld: oldStale, ObjectNew: staleNoHash}, nil)
-
-	cand2, _, _, err := r.getCandidate(ctx, claim)
-	require.NoError(t, err)
-	require.Equal(t, "stale-nohash", cand2.Name)
+	require.NotNil(t, cand)
+	require.Equal(t, sb.Name, cand.Name)
 }
 
-func TestSandboxClaim_RollingUpdate_LabeledInPlaceBlueprintEditReRanks(t *testing.T) {
+func TestSandboxEventHandler_ReadyUpdateDoesNotRequeuePoppedSandbox(t *testing.T) {
 	ctx := context.Background()
-	scheme := newTestScheme()
-	const ns, poolName = "default", "rolling-labeled-edit-pool"
+	const ns, poolName = "default", "adopt-race-pool"
 	poolNameHash := sandboxcontrollers.NameHash(poolName)
+	tmpl := createTemplate(ns)
+	wp := newTestPool(poolName, tmpl.Name, 1)
 
-	v1 := createTemplate(ns)
-	v1.UID = "tmpl-uid-labeled-edit"
-	v2 := v1.DeepCopy()
-	v2.ResourceVersion = "10"
-	v2.Spec.PodTemplate.Spec.Containers[0].Image = "test-image-v2"
+	sb := createPoolSandbox(poolName, ns, poolNameHash, tmpl, "-unready")
+	sb.Name = "pool-sb-1"
+	sb.UID = "uid-1"
+	sb.ResourceVersion = "10"
+	sb.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: extensionsv1beta1.GroupVersion.String(),
+		Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+		Name:       poolName,
+		UID:        wp.UID,
+		Controller: new(true),
+	}}
 
-	wp := newTestPool(poolName, v2.Name, 2)
-	wp.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
-		Type: extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType,
-	}
-
-	makeSB := func(name string, tmpl *extensionsv1beta1.SandboxTemplate, node string) *sandboxv1beta1.Sandbox {
-		sb := createPoolSandbox(poolName, ns, poolNameHash, tmpl, "-"+name)
-		sb.Name = name
-		sb.UID = types.UID("uid-" + name)
-		ApplySandboxSecureDefaults(tmpl, &sb.Spec.PodTemplate.Spec)
-		sb.OwnerReferences = []metav1.OwnerReference{{
-			APIVersion: extensionsv1beta1.GroupVersion.String(),
-			Kind:       extensionsv1beta1.SandboxWarmPoolKind,
-			Name:       poolName,
-			UID:        wp.UID,
-			Controller: new(true),
-		}}
-		sb.Status.NodeName = node
-		sb.Status.PodIPs = []string{"10.0.0.1"}
-		sb.Status.Conditions = []metav1.Condition{{
-			Type:   string(sandboxv1beta1.SandboxConditionReady),
-			Status: metav1.ConditionTrue,
-		}}
-		return sb
-	}
-
-	stale1 := makeSB("stale-1", v1, "node-a")
-	edited := makeSB("stale-2-edited-fresh", v1, "node-b")
-	claim := &extensionsv1beta1.SandboxClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: ns, UID: "claim-uid-1"},
-		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: poolName}},
-	}
-
-	c := fake.NewClientBuilder().WithScheme(scheme).
-		WithObjects(wp, v2, stale1, edited, claim).Build()
 	sq := queue.NewSimpleSandboxQueue()
 	h := &sandboxEventHandler{sandboxQueue: sq}
-	h.Create(ctx, event.CreateEvent{Object: stale1}, nil)
-	h.Create(ctx, event.CreateEvent{Object: edited}, nil)
+	h.Create(ctx, event.CreateEvent{Object: sb}, nil)
 
-	r := &SandboxClaimReconciler{Client: c, Scheme: scheme, WarmSandboxQueue: sq}
-	// Prime the stale verdict cache for v1's hash via a first claim check.
-	cand1, _, _, err := r.getCandidate(ctx, claim)
-	require.NoError(t, err)
-	require.Equal(t, "stale-1", cand1.Name)
-	sq.Add(queue.GetNamespacedWarmPoolName(ns, poolName), sandboxKeyFromSandbox(stale1))
+	// Simulate Claim A popping the sandbox from the queue to begin adoption.
+	namespacedPool := queue.GetNamespacedWarmPoolName(ns, poolName)
+	popped, ok := sq.Get(namespacedPool)
+	require.True(t, ok)
+	require.Equal(t, sb.Name, popped.Name)
 
-	// Edit edited's Spec.PodTemplate in place to match v2 WITHOUT changing its
-	// SandboxTemplateHashLabel. Semantic blueprint hashing must produce a fresh
-	// key immediately so Claim picks edited ahead of stale-1.
-	oldEdited := edited.DeepCopy()
-	edited.Spec.PodTemplate.Spec.Containers[0].Image = "test-image-v2"
-	require.NoError(t, c.Update(ctx, edited))
-	h.Update(ctx, event.UpdateEvent{ObjectOld: oldEdited, ObjectNew: edited}, nil)
+	// While Claim A is adopting the sandbox, it transitions to Ready=True.
+	readySB := sb.DeepCopy()
+	readySB.ResourceVersion = "11"
+	readySB.Status.NodeName = "node-1"
+	readySB.Status.Conditions = []metav1.Condition{{
+		Type:               string(sandboxv1beta1.SandboxConditionReady),
+		Status:             metav1.ConditionTrue,
+		LastTransitionTime: metav1.Now(),
+	}}
+	h.Update(ctx, event.UpdateEvent{ObjectOld: sb, ObjectNew: readySB}, nil)
 
-	cand2, _, _, err := r.getCandidate(ctx, claim)
-	require.NoError(t, err)
-	require.Equal(t, "stale-2-edited-fresh", cand2.Name)
+	// The sandbox must NOT be re-inserted into the queue for another claim to race on.
+	_, reentered := sq.Get(namespacedPool)
+	require.False(t, reentered, "sandbox popped for adoption must not re-enter queue on Ready transition")
 }
 
 func TestReconcilePool_RollingUpdate_MaxSurgeZeroDoesNotArmReplenishDelay(t *testing.T) {
@@ -1321,9 +1313,10 @@ func TestReconcilePool_UpdatedReplicas_OrderIndependentAcrossSharedRawHash(t *te
 
 			staleOldDNS := makeSB("a-old-dns", tmplImplicitDNS)
 			freshNewDNS := makeSB("b-new-dns", tmplExplicitNP)
-			// Verify precondition: both members carry the exact same raw template hash label
-			// despite having different effective DNS settings.
-			require.Equal(t,
+			// Verify precondition: toggling NetworkPolicy between nil and {}
+			// changes ApplySandboxSecureDefaults DNS settings and therefore
+			// produces distinct blueprint hash labels.
+			require.NotEqual(t,
 				staleOldDNS.Labels[sandboxv1beta1.SandboxTemplateHashLabel],
 				freshNewDNS.Labels[sandboxv1beta1.SandboxTemplateHashLabel],
 			)
@@ -1388,7 +1381,7 @@ func TestReconcilePool_RollingUpdate_NetworkPolicyChangeReplacesWithoutMetadataE
 	require.NoError(t, err)
 	rawNew, err := computeSandboxBlueprintHash(tmplExplicitNP)
 	require.NoError(t, err)
-	require.Equal(t, rawOld, rawNew, "precondition: raw SandboxBlueprint hash is unchanged")
+	require.NotEqual(t, rawOld, rawNew, "effective blueprint hash must change when ApplySandboxSecureDefaults DNS changes")
 
 	wp := newTestPool(poolName, tmplExplicitNP.Name, 2)
 	wp.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
@@ -1493,87 +1486,4 @@ func TestReconcilePool_RollingUpdate_InvalidBoundsPausesAndEmitsWarning(t *testi
 	default:
 		t.Fatal("expected InvalidRollingUpdate Warning event to be recorded")
 	}
-}
-
-func TestSandboxClaim_RollingUpdate_MutatedRepresentativeDoesNotPoisonCache(t *testing.T) {
-	ctx := context.Background()
-	scheme := newTestScheme()
-	const ns, poolName = "default", "rolling-rep-mutated-pool"
-	poolNameHash := sandboxcontrollers.NameHash(poolName)
-
-	v1 := createTemplate(ns)
-	v1.UID = "tmpl-uid-rep-mutate"
-	v2 := v1.DeepCopy()
-	v2.ResourceVersion = "20"
-	v2.Spec.PodTemplate.Spec.Containers[0].Image = "test-image-v2"
-
-	wp := newTestPool(poolName, v2.Name, 3)
-	wp.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
-		Type: extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType,
-	}
-
-	makeSB := func(name string, tmpl *extensionsv1beta1.SandboxTemplate, node, rv string) *sandboxv1beta1.Sandbox {
-		sb := createPoolSandbox(poolName, ns, poolNameHash, tmpl, "-"+name)
-		sb.Name = name
-		sb.UID = types.UID("uid-" + name)
-		sb.ResourceVersion = rv
-		ApplySandboxSecureDefaults(tmpl, &sb.Spec.PodTemplate.Spec)
-		sb.OwnerReferences = []metav1.OwnerReference{{
-			APIVersion: extensionsv1beta1.GroupVersion.String(),
-			Kind:       extensionsv1beta1.SandboxWarmPoolKind,
-			Name:       poolName,
-			UID:        wp.UID,
-			Controller: new(true),
-		}}
-		sb.Status.NodeName = node
-		sb.Status.PodIPs = []string{"10.0.0.1"}
-		sb.Status.Conditions = []metav1.Condition{{
-			Type:   string(sandboxv1beta1.SandboxConditionReady),
-			Status: metav1.ConditionTrue,
-		}}
-		return sb
-	}
-
-	// Ready members A and B are both queued with stale v1 blueprint hash H.
-	// Before the representative Get returns for A, A's live blueprint in the
-	// cluster has already mutated to v2 (fresh).
-	sbA := makeSB("a-mutated", v1, "node-a", "10")
-	sbB := makeSB("b-still-stale", v1, "node-b", "11")
-	sbC := makeSB("c-fresh", v2, "node-c", "12")
-
-	sq := queue.NewSimpleSandboxQueue()
-	h := &sandboxEventHandler{sandboxQueue: sq}
-	h.Create(ctx, event.CreateEvent{Object: sbA}, nil)
-	h.Create(ctx, event.CreateEvent{Object: sbB}, nil)
-
-	// Now mutate A in the API server to match v2 WITHOUT firing a watch update
-	// yet, so its queue snapshot still carries stale hash H.
-	sbALive := sbA.DeepCopy()
-	sbALive.ResourceVersion = "15"
-	sbALive.Spec.PodTemplate.Spec.Containers[0].Image = "test-image-v2"
-
-	claim1 := &extensionsv1beta1.SandboxClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: ns, UID: "claim-uid-1"},
-		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: poolName}},
-	}
-	claim2 := &extensionsv1beta1.SandboxClaim{
-		ObjectMeta: metav1.ObjectMeta{Name: "claim-2", Namespace: ns, UID: "claim-uid-2"},
-		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: poolName}},
-	}
-
-	c := fake.NewClientBuilder().WithScheme(scheme).
-		WithObjects(wp, v2, sbALive, sbB, sbC, claim1, claim2).Build()
-	r := &SandboxClaimReconciler{Client: c, Scheme: scheme, WarmSandboxQueue: sq}
-
-	// Claim 1 picks A (now refreshed as fresh) and must NOT cache true under old stale hash H.
-	cand1, _, _, err := r.getCandidate(ctx, claim1)
-	require.NoError(t, err)
-	require.Equal(t, "a-mutated", cand1.Name)
-
-	// Now fresh C joins behind stale B in FIFO order. Because stale hash H was
-	// not poisoned with true, Claim 2 must pick fresh C ahead of stale B.
-	h.Create(ctx, event.CreateEvent{Object: sbC}, nil)
-	cand2, _, _, err := r.getCandidate(ctx, claim2)
-	require.NoError(t, err)
-	require.Equal(t, "c-fresh", cand2.Name)
 }

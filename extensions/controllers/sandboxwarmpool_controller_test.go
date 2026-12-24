@@ -92,8 +92,7 @@ func createPoolSandbox(poolName, namespace, poolNameHash string, template *exten
 			podTemplateJSON, _ := json.Marshal(template.Spec.PodTemplate)
 			podTemplateHash = sandboxcontrollers.NameHash(string(podTemplateJSON))
 
-			sandboxBlueprintJSON, _ := json.Marshal(template.Spec.SandboxBlueprint)
-			sandboxBlueprintHash = sandboxcontrollers.NameHash(string(sandboxBlueprintJSON))
+			sandboxBlueprintHash, _ = computeSandboxBlueprintHash(template)
 		}
 	} else {
 		// Fallback for tests that don't provide a template

@@ -258,3 +258,34 @@ func TestSimpleSandboxQueue_PushUpdatesMetadata(t *testing.T) {
 		t.Errorf("expected deduplicated queue to now be empty")
 	}
 }
+
+func TestSimpleSandboxQueue_UpdateIfPresent(t *testing.T) {
+	q := NewSimpleSandboxQueue()
+	pool := GetNamespacedWarmPoolName("default", "wp")
+	readySince := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+
+	// Updating an absent item (or one already popped by an adopting claim) must be a no-op.
+	q.UpdateIfPresent(pool, SandboxKey{Namespace: "default", Name: "sb-1", ResourceVersion: 1, Ready: true, ReadySince: readySince})
+	if _, ok := q.Get(pool); ok {
+		t.Fatalf("UpdateIfPresent must not insert absent item")
+	}
+
+	// Updating a queued item updates its metadata in place.
+	q.Add(pool, SandboxKey{Namespace: "default", Name: "sb-1", ResourceVersion: 1, Ready: false})
+	q.UpdateIfPresent(pool, SandboxKey{Namespace: "default", Name: "sb-1", ResourceVersion: 2, NodeName: "node-1", TemplateRefHash: "r1", TemplateHash: "h1", Ready: true, ReadySince: readySince})
+
+	got, ok := q.Get(pool)
+	if !ok {
+		t.Fatalf("expected queued item")
+	}
+	want := SandboxKey{Namespace: "default", Name: "sb-1", ResourceVersion: 2, NodeName: "node-1", TemplateRefHash: "r1", TemplateHash: "h1", Ready: true, ReadySince: readySince}
+	if got != want {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+
+	// Once popped, a subsequent Ready/NodeName update must NOT re-insert it.
+	q.UpdateIfPresent(pool, SandboxKey{Namespace: "default", Name: "sb-1", ResourceVersion: 3, NodeName: "node-1", TemplateRefHash: "r1", TemplateHash: "h1", Ready: true, ReadySince: readySince})
+	if _, ok := q.Get(pool); ok {
+		t.Fatalf("UpdateIfPresent must not re-insert popped item")
+	}
+}

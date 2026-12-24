@@ -25,7 +25,7 @@ import (
 // with apply.
 //
 // SandboxSpec defines the desired state of Sandbox.
-// volumeClaimTemplates is immutable after creation.
+// volumeClaimTemplates and managedBy are immutable after creation.
 type SandboxSpecApplyConfiguration struct {
 	// SandboxBlueprint defines the workload configuration shared with SandboxTemplate.
 	// NOTE: Once a field is added here, it is promoted to both Sandbox and SandboxTemplate.
@@ -45,6 +45,20 @@ type SandboxSpecApplyConfiguration struct {
 	// actually up (see SandboxConditionReady).
 	// Defaults to Running if not specified.
 	OperatingMode *apiv1beta1.SandboxOperatingMode `json:"operatingMode,omitempty"`
+	// managedBy indicates the controller that manages this Sandbox. The Sandbox
+	// controller reconciles Sandboxes that leave this field unset or set it to
+	// the reserved value `agents.x-k8s.io/sandbox-controller`, and skips
+	// Sandboxes that name another controller (for example Kueue's MultiKueue,
+	// which dispatches a Sandbox to a worker cluster and copies its status back).
+	// The value must be a valid domain-prefixed path (e.g. acme.io/foo) - all
+	// characters before the first "/" must be a valid subdomain as defined by
+	// RFC 1123, and all characters trailing the first "/" must be valid HTTP
+	// Path characters as defined by RFC 3986. The value cannot exceed 63
+	// characters. This field is immutable.
+	// Note that the ad-hoc `managed-by` labels and annotations that examples and
+	// integrations attach to their own objects are unrelated: only this field
+	// decides which controller reconciles a Sandbox.
+	ManagedBy *string `json:"managedBy,omitempty"`
 }
 
 // SandboxSpecApplyConfiguration constructs a declarative configuration of the SandboxSpec type for use with
@@ -119,5 +133,13 @@ func (b *SandboxSpecApplyConfiguration) WithShutdownPolicy(value apiv1beta1.Shut
 // If called multiple times, the OperatingMode field is set to the value of the last call.
 func (b *SandboxSpecApplyConfiguration) WithOperatingMode(value apiv1beta1.SandboxOperatingMode) *SandboxSpecApplyConfiguration {
 	b.OperatingMode = &value
+	return b
+}
+
+// WithManagedBy sets the ManagedBy field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ManagedBy field is set to the value of the last call.
+func (b *SandboxSpecApplyConfiguration) WithManagedBy(value string) *SandboxSpecApplyConfiguration {
+	b.ManagedBy = &value
 	return b
 }

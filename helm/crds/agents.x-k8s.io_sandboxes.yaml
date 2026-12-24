@@ -56,6 +56,10 @@ spec:
                 - Retain
                 - Recreate
                 type: string
+              managedBy:
+                maxLength: 63
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/[A-Za-z0-9._~%!$&'()*+,;=:/-]+$
+                type: string
               operatingMode:
                 default: Running
                 enum:
@@ -4127,6 +4131,9 @@ spec:
               rule: has(self.volumeClaimTemplates) == has(oldSelf.volumeClaimTemplates)
                 && (!has(self.volumeClaimTemplates) || self.volumeClaimTemplates ==
                 oldSelf.volumeClaimTemplates)
+            - message: managedBy is immutable
+              rule: has(self.managedBy) == has(oldSelf.managedBy) && (!has(self.managedBy)
+                || self.managedBy == oldSelf.managedBy)
           status:
             properties:
               conditions:

@@ -454,11 +454,17 @@ SandboxClaim is the Schema for the sandbox Claim API.
 SandboxClaimSpec defines the desired state of Sandbox.
 
 Changes after the claim is bound to a Sandbox:
-  - lifecycle and additionalPodMetadata changes apply to the bound Sandbox.
-  - warmPoolRef, env, and volumeClaimTemplates changes do not affect the bound Sandbox,
-    and the claim can still report Ready=True for the new generation. The controller
-    reads these fields again only when it needs another Sandbox for the claim, for
-    example after the bound Sandbox is deleted. To change them, create a new claim.
+  - lifecycle and additionalPodMetadata changes apply to the bound Sandbox. If the controller
+    can't find the template of the referenced warm pool, it does not remove metadata keys that
+    were dropped from the claim.
+  - env and volumeClaimTemplates changes do not affect the bound Sandbox.
+  - warmPoolRef changes do not move the claim to another Sandbox. The controller still applies
+    the pod labels and annotations from the new pool's template to the bound Sandbox.
+
+The claim can report Ready=True for the new generation even when a change has no effect on the
+bound Sandbox. The controller uses the new env, volumeClaimTemplates, and warmPoolRef to get
+a Sandbox only when the claim needs another one, for example after the bound Sandbox is
+deleted. To change them, create a new claim.
 
 
 

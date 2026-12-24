@@ -16,7 +16,7 @@
 
 import pytest
 
-from agent_sandbox_provider import parsing
+from deer_flow_k8s_agent_sandbox import parsing
 
 
 def test_to_root_relative_strips_prefix():

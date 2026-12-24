@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
 from collections.abc import Mapping
 import dataclasses
 from datetime import datetime, timedelta, timezone
@@ -51,7 +50,6 @@ from .session import (
 logger = logging.getLogger(__name__)
 
 _TRUNCATION_SUFFIX = "\n...[truncated]"
-_MAX_TRACKED_INVOCATIONS = 4096
 _DETERMINISTIC_REQUEST_ID_RE = re.compile(r"^det-\d+$")
 _FENCED_CODE_RE = re.compile(
     r"^\s*```(?:python|py)?\s*\n(.*?)\n```\s*$",
@@ -68,7 +66,6 @@ class _InvocationState:
     bound_session_id: str | None = None
     via_agent_loop: bool = False
     checked_out: bool = False
-    in_execute: bool = False
     invalid_create_kwargs_type: str | None = None
 
 
@@ -131,7 +128,7 @@ class AgentSandboxBaseTool(BaseTool):
         self.sandbox_config = VerlSandboxToolConfig.model_validate(normalized_cfg)
         self._session_manager = session_manager
         self._client_factory = client_factory
-        self._invocations: OrderedDict[str, _InvocationState] = OrderedDict()
+        self._invocations: dict[str, _InvocationState] = {}
         super().__init__(normalized_cfg, tool_schema or self.get_openai_tool_schema())
 
     @property
@@ -162,16 +159,6 @@ class AgentSandboxBaseTool(BaseTool):
         for passthrough_key in ("session_id", "trajectory_id", "warm_pool_name", "claim_labels", "ttl_s"):
             if passthrough_key in kwargs and passthrough_key not in create_kwargs:
                 create_kwargs[passthrough_key] = kwargs[passthrough_key]
-
-        if resolved_id in self._invocations:
-            self._invocations.pop(resolved_id, None)
-        elif len(self._invocations) >= _MAX_TRACKED_INVOCATIONS:
-            evict_key = next(
-                (k for k, st in self._invocations.items() if not st.in_execute),
-                None,
-            )
-            if evict_key is not None:
-                self._invocations.pop(evict_key, None)
 
         self._invocations[resolved_id] = _InvocationState(
             explicit_instance_id=explicit,
@@ -269,8 +256,6 @@ class AgentSandboxBaseTool(BaseTool):
 
         agent_data = kwargs.get("agent_data")
         state = self._invocations.get(instance_id)
-        if state is not None:
-            state.in_execute = True
         create_kwargs = state.create_kwargs if state is not None else {}
         warm_pool_override = create_kwargs.get("warm_pool_name")
         labels_override = create_kwargs.get("claim_labels")
@@ -315,9 +300,6 @@ class AgentSandboxBaseTool(BaseTool):
                 0.0,
                 {"error": type(exc).__name__, "truncated": truncated},
             )
-        finally:
-            if state is not None:
-                state.in_execute = False
 
     async def _execute_in_sandbox(
         self,

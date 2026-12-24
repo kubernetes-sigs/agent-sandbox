@@ -872,7 +872,7 @@ async def test_per_sample_create_kwargs_overrides_and_explicit_release(tmp_path:
         create_kwargs={"session_id": "custom-traj-99"},
     )
     assert resp2.text == "step1"
-    # Overridden session_id is recorded in agent_data.extra_fields so release_request(agent) finds it.
+    # Overridden session_id is bound onto agent_data (without mutating extra_fields) so release_request(agent) finds it.
     assert await manager.release_session(
         __import__(
             "k8s_agent_sandbox_verl",
@@ -2113,7 +2113,6 @@ async def test_zero_extra_fields_mutation_cross_loop_isolation_not_ready_evictio
     from k8s_agent_sandbox.exceptions import SandboxNotReadyError
 
     from k8s_agent_sandbox_verl import resolve_trajectory_session_id
-    from k8s_agent_sandbox_verl.tools import _MAX_TRACKED_INVOCATIONS
 
     class CustomMapping(Mapping[str, Any]):
         def __init__(self, data: dict[str, Any]) -> None:
@@ -2227,17 +2226,27 @@ async def test_zero_extra_fields_mutation_cross_loop_isolation_not_ready_evictio
     assert r_healed2.text == "healed_after_router_unavailable"
     assert m_healed2["claim_name"] != claim_before_transient
 
-    # SandboxPortForwardError (pod-tunnel dead pod) invalidates directly.
+    # SandboxPortForwardError checks sandbox.status() first: a transient router/tunnel
+    # failure while SandboxReady preserves the workspace, whereas SandboxNotFound evicts and heals.
     rec_pf = bash_tool.session_manager.get_record(resolve_trajectory_session_id(det_agent))
     assert rec_pf is not None
     claim_before_pf = rec_pf.claim_name
+    orig_pf_run = rec_pf.sandbox.commands.run  # type: ignore[union-attr]
 
     async def raise_pf_dead(*_a: Any, **_kw: Any) -> ExecutionResult:
         raise SandboxPortForwardError("port-forward exited before ready")
 
     rec_pf.sandbox.commands.run = raise_pf_dead  # type: ignore[union-attr,method-assign]
+    _, _, pf_alive_m = await _simulate_agent_loop_call(bash_tool, {"command": "echo pf_blip"}, det_agent)
+    assert pf_alive_m["error"] == "SandboxPortForwardError"
+    assert bash_tool.session_manager.get_record(resolve_trajectory_session_id(det_agent)) is rec_pf
+
+    rec_pf.sandbox.k8s_status = ("SandboxNotFound", "pod deleted")  # type: ignore[attr-defined]
     _, _, pf_m = await _simulate_agent_loop_call(bash_tool, {"command": "echo pf_dead"}, det_agent)
     assert pf_m["error"] == "SandboxPortForwardError"
+    assert bash_tool.session_manager.get_record(resolve_trajectory_session_id(det_agent)) is None
+
+    rec_pf.sandbox.commands.run = orig_pf_run  # type: ignore[union-attr,method-assign]
     r_healed3, _, m_healed3 = await _simulate_agent_loop_call(
         bash_tool,
         {"command": "echo healed_after_pf"},
@@ -2298,10 +2307,20 @@ async def test_zero_extra_fields_mutation_cross_loop_isolation_not_ready_evictio
         assert "SUPER_SECRET_PW_77" not in str(exc_info.value)
         assert "SUPER_SECRET_PW_77" not in repr(exc_info.value.errors())
 
-    # 5. Abandoned create() calls stay bounded at _MAX_TRACKED_INVOCATIONS.
-    for idx in range(_MAX_TRACKED_INVOCATIONS + 128):
-        await bash_tool.create(f"abandoned-{idx}")
-    assert len(bash_tool._invocations) == _MAX_TRACKED_INVOCATIONS
+    # 5. High-concurrency pending handles awaiting their first execute() retain all create_kwargs
+    #    overrides (such as session_id and warm_pool_name) until release() is called.
+    pending_handles: list[str] = []
+    for idx in range(5000):
+        hid, _ = await bash_tool.create(create_kwargs={"session_id": f"pending-sess-{idx}"})
+        pending_handles.append(hid)
+    first_hid = pending_handles[0]
+    first_agent = FakeAgentData("fallback-req-0")
+    r_first, _, _ = await bash_tool.execute(first_hid, {"command": "echo preserved"}, agent_data=first_agent)
+    assert r_first.text == "preserved"
+    assert resolve_trajectory_session_id(first_agent) == "pending-sess-0"
+    for hid in pending_handles:
+        await bash_tool.release(hid)
+    assert len(bash_tool._invocations) == 0
 
     # 6. Cross-event-loop release_request() / close_all_shared() never touches another thread's loop.
     other_loop_error: list[BaseException] = []

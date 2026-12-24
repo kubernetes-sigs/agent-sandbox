@@ -36,7 +36,6 @@ from k8s_agent_sandbox.async_sandbox_client import AsyncSandboxClient
 from k8s_agent_sandbox.exceptions import (
     SandboxNotFoundError,
     SandboxNotReadyError,
-    SandboxPortForwardError,
     SandboxRequestError,
     SandboxResponseTooLargeError,
 )
@@ -667,7 +666,6 @@ class SandboxSessionManager:
             (
                 SandboxNotFoundError,
                 SandboxNotReadyError,
-                SandboxPortForwardError,
             ),
         ):
             return True

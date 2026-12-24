@@ -970,6 +970,7 @@ func TestCreatePoolSandboxPropagatesVolumeClaimTemplates(t *testing.T) {
 					},
 				},
 			},
+			DeletedPodPolicy: sandboxv1beta1.DeletedPodPolicyFinish,
 			PersistentVolumeClaimRetentionPolicy: &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
 				WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
 			}},
@@ -1010,6 +1011,7 @@ func TestCreatePoolSandboxPropagatesVolumeClaimTemplates(t *testing.T) {
 	require.Equal(t, "cache", sb.Spec.VolumeClaimTemplates[1].Name)
 	require.Nil(t, sb.Spec.PersistentVolumeClaimRetentionPolicy,
 		"an unclaimed pool member should not carry the template's Retain policy")
+	require.Equal(t, sandboxv1beta1.DeletedPodPolicyRecreate, sb.Spec.DeletedPodPolicy)
 	require.Equal(t, templateName, sb.Annotations[sandboxv1beta1.SandboxTemplateRefAnnotation],
 		"sandbox should have template ref annotation for metrics")
 }
@@ -1381,7 +1383,7 @@ func TestReconcilePoolGCStuckSandboxes(t *testing.T) {
 		require.Equal(t, replicas, poolCount)
 	})
 
-	t.Run("replaces finished sandbox within grace period", func(t *testing.T) {
+	t.Run("keeps finished sandbox within grace period", func(t *testing.T) {
 		sb := createSandboxWithAge("-finished", metav1.ConditionFalse, time.Minute)
 		sb.Status.Conditions = append(sb.Status.Conditions, metav1.Condition{Type: string(sandboxv1beta1.SandboxConditionFinished), Status: metav1.ConditionTrue, Reason: sandboxv1beta1.SandboxReasonPodDeleted})
 		r := SandboxWarmPoolReconciler{Client: newFakeClient(scheme, template, sb, createSandboxWithAge("-healthy", metav1.ConditionTrue, time.Minute)), Scheme: scheme, MaxBatchSize: sandboxCreateDeleteMaxBatchSize}
@@ -1389,8 +1391,8 @@ func TestReconcilePoolGCStuckSandboxes(t *testing.T) {
 		require.NoError(t, err)
 		list := &sandboxv1beta1.SandboxList{}
 		require.NoError(t, r.List(t.Context(), list))
-		require.Len(t, list.Items, 1)
-		require.NotEqual(t, sb.Name, list.Items[0].Name)
+		require.Len(t, list.Items, 2)
+		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(sb), &sandboxv1beta1.Sandbox{}))
 	})
 
 	t.Run("keeps non-ready sandbox within grace period", func(t *testing.T) {
@@ -2889,10 +2891,10 @@ func TestCompareSandboxBlueprint(t *testing.T) {
 			expectedResult: false,
 		},
 		{
-			name:                     "Deleted Pod policy drift should not match",
+			name:                     "Deleted Pod policy is ignored for pool staleness",
 			templateSandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: basePodTemplate, DeletedPodPolicy: sandboxv1beta1.DeletedPodPolicyFinish},
-			actualSandboxBlueprint:   sandboxv1beta1.SandboxBlueprint{PodTemplate: basePodTemplate},
-			expectedResult:           false,
+			actualSandboxBlueprint:   sandboxv1beta1.SandboxBlueprint{PodTemplate: basePodTemplate, DeletedPodPolicy: sandboxv1beta1.DeletedPodPolicyRecreate},
+			expectedResult:           true,
 		},
 		{
 			name:                     "Deleted Pod policy Recreate and omitted policy should match",

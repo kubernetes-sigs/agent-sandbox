@@ -36,6 +36,13 @@ rules:
   - update
   - watch
 - apiGroups:
+  - agents.x-k8s.io
+  resources:
+  - sandboxes/status
+  verbs:
+  - get
+  - patch
+- apiGroups:
   - coordination.k8s.io
   resources:
   - leases

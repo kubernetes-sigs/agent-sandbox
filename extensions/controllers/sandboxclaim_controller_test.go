@@ -2370,16 +2370,26 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 	retain := sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain
 	del := sandboxv1beta1.PersistentVolumeClaimRetentionPolicyDelete
 	for _, tc := range []struct {
-		name           string
-		templateExists bool
-		templatePolicy sandboxv1beta1.PersistentVolumeClaimRetentionPolicyType
-		memberPolicy   sandboxv1beta1.PersistentVolumeClaimRetentionPolicyType
-		want           sandboxv1beta1.PersistentVolumeClaimRetentionPolicyType
-		wantWarning    bool
+		name                   string
+		templateExists         bool
+		templatePolicy         sandboxv1beta1.PersistentVolumeClaimRetentionPolicyType
+		memberPolicy           sandboxv1beta1.PersistentVolumeClaimRetentionPolicyType
+		want                   sandboxv1beta1.PersistentVolumeClaimRetentionPolicyType
+		wantWarning            bool
+		oldFailedPolicy        sandboxv1beta1.FailedPodPolicy
+		legacyUID              bool
+		transientTemplate      bool
+		cachedTemplateMiss     bool
+		cachedTemplatePositive bool
 	}{
 		{name: "applies the template's Retain to a member without a policy", templateExists: true, templatePolicy: retain, want: retain},
 		{name: "applies the template's Delete to a member without a policy", templateExists: true, templatePolicy: del, want: del},
 		{name: "replaces a policy the member carries with the template's", templateExists: true, templatePolicy: del, memberPolicy: retain, want: del},
+		{name: "Finish handover updates incompatible old failed policy", templateExists: true, templatePolicy: retain, want: retain, oldFailedPolicy: sandboxv1beta1.FailedPodPolicyRecreate},
+		{name: "legacy member records UID at Finish handover", templateExists: true, templatePolicy: retain, want: retain, legacyUID: true},
+		{name: "transient template lookup retries before handover", templateExists: true, templatePolicy: retain, want: retain, transientTemplate: true},
+		{name: "stale template miss resolves via authoritative reader", templateExists: true, templatePolicy: retain, want: retain, cachedTemplateMiss: true},
+		{name: "stale Recreate template must not hide live Finish", templateExists: true, templatePolicy: retain, want: retain, cachedTemplatePositive: true},
 		{name: "falls back to Retain without the template", want: retain, wantWarning: true},
 		{name: "no warning when the member already retains", memberPolicy: retain, want: retain},
 	} {
@@ -2394,6 +2404,7 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 						Containers: []corev1.Container{{Name: "app", Image: "app-image"}},
 					}},
 					PersistentVolumeClaimRetentionPolicy: &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{WhenDeleted: tc.templatePolicy},
+					DeletedPodPolicy:                     sandboxv1beta1.DeletedPodPolicyFinish,
 				}},
 			}
 			warmPool := &extensionsv1beta1.SandboxWarmPool{
@@ -2407,6 +2418,7 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 			member := &sandboxv1beta1.Sandbox{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "retention-pool-member",
+					UID:       "pool-member-uid",
 					Namespace: "default",
 					Labels: map[string]string{
 						warmPoolSandboxLabel:   sandboxcontrollers.NameHash(poolName),
@@ -2431,27 +2443,68 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 						Status: metav1.ConditionTrue,
 						Reason: "DependenciesReady",
 					}},
-					PodIPs: []string{testNetworkedPodIP},
+					PodIPs:     []string{testNetworkedPodIP},
+					LastPodUID: "pool-pod-uid",
 				},
 			}
 
+			member.Spec.FailedPodPolicy = tc.oldFailedPolicy
+			member.Spec.DeletedPodPolicy = sandboxv1beta1.DeletedPodPolicyRecreate
 			if tc.memberPolicy != "" {
 				member.Spec.PersistentVolumeClaimRetentionPolicy = &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{WhenDeleted: tc.memberPolicy}
 			}
 
 			objects := []client.Object{claim, warmPool, member}
+			if tc.legacyUID {
+				member.Status.LastPodUID = ""
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+					Name: member.Name, Namespace: member.Namespace, UID: "pool-pod-uid",
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(member, sandboxv1beta1.GroupVersion.WithKind("Sandbox"))},
+				}}
+				objects = append(objects, pod)
+			}
 			if tc.templateExists {
 				objects = append(objects, template)
 			}
 			fakeClient := fake.NewClientBuilder().WithScheme(scheme).
 				WithObjects(objects...).
-				WithStatusSubresource(claim).
+				WithStatusSubresource(claim, member).
+				WithIndex(&corev1.Pod{}, ".metadata.labels["+sandboxv1beta1.SandboxNameHashLabel+"]", func(obj client.Object) []string {
+					return []string{obj.GetLabels()[sandboxv1beta1.SandboxNameHashLabel]}
+				}).
+				WithInterceptorFuncs(interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*extensionsv1beta1.SandboxTemplate); ok {
+							if tc.transientTemplate {
+								tc.transientTemplate = false
+								return fmt.Errorf("temporary template read failure")
+							}
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}).
 				Build()
+			cachedClient := interceptor.NewClient(fakeClient, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if cachedTemplate, ok := obj.(*extensionsv1beta1.SandboxTemplate); ok {
+						if tc.cachedTemplateMiss {
+							return k8errors.NewNotFound(schema.GroupResource{Group: extensionsv1beta1.GroupVersion.Group, Resource: "sandboxtemplates"}, key.Name)
+						}
+						if tc.cachedTemplatePositive {
+							template.DeepCopyInto(cachedTemplate)
+							cachedTemplate.Spec.DeletedPodPolicy = sandboxv1beta1.DeletedPodPolicyRecreate
+							return nil
+						}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
 			warmQueue := queue.NewSimpleSandboxQueue()
 			warmQueue.Add(queue.GetNamespacedWarmPoolName("default", poolName), queue.SandboxKey{Namespace: "default", Name: member.Name})
 			recorder := events.NewFakeRecorder(10)
 			reconciler := &SandboxClaimReconciler{
-				Client:           fakeClient,
+				Client:           cachedClient,
+				APIReader:        fakeClient,
 				Scheme:           scheme,
 				Recorder:         recorder,
 				Tracer:           asmetrics.NewNoOp(),
@@ -2459,7 +2512,15 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 			}
 
 			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
+			expectRetry := tc.transientTemplate
 			_, err := reconciler.Reconcile(context.Background(), req)
+			if expectRetry {
+				require.ErrorContains(t, err, "temporary template read failure")
+				stillPool := &sandboxv1beta1.Sandbox{}
+				require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(member), stillPool))
+				require.True(t, metav1.IsControlledBy(stillPool, warmPool))
+				_, err = reconciler.Reconcile(t.Context(), req)
+			}
 			require.NoError(t, err)
 
 			adopted := &sandboxv1beta1.Sandbox{}
@@ -2467,6 +2528,31 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 			require.True(t, metav1.IsControlledBy(adopted, claim), "the warm-pool member should have been handed to the claim")
 			require.NotNil(t, adopted.Spec.PersistentVolumeClaimRetentionPolicy)
 			require.Equal(t, tc.want, adopted.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted)
+			if tc.templateExists {
+				require.Equal(t, sandboxv1beta1.DeletedPodPolicyFinish, adopted.Spec.DeletedPodPolicy)
+				require.NotEqual(t, sandboxv1beta1.FailedPodPolicyRecreate, adopted.Spec.FailedPodPolicy)
+			} else {
+				require.Equal(t, sandboxv1beta1.DeletedPodPolicyRecreate, adopted.Spec.DeletedPodPolicy)
+			}
+
+			require.Equal(t, types.UID("pool-pod-uid"), adopted.Status.LastPodUID)
+			if tc.legacyUID {
+				// Delete the Pod before the core controller gets its first
+				// reconciliation after the claim's handover.
+				pod := &corev1.Pod{}
+				key := client.ObjectKeyFromObject(adopted)
+				require.NoError(t, fakeClient.Get(t.Context(), key, pod))
+				require.NoError(t, fakeClient.Delete(t.Context(), pod))
+				core := sandboxcontrollers.SandboxReconciler{Client: fakeClient, APIReader: fakeClient, Scheme: scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local"}
+				_, err := core.Reconcile(t.Context(), reconcile.Request{NamespacedName: key})
+				require.NoError(t, err)
+				require.NoError(t, fakeClient.Get(t.Context(), key, adopted))
+				finished := meta.FindStatusCondition(adopted.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
+				require.NotNil(t, finished)
+				require.Equal(t, metav1.ConditionTrue, finished.Status)
+				require.Equal(t, sandboxv1beta1.SandboxReasonPodDeleted, finished.Reason)
+				require.True(t, k8errors.IsNotFound(fakeClient.Get(t.Context(), key, &corev1.Pod{})))
+			}
 
 			var warned bool
 			for len(recorder.Events) > 0 {

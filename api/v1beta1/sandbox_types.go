@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // ConditionType is a type of condition for a resource.
@@ -426,7 +427,8 @@ type SandboxBlueprint struct {
 	// in Running mode. Recreate (default) starts a replacement. Finish sets
 	// Finished=True with reason PodDeleted after termination completes.
 	// Initial creation and resume from Suspended always start a Pod.
-	// Finish requires failedPodPolicy Retain.
+	// Finish requires failedPodPolicy Retain. For a SandboxTemplate, unclaimed
+	// warm pool members use Recreate; the template policy is applied on claim handover.
 	// +kubebuilder:default=Recreate
 	// +optional
 	DeletedPodPolicy DeletedPodPolicy `json:"deletedPodPolicy,omitempty"`
@@ -502,12 +504,11 @@ type Lifecycle struct {
 
 // SandboxStatus defines the observed state of Sandbox.
 type SandboxStatus struct {
-	// boundPodName records the Pod bound during the current run under
-	// deletedPodPolicy Finish. It survives deletion until suspension or a
-	// change back to Recreate so the controller can distinguish a lost Pod
-	// from initial creation.
+	// lastPodUID records the UID of the last observed backing Pod of this run.
+	// It survives Pod deletion and is cleared after suspension removes the Pod.
+	// This field may lag the actual Pod and must not be used for live fencing.
 	// +optional
-	BoundPodName string `json:"boundPodName,omitempty"`
+	LastPodUID types.UID `json:"lastPodUID,omitempty"`
 
 	// serviceFQDN that is valid for default cluster settings
 	// The domain defaults to cluster.local but is configurable via the controller's --cluster-domain flag.

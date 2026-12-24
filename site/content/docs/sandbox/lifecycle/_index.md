@@ -232,12 +232,13 @@ spec:
 ```
 
 The controller still creates the first Pod and starts a new one after suspension.
-Once it records a binding in `status.boundPodName`, deleting or evicting that Pod
+Once it records the Pod UID in `status.lastPodUID`, deleting or evicting that Pod
 while the Sandbox is running ends the run. During termination, Ready is False
 with reason `PodTerminating`. Only after the Pod disappears does the controller
 set `Finished=True` with reason `PodDeleted`. A SandboxClaim then applies its
-configured `ttlSecondsAfterFinished`. Unclaimed finished warm pool members skip
-the readiness grace period.
+configured `ttlSecondsAfterFinished`. Unclaimed warm pool members keep
+`Recreate`; the template's policy is applied when a SandboxClaim takes ownership.
+The status UID is historical and must not be used to fence live Pod operations.
 
 Keep `failedPodPolicy` at its default, `Retain`. The API rejects `Finish` with
 `failedPodPolicy: Recreate` because failure recovery itself deletes the Pod.

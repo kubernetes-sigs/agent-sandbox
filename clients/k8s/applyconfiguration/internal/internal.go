@@ -2542,15 +2542,15 @@ var schemaYAML = typed.YAMLObject(`types:
 - name: io.k8s.sigs.agent-sandbox.api.v1beta1.SandboxStatus
   map:
     fields:
-    - name: boundPodName
-      type:
-        scalar: string
     - name: conditions
       type:
         list:
           elementType:
             namedType: Condition.v1.meta.apis.pkg.apimachinery.k8s.io
           elementRelationship: atomic
+    - name: lastPodUID
+      type:
+        scalar: string
     - name: nodeName
       type:
         scalar: string

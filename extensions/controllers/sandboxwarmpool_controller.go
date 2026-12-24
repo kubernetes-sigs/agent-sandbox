@@ -548,11 +548,9 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	var nextGraceDeadline time.Duration
 	graceWindow := r.readinessGracePeriod(warmPool)
 	for _, sb := range activeSandboxes {
-		// Terminal runs cannot become ready by waiting for scheduling.
-		finished := meta.IsStatusConditionTrue(sb.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
-		if finished || (!isSandboxReady(&sb) && !sb.CreationTimestamp.IsZero()) {
+		if !isSandboxReady(&sb) && !sb.CreationTimestamp.IsZero() {
 			age := now.Sub(readinessGraceStart(&sb))
-			if !finished && age <= graceWindow {
+			if age <= graceWindow {
 				// Not Ready but still within the grace period. In a quiet
 				// cluster nothing else touches the Sandbox objects of a pool
 				// that settles at Ready=False (pod FailedScheduling events do
@@ -574,7 +572,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 			// loop (#1215). Hold the sandbox and retry on a rate-limited
 			// requeue instead; the scheduler will place it when capacity
 			// frees up.
-			if !finished && isSandboxPodUnschedulable(&sb) {
+			if isSandboxPodUnschedulable(&sb) {
 				unschedulableReplicas++
 				healthySandboxes = append(healthySandboxes, sb)
 				continue
@@ -582,7 +580,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 			// Likewise a gated Pod waits for the controller that owns its
 			// scheduling gates (e.g. Kueue admission) to remove them; a
 			// replacement would be gated again at the back of its queue.
-			if !finished && isSandboxPodSchedulingGated(&sb) {
+			if isSandboxPodSchedulingGated(&sb) {
 				gatedReplicas++
 				healthySandboxes = append(healthySandboxes, sb)
 				continue
@@ -1354,6 +1352,8 @@ func (r *SandboxWarmPoolReconciler) buildSandboxCR(
 	// keeps the default Delete policy and its PVCs go with it when the pool
 	// removes it. The claim controller applies the template's policy at handover.
 	sandbox.Spec.PersistentVolumeClaimRetentionPolicy = nil
+	// Unclaimed pool members recreate deleted Pods; the claim applies its policy at handover.
+	sandbox.Spec.DeletedPodPolicy = sandboxv1beta1.DeletedPodPolicyRecreate
 
 	r.applyPoolPodMetadata(&sandbox.Spec.PodTemplate.ObjectMeta, warmPool, poolNameHash, currentPodTemplateHash, currentSandboxBlueprintHash)
 
@@ -1521,22 +1521,14 @@ func compareVolumeClaimTemplates(template *extensionsv1beta1.SandboxTemplate, ac
 
 // compareSandboxBlueprint checks if the sandbox blueprint in the sandbox is semantically equal to the template,
 // ignoring metadata differences and only comparing the fields that are relevant for staleness detection.
-// It skips persistentVolumeClaimRetentionPolicy: a pool member doesn't carry the template's
-// policy, and the claim controller applies it at handover.
+// It skips persistentVolumeClaimRetentionPolicy and deletedPodPolicy: a pool member
+// doesn't carry the template's policies, and the claim controller applies them at handover.
 func compareSandboxBlueprint(template *extensionsv1beta1.SandboxTemplate, actualSandboxSpec *sandboxv1beta1.SandboxBlueprint) bool {
 	return comparePodSpecs(template, &actualSandboxSpec.PodTemplate.Spec) &&
 		compareVolumeClaimTemplates(template, actualSandboxSpec.VolumeClaimTemplates) &&
 		equality.Semantic.DeepEqual(template.Spec.Service, actualSandboxSpec.Service) &&
 		normalizeFailedPodPolicy(template.Spec.FailedPodPolicy) ==
-			normalizeFailedPodPolicy(actualSandboxSpec.FailedPodPolicy) &&
-		normalizeDeletedPodPolicy(template.Spec.DeletedPodPolicy) == normalizeDeletedPodPolicy(actualSandboxSpec.DeletedPodPolicy)
-}
-
-func normalizeDeletedPodPolicy(policy sandboxv1beta1.DeletedPodPolicy) sandboxv1beta1.DeletedPodPolicy {
-	if policy == "" {
-		return sandboxv1beta1.DeletedPodPolicyRecreate
-	}
-	return policy
+			normalizeFailedPodPolicy(actualSandboxSpec.FailedPodPolicy)
 }
 
 func normalizeFailedPodPolicy(policy sandboxv1beta1.FailedPodPolicy) sandboxv1beta1.FailedPodPolicy {

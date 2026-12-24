@@ -607,13 +607,13 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		sandbox.Status.NodeName = ""
 	}
 
-	// Keep the binding across deletion and read failures. Suspension ends
+	// Record the UID for all Sandboxes, including unclaimed pool members.
+	// Keep it across deletion and read failures. A completed suspension ends
 	// the run, so a subsequent resume can start with a new Pod.
-	if sandbox.Spec.DeletedPodPolicy != sandboxv1beta1.DeletedPodPolicyFinish ||
-		(sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended && podErr == nil) {
-		sandbox.Status.BoundPodName = ""
-	} else if isOwnedBySandbox(pod, sandbox) {
-		sandbox.Status.BoundPodName = pod.Name
+	if isOwnedBySandbox(pod, sandbox) {
+		sandbox.Status.LastPodUID = pod.UID
+	} else if sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended && podErr == nil {
+		sandbox.Status.LastPodUID = ""
 	}
 
 	// compute and set overall conditions
@@ -923,7 +923,7 @@ func containerIssue(kind string, statuses []corev1.ContainerStatus) string {
 func finishOnPodDeletion(sb *sandboxv1beta1.Sandbox) bool {
 	return sb.Spec.DeletedPodPolicy == sandboxv1beta1.DeletedPodPolicyFinish &&
 		sb.Spec.OperatingMode != sandboxv1beta1.SandboxOperatingModeSuspended &&
-		sb.Status.BoundPodName != ""
+		sb.Status.LastPodUID != ""
 }
 
 func (r *SandboxReconciler) computeFinishedCondition(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod, podErr error) *metav1.Condition {
@@ -1004,6 +1004,19 @@ func (r *SandboxReconciler) updateStatus(ctx context.Context, oldStatus *sandbox
 
 	if apiequality.Semantic.DeepEqual(oldStatus, &sandbox.Status) {
 		return nil
+	}
+
+	// Existing Recreate Sandboxes acquire lastPodUID opportunistically with
+	// another status change, rather than sending a wave of backfill patches
+	// after an upgrade. Finish needs the marker immediately; clearing the
+	// marker after suspension must also be persisted.
+	if sandbox.Spec.DeletedPodPolicy != sandboxv1beta1.DeletedPodPolicyFinish &&
+		sandbox.Status.LastPodUID != "" && oldStatus.LastPodUID != sandbox.Status.LastPodUID {
+		scratch := sandbox.Status.DeepCopy()
+		scratch.LastPodUID = oldStatus.LastPodUID
+		if apiequality.Semantic.DeepEqual(oldStatus, scratch) {
+			return nil
+		}
 	}
 
 	// Pod scheduling produces a status change containing nothing but the
@@ -1862,10 +1875,12 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 	pod := &corev1.Pod{}
 	key := types.NamespacedName{Name: podName, Namespace: sandbox.Namespace}
 	err := r.Get(ctx, key, pod)
-	// A stale informer miss must not start the claim's TTL. Check the
-	// binding directly, including adopted Pods with a different name.
-	if k8serrors.IsNotFound(err) && finishOnPodDeletion(sandbox) && r.APIReader != nil {
-		key.Name = sandbox.Status.BoundPodName
+	// A stale informer miss must not start the claim's TTL or clear the
+	// run's history during suspension. Resolve the Pod by its existing name
+	// mapping, not by the potentially stale historical UID.
+	checkLive := finishOnPodDeletion(sandbox) ||
+		(sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended && sandbox.Status.LastPodUID != "")
+	if k8serrors.IsNotFound(err) && checkLive && r.APIReader != nil {
 		err = r.APIReader.Get(ctx, key, pod)
 	}
 	if err != nil {

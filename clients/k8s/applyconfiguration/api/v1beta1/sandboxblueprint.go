@@ -89,7 +89,8 @@ type SandboxBlueprintApplyConfiguration struct {
 	// in Running mode. Recreate (default) starts a replacement. Finish sets
 	// Finished=True with reason PodDeleted after termination completes.
 	// Initial creation and resume from Suspended always start a Pod.
-	// Finish requires failedPodPolicy Retain.
+	// Finish requires failedPodPolicy Retain. For a SandboxTemplate, unclaimed
+	// warm pool members use Recreate; the template policy is applied on claim handover.
 	DeletedPodPolicy *apiv1beta1.DeletedPodPolicy `json:"deletedPodPolicy,omitempty"`
 }
 

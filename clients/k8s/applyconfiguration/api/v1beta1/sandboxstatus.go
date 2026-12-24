@@ -17,6 +17,7 @@
 package v1beta1
 
 import (
+	types "k8s.io/apimachinery/pkg/types"
 	v1 "k8s.io/client-go/applyconfigurations/meta/v1"
 )
 
@@ -25,11 +26,10 @@ import (
 //
 // SandboxStatus defines the observed state of Sandbox.
 type SandboxStatusApplyConfiguration struct {
-	// boundPodName records the Pod bound during the current run under
-	// deletedPodPolicy Finish. It survives deletion until suspension or a
-	// change back to Recreate so the controller can distinguish a lost Pod
-	// from initial creation.
-	BoundPodName *string `json:"boundPodName,omitempty"`
+	// lastPodUID records the UID of the last observed backing Pod of this run.
+	// It survives Pod deletion and is cleared after suspension removes the Pod.
+	// This field may lag the actual Pod and must not be used for live fencing.
+	LastPodUID *types.UID `json:"lastPodUID,omitempty"`
 	// serviceFQDN that is valid for default cluster settings
 	// The domain defaults to cluster.local but is configurable via the controller's --cluster-domain flag.
 	ServiceFQDN *string `json:"serviceFQDN,omitempty"`
@@ -59,11 +59,11 @@ func SandboxStatus() *SandboxStatusApplyConfiguration {
 	return &SandboxStatusApplyConfiguration{}
 }
 
-// WithBoundPodName sets the BoundPodName field in the declarative configuration to the given value
+// WithLastPodUID sets the LastPodUID field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
-// If called multiple times, the BoundPodName field is set to the value of the last call.
-func (b *SandboxStatusApplyConfiguration) WithBoundPodName(value string) *SandboxStatusApplyConfiguration {
-	b.BoundPodName = &value
+// If called multiple times, the LastPodUID field is set to the value of the last call.
+func (b *SandboxStatusApplyConfiguration) WithLastPodUID(value types.UID) *SandboxStatusApplyConfiguration {
+	b.LastPodUID = &value
 	return b
 }
 

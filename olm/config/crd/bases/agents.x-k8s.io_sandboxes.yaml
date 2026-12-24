@@ -4139,8 +4139,6 @@ spec:
                 || !has(self.failedPodPolicy) || self.failedPodPolicy != ''Recreate'''
           status:
             properties:
-              boundPodName:
-                type: string
               conditions:
                 items:
                   properties:
@@ -4177,6 +4175,8 @@ spec:
                   - type
                   type: object
                 type: array
+              lastPodUID:
+                type: string
               nodeName:
                 type: string
               podIPs:

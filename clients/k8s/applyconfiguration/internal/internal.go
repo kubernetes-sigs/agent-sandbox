@@ -2511,6 +2511,9 @@ var schemaYAML = typed.YAMLObject(`types:
     - name: failedPodPolicy
       type:
         scalar: string
+    - name: managedBy
+      type:
+        scalar: string
     - name: operatingMode
       type:
         scalar: string

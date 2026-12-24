@@ -194,6 +194,12 @@ const (
 	// SandboxUIDLabel identifies the Sandbox incarnation backing a Pod.
 	// Controller-managed Services select Pods using this label.
 	SandboxUIDLabel = "agents.x-k8s.io/sandbox-uid"
+
+	// SandboxControllerName is the reserved spec.managedBy value for the built-in
+	// Sandbox controller. The controller reconciles Sandboxes whose spec.managedBy
+	// is unset or set to this value, and skips Sandboxes that name another
+	// controller.
+	SandboxControllerName = "agents.x-k8s.io/sandbox-controller"
 )
 
 type PodMetadata struct {
@@ -426,8 +432,9 @@ type SandboxBlueprint struct {
 }
 
 // SandboxSpec defines the desired state of Sandbox.
-// volumeClaimTemplates is immutable after creation.
+// volumeClaimTemplates and managedBy are immutable after creation.
 // +kubebuilder:validation:XValidation:rule="has(self.volumeClaimTemplates) == has(oldSelf.volumeClaimTemplates) && (!has(self.volumeClaimTemplates) || self.volumeClaimTemplates == oldSelf.volumeClaimTemplates)",message="volumeClaimTemplates is immutable"
+// +kubebuilder:validation:XValidation:rule="has(self.managedBy) == has(oldSelf.managedBy) && (!has(self.managedBy) || self.managedBy == oldSelf.managedBy)",message="managedBy is immutable"
 type SandboxSpec struct {
 	// The following markers will use OpenAPI v3 schema to validate the value
 	// More info: https://book.kubebuilder.io/reference/markers/crd-validation.html
@@ -455,6 +462,24 @@ type SandboxSpec struct {
 	// +kubebuilder:default=Running
 	// +optional
 	OperatingMode SandboxOperatingMode `json:"operatingMode,omitempty"`
+
+	// managedBy indicates the controller that manages this Sandbox. The Sandbox
+	// controller reconciles Sandboxes that leave this field unset or set it to
+	// the reserved value `agents.x-k8s.io/sandbox-controller`, and skips
+	// Sandboxes that name another controller (for example Kueue's MultiKueue,
+	// which dispatches a Sandbox to a worker cluster and copies its status back).
+	// The value must be a valid domain-prefixed path (e.g. acme.io/foo) - all
+	// characters before the first "/" must be a valid subdomain as defined by
+	// RFC 1123, and all characters trailing the first "/" must be valid HTTP
+	// Path characters as defined by RFC 3986. The value cannot exceed 63
+	// characters. This field is immutable.
+	// Note that the ad-hoc `managed-by` labels and annotations that examples and
+	// integrations attach to their own objects are unrelated: only this field
+	// decides which controller reconciles a Sandbox.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/[A-Za-z0-9._~%!$&'()*+,;=:/-]+$`
+	// +optional
+	ManagedBy *string `json:"managedBy,omitempty"`
 }
 
 // ShutdownPolicy describes the policy for deleting the Sandbox when it expires.

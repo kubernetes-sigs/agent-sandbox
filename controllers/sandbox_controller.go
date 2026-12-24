@@ -380,6 +380,14 @@ type SandboxReconciler struct {
 //+kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch
 
+// managedBySandboxController reports whether the Sandbox controller should
+// reconcile this Sandbox. It reconciles Sandboxes whose spec.managedBy is unset
+// or set to the reserved SandboxControllerName value; any other value means an
+// external controller (such as Kueue) owns the Sandbox.
+func managedBySandboxController(sandbox *sandboxv1beta1.Sandbox) bool {
+	return sandbox.Spec.ManagedBy == nil || *sandbox.Spec.ManagedBy == sandboxv1beta1.SandboxControllerName
+}
+
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
 // TODO(user): Modify the Reconcile function to compare the state specified by
@@ -403,6 +411,16 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
+	}
+
+	// A Sandbox naming another controller in spec.managedBy is not ours to
+	// reconcile. External controllers such as Kueue's MultiKueue dispatch such
+	// Sandboxes to a worker cluster and copy the resulting status back, so both
+	// the child resources and the status write must be skipped to avoid racing
+	// that copy.
+	if !managedBySandboxController(sandbox) {
+		logger.V(4).Info("Skipping Sandbox managed by another controller", "managedBy", *sandbox.Spec.ManagedBy)
+		return ctrl.Result{}, nil
 	}
 
 	// Start Tracing Span
@@ -1061,6 +1079,12 @@ func (r *SandboxReconciler) sandboxCreationMetricsPredicate() predicate.Funcs {
 func (r *SandboxReconciler) trackSandboxCreationMetrics(sandbox *sandboxv1beta1.Sandbox) {
 	if sandbox.UID == "" || !sandbox.DeletionTimestamp.IsZero() ||
 		meta.IsStatusConditionTrue(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady)) {
+		return
+	}
+	// The controller never reconciles a Sandbox managed by another controller,
+	// so it never records that Sandbox's creation latency and keeps no pending
+	// entry for it.
+	if !managedBySandboxController(sandbox) {
 		return
 	}
 	r.creationMetricsMu.Lock()

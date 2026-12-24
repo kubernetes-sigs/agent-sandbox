@@ -1,0 +1,71 @@
+[build-system]
+requires = ["setuptools>=64", "setuptools_scm>=8"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "k8s-agent-sandbox-verl"
+dynamic = ["version"]
+description = "veRL ToolAgentLoop tool integration backed by Kubernetes agent-sandbox SandboxClaims."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "k8s-agent-sandbox[async,grpc]>=1.0.12,<2.0",
+    # 36.0.0 drops the in-cluster service account token, leaving requests anonymous.
+    "kubernetes>=32.0.0,!=36.0.0",
+    "pydantic>=2",
+]
+
+[project.urls]
+Homepage = "https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/integrations/verl"
+Repository = "https://github.com/kubernetes-sigs/agent-sandbox"
+Documentation = "https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/integrations/verl"
+
+[project.optional-dependencies]
+verl = [
+    # ToolAgentLoop._call_tool passes agent_data to BaseTool.execute() starting in 0.7.0.
+    "verl>=0.7.0",
+]
+test = [
+    "pytest",
+    "pytest-asyncio",
+    "mypy~=1.14",
+    "pyyaml",
+    "types-PyYAML",
+]
+
+[tool.setuptools_scm]
+root = "../../.."
+
+[tool.setuptools.packages.find]
+include = ["k8s_agent_sandbox_verl*"]
+exclude = ["tests*"]
+
+[tool.setuptools.package-data]
+"k8s_agent_sandbox_verl" = ["py.typed"]
+
+[tool.setuptools.exclude-package-data]
+# setuptools_scm bundles tracked files as package data by default; exclude tests.
+"*" = ["test/*", "tests/*", "*/test/*", "*/tests/*", "test_*.py", "*_test.py"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.mypy]
+strict = true
+disallow_untyped_calls = false
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+show_error_codes = true
+exclude = [
+    "(^|/)test/",
+    "(^|/)tests/",
+]

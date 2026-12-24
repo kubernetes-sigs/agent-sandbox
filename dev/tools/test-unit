@@ -278,6 +278,15 @@ PYTHON_TEST_SUITES = [
             (os.path.join("clients", "integrations", "harbor"), "[test]"),
         ],
     },
+    {
+        "name": "integrations-verl",
+        "dir": os.path.join("clients", "integrations", "verl"),
+        "min_python": (3, 11),
+        "editable_installs": [
+            (PYTHON_SDK_DIR, "[async,grpc]"),
+            (os.path.join("clients", "integrations", "verl"), "[test]"),
+        ],
+    },
 ]
 
 

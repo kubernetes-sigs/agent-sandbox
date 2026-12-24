@@ -453,6 +453,13 @@ SandboxClaim is the Schema for the sandbox Claim API.
 
 SandboxClaimSpec defines the desired state of Sandbox.
 
+Changes after the claim is bound to a Sandbox:
+  - lifecycle and additionalPodMetadata changes apply to the bound Sandbox.
+  - warmPoolRef, env, and volumeClaimTemplates changes do not affect the bound Sandbox,
+    and the claim can still report Ready=True for the new generation. The controller
+    reads these fields again only when it needs another Sandbox for the claim, for
+    example after the bound Sandbox is deleted. To change them, create a new claim.
+
 
 
 _Appears in:_

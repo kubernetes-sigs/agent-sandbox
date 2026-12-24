@@ -55,7 +55,7 @@ from . import parsing
 
 logger = logging.getLogger(__name__)
 
-# sandboxd runs with --root-dir=/mnt/user-data in the example template, and
+# sandboxd runs with --root-dir=/mnt/user-data in sandbox-template.yaml, and
 # DeerFlow confines artifact downloads to /mnt/user-data as well.
 ROOT_DIR = "/mnt/user-data"
 
@@ -119,7 +119,7 @@ class AgentSandbox(Sandbox):
         ``None`` takes the provider default so the SDK reports an exceeded
         limit as a ``timed_out`` result with exit code 124 (without a
         ``command_timeout`` the SDK disables that reporting and a slow command
-        dies as a raw gRPC error instead). ``0`` is this example's "no limit"
+        dies as a raw gRPC error instead). ``0`` is this provider's "no limit"
         sentinel (same convention as ``idle_timeout: 0`` in the README): pass
         no ``command_timeout`` and no outer wait, so sandboxd dials the gRPC
         call without a deadline.
@@ -136,7 +136,7 @@ class AgentSandbox(Sandbox):
     def _run(self, command: str, timeout: float | None = None):
         # The sandboxd runtime uses ``command_timeout`` as its execution time
         # limit (ignoring the outer ``timeout``) when set; passing ``timeout=None``
-        # with ``command_timeout=None`` means "no deadline". This example is
+        # with ``command_timeout=None`` means "no deadline". This provider is
         # sandboxd-only (SandboxdPodTunnelConnectionConfig); the legacy REST
         # runtime would need a finite outer wait here.
         return self._sbx.commands.run(
@@ -418,7 +418,7 @@ class AgentSandboxProvider(SandboxProvider):
         # finds the cached connection, instead of both missing the cache and
         # the second store overwriting (leaking) the first AgentSandbox. The
         # trade-off is serialized cold starts across scopes, which is fine
-        # for this example's concurrency.
+        # for this provider's concurrency.
         with self._lock:
             cached = self._sandboxes.get(sandbox_id)
             if cached is not None:
@@ -507,7 +507,7 @@ class AgentSandboxProvider(SandboxProvider):
         # middleware fails explicit-Agent-policy runs with its own error
         # before acquire — exactly like the shipped OpenSandbox provider,
         # which also offers no projection. An upload implementation cannot
-        # land in this example either: the skills root (/mnt/skills) is
+        # land in this provider either: the skills root (/mnt/skills) is
         # outside sandboxd's --root-dir=/mnt/user-data confinement and not
         # creatable by the non-root sandbox user. Anyone extending this
         # provider to advertise supports_agent_skill_isolation must project

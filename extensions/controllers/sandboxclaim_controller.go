@@ -2021,9 +2021,27 @@ func podMetadataApplied(want, have *v1beta1.PodMetadata) bool {
 	return true
 }
 
+func envsForContainer(envs []extensionsv1beta1.EnvVar, containerName string, includeDefault bool) []extensionsv1beta1.EnvVar {
+	matched := make([]extensionsv1beta1.EnvVar, 0, len(envs))
+	for _, env := range envs {
+		if env.ContainerName == containerName || (includeDefault && env.ContainerName == "") {
+			matched = append(matched, env)
+		}
+	}
+	return matched
+}
+
 func (r *SandboxClaimReconciler) injectEnvs(logger logr.Logger, container *corev1.Container, envsToInject []extensionsv1beta1.EnvVar, policy extensionsv1beta1.EnvVarsInjectionPolicy, claimName string) error {
 	if policy == extensionsv1beta1.EnvVarsInjectionPolicyAllowed && len(container.EnvFrom) > 0 {
 		return fmt.Errorf("%w: container %q uses EnvFrom sources; Allowed policy cannot safely prevent overriding EnvFrom-provided variables", ErrEnvVarsInjectionRejected, container.Name)
+	}
+
+	// Keep the template's initial names separate from variables injected by this claim.
+	// The Allowed policy rejects only overrides of template variables, while duplicate
+	// variables in one claim retain the last value supplied by the claim.
+	templateEnvNames := make(map[string]struct{}, len(container.Env))
+	for _, env := range container.Env {
+		templateEnvNames[env.Name] = struct{}{}
 	}
 
 	for _, claimEnv := range envsToInject {
@@ -2037,9 +2055,11 @@ func (r *SandboxClaimReconciler) injectEnvs(logger logr.Logger, container *corev
 
 		if existingIdx >= 0 {
 			if policy != extensionsv1beta1.EnvVarsInjectionPolicyOverrides {
-				err := fmt.Errorf("%w: environment variable override is not allowed by the template policy for variable %q", ErrEnvVarsInjectionRejected, claimEnv.Name)
-				logger.Error(err, "Environment variable override rejected", "claimName", claimName, "envName", claimEnv.Name)
-				return err
+				if _, existsInTemplate := templateEnvNames[claimEnv.Name]; existsInTemplate {
+					err := fmt.Errorf("%w: environment variable override is not allowed by the template policy for variable %q", ErrEnvVarsInjectionRejected, claimEnv.Name)
+					logger.Error(err, "Environment variable override rejected", "claimName", claimName, "envName", claimEnv.Name)
+					return err
+				}
 			}
 			logger.Info("Overriding existing environment variable", "envName", claimEnv.Name, "container", container.Name)
 			container.Env[existingIdx] = corev1.EnvVar{Name: claimEnv.Name, Value: claimEnv.Value}
@@ -2125,13 +2145,10 @@ func (r *SandboxClaimReconciler) createSandbox(ctx context.Context, claim *exten
 			return nil, err
 		}
 
-		// Group envs by container name for efficient lookup.
+		// Group explicitly targeted envs by container for validation.
 		envsByContainer := make(map[string][]extensionsv1beta1.EnvVar)
-		defaultEnvs := []extensionsv1beta1.EnvVar{}
 		for _, env := range claim.Spec.Env {
-			if env.ContainerName == "" {
-				defaultEnvs = append(defaultEnvs, env)
-			} else {
+			if env.ContainerName != "" {
 				envsByContainer[env.ContainerName] = append(envsByContainer[env.ContainerName], env)
 			}
 		}
@@ -2160,7 +2177,8 @@ func (r *SandboxClaimReconciler) createSandbox(ctx context.Context, claim *exten
 		// Inject into init containers
 		for i := range sandbox.Spec.PodTemplate.Spec.InitContainers {
 			container := &sandbox.Spec.PodTemplate.Spec.InitContainers[i]
-			if envs, ok := envsByContainer[container.Name]; ok {
+			envs := envsForContainer(claim.Spec.Env, container.Name, false)
+			if len(envs) > 0 {
 				if err := r.injectEnvs(logger, container, envs, template.Spec.EnvVarsInjectionPolicy, claim.Name); err != nil {
 					return nil, err
 				}
@@ -2170,15 +2188,9 @@ func (r *SandboxClaimReconciler) createSandbox(ctx context.Context, claim *exten
 		// Inject into regular containers
 		for i := range sandbox.Spec.PodTemplate.Spec.Containers {
 			container := &sandbox.Spec.PodTemplate.Spec.Containers[i]
-			var envsToInject []extensionsv1beta1.EnvVar
-			if envs, ok := envsByContainer[container.Name]; ok {
-				envsToInject = append(envsToInject, envs...)
-			}
-			if i == 0 { // Default envs go to the first main container
-				envsToInject = append(envsToInject, defaultEnvs...)
-			}
-			if len(envsToInject) > 0 {
-				if err := r.injectEnvs(logger, container, envsToInject, template.Spec.EnvVarsInjectionPolicy, claim.Name); err != nil {
+			envs := envsForContainer(claim.Spec.Env, container.Name, i == 0)
+			if len(envs) > 0 {
+				if err := r.injectEnvs(logger, container, envs, template.Spec.EnvVarsInjectionPolicy, claim.Name); err != nil {
 					return nil, err
 				}
 			}

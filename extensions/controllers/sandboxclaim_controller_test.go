@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -53,6 +54,40 @@ import (
 	"sigs.k8s.io/agent-sandbox/extensions/controllers/queue"
 	asmetrics "sigs.k8s.io/agent-sandbox/internal/metrics"
 )
+
+func TestInjectEnvsAllowedPolicyAllowsDuplicateClaimEnvs(t *testing.T) {
+	container := &corev1.Container{
+		Name: "test-container",
+		Env:  []corev1.EnvVar{{Name: "TEMPLATE_VAR", Value: "template-value"}},
+	}
+	envsToInject := []extensionsv1beta1.EnvVar{
+		{Name: "CLAIM_VAR", Value: "first-value"},
+		{Name: "CLAIM_VAR", Value: "last-value"},
+	}
+
+	err := (&SandboxClaimReconciler{}).injectEnvs(
+		logr.Discard(),
+		container,
+		envsToInject,
+		extensionsv1beta1.EnvVarsInjectionPolicyAllowed,
+		"test-claim",
+	)
+
+	require.NoError(t, err)
+	require.Equal(t, []corev1.EnvVar{
+		{Name: "TEMPLATE_VAR", Value: "template-value"},
+		{Name: "CLAIM_VAR", Value: "last-value"},
+	}, container.Env)
+}
+
+func TestEnvsForContainerPreservesClaimOrder(t *testing.T) {
+	envs := []extensionsv1beta1.EnvVar{
+		{Name: "CLAIM_VAR", Value: "first-value"},
+		{Name: "CLAIM_VAR", Value: "last-value", ContainerName: "test-container"},
+	}
+
+	require.Equal(t, envs, envsForContainer(envs, "test-container", true))
+}
 
 func TestSandboxClaimReconcile(t *testing.T) {
 	template := &extensionsv1beta1.SandboxTemplate{

@@ -216,18 +216,23 @@ func TestWarmPoolRollingUpdate(t *testing.T) {
 	updateSandboxTemplateSpec(template)
 	require.NoError(t, tc.Update(t.Context(), template))
 
-	// Poll until all 2 members are updated and Ready, verifying readyReplicas
-	// never drops below spec.replicas while maxUnavailable is 0. Because status
-	// counts already equal 2 before the template edit (and template edits do not
-	// bump pool generation), also verify both active pool members actually carry
-	// TEST_ENV=updated and are Ready before succeeding.
+	// Poll until all 2 members are updated and Ready, failing immediately if
+	// readyReplicas ever drops below spec.replicas while maxUnavailable is 0.
+	// Because status counts already equal 2 before the template edit (and
+	// template edits do not bump pool generation), also verify both active pool
+	// members actually carry TEST_ENV=updated and are Ready before succeeding.
+	var availabilityViolation string
 	require.Eventually(t, func() bool {
 		wp := &extensionsv1beta1.SandboxWarmPool{}
 		if err := tc.Get(t.Context(), sandboxWarmpoolID, wp); err != nil {
 			return false
 		}
-		require.GreaterOrEqual(t, wp.Status.ReadyReplicas, replicas,
-			"readyReplicas must not drop below spec.replicas during RollingUpdate with maxUnavailable=0")
+		if wp.Status.ReadyReplicas < replicas {
+			availabilityViolation = fmt.Sprintf(
+				"readyReplicas dropped to %d (< spec.replicas=%d) during RollingUpdate with maxUnavailable=0",
+				wp.Status.ReadyReplicas, replicas)
+			return true
+		}
 		if wp.Status.Replicas != replicas ||
 			wp.Status.ReadyReplicas != replicas ||
 			wp.Status.UpdatedReplicas == nil || *wp.Status.UpdatedReplicas != replicas ||
@@ -269,4 +274,5 @@ func TestWarmPoolRollingUpdate(t *testing.T) {
 		}
 		return activeCount == replicas && updatedReady == replicas
 	}, 2*time.Minute, defaultPollingInterval, "expected RollingUpdate to converge to 2 updated Ready sandboxes")
+	require.Empty(t, availabilityViolation)
 }

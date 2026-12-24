@@ -117,6 +117,13 @@ const (
 	// sandboxes with fresh ones matching the current template while preserving warm availability
 	// according to rollingUpdate.maxSurge and rollingUpdate.maxUnavailable. Already-claimed
 	// sandboxes are never touched.
+	// Note: Replacement applies to changes in the template's SandboxBlueprint only. Changes to
+	// annotations, labels, or template-level policies do not trigger replacement. Edits to
+	// podTemplate labels and annotations reach non-stale unclaimed sandboxes in place instead,
+	// matching Recreate: the pool resets their podTemplate labels and annotations to match the
+	// template, dropping any set directly on those sandboxes, and the Sandbox controller applies
+	// them to the existing Pods without restarting them. Edits that only matter at Pod creation,
+	// such as an annotation an admission webhook reads, take effect only on new Pods.
 	RollingUpdateSandboxWarmPoolUpdateStrategyType SandboxWarmPoolUpdateStrategyType = "RollingUpdate"
 )
 

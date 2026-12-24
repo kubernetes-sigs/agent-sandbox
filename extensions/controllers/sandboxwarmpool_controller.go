@@ -1422,7 +1422,8 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 	}
 
 	var desiredPodMetadata *sandboxv1beta1.PodMetadata
-	if tmplErr == nil && updateStrategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType {
+	if tmplErr == nil && (updateStrategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType ||
+		updateStrategy == extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType) {
 		desiredPodMetadata = template.Spec.PodTemplate.ObjectMeta.DeepCopy()
 		r.applyPoolPodMetadata(desiredPodMetadata, warmPool, sandboxcontrollers.NameHash(warmPool.Name), currentPodTemplateHash, currentSandboxBlueprintHash)
 	}
@@ -1527,10 +1528,14 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 			}
 		}
 
-		// Under Recreate, a sandbox that reaches this point is not stale, so its blueprint
-		// differs from the template at most in labels and annotations.
+		// Under Recreate (where stale sandboxes were already deleted above) and
+		// for non-stale sandboxes under RollingUpdate, sync podTemplate labels
+		// and annotations in place. Never stamp currentSandboxBlueprintHash onto
+		// a stale RollingUpdate sandbox, or it would be misclassified as fresh.
 		if desiredPodMetadata != nil && isControlledByPool &&
-			sb.Labels[sandboxv1beta1.SandboxTemplateHashLabel] != currentSandboxBlueprintHash {
+			sb.Labels[sandboxv1beta1.SandboxTemplateHashLabel] != currentSandboxBlueprintHash &&
+			(updateStrategy != extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType ||
+				!r.isSandboxStale(ctx, &sb, template, currentSandboxBlueprintHash, vettedHashes)) {
 			if err := r.syncPoolPodMetadata(ctx, &sb, desiredPodMetadata); err != nil {
 				logger.Error(err, "Failed to update pool sandbox pod metadata", "sandbox", sb.Name)
 				allErrors = errors.Join(allErrors, err)
@@ -1630,54 +1635,14 @@ func computePodTemplateHash(template *extensionsv1beta1.SandboxTemplate) (string
 	return sandboxcontrollers.NameHash(string(specJSON)), nil
 }
 
-type semanticBlueprintForHash struct {
-	PodSpec              corev1.PodSpec                       `json:"podSpec"`
-	VolumeClaimTemplates []semanticVolumeClaimTemplateForHash `json:"volumeClaimTemplates,omitempty"`
-	Service              *bool                                `json:"service,omitempty"`
-	FailedPodPolicy      sandboxv1beta1.FailedPodPolicy       `json:"failedPodPolicy"`
-}
-
-type semanticVolumeClaimTemplateForHash struct {
-	Name string                           `json:"name"`
-	Spec corev1.PersistentVolumeClaimSpec `json:"spec"`
-}
-
-// computeSemanticBlueprintHash hashes the semantic fields compared by
-// compareSandboxBlueprint (PodTemplate.Spec, VolumeClaimTemplates name+spec,
-// Service, and normalized FailedPodPolicy), excluding PodTemplate and PVC
-// ObjectMeta.
-func computeSemanticBlueprintHash(blueprint *sandboxv1beta1.SandboxBlueprint) (string, error) {
-	vcts := make([]semanticVolumeClaimTemplateForHash, 0, len(blueprint.VolumeClaimTemplates))
-	for _, vct := range blueprint.VolumeClaimTemplates {
-		vcts = append(vcts, semanticVolumeClaimTemplateForHash{
-			Name: vct.Name,
-			Spec: vct.Spec,
-		})
-	}
-	payload := semanticBlueprintForHash{
-		PodSpec:              blueprint.PodTemplate.Spec,
-		VolumeClaimTemplates: vcts,
-		Service:              blueprint.Service,
-		FailedPodPolicy:      normalizeFailedPodPolicy(blueprint.FailedPodPolicy),
-	}
-	specJSON, err := json.Marshal(payload)
-	if err != nil {
-		return "", fmt.Errorf("failed to marshal semantic sandbox blueprint for hashing: %w", err)
-	}
-	return sandboxcontrollers.NameHash(string(specJSON)), nil
-}
-
-// computeTemplateSemanticBlueprintHash computes the semantic blueprint hash for
-// template after applying ApplySandboxSecureDefaults to match pool-created Sandboxes.
-func computeTemplateSemanticBlueprintHash(template *extensionsv1beta1.SandboxTemplate) (string, error) {
+// computeSandboxBlueprintHash computes a hash of the sandbox template's
+// effective Spec.SandboxBlueprint (after ApplySandboxSecureDefaults, so changes
+// to NetworkPolicy / NetworkPolicyManagement that alter injected DNS settings
+// produce a distinct hash).
+func computeSandboxBlueprintHash(template *extensionsv1beta1.SandboxTemplate) (string, error) {
 	bp := template.Spec.SandboxBlueprint.DeepCopy()
 	ApplySandboxSecureDefaults(template, &bp.PodTemplate.Spec)
-	return computeSemanticBlueprintHash(bp)
-}
-
-// computeSandboxBlueprintHash computes a hash of the sandbox template's Spec.SandboxBlueprint.
-func computeSandboxBlueprintHash(template *extensionsv1beta1.SandboxTemplate) (string, error) {
-	specJSON, err := json.Marshal(template.Spec.SandboxBlueprint)
+	specJSON, err := json.Marshal(bp)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal sandbox blueprint for hashing: %w", err)
 	}
@@ -1831,6 +1796,8 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
 	currentSandboxBlueprintHash string,
 	vettedHashes map[string]bool,
 ) bool {
+	sandboxHash := sandbox.Labels[sandboxv1beta1.SandboxTemplateHashLabel]
+
 	// If the templateRefHash doesn't match, it's stale.
 	if sandbox.Labels[sandboxTemplateRefHash] != SandboxTemplateRefHash(template.Name) {
 		return true
@@ -1844,6 +1811,12 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
 		return !compareSandboxBlueprint(template, &sandbox.Spec.SandboxBlueprint)
 	}
 
+	// If hashes match, it's fresh (O(1) fast path; also preserves webhook-mutated
+	// Sandboxes created from the current template).
+	if sandboxHash != "" && sandboxHash == currentSandboxBlueprintHash {
+		return false
+	}
+
 	// If currentSandboxBlueprintHash is empty, it means we failed to compute it.
 	// In this case, we should log an error and treat it as NOT stale to avoid
 	// mass-deleting existing sandboxes due to a marshal failure.
@@ -1852,15 +1825,9 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
 		return false
 	}
 
-	// Evaluate staleness against the sandbox's live effective semantic blueprint
-	// (which reflects post-ApplySandboxSecureDefaults fields such as DNS
-	// settings, even when the raw SandboxTemplateHashLabel did not change — e.g.,
-	// toggling spec.networkPolicy between nil and {}). Keying vettedHashes on the
-	// semantic blueprint hash keeps compareSandboxBlueprint O(unique blueprints)
-	// and guarantees order-independent verdicts across all members.
-	semanticHash, semanticHashErr := computeSemanticBlueprintHash(&sandbox.Spec.SandboxBlueprint)
-	if semanticHashErr == nil && semanticHash != "" {
-		if isStale, found := vettedHashes[semanticHash]; found {
+	// Check if we've already evaluated this specific old version.
+	if sandboxHash != "" {
+		if isStale, found := vettedHashes[sandboxHash]; found {
 			return isStale
 		}
 	}
@@ -1870,9 +1837,9 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
 	// used during creation to avoid false positives from controller-injected fields.
 	isStale := !compareSandboxBlueprint(template, &sandbox.Spec.SandboxBlueprint)
 
-	// Save the result for the next sandbox with this same semantic blueprint.
-	if semanticHashErr == nil && semanticHash != "" {
-		vettedHashes[semanticHash] = isStale
+	// Save the result for the next sandbox with this same hash.
+	if sandboxHash != "" {
+		vettedHashes[sandboxHash] = isStale
 	}
 
 	return isStale

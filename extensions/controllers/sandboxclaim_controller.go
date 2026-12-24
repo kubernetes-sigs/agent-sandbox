@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1220,43 +1221,65 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 	var adoptingFallback bool
 	var pendingNetworkCandidates int
 
-	// Lazily resolve, at most once, whether the claim's warm pool uses the Recreate strategy and,
-	// if so, the blueprint hash a current sandbox must carry. The strategy lives on the
-	// SandboxWarmPool spec (not on the pooled Sandboxes), so we read it directly from the pool the
-	// claim references. Under Recreate the pool must only serve sandboxes reflecting the current
-	// template; during an in-place template update stale sandboxes are still being deleted, so a
-	// candidate whose blueprint hash no longer matches must be rejected (issue #764). We compute
-	// the same blueprint hash the pool's staleness check uses (SandboxTemplateHashLabel) so both
-	// sides agree on what "stale under Recreate" means. We also keep the resolved SandboxTemplate so
-	// that, on a hash-label mismatch, we can fall back to the same semantic blueprint comparison the
-	// pool controller uses (see isSandboxStale): a candidate whose hash label is missing or differs
-	// but whose blueprint is semantically identical to the template is kept (not deleted/recreated)
-	// by the pool, so the claim must treat it as fresh too — otherwise a Recreate pool full of
-	// pre-label sandboxes becomes permanently unadoptable after a controller upgrade. OnReplenish
-	// deliberately keeps adopting stale sandboxes, so it never pays the SandboxTemplate lookup below.
+	// Lazily resolve, at most once, the warm pool's update strategy and, when
+	// needed (Recreate or RollingUpdate), the blueprint hash a current sandbox
+	// carries.
+	// - Under Recreate, the pool must only serve sandboxes reflecting the
+	//   current template; stale candidates are rejected and lookup errors block
+	//   adoption to avoid handing out a stale version (issue #764).
+	// - Under RollingUpdate, claims still adopt Ready stale candidates rather
+	//   than cold-starting, but prefer available fresh candidates (Ready and
+	//   elapsed spec.minReadySeconds) ahead of Ready stale stock using
+	//   queue.SandboxKey metadata in pickSmart. If template resolution fails
+	//   transiently, RollingUpdate falls back to adopting any Ready candidate
+	//   so warm availability is preserved.
+	// - Under OnReplenish, stale sandboxes are adopted as-is and we never pay
+	//   the SandboxTemplate lookup.
+	var expectedRefHash string
 	var expectedBlueprintHash string
 	var expectedTemplate *extensionsv1beta1.SandboxTemplate
-	var isRecreate bool
-	var recreateResolveErr error
-	var recreateResolved bool
-	resolveRecreate := func() (bool, string, *extensionsv1beta1.SandboxTemplate, error) {
-		if !recreateResolved {
-			recreateResolved = true
+	var poolStrategy extensionsv1beta1.SandboxWarmPoolUpdateStrategyType
+	var poolMinReadyDuration time.Duration
+	var strategyResolveErr error
+	var strategyResolved bool
+	resolveStrategy := func() (extensionsv1beta1.SandboxWarmPoolUpdateStrategyType, string, string, *extensionsv1beta1.SandboxTemplate, time.Duration, error) {
+		if !strategyResolved {
+			strategyResolved = true
 			warmPool, err := r.getWarmPool(ctx, claim)
 			if err != nil {
-				recreateResolveErr = err
-			} else if resolveUpdateStrategy(warmPool) == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType {
-				isRecreate = true
-				template, err := r.getTemplateForWarmPool(ctx, claim.Namespace, warmPool)
-				if err != nil {
-					recreateResolveErr = err
-				} else {
-					expectedTemplate = template
-					expectedBlueprintHash, recreateResolveErr = computeSandboxBlueprintHash(template)
+				strategyResolveErr = err
+			} else {
+				poolStrategy = resolveUpdateStrategy(warmPool)
+				poolMinReadyDuration = minReadyDurationForPool(warmPool)
+				expectedRefHash = SandboxTemplateRefHash(warmPool.Spec.TemplateRef.Name)
+				if poolStrategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType ||
+					poolStrategy == extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType {
+					template, err := r.getTemplateForWarmPool(ctx, claim.Namespace, warmPool)
+					if err != nil {
+						if poolStrategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType {
+							strategyResolveErr = err
+						} else {
+							logger.V(1).Info("Unable to resolve template for RollingUpdate fresh preference; falling back to any ready member",
+								"warmPool", claim.Spec.WarmPoolRef.Name, "error", err.Error())
+						}
+					} else {
+						expectedTemplate = template
+						hash, hashErr := computeSandboxBlueprintHash(template)
+						if hashErr != nil {
+							if poolStrategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType {
+								strategyResolveErr = hashErr
+							} else {
+								logger.V(1).Info("Unable to hash template for RollingUpdate fresh preference; falling back to any ready member",
+									"warmPool", claim.Spec.WarmPoolRef.Name, "error", hashErr.Error())
+							}
+						} else {
+							expectedBlueprintHash = hash
+						}
+					}
 				}
 			}
 		}
-		return isRecreate, expectedBlueprintHash, expectedTemplate, recreateResolveErr
+		return poolStrategy, expectedRefHash, expectedBlueprintHash, expectedTemplate, poolMinReadyDuration, strategyResolveErr
 	}
 
 	// Instantly returns unused keys the moment we find a valid/ready candidate!
@@ -1270,21 +1293,19 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 		}
 	}()
 
-	// Strategy helper to pick candidate using in-memory NodeSpread and FIFO tie-breaking
-	pickSmart := func(keys []queue.SandboxKey) (queue.SandboxKey, bool) {
-		namespaceKeys := keys
-
-		if len(namespaceKeys) == 0 {
+	// pickByNodeSpread selects a candidate from keys using NodeSpread (preferring
+	// scheduled nodes with the most remaining warm sandboxes) and FIFO tie-breaking.
+	pickByNodeSpread := func(keys []queue.SandboxKey) (queue.SandboxKey, bool) {
+		if len(keys) == 0 {
 			return queue.SandboxKey{}, false
 		}
-		if len(namespaceKeys) == 1 {
-			return namespaceKeys[0], true
+		if len(keys) == 1 {
+			return keys[0], true
 		}
 
-		// Group candidates into scheduled vs unscheduled
 		var scheduledKeys []queue.SandboxKey
 		var unscheduledKeys []queue.SandboxKey
-		for _, key := range namespaceKeys {
+		for _, key := range keys {
 			if key.NodeName != "" {
 				scheduledKeys = append(scheduledKeys, key)
 			} else {
@@ -1292,9 +1313,6 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 			}
 		}
 
-		// NodeSpread strategy: spread workloads by round-robinning nodes.
-		// We count the remaining warmpool sandboxes per node in the queue.
-		// The node with the most remaining sandboxes has been selected the least.
 		if len(scheduledKeys) > 0 {
 			nodeCounts := make(map[string]int)
 			for _, key := range scheduledKeys {
@@ -1321,6 +1339,47 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 
 		// Fall back to oldest first (FIFO) for unscheduled keys
 		return unscheduledKeys[0], true
+	}
+
+	// Strategy helper to pick candidate using fresh-first tiering (for RollingUpdate),
+	// in-memory NodeSpread, and FIFO tie-breaking.
+	pickSmart := func(keys []queue.SandboxKey) (queue.SandboxKey, bool) {
+		if len(keys) == 0 {
+			return queue.SandboxKey{}, false
+		}
+		if len(keys) == 1 {
+			return keys[0], true
+		}
+
+		strategy, refHash, hash, _, minReadyDuration, _ := resolveStrategy()
+		if strategy == extensionsv1beta1.RollingUpdateSandboxWarmPoolUpdateStrategyType && hash != "" {
+			now := time.Now()
+			var availableFresh, availableStale, stabilizingFresh, unreadyFresh, unreadyStale []queue.SandboxKey
+			for _, key := range keys {
+				isFresh := key.TemplateRefHash == refHash && key.TemplateHash == hash
+				switch {
+				case key.Ready && isFresh:
+					if minReadyDuration <= 0 || key.ReadySince.IsZero() || now.Sub(key.ReadySince) >= minReadyDuration {
+						availableFresh = append(availableFresh, key)
+					} else {
+						stabilizingFresh = append(stabilizingFresh, key)
+					}
+				case key.Ready:
+					availableStale = append(availableStale, key)
+				case isFresh:
+					unreadyFresh = append(unreadyFresh, key)
+				default:
+					unreadyStale = append(unreadyStale, key)
+				}
+			}
+			for _, tier := range [][]queue.SandboxKey{availableFresh, availableStale, stabilizingFresh, unreadyFresh, unreadyStale} {
+				if len(tier) > 0 {
+					return pickByNodeSpread(tier)
+				}
+			}
+		}
+
+		return pickByNodeSpread(keys)
 	}
 
 	for {
@@ -1358,7 +1417,7 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 		}
 
 		// Enforce blueprint version consistency only under the Recreate strategy (issue #764).
-		recreate, expectedHash, expectedTemplate, err := resolveRecreate()
+		strategy, expectedRefHash, expectedBlueprintHash, expectedTemplate, _, err := resolveStrategy()
 		if err != nil {
 			// We cannot determine the pool's strategy or compute the expected hash. This is likely
 			// a transient lookup error and the candidate may well be fresh, so requeue it rather
@@ -1374,18 +1433,29 @@ func (r *SandboxClaimReconciler) getCandidate(ctx context.Context, claim *extens
 			skipped = append(skipped, adoptedKey)
 			continue
 		}
-		// Under Recreate, mirror the pool controller's isSandboxStale semantics: a hash-label match
-		// means fresh, but a missing/mismatched hash label falls back to the same semantic blueprint
-		// comparison rather than being treated as stale outright. Only drop the candidate when the
-		// blueprint also differs semantically. Dropping without requeue is safe there because such a
-		// candidate is genuinely stale, so the pool controller is deleting it and will enqueue a
-		// fresh replacement via the Sandbox watch. Conversely, a semantically-identical candidate is
-		// kept by the pool, so we must adopt it here instead of cold-starting against a "full" pool.
-		if recreate &&
-			adopted.Labels[v1beta1.SandboxTemplateHashLabel] != expectedHash &&
-			!compareSandboxBlueprint(expectedTemplate, &adopted.Spec.SandboxBlueprint) {
-			logger.V(1).Info("Skipping stale candidate under Recreate strategy", "sandbox", adopted.Name, "warmPool", claim.Spec.WarmPoolRef.Name)
-			continue
+		refreshed := sandboxKeyFromSandbox(adopted)
+		if refreshed.NodeName == "" {
+			refreshed.NodeName = adoptedKey.NodeName
+		}
+		adoptedKey = refreshed
+
+		// Under Recreate, mirror the pool controller's isSandboxStale semantics:
+		// trust the O(1) templateRef + blueprint hash label match first (preserving
+		// webhook-mutated Sandboxes created from the current template), and fall back
+		// to compareSandboxBlueprint only when the hash label differs. Dropping without
+		// requeue is safe when stale because the pool controller is deleting it and will
+		// enqueue a fresh replacement via the Sandbox watch.
+		if strategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType {
+			if adopted.Labels[sandboxTemplateRefHash] != expectedRefHash {
+				logger.V(1).Info("Skipping stale candidate under Recreate strategy (template ref mismatch)", "sandbox", adopted.Name, "warmPool", claim.Spec.WarmPoolRef.Name)
+				continue
+			}
+			adoptedHash := adopted.Labels[v1beta1.SandboxTemplateHashLabel]
+			if (adoptedHash == "" || adoptedHash != expectedBlueprintHash) &&
+				!compareSandboxBlueprint(expectedTemplate, &adopted.Spec.SandboxBlueprint) {
+				logger.V(1).Info("Skipping stale candidate under Recreate strategy", "sandbox", adopted.Name, "warmPool", claim.Spec.WarmPoolRef.Name)
+				continue
+			}
 		}
 
 		// Missing cached PodIPs means the controller has not observed a networked
@@ -3154,28 +3224,63 @@ func (h *sandboxEventHandler) Update(ctx context.Context, e event.UpdateEvent, _
 	}
 
 	newAdoptable := isAdoptable(newSandbox) == nil
+	if !newAdoptable {
+		return
+	}
 	oldAdoptable := isAdoptable(oldSandbox) == nil
 
 	logger := log.FromContext(ctx)
 
 	oldWarmPoolName := getWarmPoolName(oldSandbox)
 	newWarmPoolName := getWarmPoolName(newSandbox)
+	if newWarmPoolName == "" {
+		return
+	}
 
 	poolChanged := oldWarmPoolName != newWarmPoolName
-	nodeScheduled := oldSandbox.Status.NodeName != newSandbox.Status.NodeName
-
-	if (!oldAdoptable && newAdoptable) || (newAdoptable && poolChanged) || (newAdoptable && nodeScheduled) {
-		// Add/update sandbox in the queue
-		key := queue.SandboxKey{
-			Namespace: newSandbox.Namespace,
-			Name:      newSandbox.Name,
-			NodeName:  newSandbox.Status.NodeName,
-		}
-		logger.V(1).Info("Adding/updating sandbox in warm pool queue", "warmPool", newWarmPoolName, "namespace", newSandbox.Namespace, "sandbox", key)
-		if newWarmPoolName != "" {
-			h.sandboxQueue.Add(queue.GetNamespacedWarmPoolName(newSandbox.Namespace, newWarmPoolName), key)
-		}
+	newKey := sandboxKeyFromSandbox(newSandbox)
+	if !oldAdoptable || poolChanged {
+		logger.V(1).Info("Adding sandbox to warm pool queue", "warmPool", newWarmPoolName, "namespace", newSandbox.Namespace, "sandbox", newKey)
+		h.sandboxQueue.Add(queue.GetNamespacedWarmPoolName(newSandbox.Namespace, newWarmPoolName), newKey)
+		return
 	}
+
+	nodeScheduled := oldSandbox.Status.NodeName != newSandbox.Status.NodeName
+	oldKey := sandboxKeyFromSandbox(oldSandbox)
+	metadataChanged := oldKey.Ready != newKey.Ready ||
+		!oldKey.ReadySince.Equal(newKey.ReadySince) ||
+		oldKey.TemplateRefHash != newKey.TemplateRefHash ||
+		oldKey.TemplateHash != newKey.TemplateHash
+
+	if nodeScheduled || metadataChanged {
+		// Update metadata in place only if the sandbox is still queued; never
+		// re-insert a sandbox that a claim already popped for adoption.
+		logger.V(1).Info("Updating queued sandbox metadata", "warmPool", newWarmPoolName, "namespace", newSandbox.Namespace, "sandbox", newKey)
+		h.sandboxQueue.UpdateIfPresent(queue.GetNamespacedWarmPoolName(newSandbox.Namespace, newWarmPoolName), newKey)
+	}
+}
+
+func sandboxKeyFromSandbox(sb *v1beta1.Sandbox) queue.SandboxKey {
+	ready, readySince := sandboxReadyState(sb)
+	rv, _ := strconv.ParseUint(sb.ResourceVersion, 10, 64)
+	return queue.SandboxKey{
+		Namespace:       sb.Namespace,
+		Name:            sb.Name,
+		ResourceVersion: rv,
+		NodeName:        sb.Status.NodeName,
+		TemplateRefHash: sb.Labels[sandboxTemplateRefHash],
+		TemplateHash:    sb.Labels[v1beta1.SandboxTemplateHashLabel],
+		Ready:           ready,
+		ReadySince:      readySince,
+	}
+}
+
+func sandboxReadyState(sb *v1beta1.Sandbox) (bool, time.Time) {
+	cond := meta.FindStatusCondition(sb.Status.Conditions, string(v1beta1.SandboxConditionReady))
+	if cond == nil || cond.Status != metav1.ConditionTrue {
+		return false, time.Time{}
+	}
+	return true, cond.LastTransitionTime.Time
 }
 
 func (h *sandboxEventHandler) Generic(_ context.Context, _ event.GenericEvent, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) {

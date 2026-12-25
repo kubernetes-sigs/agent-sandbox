@@ -804,7 +804,7 @@ func (r *SandboxReconciler) computeReadyCondition(sandbox *sandboxv1beta1.Sandbo
 			return readyCondition
 		case corev1.PodFailed:
 			readyCondition.Reason = sandboxv1beta1.SandboxReasonPodFailed
-			readyCondition.Message = "Pod failed"
+			readyCondition.Message = podFailedMessage(pod)
 			return readyCondition
 		}
 	}
@@ -867,6 +867,23 @@ func (r *SandboxReconciler) computeReadyCondition(sandbox *sandboxv1beta1.Sandbo
 	}
 
 	return readyCondition
+}
+
+// podFailedMessage adds the reason and message that the kubelet sets on a
+// failed Pod, for example when it evicts the Pod, so the Sandbox shows why the
+// Pod failed.
+func podFailedMessage(pod *corev1.Pod) string {
+	details := make([]string, 0, 2)
+	if pod.Status.Reason != "" {
+		details = append(details, pod.Status.Reason)
+	}
+	if pod.Status.Message != "" {
+		details = append(details, pod.Status.Message)
+	}
+	if len(details) == 0 {
+		return "Pod failed"
+	}
+	return "Pod failed: " + strings.Join(details, ": ")
 }
 
 // startingWaitingReasons are the kubelet waiting reasons of a container that is
@@ -945,7 +962,7 @@ func (r *SandboxReconciler) computeFinishedCondition(sandbox *sandboxv1beta1.San
 		case corev1.PodFailed:
 			condition.Status = metav1.ConditionTrue
 			condition.Reason = sandboxv1beta1.SandboxReasonPodFailed
-			condition.Message = "Pod failed"
+			condition.Message = podFailedMessage(pod)
 		default:
 			condition.Message = "Pod has not reached a terminal phase"
 		}

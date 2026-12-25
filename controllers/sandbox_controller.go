@@ -569,9 +569,10 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	}
 
 	// Reconcile PVCs from volumeClaimTemplates
-	recordChildErr(r.reconcilePVCs(ctx, sandbox, nameHash))
+	pvcErr := r.reconcilePVCs(ctx, sandbox, nameHash)
+	recordChildErr(pvcErr)
 
-	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, wd)
+	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, pvcErr == nil, wd)
 	if isMultipleSandboxPodsError(podErr) {
 		conditionErrors = errors.Join(conditionErrors, podErr)
 		r.recordMultiplePodsEvent(sandbox, podErr)
@@ -1841,7 +1842,9 @@ func (r *SandboxReconciler) recordRecreateBackoffEvent(sandbox *sandboxv1beta1.S
 		"Backing Pod %q failed; delaying replacement creation by %s", pod.Name, delay)
 }
 
-func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, wd *writeDeferral) (*corev1.Pod, time.Duration, error) {
+// reconcilePod reconciles the Sandbox's Pod. It creates a missing Pod only if
+// pvcsReconciled is true. An existing Pod is reconciled either way.
+func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, pvcsReconciled bool, wd *writeDeferral) (*corev1.Pod, time.Duration, error) {
 	logger := log.FromContext(ctx)
 
 	// Start a child span of ReconcileSandbox
@@ -2133,6 +2136,15 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 				"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name, "wait", wait)
 			return nil, wait, nil
 		}
+	}
+
+	// The Pod mounts its PVCs by name, so it would mount a PVC that reconcilePVCs
+	// refused, such as one retained for another Sandbox. The caller already
+	// reports the PVC error, so return no second error here.
+	if !pvcsReconciled {
+		logger.V(4).Info("Not creating Pod: PVCs are not reconciled",
+			"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name)
+		return nil, 0, nil
 	}
 
 	// Create new Pod

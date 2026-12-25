@@ -2128,6 +2128,15 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 		return reconcileExistingPod(pod)
 	}
 
+	// The Pod mounts its PVCs by name, so it would mount a PVC that reconcilePVCs
+	// refused, such as one retained for another Sandbox. The caller already
+	// reports the PVC error, so return no second error here.
+	if !pvcsReconciled {
+		logger.V(4).Info("Not creating Pod: PVCs are not reconciled",
+			"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name)
+		return nil, 0, nil
+	}
+
 	// Deployment-style recreate backoff: Owns(Pod) watches are not workqueue
 	// rate-limited, so gate Create after a Failed recreate delete.
 	if sandboxRecreatesFailedPods(sandbox) {
@@ -2136,15 +2145,6 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 				"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name, "wait", wait)
 			return nil, wait, nil
 		}
-	}
-
-	// The Pod mounts its PVCs by name, so it would mount a PVC that reconcilePVCs
-	// refused, such as one retained for another Sandbox. The caller already
-	// reports the PVC error, so return no second error here.
-	if !pvcsReconciled {
-		logger.V(4).Info("Not creating Pod: PVCs are not reconciled",
-			"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name)
-		return nil, 0, nil
 	}
 
 	// Create new Pod

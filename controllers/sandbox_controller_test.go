@@ -7938,9 +7938,18 @@ func TestPVCErrorBlocksPodCreation(t *testing.T) {
 			require.NotNil(t, scheduled)
 			require.Equal(t, sandboxv1beta1.SandboxReasonPodAbsent, scheduled.Reason)
 
+			if tc.createErr != nil {
+				// The first template now succeeds, but the refused PVC of the
+				// second one still blocks the Pod.
+				failCreate = false
+				_, err = r.Reconcile(t.Context(), req)
+				require.ErrorContains(t, err, "cannot adopt unowned PVC")
+				err = cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{})
+				require.True(t, k8serrors.IsNotFound(err), "no Pod may be created while the second PVC is refused, got: %v", err)
+			}
+
 			// Once the PVC in the way is gone, the next pass creates the Pod.
 			require.NoError(t, cl.Delete(t.Context(), pvc))
-			failCreate = false
 			_, err = r.Reconcile(t.Context(), req)
 			require.NoError(t, err)
 			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{}))

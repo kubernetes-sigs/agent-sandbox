@@ -40,7 +40,6 @@ rules:
   resources:
   - sandboxes/status
   verbs:
-  - get
   - patch
 - apiGroups:
   - coordination.k8s.io

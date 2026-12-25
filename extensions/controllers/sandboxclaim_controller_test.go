@@ -2381,6 +2381,7 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 		transientTemplate      bool
 		cachedTemplateMiss     bool
 		cachedTemplatePositive bool
+		cachedPoolReference    bool
 	}{
 		{name: "applies the template's Retain to a member without a policy", templateExists: true, templatePolicy: retain, want: retain},
 		{name: "applies the template's Delete to a member without a policy", templateExists: true, templatePolicy: del, want: del},
@@ -2390,6 +2391,7 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 		{name: "transient template lookup retries before handover", templateExists: true, templatePolicy: retain, want: retain, transientTemplate: true},
 		{name: "stale template miss resolves via authoritative reader", templateExists: true, templatePolicy: retain, want: retain, cachedTemplateMiss: true},
 		{name: "stale Recreate template must not hide live Finish", templateExists: true, templatePolicy: retain, want: retain, cachedTemplatePositive: true},
+		{name: "stale pool reference must not hide live Finish template", templateExists: true, templatePolicy: retain, want: retain, cachedPoolReference: true},
 		{name: "falls back to Retain without the template", want: retain, wantWarning: true},
 		{name: "no warning when the member already retains", memberPolicy: retain, want: retain},
 	} {
@@ -2455,6 +2457,12 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 			}
 
 			objects := []client.Object{claim, warmPool, member}
+			if tc.cachedPoolReference {
+				oldTemplate := template.DeepCopy()
+				oldTemplate.Name = "previous-template"
+				oldTemplate.Spec.DeletedPodPolicy = sandboxv1beta1.DeletedPodPolicyRecreate
+				objects = append(objects, oldTemplate)
+			}
 			if tc.legacyUID {
 				member.Status.LastPodUID = ""
 				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
@@ -2486,6 +2494,11 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 				Build()
 			cachedClient := interceptor.NewClient(fakeClient, interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if cachedPool, ok := obj.(*extensionsv1beta1.SandboxWarmPool); ok && tc.cachedPoolReference {
+						warmPool.DeepCopyInto(cachedPool)
+						cachedPool.Spec.TemplateRef.Name = "previous-template"
+						return nil
+					}
 					if cachedTemplate, ok := obj.(*extensionsv1beta1.SandboxTemplate); ok {
 						if tc.cachedTemplateMiss {
 							return k8errors.NewNotFound(schema.GroupResource{Group: extensionsv1beta1.GroupVersion.Group, Resource: "sandboxtemplates"}, key.Name)

@@ -128,6 +128,14 @@ func (b *SandboxTemplateSpecApplyConfiguration) WithFailedPodPolicy(value agents
 	return b
 }
 
+// WithDeletedPodPolicy sets the DeletedPodPolicy field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the DeletedPodPolicy field is set to the value of the last call.
+func (b *SandboxTemplateSpecApplyConfiguration) WithDeletedPodPolicy(value agentsandboxapiv1beta1.DeletedPodPolicy) *SandboxTemplateSpecApplyConfiguration {
+	b.SandboxBlueprintApplyConfiguration.DeletedPodPolicy = &value
+	return b
+}
+
 // WithNetworkPolicy sets the NetworkPolicy field in the declarative configuration to the given value
 // and returns the receiver, so that objects can be built by chaining "With" function invocations.
 // If called multiple times, the NetworkPolicy field is set to the value of the last call.

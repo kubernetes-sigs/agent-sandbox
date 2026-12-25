@@ -1352,6 +1352,8 @@ func (r *SandboxWarmPoolReconciler) buildSandboxCR(
 	// keeps the default Delete policy and its PVCs go with it when the pool
 	// removes it. The claim controller applies the template's policy at handover.
 	sandbox.Spec.PersistentVolumeClaimRetentionPolicy = nil
+	// Unclaimed pool members recreate deleted Pods; the claim applies its policy at handover.
+	sandbox.Spec.DeletedPodPolicy = sandboxv1beta1.DeletedPodPolicyRecreate
 
 	r.applyPoolPodMetadata(&sandbox.Spec.PodTemplate.ObjectMeta, warmPool, poolNameHash, currentPodTemplateHash, currentSandboxBlueprintHash)
 
@@ -1519,8 +1521,8 @@ func compareVolumeClaimTemplates(template *extensionsv1beta1.SandboxTemplate, ac
 
 // compareSandboxBlueprint checks if the sandbox blueprint in the sandbox is semantically equal to the template,
 // ignoring metadata differences and only comparing the fields that are relevant for staleness detection.
-// It skips persistentVolumeClaimRetentionPolicy: a pool member doesn't carry the template's
-// policy, and the claim controller applies it at handover.
+// It skips persistentVolumeClaimRetentionPolicy and deletedPodPolicy: a pool member
+// doesn't carry the template's policies, and the claim controller applies them at handover.
 func compareSandboxBlueprint(template *extensionsv1beta1.SandboxTemplate, actualSandboxSpec *sandboxv1beta1.SandboxBlueprint) bool {
 	return comparePodSpecs(template, &actualSandboxSpec.PodTemplate.Spec) &&
 		compareVolumeClaimTemplates(template, actualSandboxSpec.VolumeClaimTemplates) &&

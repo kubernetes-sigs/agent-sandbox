@@ -3379,6 +3379,7 @@ describe("SandboxClient (registry)", () => {
       ],
       ["PodFailed", "Pod failed"],
       ["PodSucceeded", "Pod completed successfully"],
+      ["PodDeleted", "Pod was deleted"],
     ])("GET path: throws SandboxClaimFailedError on terminal reason %s", async (reason, message) => {
       mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
       mockGetNamespacedCustomObject.mockResolvedValueOnce({

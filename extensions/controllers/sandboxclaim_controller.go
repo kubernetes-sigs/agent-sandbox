@@ -281,6 +281,7 @@ type SandboxClaimReconciler struct {
 //+kubebuilder:rbac:groups=extensions.agents.x-k8s.io,resources=sandboxclaims/finalizers,verbs=get;update;patch
 //+kubebuilder:rbac:groups=extensions.agents.x-k8s.io,resources=sandboxclaims/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=agents.x-k8s.io,resources=sandboxes,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=agents.x-k8s.io,resources=sandboxes/status,verbs=patch
 //+kubebuilder:rbac:groups=extensions.agents.x-k8s.io,resources=sandboxtemplates,verbs=get;list;watch
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;update;patch
 //+kubebuilder:rbac:groups=core,resources=events,verbs=create;patch;update
@@ -1554,6 +1555,44 @@ func (r *SandboxClaimReconciler) validateAdoptionMetadata(ctx context.Context, c
 }
 
 func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, adopted *v1beta1.Sandbox) error {
+	// Handover applies the current template policy permanently. A cache
+	// hit may still describe an older policy or template reference, so read
+	// both resources authoritatively before transferring ownership.
+	reader := r.authoritativeReader()
+	pool, templateErr := getWarmPoolWithReader(ctx, reader, claim)
+	var template *extensionsv1beta1.SandboxTemplate
+	if templateErr == nil {
+		template, templateErr = getTemplateForWarmPoolWithReader(ctx, reader, claim.Namespace, pool)
+	}
+	// Retry transient failures without transferring ownership; a genuinely
+	// missing template retains the existing fallback.
+
+	if templateErr != nil && !errors.Is(templateErr, ErrTemplateNotFound) && !errors.Is(templateErr, ErrWarmPoolNotFound) {
+		return templateErr
+	}
+	if templateErr == nil && template != nil && template.Spec.DeletedPodPolicy == v1beta1.DeletedPodPolicyFinish &&
+		adopted.Status.LastPodUID == "" {
+		// A steady Recreate member from before the upgrade may not have
+		// backfilled its lastPodUID. Persist it before enabling Finish.
+		// The optimistic status patch also rejects a stale ownership view.
+		name := adopted.Annotations[v1beta1.SandboxPodNameAnnotation]
+		if name == "" {
+			name = adopted.Name
+		}
+		pod := &corev1.Pod{}
+		if err := r.authoritativeReader().Get(ctx, client.ObjectKey{Namespace: adopted.Namespace, Name: name}, pod); err != nil {
+			return fmt.Errorf("failed to read backing Pod before Finish handover: %w", err)
+		}
+		if !metav1.IsControlledBy(pod, adopted) || pod.UID == "" {
+			return fmt.Errorf("backing Pod %q is not owned by Sandbox %q", pod.Name, adopted.Name)
+		}
+		base := adopted.DeepCopy()
+		adopted.Status.LastPodUID = pod.UID
+		if err := r.Status().Patch(ctx, adopted, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+	}
+
 	// Take a snapshot of the sandbox BEFORE we mutate it to generate a clean JSON Patch.
 	originalAdopted := adopted.DeepCopy()
 
@@ -1594,7 +1633,6 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 	adopted.Spec.PodTemplate.ObjectMeta.Labels = ensureClaimIdentityLabels(adopted.Spec.PodTemplate.ObjectMeta.Labels, claim)
 
 	// Resolve the template hash and metadata used by reconcileActive.
-	template, templateErr := r.getTemplate(ctx, claim)
 	if templateHash == "" && template != nil {
 		templateHash = SandboxTemplateRefHash(template.Name)
 	} else if templateHash == "" && templateErr != nil {
@@ -1636,6 +1674,13 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 		// A pool member carries no PVC retention policy. Apply the template's
 		// at handover, before the Sandbox holds a user's data.
 		adopted.Spec.PersistentVolumeClaimRetentionPolicy = template.Spec.PersistentVolumeClaimRetentionPolicy.DeepCopy()
+		adopted.Spec.DeletedPodPolicy = template.Spec.DeletedPodPolicy
+		// OnReplenish may hand over a member created before a policy change.
+		// Finish cannot coexist with failed-Pod recreation.
+		if adopted.Spec.DeletedPodPolicy == v1beta1.DeletedPodPolicyFinish &&
+			adopted.Spec.FailedPodPolicy == v1beta1.FailedPodPolicyRecreate {
+			adopted.Spec.FailedPodPolicy = template.Spec.FailedPodPolicy
+		}
 	} else {
 		// Fallback (just in case template is somehow missing)
 		if templateHash != "" {
@@ -2585,8 +2630,12 @@ func (r *SandboxClaimReconciler) initializeSandboxLaunchTypeLabel(ctx context.Co
 }
 
 func (r *SandboxClaimReconciler) getWarmPool(ctx context.Context, claim *extensionsv1beta1.SandboxClaim) (*extensionsv1beta1.SandboxWarmPool, error) {
+	return getWarmPoolWithReader(ctx, r.Client, claim)
+}
+
+func getWarmPoolWithReader(ctx context.Context, reader client.Reader, claim *extensionsv1beta1.SandboxClaim) (*extensionsv1beta1.SandboxWarmPool, error) {
 	warmPool := &extensionsv1beta1.SandboxWarmPool{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: claim.Namespace, Name: claim.Spec.WarmPoolRef.Name}, warmPool); err != nil {
+	if err := reader.Get(ctx, client.ObjectKey{Namespace: claim.Namespace, Name: claim.Spec.WarmPoolRef.Name}, warmPool); err != nil {
 		if k8errors.IsNotFound(err) {
 			return nil, fmt.Errorf("SandboxWarmPool %q not found: %w", claim.Spec.WarmPoolRef.Name, ErrWarmPoolNotFound)
 		}
@@ -2604,13 +2653,17 @@ func (r *SandboxClaimReconciler) getTemplate(ctx context.Context, claim *extensi
 }
 
 func (r *SandboxClaimReconciler) getTemplateForWarmPool(ctx context.Context, namespace string, warmPool *extensionsv1beta1.SandboxWarmPool) (*extensionsv1beta1.SandboxTemplate, error) {
+	return getTemplateForWarmPoolWithReader(ctx, r.Client, namespace, warmPool)
+}
+
+func getTemplateForWarmPoolWithReader(ctx context.Context, reader client.Reader, namespace string, warmPool *extensionsv1beta1.SandboxWarmPool) (*extensionsv1beta1.SandboxTemplate, error) {
 	template := &extensionsv1beta1.SandboxTemplate{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: namespace,
 			Name:      warmPool.Spec.TemplateRef.Name,
 		},
 	}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(template), template); err != nil {
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(template), template); err != nil {
 		if k8errors.IsNotFound(err) {
 			return nil, fmt.Errorf(`SandboxTemplate %q not found: %w`, warmPool.Spec.TemplateRef.Name, ErrTemplateNotFound)
 		}

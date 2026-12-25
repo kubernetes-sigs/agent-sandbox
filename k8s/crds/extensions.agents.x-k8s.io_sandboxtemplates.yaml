@@ -36,6 +36,12 @@ spec:
             type: object
           spec:
             properties:
+              deletedPodPolicy:
+                default: Recreate
+                enum:
+                - Recreate
+                - Finish
+                type: string
               envVarsInjectionPolicy:
                 default: Disallowed
                 enum:
@@ -4298,6 +4304,11 @@ spec:
             required:
             - podTemplate
             type: object
+            x-kubernetes-validations:
+            - message: deletedPodPolicy Finish is incompatible with failedPodPolicy
+                Recreate
+              rule: '!has(self.deletedPodPolicy) || self.deletedPodPolicy != ''Finish''
+                || !has(self.failedPodPolicy) || self.failedPodPolicy != ''Recreate'''
         required:
         - spec
         type: object

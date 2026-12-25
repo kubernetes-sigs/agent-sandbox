@@ -24,6 +24,15 @@ import (
 // with apply.
 //
 // SandboxClaimSpec defines the desired state of Sandbox.
+//
+// Changes after the claim is bound to a Sandbox:
+// - lifecycle and additionalPodMetadata changes apply to the bound Sandbox.
+// - env and volumeClaimTemplates changes do not affect the bound Sandbox.
+// - warmPoolRef changes do not move the claim to another Sandbox.
+//
+// The claim can still report Ready=True for the new generation. The controller uses the new env,
+// volumeClaimTemplates, and warmPoolRef to get a Sandbox only when the claim needs another one,
+// for example after the bound Sandbox is deleted. To change them, create a new claim.
 type SandboxClaimSpecApplyConfiguration struct {
 	// warmPoolRef targets the specific pre-warmed infrastructure pool to check out from.
 	WarmPoolRef *SandboxWarmPoolRefApplyConfiguration `json:"warmPoolRef,omitempty"`

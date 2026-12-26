@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -869,6 +870,10 @@ func (r *SandboxReconciler) computeReadyCondition(sandbox *sandboxv1beta1.Sandbo
 	return readyCondition
 }
 
+// maxConditionMessageLength is the maxLength of a condition message in the
+// Sandbox CRD. The API server rejects a status update with a longer message.
+const maxConditionMessageLength = 32768
+
 // podFailedMessage adds the reason and message that the kubelet sets on a
 // failed Pod, for example when it evicts the Pod, so the Sandbox shows why the
 // Pod failed.
@@ -883,7 +888,21 @@ func podFailedMessage(pod *corev1.Pod) string {
 	if len(details) == 0 {
 		return "Pod failed"
 	}
-	return "Pod failed: " + strings.Join(details, ": ")
+	return truncateConditionMessage("Pod failed: " + strings.Join(details, ": "))
+}
+
+// truncateConditionMessage cuts msg to at most maxConditionMessageLength bytes
+// without splitting a UTF-8 character. The CRD counts characters, so a byte
+// limit always fits.
+func truncateConditionMessage(msg string) string {
+	if len(msg) <= maxConditionMessageLength {
+		return msg
+	}
+	cut := maxConditionMessageLength
+	for cut > 0 && !utf8.RuneStart(msg[cut]) {
+		cut--
+	}
+	return msg[:cut]
 }
 
 // startingWaitingReasons are the kubelet waiting reasons of a container that is

@@ -23,6 +23,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -2011,6 +2012,27 @@ func TestComputeConditions(t *testing.T) {
 			if diff := cmp.Diff(tc.expectedConditions, conditions, opts...); diff != "" {
 				t.Fatalf("unexpected conditions (-want,+got):\n%s", diff)
 			}
+		})
+	}
+}
+
+// A Failed Pod's message has no length limit, but a condition message longer
+// than the CRD allows would make every status update fail.
+func TestPodFailedMessageFitsConditionLimit(t *testing.T) {
+	testCases := []struct {
+		name    string
+		message string
+	}{
+		{name: "ASCII", message: strings.Repeat("x", maxConditionMessageLength)},
+		{name: "multi-byte characters", message: strings.Repeat("é", maxConditionMessageLength)},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{Status: corev1.PodStatus{Phase: corev1.PodFailed, Reason: "Evicted", Message: tc.message}}
+			got := podFailedMessage(pod)
+			assert.LessOrEqual(t, len(got), maxConditionMessageLength)
+			assert.True(t, utf8.ValidString(got), "message must stay valid UTF-8")
+			assert.True(t, strings.HasPrefix(got, "Pod failed: Evicted: "))
 		})
 	}
 }

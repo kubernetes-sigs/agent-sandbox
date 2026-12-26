@@ -338,6 +338,30 @@ describe("PodSnapshotSandboxClient trigger cleanup", () => {
     expect(sb.isActive).toBe(false);
   });
 
+  it.each([
+    { target: "client", claimName: "my-claim", deletesClaim: false },
+    { target: "handle", claimName: "my-claim", deletesClaim: false },
+    { target: "client", claimName: undefined, deletesClaim: true },
+    { target: "handle", claimName: undefined, deletesClaim: true },
+  ])("disposing the $target cleans up triggers and deletes only a generated claim ($claimName)", async ({
+    target,
+    claimName,
+    deletesClaim,
+  }) => {
+    mockTriggerFlow();
+    const client = new PodSnapshotSandboxClient();
+    const sb = await client.createSandbox("tpl", undefined, { claimName });
+    await sb.snapshots.create("x");
+    mockDelete.mockClear();
+
+    await (target === "client" ? client : sb)[Symbol.asyncDispose]();
+
+    const plurals = mockDelete.mock.calls.map((c) => c[0].plural);
+    expect(plurals).toContain("podsnapshotmanualtriggers");
+    expect(plurals.includes("sandboxclaims")).toBe(deletesClaim);
+    expect(sb.isActive).toBe(false);
+  });
+
   it("enableAutoCleanup is idempotent and stoppable", () => {
     const client = new PodSnapshotSandboxClient();
     const before = process.listenerCount("SIGINT");
@@ -506,6 +530,8 @@ describe("PodSnapshotSandboxClient trigger cleanup", () => {
   });
 
   it("rejects pinning when the claim-to-sandbox binding changed", async () => {
+    // The UID must match the GETs below, or getSandbox() sees a replaced claim.
+    mockCreate.mockResolvedValueOnce({ metadata: { uid: "claim-uid" } });
     const client = new PodSnapshotSandboxClient();
     const sb = await client.createSandbox("tpl");
     let claimGets = 0;

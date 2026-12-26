@@ -48,6 +48,7 @@ import {
 } from "./constants.js";
 import {
   isK8s404,
+  isK8s409,
   SandboxClosedError,
   SandboxConnectionError,
   SandboxdApiError,
@@ -600,13 +601,24 @@ interface ConnectionGeneration {
   abortController: AbortController;
 }
 
+interface ClaimDeletion {
+  promise: Promise<void>;
+  accepted: boolean;
+}
+
 /**
  * Internal initialisation bag passed from SandboxClient to Sandbox constructor.
  * Not part of the public API.
  */
 export interface SandboxInit {
   claimName: string;
+  claimUid?: string;
   sandboxName: string;
+  sandboxUid?: string;
+  /** From SandboxClientOptions.waitForTermination. */
+  waitForTermination?: boolean;
+  /** From SandboxClientOptions.terminationTimeoutMs. */
+  terminationTimeoutMs?: number;
   podName: string;
   /** Pod IP chosen from status.podIPs; "" when unknown. */
   podIP?: string;
@@ -621,6 +633,10 @@ export interface SandboxInit {
   /** Latency histograms; defaults to a no-op manager when omitted. */
   metricsManager?: MetricsManager | null;
   logger?: Logger;
+  /** Reports whether the caller chose the claim's name. */
+  isCallerNamed?: () => boolean;
+  /** Called when close() has deleted the claim. */
+  onClaimDeleted?: (sandbox: Sandbox) => void;
 }
 
 /**
@@ -669,7 +685,13 @@ export class Sandbox {
   private connectionEpoch = 0;
   private invalidationPromise: Promise<void> | null = null;
   private releaseLocalPromise: Promise<void> | null = null;
-  private deletionPromise: Promise<void> | null = null;
+  private claimDeletion?: ClaimDeletion;
+  private readonly waitForTermination: boolean;
+  private readonly terminationTimeoutMs: number;
+  private readonly claimUid?: string;
+  private readonly isCallerNamed?: () => boolean;
+  private readonly onClaimDeleted?: (sandbox: Sandbox) => void;
+  private readonly sandboxUid?: string;
   private lifecycleTail: Promise<unknown> = Promise.resolve();
   private lastModePatch: Promise<unknown> = Promise.resolve();
   private lifecycleUid?: string;
@@ -680,7 +702,14 @@ export class Sandbox {
 
   constructor(init: SandboxInit) {
     this.claimName = init.claimName;
+    this.claimUid = init.claimUid;
+    this.isCallerNamed = init.isCallerNamed;
+    this.onClaimDeleted = init.onClaimDeleted;
     this.sandboxName = init.sandboxName;
+    this.sandboxUid = init.sandboxUid;
+    this.waitForTermination = init.waitForTermination ?? false;
+    this.terminationTimeoutMs =
+      init.terminationTimeoutMs ?? DEFAULT_LIFECYCLE_TIMEOUT_MS;
     this._podName = init.podName;
     this._podIP = init.podIP ?? "";
     this.serviceFQDN = init.serviceFQDN ?? "";
@@ -1271,15 +1300,36 @@ export class Sandbox {
     await this.releaseLocal();
   }
 
+  /** @internal Used by SandboxClient to validate cached handles. */
+  matchesClaimUid(uid?: string): boolean {
+    return this.claimUid === uid;
+  }
+
+  /** @internal Used by SandboxClient to validate cached handles. */
+  matchesSandboxUid(uid?: string): boolean {
+    return this.sandboxUid === uid;
+  }
+
   /**
-   * Closes the handle and deletes the SandboxClaim.
+   * Closes the handle and deletes the SandboxClaim. When the client was created
+   * with `waitForTermination: true`, requests foreground deletion and waits up
+   * to `terminationTimeoutMs` for the original SandboxClaim to disappear; a
+   * timeout rejects with {@link SandboxTimeoutError}, and calling close() again
+   * resumes the wait without deleting again.
    *
    * A missing claim (404) is treated as success. Any other failure — including
-   * the cleanup timeout — is re-thrown as a {@link SandboxError} so callers can
-   * retry; the handle is still marked closed and the claim may be re-deleted
-   * via {@link SandboxClient.deleteSandbox}.
+   * the cleanup timeout — is re-thrown as a {@link SandboxError}. The handle is
+   * still marked closed, and the client keeps tracking it, so calling close(),
+   * {@link SandboxClient.deleteSandbox} or {@link SandboxClient.deleteAll} again
+   * retries the delete.
    */
   async close(): Promise<void> {
+    const wait = this.claimName !== "" && this.waitForTermination;
+    if (wait && !this.claimUid) {
+      throw new SandboxError(
+        "Cannot wait for termination without the SandboxClaim UID.",
+      );
+    }
     // Prevent new work immediately so the in-flight count stabilises.
     this._isClosed = true;
     this.connectAbortController.abort(
@@ -1302,37 +1352,128 @@ export class Sandbox {
 
     await this.releaseLocal();
 
-    if (this.claimName) {
-      if (!this.deletionPromise) {
-        this.deletionPromise = this.deleteClaim();
-      }
-      await this.deletionPromise;
+    if (wait && this.claimUid) {
+      await this.deleteAndWaitForClaim(
+        this.claimUid,
+        this.terminationTimeoutMs,
+      );
+    } else if (this.claimName) {
+      const attempt = this.requestClaimDeletion();
+      await raceWithTimeout(attempt.promise, CLEANUP_TIMEOUT_MS, () => {
+        this.forgetPendingDeletion(attempt);
+        throw new SandboxError(
+          `SandboxClaim cleanup timed out after ${CLEANUP_TIMEOUT_MS}ms`,
+        );
+      });
+    }
+    this.onClaimDeleted?.(this);
+  }
+
+  private async readClaim(): Promise<
+    { metadata?: k8s.V1ObjectMeta } | undefined
+  > {
+    try {
+      return (await this.customObjectsApi.getNamespacedCustomObject({
+        group: CLAIM_API_GROUP,
+        version: CLAIM_API_VERSION,
+        namespace: this.namespace,
+        plural: CLAIM_PLURAL_NAME,
+        name: this.claimName,
+      })) as { metadata?: k8s.V1ObjectMeta };
+    } catch (err) {
+      if (isK8s404(err)) return undefined;
+      throw new SandboxError(
+        `Failed to read SandboxClaim '${this.claimName}'.`,
+        {
+          cause: err,
+        },
+      );
     }
   }
 
-  private async deleteClaim(): Promise<void> {
+  private async deleteAndWaitForClaim(
+    claimUid: string,
+    timeoutMs: number,
+  ): Promise<void> {
+    const controller = new AbortController();
+    const { signal } = controller;
+    const attempt = this.requestClaimDeletion();
+
+    const observe = async () => {
+      await attempt.promise;
+      while (!signal.aborted) {
+        const claim = await this.readClaim();
+        signal.throwIfAborted();
+        if (claim?.metadata?.uid !== claimUid) return;
+        await this.sleep(LIFECYCLE_POLL_INTERVAL_MS, signal);
+      }
+    };
+
+    try {
+      await raceWithTimeout(observe(), timeoutMs, () => {
+        this.forgetPendingDeletion(attempt);
+        throw new SandboxTimeoutError(
+          `SandboxClaim '${this.claimName}' did not finish deleting within ${timeoutMs}ms.`,
+        );
+      });
+    } finally {
+      controller.abort();
+    }
+  }
+
+  private requestClaimDeletion(): ClaimDeletion {
+    if (this.claimDeletion) return this.claimDeletion;
+    const attempt = {
+      promise: this.deleteClaim(
+        this.waitForTermination ? this.claimUid : undefined,
+      ),
+      accepted: false,
+    };
+    this.claimDeletion = attempt;
+    // Share the request, but give each caller its own timeout. Once deletion
+    // is accepted, later callers only need to wait for the claim to go.
+    void attempt.promise.then(
+      () => {
+        attempt.accepted = true;
+      },
+      () => {
+        this.forgetPendingDeletion(attempt);
+      },
+    );
+    return attempt;
+  }
+
+  private forgetPendingDeletion(attempt: ClaimDeletion): void {
+    if (this.claimDeletion === attempt && !attempt.accepted) {
+      this.claimDeletion = undefined;
+    }
+  }
+
+  private async deleteClaim(foregroundUid?: string): Promise<void> {
     this.logger.info(`Deleting SandboxClaim: ${this.claimName}`);
     try {
-      await raceWithTimeout(
-        this.customObjectsApi.deleteNamespacedCustomObject({
-          group: CLAIM_API_GROUP,
-          version: CLAIM_API_VERSION,
-          namespace: this.namespace,
-          plural: CLAIM_PLURAL_NAME,
-          name: this.claimName,
-        }),
-        CLEANUP_TIMEOUT_MS,
-        () => {
-          throw new SandboxError(
-            `SandboxClaim cleanup timed out after ${CLEANUP_TIMEOUT_MS}ms`,
-          );
-        },
-      );
+      await this.customObjectsApi.deleteNamespacedCustomObject({
+        group: CLAIM_API_GROUP,
+        version: CLAIM_API_VERSION,
+        namespace: this.namespace,
+        plural: CLAIM_PLURAL_NAME,
+        name: this.claimName,
+        ...(foregroundUid
+          ? {
+              body: {
+                propagationPolicy: "Foreground",
+                preconditions: { uid: foregroundUid },
+              },
+            }
+          : {}),
+      });
     } catch (err: unknown) {
-      // Allow a later close() call to retry deletion only.
-      this.deletionPromise = null;
       if (isK8s404(err)) {
         return;
+      }
+      if (foregroundUid && isK8s409(err)) {
+        const claim = await this.readClaim();
+        if (claim?.metadata?.uid !== foregroundUid) return;
       }
       this.logger.error(`Error deleting sandbox claim: ${err}`);
       throw new SandboxError(
@@ -1342,8 +1483,13 @@ export class Sandbox {
     }
   }
 
+  /**
+   * Closes the handle and deletes its claim, like {@link close}. A claim created
+   * or adopted with `claimName` belongs to the caller, so disposing its handle
+   * only releases local resources, like {@link closeLocal}.
+   */
   async [Symbol.asyncDispose](): Promise<void> {
-    await this.close();
+    await (this.isCallerNamed?.() ? this.closeLocal() : this.close());
   }
 
   /**

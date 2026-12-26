@@ -129,4 +129,5 @@ returned 403: check discovery permissions before reinstalling anything.
   replacement claim is never pinned.
 - Auto-cleanup cleans up recorded triggers for every tracked handle,
   including named claims, before the core client releases the handles. The
-  named claims themselves stay in the cluster.
+  named claims themselves stay in the cluster. `await using` on a client or a
+  handle cleans up triggers and keeps named claims in the same way.

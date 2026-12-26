@@ -50,7 +50,15 @@ func TestExtractSupportedDeclarations(t *testing.T) {
 	}{
 		{
 			name: "histogram vector ignores buckets",
-			declarations: `var Latency = prometheus.NewHistogramVec(
+			declarations: `// Latency measures latency.
+// Requires: --extensions
+// Labels:
+//   - launch_type: "warm" | "cold", with text
+//     on a second line.
+//   - sandbox_template: the template: "unknown" when absent.
+//
+// Prose after the list is not part of it.
+var Latency = prometheus.NewHistogramVec(
 	prometheus.HistogramOpts{
 		Name:    "sandbox_latency_ms",
 		Help:    "Latency in milliseconds.",
@@ -59,15 +67,23 @@ func TestExtractSupportedDeclarations(t *testing.T) {
 	[]string{"launch_type", "sandbox_template"},
 )`,
 			want: []family{{
-				Name:   "sandbox_latency_ms",
-				Type:   typeHistogram,
-				Help:   "Latency in milliseconds.",
-				Labels: []string{"launch_type", "sandbox_template"},
+				Name:     "sandbox_latency_ms",
+				Type:     typeHistogram,
+				Help:     "Latency in milliseconds.",
+				Requires: "--extensions",
+				Labels:   []string{"launch_type", "sandbox_template"},
+				LabelDocs: map[string]string{
+					"launch_type":      `"warm" | "cold", with text on a second line.`,
+					"sandbox_template": `the template: "unknown" when absent.`,
+				},
 			}},
 		},
 		{
 			name: "concatenated help string is joined",
-			declarations: `var Latency = prometheus.NewHistogramVec(
+			declarations: `// Requires: none
+// Labels:
+// - launch_type: the type.
+var Latency = prometheus.NewHistogramVec(
 	prometheus.HistogramOpts{
 		Name: "sandbox_latency_ms",
 		Help: "First part. " +
@@ -77,15 +93,20 @@ func TestExtractSupportedDeclarations(t *testing.T) {
 	[]string{"launch_type"},
 )`,
 			want: []family{{
-				Name:   "sandbox_latency_ms",
-				Type:   typeHistogram,
-				Help:   "First part. Second part. Third part.",
-				Labels: []string{"launch_type"},
+				Name:      "sandbox_latency_ms",
+				Type:      typeHistogram,
+				Help:      "First part. Second part. Third part.",
+				Requires:  "none",
+				Labels:    []string{"launch_type"},
+				LabelDocs: map[string]string{"launch_type": "the type."},
 			}},
 		},
 		{
 			name: "namespace and subsystem build the full name",
-			declarations: `var Gauge = prometheus.NewGaugeVec(
+			declarations: `// Requires: none
+// Labels:
+// - namespace: the namespace.
+var Gauge = prometheus.NewGaugeVec(
 	prometheus.GaugeOpts{
 		Namespace: "agent",
 		Subsystem: "sandbox",
@@ -95,10 +116,12 @@ func TestExtractSupportedDeclarations(t *testing.T) {
 	[]string{"namespace"},
 )`,
 			want: []family{{
-				Name:   "agent_sandbox_active",
-				Type:   typeGauge,
-				Help:   "Active sandboxes.",
-				Labels: []string{"namespace"},
+				Name:      "agent_sandbox_active",
+				Type:      typeGauge,
+				Help:      "Active sandboxes.",
+				Requires:  "none",
+				Labels:    []string{"namespace"},
+				LabelDocs: map[string]string{"namespace": "the namespace."},
 			}},
 		},
 	}
@@ -270,7 +293,8 @@ var M = newCounter(prometheus.CounterOpts{Name: "m_total", Help: "H."})`,
 		{
 			name: "duplicate metric name",
 			declarations: `var (
-	First  = prometheus.NewCounter(prometheus.CounterOpts{Name: "m_total", Help: "First."})
+	// Requires: none
+	First = prometheus.NewCounter(prometheus.CounterOpts{Name: "m_total", Help: "First."})
 	Second = prometheus.NewCounter(prometheus.CounterOpts{Name: "m_total", Help: "Second."})
 )`,
 			wantErr: `metric m_total is already declared at`,
@@ -330,18 +354,18 @@ func TestExtractRejectsBuildConstraints(t *testing.T) {
 // metrics is none of the generator's business.
 func TestExtractIgnoresUnrelatedBuildConstraints(t *testing.T) {
 	dir := sourceDir(t, map[string]string{
-		"metrics.go":     promSource(`var Total = prometheus.NewCounter(prometheus.CounterOpts{Name: "m_total", Help: "H."})`),
+		"metrics.go":     promSource("// Requires: none\n" + `var Total = prometheus.NewCounter(prometheus.CounterOpts{Name: "m_total", Help: "H."})`),
 		"debug_linux.go": "//go:build linux\n\npackage fake\n\nconst platform = \"linux\"\n",
 	})
 
 	got, err := extract(dir)
 	require.NoError(t, err)
-	require.Equal(t, []family{{Name: "m_total", Type: typeCounter, Help: "H."}}, got)
+	require.Equal(t, []family{{Name: "m_total", Type: typeCounter, Help: "H.", Requires: "none"}}, got)
 }
 
 func TestExtractSkipsFilesWithoutMetrics(t *testing.T) {
 	dir := sourceDir(t, map[string]string{
-		"metrics.go": promSource(`var Total = prometheus.NewCounter(prometheus.CounterOpts{Name: "m_total", Help: "H."})`),
+		"metrics.go": promSource("// Requires: none\n" + `var Total = prometheus.NewCounter(prometheus.CounterOpts{Name: "m_total", Help: "H."})`),
 		// Mirrors internal/metrics/tracing.go: same package, no metrics.
 		"tracing.go": "package fake\n\nimport \"go.opentelemetry.io/otel/trace\"\n\nvar Tracer trace.Tracer\n",
 		// Test files never contribute to the published reference.
@@ -353,18 +377,18 @@ func TestExtractSkipsFilesWithoutMetrics(t *testing.T) {
 
 	got, err := extract(dir)
 	require.NoError(t, err)
-	require.Equal(t, []family{{Name: "m_total", Type: typeCounter, Help: "H."}}, got)
+	require.Equal(t, []family{{Name: "m_total", Type: typeCounter, Help: "H.", Requires: "none"}}, got)
 }
 
 func TestExtractReadsAliasedImports(t *testing.T) {
 	dir := sourceDir(t, map[string]string{
 		"metrics.go": "package fake\n\nimport prom \"github.com/prometheus/client_golang/prometheus\"\n\n" +
-			`var Total = prom.NewCounter(prom.CounterOpts{Name: "m_total", Help: "H."})` + "\n",
+			"// Requires: none\n" + `var Total = prom.NewCounter(prom.CounterOpts{Name: "m_total", Help: "H."})` + "\n",
 	})
 
 	got, err := extract(dir)
 	require.NoError(t, err)
-	require.Equal(t, []family{{Name: "m_total", Type: typeCounter, Help: "H."}}, got)
+	require.Equal(t, []family{{Name: "m_total", Type: typeCounter, Help: "H.", Requires: "none"}}, got)
 }
 
 func TestExtractRejectsDotImports(t *testing.T) {

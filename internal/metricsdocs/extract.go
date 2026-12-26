@@ -109,17 +109,25 @@ func extract(dir string) ([]family, error) {
 			return nil, fmt.Errorf("%s: metric %s is already declared at %s", d.pos, d.Name, previous)
 		}
 		seen[d.Name] = d.pos
+		if err := describeLabels(&d.family, d.doc); err != nil {
+			return nil, fmt.Errorf("%s: %w", d.pos, err)
+		}
+		if err := describeRequires(&d.family, d.doc); err != nil {
+			return nil, fmt.Errorf("%s: %w", d.pos, err)
+		}
 		families = append(families, d.family)
 	}
 	slices.SortFunc(families, func(a, b family) int { return strings.Compare(a.Name, b.Name) })
 	return families, nil
 }
 
-// declaredFamily pairs a metric family with the position of its declaration so
-// that conflicts can be reported against both call sites.
+// declaredFamily pairs a metric family with the position of its declaration, so
+// that conflicts can be reported against both call sites, and with the doc
+// comment describing it.
 type declaredFamily struct {
 	family
 	pos string
+	doc string
 }
 
 // sourceFile is a parsed Go file together with the local name its Prometheus
@@ -363,7 +371,7 @@ func (s *sourceFile) declaredFamilies(descTypes map[string]familyType) ([]declar
 					return nil, err
 				}
 				extracted[call] = true
-				families = append(families, declaredFamily{family: f, pos: s.position(call)})
+				families = append(families, declaredFamily{family: f, pos: s.position(call), doc: declarationDoc(genDecl, valueSpec)})
 			}
 		}
 	}

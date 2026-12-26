@@ -112,6 +112,9 @@ func extract(dir string) ([]family, error) {
 		if err := describeLabels(&d.family, d.doc); err != nil {
 			return nil, fmt.Errorf("%s: %w", d.pos, err)
 		}
+		if err := describeRequires(&d.family, d.doc); err != nil {
+			return nil, fmt.Errorf("%s: %w", d.pos, err)
+		}
 		families = append(families, d.family)
 	}
 	slices.SortFunc(families, func(a, b family) int { return strings.Compare(a.Name, b.Name) })

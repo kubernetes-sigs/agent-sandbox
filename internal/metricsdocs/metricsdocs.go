@@ -50,6 +50,8 @@ type family struct {
 	Name string
 	Type familyType
 	Help string
+	// Requires is the controller flag the family needs, or "none".
+	Requires string
 	// Labels holds the variable label names in declaration order.
 	Labels []string
 	// ConstLabels holds the constant label names, sorted.

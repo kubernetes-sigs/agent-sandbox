@@ -87,6 +87,7 @@ var claimLatencyBuckets = []float64{10, 25, 50, 100, 250, 500, 750, 1000, 1250, 
 // their names until a breaking-change window allows the rename (#2340).
 var (
 	// ClaimStartupLatency measures the time from the webhook first observing the SandboxClaim to SandboxClaim Ready state.
+	// Requires: --extensions
 	// Labels:
 	// - launch_type: "warm" when the Sandbox came from a SandboxWarmPool, "cold" otherwise, or "unknown"
 	//   when no Sandbox was resolved.
@@ -104,6 +105,7 @@ var (
 	)
 
 	// ClaimControllerStartupLatency measures the time from controller first observed timestamp to SandboxClaim Ready state.
+	// Requires: --extensions
 	// Labels:
 	// - launch_type: "warm" when the Sandbox came from a SandboxWarmPool, "cold" otherwise, or "unknown"
 	//   when no Sandbox was resolved.
@@ -119,6 +121,7 @@ var (
 	)
 
 	// ClientClaimStartupLatency measures the time from client request to SandboxClaim Ready state.
+	// Requires: --extensions
 	// Labels:
 	// - launch_type: "warm" when the Sandbox came from a SandboxWarmPool, "cold" otherwise, or "unknown"
 	//   when no Sandbox was resolved.
@@ -137,6 +140,7 @@ var (
 	)
 
 	// SandboxCreationLatency measures the time from Sandbox creation to the Sandbox Ready condition.
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - launch_type: "warm" when the Sandbox came from a SandboxWarmPool, "cold" otherwise,
@@ -159,6 +163,7 @@ var (
 	)
 
 	// SandboxSuspendTotal counts Sandbox suspend lifecycle transitions by result.
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
@@ -176,6 +181,7 @@ var (
 
 	// SandboxSuspendLatency measures the time from the controller first observing operatingMode=Suspended
 	// to the Sandbox reaching Suspended=True (PodTerminated).
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
@@ -193,6 +199,7 @@ var (
 	)
 
 	// SandboxResumeTotal counts Sandbox resume lifecycle transitions by result.
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
@@ -210,6 +217,7 @@ var (
 
 	// SandboxResumeLatency measures the time from the controller first observing a Sandbox leaving
 	// a fully-suspended state (operatingMode set back to Running) to the Sandbox Ready condition becoming True.
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
@@ -227,6 +235,7 @@ var (
 	)
 
 	// SandboxFinishedTotal counts Sandboxes whose backing Pod reached a terminal phase (Finished=True).
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
@@ -241,6 +250,7 @@ var (
 	)
 
 	// SandboxExpiredTotal counts Sandboxes that reached their shutdownTime and expired.
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
@@ -256,6 +266,7 @@ var (
 	)
 
 	// SandboxClaimCreationTotal counts the Sandboxes created or adopted for a SandboxClaim.
+	// Requires: --extensions
 	// Labels:
 	// - namespace: the namespace of the claim
 	// - sandbox_template: the SandboxTemplateRef, or "__unknown__" when the Sandbox carries no template annotation.
@@ -276,6 +287,7 @@ var (
 	)
 
 	// AgentSandboxesDesc describes the agent_sandboxes metric point-in-time counts.
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - ready_condition: "true" | "false", from the Ready condition of the Sandbox.
@@ -297,6 +309,7 @@ var (
 	)
 
 	// AgentSandboxWarmPoolSizeDesc describes the agent_sandbox_warmpool_size metric.
+	// Requires: --extensions
 	// Labels:
 	// - namespace: the namespace of the warm pool
 	// - warmpool_name: the name of the warm pool
@@ -314,6 +327,7 @@ var (
 	buildVersionInfo = version.Get()
 
 	// BuildInfo exposes agent-sandbox-controller build metadata as a constant gauge.
+	// Requires: none
 	// Labels:
 	// - git_version: the controller version.
 	// - git_commit: the short Git commit SHA of the build.

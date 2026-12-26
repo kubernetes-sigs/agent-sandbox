@@ -21,7 +21,13 @@ import (
 	"strings"
 )
 
-const labelsHeading = "Labels:"
+const (
+	labelsHeading  = "Labels:"
+	requiresPrefix = "Requires: "
+
+	requiresNone       = "none"
+	requiresExtensions = "--extensions"
+)
 
 // declarationDoc returns the doc comment of a var declaration. The parser
 // attaches it to the enclosing GenDecl when the var is not in a group.
@@ -78,6 +84,27 @@ func describeLabels(f *family, doc string) error {
 		if !slices.Contains(labels, label) {
 			return fmt.Errorf("metric %s: comment describes %s, which is not one of its labels", f.Name, label)
 		}
+	}
+	return nil
+}
+
+// describeRequires fills in the flag f needs from the "Requires:" line in the
+// doc comment of its declaration. A family that needs no flag has to say so, so
+// a new one that needs --extensions cannot be published as always available by
+// leaving the line out.
+func describeRequires(f *family, doc string) error {
+	for line := range strings.SplitSeq(doc, "\n") {
+		value, ok := strings.CutPrefix(line, requiresPrefix)
+		if !ok {
+			continue
+		}
+		if f.Requires != "" {
+			return fmt.Errorf("metric %s: comment has more than one %q line", f.Name, requiresPrefix)
+		}
+		f.Requires = value
+	}
+	if f.Requires != requiresNone && f.Requires != requiresExtensions {
+		return fmt.Errorf("metric %s: comment needs a %q or %q line", f.Name, requiresPrefix+requiresNone, requiresPrefix+requiresExtensions)
 	}
 	return nil
 }

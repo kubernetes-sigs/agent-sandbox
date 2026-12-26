@@ -34,7 +34,7 @@ For continuous collection with the Prometheus Operator:
 
 ## Availability
 
-The `agent_sandbox_claim_*` and `agent_sandbox_warmpool_*` families and `agent_sandbox_client_claim_startup_latency_ms` are recorded only when the controller runs with `--extensions`. Without that flag they are absent entirely, not zero. The other families do not need it.
+Families with `--extensions` in the Requires column above are recorded only when the controller runs with that flag. Without it they are absent entirely, not zero. None means no flag is needed.
 
 The end-to-end latency families also need a timestamp the controller does not write. They measure from an annotation stamped by something upstream, and are not recorded when it is missing. `agent_sandbox_client_claim_startup_latency_ms` needs `agents.x-k8s.io/client-first-requested-at`, which the Go and Python SDKs stamp and hand-written manifests do not; a missing annotation is skipped silently, and only an unparseable one is logged, at `-v=1`. `agent_sandbox_claim_startup_latency_ms` needs `agents.x-k8s.io/webhook-first-observed-at` from the optional [timestamp-injection webhook](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/dev/load-test/webhook-inject-timestamp/testing_webhook_guide.md), and does log the skip at `-v=1` when it is absent.
 

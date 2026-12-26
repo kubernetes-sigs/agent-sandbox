@@ -118,11 +118,11 @@ func TestExtractControllerMetrics(t *testing.T) {
 
 	got, err := extract(controllerMetricsDir)
 	require.NoError(t, err)
-	// The prose fields are pinned verbatim by the checked-in docs/metrics.md,
+	// The ignored fields are pinned verbatim by the checked-in docs/metrics.md,
 	// which the generated-file presubmit regenerates and diffs, and extraction
 	// refuses a metric without them. Repeating them here would be a second
 	// hand-maintained copy of the same text.
-	require.Empty(t, cmp.Diff(want, got, cmpopts.EquateEmpty(), cmpopts.IgnoreFields(family{}, "Help", "LabelDocs")))
+	require.Empty(t, cmp.Diff(want, got, cmpopts.EquateEmpty(), cmpopts.IgnoreFields(family{}, "Help", "Requires", "LabelDocs")))
 }
 
 func TestGenerateRejectsPackageWithoutMetrics(t *testing.T) {

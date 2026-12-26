@@ -50,7 +50,7 @@ make generate-api-docs
 
 ### Regenerate controller metrics documentation
 
-[`docs/metrics.md`](metrics.md) is generated from the Prometheus metric definitions in [`internal/metrics/`](../internal/metrics/). A metric with labels needs a `Labels:` list describing each of them in its doc comment. Regenerate the file whenever you change a controller metric or its comment.
+[`docs/metrics.md`](metrics.md) is generated from the Prometheus metric definitions in [`internal/metrics/`](../internal/metrics/). The doc comment of a metric needs a `Requires:` line, with `--extensions` if the metric is recorded only when the controller runs with that flag, or `none` otherwise. A metric with labels also needs a `Labels:` list describing each of them. Regenerate the file whenever you change a controller metric or its comment.
 
 ```sh
 make generate-metrics-docs

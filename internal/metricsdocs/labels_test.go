@@ -79,6 +79,21 @@ func TestExtractRejectsIncompleteComments(t *testing.T) {
 			comment: "// Labels:\n// - result: r.\n// - reason: r.\n// More prose.\n",
 			wantErr: `unexpected line "More prose."`,
 		},
+		{
+			name:    "no requires line",
+			comment: "// Labels:\n// - result: r.\n// - reason: r.\n",
+			wantErr: `comment needs a "Requires: none" or "Requires: --extensions" line`,
+		},
+		{
+			name:    "unknown required flag",
+			comment: "// Requires: extensions\n// Labels:\n// - result: r.\n// - reason: r.\n",
+			wantErr: `comment needs a "Requires: none" or "Requires: --extensions" line`,
+		},
+		{
+			name:    "two requires lines",
+			comment: "// Requires: none\n// Requires: --extensions\n// Labels:\n// - result: r.\n// - reason: r.\n",
+			wantErr: `more than one "Requires: " line`,
+		},
 	}
 
 	for _, tc := range tests {

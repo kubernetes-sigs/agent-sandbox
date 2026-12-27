@@ -29,15 +29,13 @@ from shared.git_ops import (
     create_and_push_tag,
     is_stable_release_tag,
 )
-from shared.utils import IMAGES_TO_PROMOTE
+from shared.utils import IMAGES_TO_PROMOTE, CHARTS_TO_PROMOTE
 
 # The local clone of k8s.io repo relative to where this script is executed (i.e. make release-promote)
 DEFAULT_K8S_IO_DIR = "../../kubernetes/k8s.io"
 STAGING_REPO_BASE = "us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox"
 # Path within the k8s.io repository
 IMAGES_YAML_PATH = "registry.k8s.io/images/k8s-staging-agent-sandbox/images.yaml"
-CHART_ARTIFACT_NAME = "charts/agent-sandbox"
-STAGING_CHART_REPO = f"{STAGING_REPO_BASE}/{CHART_ARTIFACT_NAME}"
 # Format of the manifest (or multi-arch index) digests written to images.yaml
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 # Per-command timeout so a hung registry call retries instead of blocking the job
@@ -223,23 +221,23 @@ def get_latest_digest(image_name, tag):
     return None
 
 
-def find_chart_digest(chart_version):
+def find_chart_digest(chart, chart_version):
     """Returns the digest of an exact staging chart version, or None if not available yet."""
-    digest = run_crane(["digest", f"{STAGING_CHART_REPO}:{chart_version}"])
+    digest = run_crane(["digest", f"{STAGING_REPO_BASE}/{chart}:{chart_version}"])
     if not digest:
         return None
     if not DIGEST_RE.fullmatch(digest):
-        print(f"   Ignoring unexpected digest for chart {chart_version}: {digest!r}")
+        print(f"   Ignoring unexpected digest for {chart}:{chart_version}: {digest!r}")
         return None
     return digest
 
 
-def get_chart_digest(chart_version):
-    """Polls the staging OCI chart repo for the digest of an exact version tag."""
-    print(f"   Searching {STAGING_CHART_REPO} for tag: {chart_version}")
+def get_chart_digest(chart, chart_version):
+    """Polls a chart's staging OCI repo for the digest of an exact version tag."""
+    print(f"   Searching {STAGING_REPO_BASE}/{chart} for tag: {chart_version}")
 
     for i in range(90):
-        digest = find_chart_digest(chart_version)
+        digest = find_chart_digest(chart, chart_version)
         if digest:
             return digest
 
@@ -439,20 +437,21 @@ def main():
         print(f"✅ Found {image}: {digest}")
         collected_digests[image] = digest
 
-    # --- Step 2b: Wait for Staging Helm Chart (stable releases only) ---
+    # --- Step 2b: Wait for Staging Helm Charts (stable releases only) ---
     if is_stable_release_tag(tag):
         chart_version = tag[1:]
-        print(f"--- Step 2b: Waiting for Staging Chart ({CHART_ARTIFACT_NAME}) ---")
-        chart_digest = get_chart_digest(chart_version)
-        print("")
-        if not chart_digest:
-            print(
-                f"ERROR: Timeout waiting for chart {CHART_ARTIFACT_NAME}:{chart_version}. "
-                "Please check Cloud Build logs and any 'crane' warnings above."
-            )
-            sys.exit(1)
-        print(f"Found {CHART_ARTIFACT_NAME}: {chart_digest}")
-        collected_digests[CHART_ARTIFACT_NAME] = (chart_digest, [chart_version])
+        for chart in CHARTS_TO_PROMOTE:
+            print(f"--- Step 2b: Waiting for Staging Chart ({chart}) ---")
+            chart_digest = get_chart_digest(chart, chart_version)
+            print("")
+            if not chart_digest:
+                print(
+                    f"ERROR: Timeout waiting for chart {chart}:{chart_version}. "
+                    "Please check Cloud Build logs and any 'crane' warnings above."
+                )
+                sys.exit(1)
+            print(f"Found {chart}: {chart_digest}")
+            collected_digests[chart] = (chart_digest, [chart_version])
     else:
         print(f"{tag} is not a stable release tag; skipping Helm chart promotion.")
 
@@ -498,8 +497,8 @@ def main():
     head_branch_ref = f"{gh_user}:{branch_name}"
 
     pr_body = (
-        f"Promoting agent-sandbox images and Helm chart for release {tag}"
-        if CHART_ARTIFACT_NAME in collected_digests
+        f"Promoting agent-sandbox images and Helm charts for release {tag}"
+        if is_stable_release_tag(tag)
         else f"Promoting agent-sandbox images for release {tag}"
     )
     try:

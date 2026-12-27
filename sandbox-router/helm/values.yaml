@@ -7,7 +7,7 @@ namespace:
 
 image:
   repository: registry.k8s.io/agent-sandbox/sandbox-router-go
-  tag: ""  # required, eg. v1.0.8
+  tag: ""  # defaults to Chart.appVersion when packaged; required from source, eg. v1.0.8
   pullPolicy: IfNotPresent
 
 # imagePullSecrets adds image pull secrets to the router PodSpec.

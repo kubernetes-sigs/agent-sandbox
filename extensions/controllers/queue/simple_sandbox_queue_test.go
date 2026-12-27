@@ -15,6 +15,8 @@
 package queue
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -232,5 +234,235 @@ func TestSimpleSandboxQueue_NoLegacyFallback(t *testing.T) {
 	_, ok = q.Get(namespacedName)
 	if !ok {
 		t.Errorf("Expected queue to still exist after RemoveQueue with namespace-agnostic name")
+	}
+}
+
+func TestSimpleSandboxQueue_GetWithStrategy_EdgeCases(t *testing.T) {
+	pool := "default/pool"
+	key1 := SandboxKey{Namespace: "default", Name: "sb-1", NodeName: "node-1"}
+	key2 := SandboxKey{Namespace: "default", Name: "sb-2", NodeName: "node-2"}
+	key3 := SandboxKey{Namespace: "default", Name: "sb-3", NodeName: "node-3"}
+
+	t.Run("nil strategy returns false without modifying queue", func(t *testing.T) {
+		q := NewSimpleSandboxQueue()
+		q.Add(pool, key1)
+		if _, ok := q.GetWithStrategy(pool, nil); ok {
+			t.Fatalf("expected nil strategy to return false")
+		}
+		got, ok := q.Get(pool)
+		if !ok || got != key1 {
+			t.Fatalf("expected %v to remain in queue, got %v (ok=%v)", key1, got, ok)
+		}
+	})
+
+	t.Run("strategy returning false leaves queue intact", func(t *testing.T) {
+		q := NewSimpleSandboxQueue()
+		q.Add(pool, key1)
+		if _, ok := q.GetWithStrategy(pool, func([]SandboxKey) (SandboxKey, bool) {
+			return SandboxKey{}, false
+		}); ok {
+			t.Fatalf("expected false when strategy declines")
+		}
+		got, ok := q.Get(pool)
+		if !ok || got != key1 {
+			t.Fatalf("expected %v to remain in queue, got %v (ok=%v)", key1, got, ok)
+		}
+	})
+
+	t.Run("strategy returning nonexistent key terminates without looping", func(t *testing.T) {
+		q := NewSimpleSandboxQueue()
+		q.Add(pool, key1)
+		calls := 0
+		got, ok := q.GetWithStrategy(pool, func([]SandboxKey) (SandboxKey, bool) {
+			calls++
+			return SandboxKey{Namespace: "default", Name: "does-not-exist"}, true
+		})
+		if ok || got != (SandboxKey{}) {
+			t.Fatalf("expected (zero, false), got (%v, %v)", got, ok)
+		}
+		if calls != 1 {
+			t.Fatalf("expected strategy to be called once, got %d", calls)
+		}
+		rem, remOK := q.Get(pool)
+		if !remOK || rem != key1 {
+			t.Fatalf("expected %v to remain in queue, got %v (ok=%v)", key1, rem, remOK)
+		}
+	})
+
+	t.Run("returns canonical queued key even when strategy omits NodeName", func(t *testing.T) {
+		q := NewSimpleSandboxQueue()
+		q.Add(pool, key1)
+		q.Add(pool, key2)
+		got, ok := q.GetWithStrategy(pool, func([]SandboxKey) (SandboxKey, bool) {
+			return SandboxKey{Namespace: key2.Namespace, Name: key2.Name}, true
+		})
+		if !ok || got != key2 {
+			t.Fatalf("expected canonical key %v, got %v (ok=%v)", key2, got, ok)
+		}
+	})
+
+	t.Run("existing empty queue does not invoke strategy", func(t *testing.T) {
+		q := NewSimpleSandboxQueue()
+		q.Add(pool, key1)
+		if got, ok := q.Get(pool); !ok || got != key1 {
+			t.Fatalf("expected %v, got %v (ok=%v)", key1, got, ok)
+		}
+		called := false
+		if got, ok := q.GetWithStrategy(pool, func([]SandboxKey) (SandboxKey, bool) {
+			called = true
+			return SandboxKey{}, false
+		}); ok || got != (SandboxKey{}) {
+			t.Fatalf("expected (zero, false), got (%v, %v)", got, ok)
+		}
+		if called {
+			t.Fatalf("expected strategy not to be invoked on empty queue")
+		}
+	})
+
+	t.Run("append inside strategy does not corrupt queue backing array", func(t *testing.T) {
+		q := NewSimpleSandboxQueue()
+		q.Add(pool, key1)
+		q.Add(pool, key2)
+		q.Add(pool, key3)
+		// Remove one element so len < cap on the underlying slice.
+		q.RemoveItem(pool, key3)
+
+		raw, ok := q.queues.Load(pool)
+		if !ok {
+			t.Fatalf("expected queue to exist")
+		}
+		sq := raw.(*synchronizedQueue)
+
+		got, ok := q.GetWithStrategy(pool, func(items []SandboxKey) (SandboxKey, bool) {
+			if cap(items) != len(items) {
+				t.Errorf("expected capacity-capped slice (len=%d cap=%d)", len(items), cap(items))
+			}
+			_ = append(items, SandboxKey{Namespace: "evil", Name: "clobber"})
+			return items[0], true
+		})
+		if !ok || got != key1 {
+			t.Fatalf("expected %v, got %v (ok=%v)", key1, got, ok)
+		}
+		// Ensure cleared tail slots remain zeroed.
+		backing := sq.items[:cap(sq.items)]
+		for i := len(sq.items); i < len(backing); i++ {
+			if backing[i] != (SandboxKey{}) {
+				t.Errorf("expected backing slot %d to remain zeroed, got %+v", i, backing[i])
+			}
+		}
+		// Verify remaining element is untouched.
+		rem, remOK := q.Get(pool)
+		if !remOK || rem != key2 {
+			t.Fatalf("expected remaining item %v, got %v (ok=%v)", key2, rem, remOK)
+		}
+	})
+}
+
+func TestSimpleSandboxQueue_ReleaseBackingArrayOnEmpty(t *testing.T) {
+	pool := "default/pool"
+	key1 := SandboxKey{Namespace: "default", Name: "sb-1", NodeName: "node-1"}
+	key2 := SandboxKey{Namespace: "default", Name: "sb-2", NodeName: "node-2"}
+
+	checkReleased := func(t *testing.T, drain func(q *SimpleSandboxQueue)) {
+		t.Helper()
+		q := NewSimpleSandboxQueue()
+		q.Add(pool, key1)
+		q.Add(pool, key2)
+		drain(q)
+
+		raw, ok := q.queues.Load(pool)
+		if !ok {
+			t.Fatalf("expected queue entry to exist")
+		}
+		sq := raw.(*synchronizedQueue)
+		if sq.items != nil {
+			t.Fatalf("expected nil backing slice when drained, got len=%d cap=%d", len(sq.items), cap(sq.items))
+		}
+		// Ensure queue remains reusable after draining.
+		q.Add(pool, key1)
+		got, ok := q.Get(pool)
+		if !ok || got != key1 {
+			t.Fatalf("expected %v after re-add, got %v (ok=%v)", key1, got, ok)
+		}
+	}
+
+	t.Run("via Get", func(t *testing.T) {
+		checkReleased(t, func(q *SimpleSandboxQueue) {
+			if got, ok := q.Get(pool); !ok || got != key1 {
+				t.Fatalf("expected %v, got %v (ok=%v)", key1, got, ok)
+			}
+			if got, ok := q.Get(pool); !ok || got != key2 {
+				t.Fatalf("expected %v, got %v (ok=%v)", key2, got, ok)
+			}
+		})
+	})
+	t.Run("via RemoveItem", func(t *testing.T) {
+		checkReleased(t, func(q *SimpleSandboxQueue) {
+			q.RemoveItem(pool, key1)
+			q.RemoveItem(pool, key2)
+		})
+	})
+	t.Run("via GetWithStrategy", func(t *testing.T) {
+		checkReleased(t, func(q *SimpleSandboxQueue) {
+			pickFirst := func(items []SandboxKey) (SandboxKey, bool) { return items[0], true }
+			if got, ok := q.GetWithStrategy(pool, pickFirst); !ok || got != key1 {
+				t.Fatalf("expected %v, got %v (ok=%v)", key1, got, ok)
+			}
+			if got, ok := q.GetWithStrategy(pool, pickFirst); !ok || got != key2 {
+				t.Fatalf("expected %v, got %v (ok=%v)", key2, got, ok)
+			}
+		})
+	})
+}
+
+func TestSimpleSandboxQueue_ConcurrentGetWithStrategy(t *testing.T) {
+	const (
+		totalItems = 500
+		workers    = 32
+	)
+	q := NewSimpleSandboxQueue()
+	pool := "default/concurrent-pool"
+	for i := range totalItems {
+		q.Add(pool, SandboxKey{
+			Namespace: "default",
+			Name:      fmt.Sprintf("sb-%04d", i),
+			NodeName:  fmt.Sprintf("node-%02d", i%10),
+		})
+	}
+
+	var (
+		mu      sync.Mutex
+		popped  = make(map[string]int, totalItems)
+		wg      sync.WaitGroup
+		startCh = make(chan struct{})
+	)
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			<-startCh
+			for {
+				key, ok := q.GetWithStrategy(pool, func(items []SandboxKey) (SandboxKey, bool) {
+					return items[0], true
+				})
+				if !ok {
+					return
+				}
+				mu.Lock()
+				popped[key.Name]++
+				mu.Unlock()
+			}
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+
+	if len(popped) != totalItems {
+		t.Fatalf("expected %d unique popped items, got %d", totalItems, len(popped))
+	}
+	for name, count := range popped {
+		if count != 1 {
+			t.Errorf("item %s popped %d times, want 1", name, count)
+		}
 	}
 }

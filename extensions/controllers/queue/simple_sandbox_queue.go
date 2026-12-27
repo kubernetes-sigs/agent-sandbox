@@ -15,6 +15,7 @@
 package queue
 
 import (
+	"slices"
 	"sync"
 )
 
@@ -25,11 +26,23 @@ type SandboxKey struct {
 	NodeName  string
 }
 
+// sandboxID uniquely identifies a sandbox within a queue without string
+// concatenation allocations on map lookups.
+type sandboxID struct {
+	namespace string
+	name      string
+}
+
 // SandboxQueue defines the interface for managing a thread-safe,
 // highly concurrent queue of adoptable warm pool sandboxes.
 type SandboxQueue interface {
 	Add(namespacedWarmPoolName string, item SandboxKey)
 	Get(namespacedWarmPoolName string) (SandboxKey, bool)
+	// GetWithStrategy pops an item from the pool's queue selected by pick.
+	// Implementations may invoke pick while holding the queue lock with a
+	// read-only view of the queued items. The callback must be fast and purely
+	// in-memory, and must not mutate elements, retain the slice, perform
+	// blocking I/O, or re-enter the queue.
 	GetWithStrategy(namespacedWarmPoolName string, pick func([]SandboxKey) (SandboxKey, bool)) (SandboxKey, bool)
 	RemoveQueue(namespacedWarmPoolName string)
 	RemoveItem(namespacedWarmPoolName string, item SandboxKey)
@@ -37,7 +50,7 @@ type SandboxQueue interface {
 
 // SimpleSandboxQueue implements SandboxQueue using simple synchronized slices.
 type SimpleSandboxQueue struct {
-	// queues is a thread-safe dictionary from warm pool name to a synchronizedQueue
+	// queues is a thread-safe dictionary from warm pool name to a synchronizedQueue.
 	queues sync.Map
 }
 
@@ -48,7 +61,10 @@ func NewSimpleSandboxQueue() *SimpleSandboxQueue {
 
 // Add pushes an item to the specific warm pool's queue.
 func (s *SimpleSandboxQueue) Add(namespacedWarmPoolName string, item SandboxKey) {
-	q, _ := s.queues.LoadOrStore(namespacedWarmPoolName, newSynchronizedQueue())
+	q, ok := s.queues.Load(namespacedWarmPoolName)
+	if !ok {
+		q, _ = s.queues.LoadOrStore(namespacedWarmPoolName, newSynchronizedQueue())
+	}
 	q.(*synchronizedQueue).Push(item)
 }
 
@@ -61,8 +77,15 @@ func (s *SimpleSandboxQueue) Get(namespacedWarmPoolName string) (SandboxKey, boo
 	return q.(*synchronizedQueue).Pop()
 }
 
-// GetWithStrategy pops an item from the specific warm pool's queue using a custom strategy.
+// GetWithStrategy pops an item from the specific warm pool's queue using a
+// custom strategy. The callback runs while holding the pool's mutex with a
+// read-only view of the queued items. It must be fast and purely in-memory,
+// and must not mutate elements, retain the slice, perform blocking I/O, or
+// re-enter the queue.
 func (s *SimpleSandboxQueue) GetWithStrategy(namespacedWarmPoolName string, pick func([]SandboxKey) (SandboxKey, bool)) (SandboxKey, bool) {
+	if pick == nil {
+		return SandboxKey{}, false
+	}
 	q, ok := s.queues.Load(namespacedWarmPoolName)
 	if !ok {
 		return SandboxKey{}, false
@@ -83,21 +106,24 @@ func (q *synchronizedQueue) Remove(key SandboxKey) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	uniqueID := key.Namespace + "/" + key.Name
-	if _, exists := q.set[uniqueID]; !exists {
+	id := sandboxID{namespace: key.Namespace, name: key.Name}
+	if _, exists := q.set[id]; !exists {
 		return
 	}
 
-	delete(q.set, uniqueID)
+	delete(q.set, id)
 
 	for i, k := range q.items {
 		if k.Namespace == key.Namespace && k.Name == key.Name {
 			// Shift left and clear the tail slot so removed keys don't linger.
-			// Same pattern as Pop()
+			// Same pattern as Pop().
 			last := len(q.items) - 1
 			copy(q.items[i:], q.items[i+1:])
 			q.items[last] = SandboxKey{}
 			q.items = q.items[:last]
+			if len(q.items) == 0 {
+				q.items = nil
+			}
 			break
 		}
 	}
@@ -108,13 +134,12 @@ func (q *synchronizedQueue) Remove(key SandboxKey) {
 type synchronizedQueue struct {
 	mu    sync.Mutex
 	items []SandboxKey
-	set   map[string]struct{} // Used for O(1) deduplication by namespace/name
+	set   map[sandboxID]struct{} // Used for O(1) deduplication by namespace/name.
 }
 
 func newSynchronizedQueue() *synchronizedQueue {
 	return &synchronizedQueue{
-		items: make([]SandboxKey, 0),
-		set:   make(map[string]struct{}),
+		set: make(map[sandboxID]struct{}),
 	}
 }
 
@@ -122,9 +147,9 @@ func newSynchronizedQueue() *synchronizedQueue {
 func (q *synchronizedQueue) Push(key SandboxKey) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	uniqueID := key.Namespace + "/" + key.Name
-	if _, exists := q.set[uniqueID]; !exists {
-		q.set[uniqueID] = struct{}{}
+	id := sandboxID{namespace: key.Namespace, name: key.Name}
+	if _, exists := q.set[id]; !exists {
+		q.set[id] = struct{}{}
 		q.items = append(q.items, key)
 	} else {
 		// Key already exists. Always update the NodeName to reflect latest placement state.
@@ -146,66 +171,69 @@ func (q *synchronizedQueue) Pop() (SandboxKey, bool) {
 		return SandboxKey{}, false
 	}
 
-	// Grab the first item
+	// Grab the first item.
 	item := q.items[0]
 
-	// This removes the pointer references so the Garbage Collector
-	// can free the strings in memory!
+	// Clear pointer references so the Garbage Collector can free the strings.
 	q.items[0] = SandboxKey{}
 
-	// Remove it from slice and set
+	// Remove it from slice and set.
 	q.items = q.items[1:]
-	delete(q.set, item.Namespace+"/"+item.Name)
+	if len(q.items) == 0 {
+		q.items = nil
+	}
+	delete(q.set, sandboxID{namespace: item.Namespace, name: item.Name})
 
 	return item, true
 }
 
 // PopWithStrategy applies the strategy function to pick an item from the queue,
-// removes it thread-safely, and returns it.
+// removes it thread-safely, and returns it. The callback executes while holding
+// the queue mutex with a capacity-capped read-only view of q.items. It must be
+// fast and purely in-memory, and must not mutate elements, retain the slice,
+// perform blocking I/O, or re-enter the queue.
 func (q *synchronizedQueue) PopWithStrategy(pick func([]SandboxKey) (SandboxKey, bool)) (SandboxKey, bool) {
-	for {
-		q.mu.Lock()
-		if len(q.items) == 0 {
-			q.mu.Unlock()
-			return SandboxKey{}, false
-		}
-
-		// Snapshot the queue items
-		snapshot := make([]SandboxKey, len(q.items))
-		copy(snapshot, q.items)
-		q.mu.Unlock()
-
-		key, ok := pick(snapshot)
-		if !ok {
-			return SandboxKey{}, false
-		}
-
-		q.mu.Lock()
-		uniqueID := key.Namespace + "/" + key.Name
-		// Verify the key is still present in the queue
-		if _, exists := q.set[uniqueID]; !exists {
-			// The picked key was concurrently popped by another goroutine.
-			// Unlock and retry snapshot and pick.
-			q.mu.Unlock()
-			continue
-		}
-
-		// Find the picked key in q.items and remove it
-		for i, k := range q.items {
-			if k.Namespace == key.Namespace && k.Name == key.Name {
-				// Shift left and clear the tail slot
-				last := len(q.items) - 1
-				copy(q.items[i:], q.items[i+1:])
-				q.items[last] = SandboxKey{}
-				q.items = q.items[:last]
-				break
-			}
-		}
-		delete(q.set, uniqueID)
-		q.mu.Unlock()
-
-		return key, true
+	if pick == nil {
+		return SandboxKey{}, false
 	}
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if len(q.items) == 0 {
+		return SandboxKey{}, false
+	}
+
+	// Pass a capacity-capped view so append inside pick cannot overwrite
+	// backing storage, while avoiding a full-slice snapshot copy and
+	// deterministic concurrent retry storms across workers.
+	key, ok := pick(slices.Clip(q.items))
+	if !ok {
+		return SandboxKey{}, false
+	}
+
+	id := sandboxID{namespace: key.Namespace, name: key.Name}
+	if _, exists := q.set[id]; !exists {
+		return SandboxKey{}, false
+	}
+
+	delete(q.set, id)
+
+	for i, k := range q.items {
+		if k.Namespace == key.Namespace && k.Name == key.Name {
+			removed := k
+			last := len(q.items) - 1
+			copy(q.items[i:], q.items[i+1:])
+			q.items[last] = SandboxKey{}
+			q.items = q.items[:last]
+			if len(q.items) == 0 {
+				q.items = nil
+			}
+			return removed, true
+		}
+	}
+
+	return SandboxKey{}, false
 }
 
 // RemoveQueue completely deletes a warm pool's queue from the sync.Map

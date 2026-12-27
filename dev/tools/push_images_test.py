@@ -399,8 +399,8 @@ class PublishedOnlySelectionTest(unittest.TestCase):
         )
 
     def test_every_staging_image_the_repo_references_is_published(self):
-        # The postsubmit pushes only the published images (plus the Helm chart
-        # under charts/agent-sandbox). A manifest or FROM line that names any
+        # The postsubmit pushes only the published images (plus the Helm charts
+        # in CHARTS_TO_PROMOTE). A manifest or FROM line that names any
         # other staging artifact would pull a tag that nothing refreshes.
         repo_root = os.path.dirname(os.path.dirname(_SCRIPT_DIR))
         prefix = "k8s-staging-images/agent-sandbox/"
@@ -410,9 +410,9 @@ class PublishedOnlySelectionTest(unittest.TestCase):
         ).stdout.split()
         referenced = {reference[len(prefix):] for reference in references}
         self.assertTrue(referenced)
-        published = set(push_images.utils.IMAGES_TO_PROMOTE + push_images.STAGING_ONLY_IMAGES) | {
-            "charts/agent-sandbox",
-        }
+        published = set(push_images.utils.IMAGES_TO_PROMOTE + push_images.STAGING_ONLY_IMAGES) | set (
+            push_images.utils.CHARTS_TO_PROMOTE
+        )
         self.assertEqual(referenced - published, set())
 
 

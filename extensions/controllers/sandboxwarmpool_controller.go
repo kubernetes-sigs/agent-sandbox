@@ -1190,9 +1190,12 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 		// differs from the template at most in labels and annotations.
 		if desiredPodMetadata != nil && isControlledByPool &&
 			sb.Labels[sandboxv1beta1.SandboxTemplateHashLabel] != currentSandboxBlueprintHash {
-			if err := r.syncPoolPodMetadata(ctx, &sb, desiredPodMetadata); err != nil {
+			updated, err := r.syncPoolPodMetadata(ctx, &sb, desiredPodMetadata)
+			if err != nil {
 				logger.Error(err, "Failed to update pool sandbox pod metadata", "sandbox", sb.Name)
 				allErrors = errors.Join(allErrors, err)
+			} else {
+				sb = *updated
 			}
 		}
 
@@ -1252,11 +1255,11 @@ func (r *SandboxWarmPoolReconciler) applyPoolPodMetadata(
 // syncPoolPodMetadata applies the pool's current pod template metadata to an existing pool
 // sandbox and stamps the current blueprint hash on it. The Sandbox controller then updates
 // the existing Pod's labels and annotations without restarting it.
-func (r *SandboxWarmPoolReconciler) syncPoolPodMetadata(ctx context.Context, sb *sandboxv1beta1.Sandbox, desired *sandboxv1beta1.PodMetadata) error {
+func (r *SandboxWarmPoolReconciler) syncPoolPodMetadata(ctx context.Context, sb *sandboxv1beta1.Sandbox, desired *sandboxv1beta1.PodMetadata) (*sandboxv1beta1.Sandbox, error) {
 	// Ignore the hash labels so that a hash change alone, such as one caused by a
 	// controller upgrade, does not rewrite every sandbox.
 	if podMetadataEqualIgnoreHash(desired, &sb.Spec.PodTemplate.ObjectMeta) {
-		return nil
+		return sb, nil
 	}
 	updated := sb.DeepCopy()
 	desired.DeepCopyInto(&updated.Spec.PodTemplate.ObjectMeta)
@@ -1269,12 +1272,12 @@ func (r *SandboxWarmPoolReconciler) syncPoolPodMetadata(ctx context.Context, sb 
 		// A conflict means a newer version of the sandbox exists, for example because a claim
 		// adopted it. The watch event for that version requeues the pool.
 		if k8serrors.IsConflict(err) {
-			return nil
+			return sb, nil
 		}
-		return err
+		return sb, err
 	}
 	log.FromContext(ctx).Info("Updated pool sandbox pod metadata from template", "sandbox", sb.Name)
-	return nil
+	return updated, nil
 }
 
 func podMetadataEqualIgnoreHash(a, b *sandboxv1beta1.PodMetadata) bool {

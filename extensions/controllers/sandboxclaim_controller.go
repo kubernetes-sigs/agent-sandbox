@@ -1540,7 +1540,9 @@ func (r *SandboxClaimReconciler) validateAdoptionMetadata(ctx context.Context, c
 		return nil
 	}
 
-	meta := &template.Spec.PodTemplate.ObjectMeta
+	// getTemplate uses UnsafeDisableDeepCopy, so copy the metadata before
+	// mutating it for validation; never write into the informer cache.
+	meta := template.Spec.PodTemplate.ObjectMeta.DeepCopy()
 	meta.Labels = ensureClaimIdentityLabels(meta.Labels, claim)
 	hash := candidate.Labels[sandboxTemplateRefHash]
 	if hash == "" {

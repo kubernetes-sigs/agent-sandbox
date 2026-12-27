@@ -24,6 +24,7 @@ import (
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	sandboxcontrollers "sigs.k8s.io/agent-sandbox/controllers"
 	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
@@ -62,7 +63,7 @@ func TestFilterActiveSandboxesDoesNotMutateListedCacheObjects(t *testing.T) {
 	r := &SandboxWarmPoolReconciler{Client: k8sClient, Scheme: scheme}
 	ctx := context.Background()
 	poolKey := types.NamespacedName{Namespace: poolNamespace, Name: poolName}
-	_, _, err := r.filterActiveSandboxes(ctx, poolKey, warmPool, []sandboxv1beta1.Sandbox{*sb}, template, "new-pod-hash", "new-blueprint-hash", nil)
+	active, _, err := r.filterActiveSandboxes(ctx, poolKey, warmPool, []sandboxv1beta1.Sandbox{*sb}, template, "new-pod-hash", "new-blueprint-hash", nil)
 	require.NoError(t, err)
 
 	require.NotContains(t, sb.Labels, sandboxv1beta1.SandboxLaunchTypeLabel, "cached Sandbox labels must not be mutated in place")
@@ -74,4 +75,48 @@ func TestFilterActiveSandboxesDoesNotMutateListedCacheObjects(t *testing.T) {
 	require.NoError(t, k8sClient.Get(ctx, types.NamespacedName{Namespace: sb.Namespace, Name: sb.Name}, updated))
 	require.Equal(t, sandboxv1beta1.SandboxLaunchTypeWarm, updated.Labels[sandboxv1beta1.SandboxLaunchTypeLabel])
 	require.Equal(t, "new", updated.Spec.PodTemplate.ObjectMeta.Annotations["template-annotation"])
+	require.Len(t, active, 1)
+	require.Equal(t, updated.ResourceVersion, active[0].ResourceVersion, "returned active Sandbox must carry the accepted ResourceVersion")
+}
+
+// sharingTemplateClient simulates a cache reader with UnsafeDisableDeepCopy by
+// shallow-copying the stored template into the caller's object.
+type sharingTemplateClient struct {
+	client.WithWatch
+	template *extensionsv1beta1.SandboxTemplate
+}
+
+func (c *sharingTemplateClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if template, ok := obj.(*extensionsv1beta1.SandboxTemplate); ok {
+		*template = *c.template
+		return nil
+	}
+	return c.WithWatch.Get(ctx, key, obj, opts...)
+}
+
+func TestValidateAdoptionMetadataDoesNotMutateSharedTemplate(t *testing.T) {
+	scheme := newTestScheme()
+	poolNamespace := "default"
+	template := createTemplate(poolNamespace)
+	target := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: poolNamespace},
+		Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+			TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: template.Name},
+		},
+	}
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: poolNamespace, UID: "claim-uid"},
+		Spec: extensionsv1beta1.SandboxClaimSpec{
+			WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: target.Name},
+			AdditionalPodMetadata: sandboxv1beta1.PodMetadata{
+				Labels:      map[string]string{"sandbox.users.io/claim-label": "value"},
+				Annotations: map[string]string{"sandbox.users.io/claim-annotation": "value"},
+			},
+		},
+	}
+	k8sClient := newFakeClient(scheme, target, template)
+	before := template.DeepCopy()
+	r := &SandboxClaimReconciler{Client: &sharingTemplateClient{WithWatch: k8sClient, template: template}, Scheme: scheme}
+	require.NoError(t, r.validateAdoptionMetadata(context.Background(), claim, &sandboxv1beta1.Sandbox{}))
+	require.Equal(t, before.Spec.PodTemplate.ObjectMeta, template.Spec.PodTemplate.ObjectMeta, "validation must not mutate the shared template metadata")
 }

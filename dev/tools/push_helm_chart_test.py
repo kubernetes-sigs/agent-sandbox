@@ -39,7 +39,7 @@ push_helm_chart = importlib.util.module_from_spec(_spec)
 _loader.exec_module(push_helm_chart)
 
 _REPO_ROOT = os.path.normpath(os.path.join(_SCRIPT_DIR, "..", ".."))
-_REAL_CHART_DIR = os.path.join(_REPO_ROOT, "helm")
+_REAL_CHART_DIRS = [os.path.join(_REPO_ROOT, "helm"), os.path.join(_REPO_ROOT, "sandbox-router/helm")]
 
 
 def _fake_git_tags(tags):
@@ -117,9 +117,9 @@ class TestCheckChartSource(unittest.TestCase):
             "run",
             return_value=subprocess.CompletedProcess([], 0, stdout=""),
         ) as run:
-            push_helm_chart.check_chart_source("/repo")
+            push_helm_chart.check_chart_source("/repo", "sandbox-router/helm")
         self.assertEqual(
-            ["git", "status", "--porcelain", "--untracked-files=all", "--ignored", "--", "helm/"],
+            ["git", "status", "--porcelain", "--untracked-files=all", "--ignored", "--", "sandbox-router/helm/"],
             run.call_args.args[0],
         )
 
@@ -133,7 +133,7 @@ class TestCheckChartSource(unittest.TestCase):
                     return_value=subprocess.CompletedProcess([], 0, stdout=status + "\n"),
                 ):
                     with self.assertRaisesRegex(ValueError, "local changes or extra files"):
-                        push_helm_chart.check_chart_source("/repo")
+                        push_helm_chart.check_chart_source("/repo", "helm")
 
 
 class TestOciRef(unittest.TestCase):
@@ -325,10 +325,10 @@ class TestMain(unittest.TestCase):
         self.assertEqual(0, code)
         self.check_release_tag.assert_not_called()
         self.check_chart_source.assert_not_called()
-        package.assert_called_once()
-        self.assertEqual(_REAL_CHART_DIR, package.call_args.args[1])
-        self.assertEqual("1.2.3", package.call_args.kwargs["chart_version"])
-        self.assertEqual("v1.2.3", package.call_args.kwargs["app_version"])
+        self.assertEqual(_REAL_CHART_DIRS, [c.args[1] for c in package.call_args_list])
+        for call in package.call_args_list:
+            self.assertEqual("1.2.3", call.kwargs["chart_version"])
+            self.assertEqual("v1.2.3", call.kwargs["app_version"])
         self.assertFalse(os.path.exists(package.call_args.args[2]))
         push.assert_not_called()
         self.configure_gcloud_for_registry.assert_not_called()
@@ -341,16 +341,37 @@ class TestMain(unittest.TestCase):
 
         self.assertEqual(0, code)
         self.check_release_tag.assert_called_once_with("v1.2.3", _REPO_ROOT)
-        self.check_chart_source.assert_called_once_with(_REPO_ROOT)
-        package.assert_called_once()
-        self.assertEqual("1.2.3", package.call_args.kwargs["chart_version"])
-        self.assertEqual("v1.2.3", package.call_args.kwargs["app_version"])
+        self.assertEqual(
+            [mock.call(_REPO_ROOT, "helm"), mock.call(_REPO_ROOT, "sandbox-router/helm")],
+            self.check_chart_source.call_args_list,
+        )
+        self.assertEqual(_REAL_CHART_DIRS, [c.args[1] for c in package.call_args_list])
+        for call in package.call_args_list:
+            self.assertEqual("1.2.3", call.kwargs["chart_version"])
+            self.assertEqual("v1.2.3", call.kwargs["app_version"])
         self.configure_gcloud_for_registry.assert_called_once_with(
             push_helm_chart.DEFAULT_IMAGE_PREFIX
         )
-        push.assert_called_once()
-        self.assertEqual("agent-sandbox", push.call_args.args[3])
-        self.assertEqual("1.2.3", push.call_args.args[4])
+        self.assertEqual(
+            [("agent-sandbox", "1.2.3"), ("sandbox-router", "1.2.3")],
+            [c.args[3:5] for c in push.call_args_list],
+        )
+
+    def test_published_names_match_chart_yaml(self):
+        for artifact, source in push_helm_chart.utils.CHARTS_TO_PROMOTE.items():
+            with self.subTest(artifact=artifact):
+                with open(os.path.join(_REPO_ROOT, source, "Chart.yaml")) as f:
+                    name = push_helm_chart.parse_chart_name(f.read())
+                self.assertEqual(f"charts/{name}", artifact)
+
+    def test_packaging_failure_blocks_every_push(self):
+        failure = subprocess.CalledProcessError(1, ["helm", "package"])
+        with mock.patch.object(push_helm_chart, "ensure_helm", return_value="/bin/helm"), \
+             mock.patch.object(push_helm_chart, "package_chart", side_effect=[None, failure]), \
+             mock.patch.object(push_helm_chart, "push_chart") as push:
+            with self.assertRaises(subprocess.CalledProcessError):
+                push_helm_chart.main(_make_args(tag="v1.2.3", push=True))
+        push.assert_not_called()
 
     def test_dirty_chart_blocks_push_before_packaging(self):
         self.check_chart_source.side_effect = ValueError("dirty chart")

@@ -13,17 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Packages the helm/ chart and optionally pushes it as an OCI artifact.
+"""Packages the published Helm charts and optionally pushes them as OCI artifacts.
+
+The charts are listed in CHARTS_TO_PROMOTE in dev/tools/shared/utils.py.
 
 Only publishes for exact stable vX.Y.Z release tags; other refs (main commits,
 rc/post/dev pre-releases) exit 0 immediately without downloading Helm or pushing.
 The release tag is passed via --tag (as in cloudbuild.yaml) or auto-detected
 from an exact stable tag on HEAD.
 
-The chart is packaged with a prebuilt, version-pinned helm binary (or HELM_BIN
+The charts are packaged with a prebuilt, version-pinned helm binary (or HELM_BIN
 when set) with `--version X.Y.Z --app-version vX.Y.Z`, leaving the committed
-helm/Chart.yaml unchanged. With `--push`, the resulting .tgz is pushed to
-`${IMAGE_PREFIX}/charts` as an OCI artifact.
+Chart.yaml unchanged. With `--push`, the resulting .tgz files are pushed to
+`${IMAGE_PREFIX}/charts` as OCI artifacts.
+Nothing is pushed unless every chart packages successfully.
 """
 
 import argparse
@@ -113,8 +116,8 @@ def check_release_tag(tag, repo_root):
         raise ValueError(f"release tag {tag} does not point at HEAD")
 
 
-def check_chart_source(repo_root):
-    """Rejects dirty helm/ trees when publishing."""
+def check_chart_source(repo_root, chart_source):
+    """Rejects a dirty chart source directory when publishing."""
     status = subprocess.run(
         [
             "git",
@@ -123,7 +126,7 @@ def check_chart_source(repo_root):
             "--untracked-files=all",
             "--ignored",
             "--",
-            "helm/",
+            f"{chart_source}/",
         ],
         cwd=repo_root,
         capture_output=True,
@@ -132,7 +135,7 @@ def check_chart_source(repo_root):
     ).stdout.strip()
     if status:
         raise ValueError(
-            "helm/ has local changes or extra files; use a clean checkout to publish"
+            f"{chart_source}/ has local changes or extra files; use a clean checkout to publish"
         )
 
 
@@ -296,61 +299,66 @@ def main(args):
         )
         return 0
 
-    chart_dir = os.path.join(repo_root, "helm")
-    chart_path = os.path.join(chart_dir, "Chart.yaml")
-    if not os.path.isfile(chart_path):
-        sys.exit(f"ERROR: {chart_path} does not exist.")
-
-    try:
-        with open(chart_path) as f:
-            chart_name = parse_chart_name(f.read())
-    except ValueError as exc:
-        sys.exit(f"ERROR: {exc}")
+    charts = []  # (chart name, chart directory)
+    for chart_source in utils.CHARTS_TO_PROMOTE.values():
+        chart_dir = os.path.join(repo_root, chart_source)
+        chart_path = os.path.join(chart_dir, "Chart.yaml")
+        if not os.path.isfile(chart_path):
+            sys.exit(f"ERROR: {chart_path} does not exist.")
+        try:
+            with open(chart_path) as f:
+                charts.append((parse_chart_name(f.read()), chart_dir))
+        except ValueError as exc:
+            sys.exit(f"ERROR: {chart_path}: {exc}")
 
     if args.push:
         try:
             check_release_tag(tag, repo_root)
-            check_chart_source(repo_root)
+            for chart_source in utils.CHARTS_TO_PROMOTE.values():
+                check_chart_source(repo_root, chart_source)
         except (ValueError, subprocess.CalledProcessError) as exc:
             sys.exit(f"ERROR: {exc}")
 
     chart_version = tag[1:]
     app_version = tag
     image_prefix = (args.image_prefix or DEFAULT_IMAGE_PREFIX).rstrip("/")
-    oci_ref = f"{oci_charts_repo(image_prefix)}/{chart_name}:{chart_version}"
+    charts_repo = oci_charts_repo(image_prefix)
     helm_bin = ensure_helm(repo_root)
 
     with tempfile.TemporaryDirectory(prefix="agent-sandbox-chart-") as out_dir:
-        print(
-            f"packaging chart {chart_name}-{chart_version} (appVersion={app_version})..."
-        )
-        package_chart(
-            repo_root,
-            chart_dir,
-            out_dir,
-            chart_version=chart_version,
-            app_version=app_version,
-            helm_bin=helm_bin,
-        )
+        for chart_name, chart_dir in charts:
+            print(
+                f"packaging chart {chart_name}-{chart_version} (appVersion={app_version})..."
+            )
+            package_chart(
+                repo_root,
+                chart_dir,
+                out_dir,
+                chart_version=chart_version,
+                app_version=app_version,
+                helm_bin=helm_bin,
+            )
 
         if not args.push:
-            print(
-                f"dry run: validated package {chart_name}-{chart_version}.tgz "
-                f"(temp dir cleaned up); not pushing {oci_ref}."
-            )
+            for chart_name, _ in charts:
+                print(
+                    f"dry run: validated package {chart_name}-{chart_version}.tgz "
+                    f"(temp dir cleaned up); not pushing {charts_repo}/{chart_name}:{chart_version}."
+                )
             return 0
 
         print(f"authenticating docker for {registry_host(image_prefix)}...")
         configure_gcloud_for_registry(image_prefix)
-        push_chart(
-            repo_root,
-            out_dir,
-            image_prefix,
-            chart_name,
-            chart_version,
-            helm_bin=helm_bin,
-        )
-        print(f"pushed chart to {oci_ref}")
+        for chart_name, _ in charts:
+            push_chart(
+                repo_root,
+                out_dir,
+                image_prefix,
+                chart_name,
+                chart_version,
+                helm_bin=helm_bin,
+            )
+            print(f"pushed chart to {charts_repo}/{chart_name}:{chart_version}")
 
     return 0
 
@@ -358,7 +366,7 @@ def main(args):
 def make_parser():
     """Argument parser for push-helm-chart."""
     parser = argparse.ArgumentParser(
-        description="Package and optionally push the helm chart as an OCI artifact "
+        description="Package and optionally push the helm charts as OCI artifacts "
         "for stable vX.Y.Z release tags only."
     )
     parser.add_argument(
@@ -366,7 +374,7 @@ def make_parser():
         dest="image_prefix",
         type=str,
         default=os.getenv("IMAGE_PREFIX"),
-        help=f"Registry path under which the chart is stored "
+        help=f"Registry path under which the charts are stored "
         f"(defaults to {DEFAULT_IMAGE_PREFIX}; a trailing slash is ignored).",
     )
     parser.add_argument(
@@ -382,8 +390,8 @@ def make_parser():
         dest="push",
         action="store_true",
         default=os.getenv("PUSH_CHART", "false").lower() in ("1", "true", "yes", "on"),
-        help="Push the packaged chart to --image-prefix instead of only packaging "
-        "it. Also read from the PUSH_CHART environment variable.",
+        help="Push the packaged charts to --image-prefix instead of only packaging "
+        "them. Also read from the PUSH_CHART environment variable.",
     )
     return parser
 

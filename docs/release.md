@@ -9,7 +9,7 @@ The project uses Google Artifact Registry (GAR) for container image storage and 
 ### Registries
 
 -   **Staging Registry**: `us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox`.
-    The postsubmit pushes the published images here on every merge: the images promoted on release, plus the staging-only images listed in `dev/tools/push-images`. It does not push the other example images. See [post-agent-sandbox-push-images job history](https://prow.k8s.io/job-history/gs/kubernetes-ci-logs/logs/post-agent-sandbox-push-images). For stable `vX.Y.Z` release tags, the same postsubmit also pushes the Helm chart as an OCI artifact under `charts/agent-sandbox`.
+    The postsubmit pushes the published images here on every merge: the images promoted on release, plus the staging-only images listed in `dev/tools/push-images`. It does not push the other example images. See [post-agent-sandbox-push-images job history](https://prow.k8s.io/job-history/gs/kubernetes-ci-logs/logs/post-agent-sandbox-push-images). For stable `vX.Y.Z` release tags, the same postsubmit also pushes the Helm charts as OCI artifacts under `charts/agent-sandbox` and `charts/sandbox-router`.
 -   **Production Registry**: `registry.k8s.io/agent-sandbox`.
     Official releases are served from this registry.
 
@@ -28,10 +28,10 @@ This step can be automated by running `make release-promote TAG=vX.Y.Z`. This ca
 
 ## Helm Chart Staging and Promotion
 
-The Helm chart follows the same staging-then-promotion flow as the container images and runs in the same postsubmit build and promotion PR — no separate release step is required.
+The controller chart (`helm/`) and the router chart (`sandbox-router/helm/`) follow the same staging-then-promotion flow as the container images and run in the same postsubmit build and promotion PR — no separate release step is required.
 
--   **Staging**: [`cloudbuild.yaml`](../cloudbuild.yaml) runs [`dev/tools/push-helm-chart`](../dev/tools/push-helm-chart) with `--tag=${_PULL_BASE_REF}`. Non-stable refs (`main` commits, `rc`/`post`/`dev` pre-release tags) exit immediately without downloading Helm or pushing. For an exact stable `vX.Y.Z` tag, the script verifies that the tag points at `HEAD` and `helm/` is clean, packages `helm/` with `helm package --version X.Y.Z --app-version vX.Y.Z` (leaving `helm/Chart.yaml` unchanged), and pushes the OCI artifact to `oci://us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/charts/agent-sandbox`.
--   **Promotion**: [`dev/tools/tag-promote-images`](../dev/tools/tag-promote-images) polls the staging chart repository with `crane digest` (for stable `vX.Y.Z` tags only) and adds a `charts/agent-sandbox` block to the same `images.yaml` promotion PR, tagged with both `vX.Y.Z` and `X.Y.Z`. Once merged, the chart is promoted to `oci://registry.k8s.io/agent-sandbox/charts/agent-sandbox`.
+-   **Staging**: [`cloudbuild.yaml`](../cloudbuild.yaml) runs [`dev/tools/push-helm-chart`](../dev/tools/push-helm-chart) with `--tag=${_PULL_BASE_REF}`. Non-stable refs (`main` commits, `rc`/`post`/`dev` pre-release tags) exit immediately without downloading Helm or pushing. For an exact stable `vX.Y.Z` tag, the script verifies that the tag points at `HEAD` and that both chart directories are clean, packages each chart with `helm package --version X.Y.Z --app-version vX.Y.Z` (leaving the committed `Chart.yaml` unchanged), and pushes the OCI artifacts to `oci://us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/charts/agent-sandbox` and `oci://us-central1-docker.pkg.dev/k8s-staging-images/agent-sandbox/charts/sandbox-router`.
+-   **Promotion**: [`dev/tools/tag-promote-images`](../dev/tools/tag-promote-images) polls the staging repository of each chart with `crane digest` (for stable `vX.Y.Z` tags only) and adds a block for each chart to the same `images.yaml` promotion PR, tagged with both `vX.Y.Z` and `X.Y.Z`. Once merged, the charts are promoted to `oci://registry.k8s.io/agent-sandbox/charts/agent-sandbox` and `oci://registry.k8s.io/agent-sandbox/charts/sandbox-router`.
 
 The committed `helm/Chart.yaml` continues to follow the source-chart versioning policy in [`helm/README.md`](../helm/README.md#development). To validate chart packaging locally without pushing, run:
 

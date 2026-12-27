@@ -73,7 +73,7 @@ helm uninstall sandbox-router --namespace agent-sandbox-system
 
 | Parameter | Description | Default |
 |-----------|-------------|---------|
-| `image.tag` | Router image tag, **required** | `""` |
+| `image.tag` | Router image tag (defaults to `.Chart.AppVersion` when packaged; **required** when installing from source) | `""` |
 | `image.repository` | Router image repository | `registry.k8s.io/agent-sandbox/sandbox-router-go` |
 | `image.pullPolicy` | Image pull policy | `IfNotPresent` |
 | `imagePullSecrets` | Image pull secrets for the Deployment | `[]` |

@@ -89,6 +89,70 @@ func TestEnvsForContainerPreservesClaimOrder(t *testing.T) {
 	require.Equal(t, envs, envsForContainer(envs, "test-container", true))
 }
 
+func TestCreateSandboxDuplicateClaimEnvs(t *testing.T) {
+	tests := []struct {
+		name     string
+		policy   extensionsv1beta1.EnvVarsInjectionPolicy
+		envs     []extensionsv1beta1.EnvVar
+		wantEnvs []corev1.EnvVar
+	}{
+		{
+			name:   "Allowed keeps the explicit first-container value when default comes first",
+			policy: extensionsv1beta1.EnvVarsInjectionPolicyAllowed,
+			envs: []extensionsv1beta1.EnvVar{
+				{Name: "CLAIM_VAR", Value: "default-value"},
+				{Name: "CLAIM_VAR", Value: "explicit-value", ContainerName: "app"},
+			},
+			wantEnvs: []corev1.EnvVar{{Name: "CLAIM_VAR", Value: "explicit-value"}},
+		},
+		{
+			name:   "Allowed keeps the default value when explicit first-container entry comes first",
+			policy: extensionsv1beta1.EnvVarsInjectionPolicyAllowed,
+			envs: []extensionsv1beta1.EnvVar{
+				{Name: "CLAIM_VAR", Value: "explicit-value", ContainerName: "app"},
+				{Name: "CLAIM_VAR", Value: "default-value"},
+			},
+			wantEnvs: []corev1.EnvVar{{Name: "CLAIM_VAR", Value: "default-value"}},
+		},
+		{
+			name:   "Overrides retains targeted-before-default ordering",
+			policy: extensionsv1beta1.EnvVarsInjectionPolicyOverrides,
+			envs: []extensionsv1beta1.EnvVar{
+				{Name: "CLAIM_VAR", Value: "default-value"},
+				{Name: "CLAIM_VAR", Value: "explicit-value", ContainerName: "app"},
+			},
+			wantEnvs: []corev1.EnvVar{{Name: "CLAIM_VAR", Value: "default-value"}},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newScheme(t)
+			claim := &extensionsv1beta1.SandboxClaim{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "claim-uid"},
+				Spec:       extensionsv1beta1.SandboxClaimSpec{Env: tc.envs},
+			}
+			template := &extensionsv1beta1.SandboxTemplate{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},
+				Spec: extensionsv1beta1.SandboxTemplateSpec{
+					EnvVarsInjectionPolicy: tc.policy,
+					SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+						Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "test-image"}}},
+					}},
+				},
+			}
+			reconciler := &SandboxClaimReconciler{
+				Client: fake.NewClientBuilder().WithScheme(scheme).Build(),
+				Scheme: scheme,
+			}
+
+			sandbox, err := reconciler.createSandbox(context.Background(), claim, template)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantEnvs, sandbox.Spec.PodTemplate.Spec.Containers[0].Env)
+		})
+	}
+}
+
 func TestSandboxClaimReconcile(t *testing.T) {
 	template := &extensionsv1beta1.SandboxTemplate{
 		ObjectMeta: metav1.ObjectMeta{Name: "test-template", Namespace: "default"},

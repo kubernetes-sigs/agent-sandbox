@@ -2188,7 +2188,25 @@ func (r *SandboxClaimReconciler) createSandbox(ctx context.Context, claim *exten
 		// Inject into regular containers
 		for i := range sandbox.Spec.PodTemplate.Spec.Containers {
 			container := &sandbox.Spec.PodTemplate.Spec.Containers[i]
-			envs := envsForContainer(claim.Spec.Env, container.Name, i == 0)
+			var envs []extensionsv1beta1.EnvVar
+			if template.Spec.EnvVarsInjectionPolicy == extensionsv1beta1.EnvVarsInjectionPolicyOverrides {
+				// Keep the historical Overrides ordering: explicitly targeted entries
+				// are applied before untargeted defaults on the first container.
+				for _, env := range claim.Spec.Env {
+					if env.ContainerName == container.Name {
+						envs = append(envs, env)
+					}
+				}
+				if i == 0 {
+					for _, env := range claim.Spec.Env {
+						if env.ContainerName == "" {
+							envs = append(envs, env)
+						}
+					}
+				}
+			} else {
+				envs = envsForContainer(claim.Spec.Env, container.Name, i == 0)
+			}
 			if len(envs) > 0 {
 				if err := r.injectEnvs(logger, container, envs, template.Spec.EnvVarsInjectionPolicy, claim.Name); err != nil {
 					return nil, err

@@ -2586,7 +2586,7 @@ func (r *SandboxClaimReconciler) initializeSandboxLaunchTypeLabel(ctx context.Co
 
 func (r *SandboxClaimReconciler) getWarmPool(ctx context.Context, claim *extensionsv1beta1.SandboxClaim) (*extensionsv1beta1.SandboxWarmPool, error) {
 	warmPool := &extensionsv1beta1.SandboxWarmPool{}
-	if err := r.Get(ctx, client.ObjectKey{Namespace: claim.Namespace, Name: claim.Spec.WarmPoolRef.Name}, warmPool); err != nil {
+	if err := r.Get(ctx, client.ObjectKey{Namespace: claim.Namespace, Name: claim.Spec.WarmPoolRef.Name}, warmPool, client.UnsafeDisableDeepCopy); err != nil {
 		if k8errors.IsNotFound(err) {
 			return nil, fmt.Errorf("SandboxWarmPool %q not found: %w", claim.Spec.WarmPoolRef.Name, ErrWarmPoolNotFound)
 		}
@@ -2610,7 +2610,7 @@ func (r *SandboxClaimReconciler) getTemplateForWarmPool(ctx context.Context, nam
 			Name:      warmPool.Spec.TemplateRef.Name,
 		},
 	}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(template), template); err != nil {
+	if err := r.Get(ctx, client.ObjectKeyFromObject(template), template, client.UnsafeDisableDeepCopy); err != nil {
 		if k8errors.IsNotFound(err) {
 			return nil, fmt.Errorf(`SandboxTemplate %q not found: %w`, warmPool.Spec.TemplateRef.Name, ErrTemplateNotFound)
 		}
@@ -2726,7 +2726,7 @@ func (r *SandboxClaimReconciler) mapWarmPoolToClaims(ctx context.Context, obj cl
 
 func (r *SandboxClaimReconciler) listClaimsForWarmPool(ctx context.Context, warmPool *extensionsv1beta1.SandboxWarmPool) ([]extensionsv1beta1.SandboxClaim, error) {
 	var claims extensionsv1beta1.SandboxClaimList
-	if err := r.List(ctx, &claims, client.InNamespace(warmPool.Namespace), client.MatchingFields{extensionsv1beta1.WarmPoolRefField: warmPool.Name}); err != nil {
+	if err := r.List(ctx, &claims, client.InNamespace(warmPool.Namespace), client.MatchingFields{extensionsv1beta1.WarmPoolRefField: warmPool.Name}, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, err
 	}
 	return claims.Items, nil
@@ -2745,7 +2745,7 @@ func (r *SandboxClaimReconciler) mapSandboxTemplateToClaims(ctx context.Context,
 	}
 
 	var warmPools extensionsv1beta1.SandboxWarmPoolList
-	if err := r.List(ctx, &warmPools, client.InNamespace(template.Namespace), client.MatchingFields{extensionsv1beta1.TemplateRefField: template.Name}); err != nil {
+	if err := r.List(ctx, &warmPools, client.InNamespace(template.Namespace), client.MatchingFields{extensionsv1beta1.TemplateRefField: template.Name}, client.UnsafeDisableDeepCopy); err != nil {
 		log.FromContext(ctx).Error(err, "failed to list SandboxWarmPools for SandboxTemplate", "namespace", template.Namespace, "name", template.Name)
 		return nil
 	}
@@ -2902,7 +2902,7 @@ func (r *SandboxClaimReconciler) cleanupLegacyNetworkPolicy(ctx context.Context,
 	npKey := types.NamespacedName{Name: claim.Name + "-network-policy", Namespace: claim.Namespace}
 
 	existingNP := &networkingv1.NetworkPolicy{}
-	if err := r.Get(ctx, npKey, existingNP); err == nil {
+	if err := r.Get(ctx, npKey, existingNP, client.UnsafeDisableDeepCopy); err == nil {
 
 		// Verify this policy was actually created by this controller
 		// before deleting it. We check if the SandboxClaim is the controller.

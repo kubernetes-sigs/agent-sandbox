@@ -522,6 +522,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	if err := r.List(ctx, sandboxList,
 		client.InNamespace(warmPool.Namespace),
 		client.MatchingFields{sandboxWarmPoolLabelIndex: poolNameHash},
+		client.UnsafeDisableDeepCopy,
 	); err != nil {
 		logger.Error(err, "Failed to list sandboxes")
 		return 0, err
@@ -1028,12 +1029,16 @@ func (r *SandboxWarmPoolReconciler) poolCanAdopt(ctx context.Context, warmPool *
 	return live.UID == warmPool.UID && live.DeletionTimestamp.IsZero(), nil
 }
 
+func needsWarmLaunchTypeLabel(sb *sandboxv1beta1.Sandbox) bool {
+	return sb.Labels[sandboxv1beta1.SandboxLaunchTypeLabel] != sandboxv1beta1.SandboxLaunchTypeWarm
+}
+
 func setWarmLaunchTypeLabelIfNeeded(sb *sandboxv1beta1.Sandbox) bool {
+	if !needsWarmLaunchTypeLabel(sb) {
+		return false
+	}
 	if sb.Labels == nil {
 		sb.Labels = make(map[string]string)
-	}
-	if sb.Labels[sandboxv1beta1.SandboxLaunchTypeLabel] == sandboxv1beta1.SandboxLaunchTypeWarm {
-		return false
 	}
 	sb.Labels[sandboxv1beta1.SandboxLaunchTypeLabel] = sandboxv1beta1.SandboxLaunchTypeWarm
 	return true
@@ -1170,10 +1175,14 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 			}
 		}
 
-		if isControlledByPool && setWarmLaunchTypeLabelIfNeeded(&sb) {
-			if err := r.Update(ctx, &sb); err != nil {
+		if isControlledByPool && needsWarmLaunchTypeLabel(&sb) {
+			updated := sb.DeepCopy()
+			setWarmLaunchTypeLabelIfNeeded(updated)
+			if err := r.Update(ctx, updated); err != nil {
 				logger.Error(err, "Failed to update sandbox launch type label", "sandbox", sb.Name)
 				allErrors = errors.Join(allErrors, err)
+			} else {
+				sb = *updated
 			}
 		}
 
@@ -1189,7 +1198,8 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 
 		if isOrphan {
 			logger.Info("Adopting orphaned sandbox", "sandbox", sb.Name)
-			if err := r.adoptSandbox(ctx, warmPool, &sb); err != nil {
+			adopted := sb.DeepCopy()
+			if err := r.adoptSandbox(ctx, warmPool, adopted); err != nil {
 				logger.Error(err, "Failed to adopt sandbox", "sandbox", sb.Name)
 				allErrors = errors.Join(allErrors, err)
 				// The adoption failed, so the Sandbox is still unowned. Count
@@ -1197,6 +1207,7 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 				inactiveReplicas++
 				continue
 			}
+			sb = *adopted
 		}
 
 		// A failed metadata update on a pool-owned Sandbox leaves it running
@@ -1247,10 +1258,14 @@ func (r *SandboxWarmPoolReconciler) syncPoolPodMetadata(ctx context.Context, sb 
 	if podMetadataEqualIgnoreHash(desired, &sb.Spec.PodTemplate.ObjectMeta) {
 		return nil
 	}
-	desired.DeepCopyInto(&sb.Spec.PodTemplate.ObjectMeta)
-	sb.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel] = desired.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel]
-	sb.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = desired.Labels[sandboxv1beta1.SandboxTemplateHashLabel]
-	if err := r.Update(ctx, sb); err != nil {
+	updated := sb.DeepCopy()
+	desired.DeepCopyInto(&updated.Spec.PodTemplate.ObjectMeta)
+	if updated.Labels == nil {
+		updated.Labels = make(map[string]string)
+	}
+	updated.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel] = desired.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel]
+	updated.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = desired.Labels[sandboxv1beta1.SandboxTemplateHashLabel]
+	if err := r.Update(ctx, updated); err != nil {
 		// A conflict means a newer version of the sandbox exists, for example because a claim
 		// adopted it. The watch event for that version requeues the pool.
 		if k8serrors.IsConflict(err) {
@@ -1416,7 +1431,7 @@ func (r *SandboxWarmPoolReconciler) getTemplate(ctx context.Context, warmPool *e
 			Name:      warmPool.Spec.TemplateRef.Name,
 		},
 	}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(template), template); err != nil {
+	if err := r.Get(ctx, client.ObjectKeyFromObject(template), template, client.UnsafeDisableDeepCopy); err != nil {
 		if !k8serrors.IsNotFound(err) {
 			err = fmt.Errorf("failed to get sandbox template %q: %w", warmPool.Spec.TemplateRef.Name, err)
 		}
@@ -1640,7 +1655,7 @@ func (r *SandboxWarmPoolReconciler) findWarmPoolsForTemplate(ctx context.Context
 	}
 
 	warmPools := &extensionsv1beta1.SandboxWarmPoolList{}
-	if err := r.List(ctx, warmPools, client.InNamespace(template.Namespace), client.MatchingFields{extensionsv1beta1.TemplateRefField: template.Name}); err != nil {
+	if err := r.List(ctx, warmPools, client.InNamespace(template.Namespace), client.MatchingFields{extensionsv1beta1.TemplateRefField: template.Name}, client.UnsafeDisableDeepCopy); err != nil {
 		logger.Error(err, "Failed to list warm pools for template", "template", template.Name)
 		return nil
 	}

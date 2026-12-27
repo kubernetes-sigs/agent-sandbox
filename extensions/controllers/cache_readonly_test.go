@@ -98,6 +98,8 @@ func TestValidateAdoptionMetadataDoesNotMutateSharedTemplate(t *testing.T) {
 	scheme := newTestScheme()
 	poolNamespace := "default"
 	template := createTemplate(poolNamespace)
+	template.Spec.PodTemplate.ObjectMeta.Labels = map[string]string{"existing": "value"}
+	template.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{"existing": "value"}
 	target := &extensionsv1beta1.SandboxWarmPool{
 		ObjectMeta: metav1.ObjectMeta{Name: "pool", Namespace: poolNamespace},
 		Spec: extensionsv1beta1.SandboxWarmPoolSpec{

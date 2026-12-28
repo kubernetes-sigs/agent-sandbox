@@ -21,9 +21,14 @@ owns the ``process_id`` so callers never handle the raw id, mirroring the Go
 SDK's ``ProcessHandle`` and the TypeScript SDK's ``ProcessHandle``.
 """
 
+import asyncio
 from typing import Any, AsyncIterator, Iterator, cast
 
-from k8s_agent_sandbox._grpc_errors import classify_rpc_error
+from k8s_agent_sandbox._grpc_errors import (
+    classify_rpc_error,
+    current_task_is_cancelling,
+    local_cancellation_error,
+)
 from k8s_agent_sandbox.exceptions import SandboxClosedError, SandboxConnectionError
 from k8s_agent_sandbox.models import (
     ProcessEvent,
@@ -293,6 +298,12 @@ class AsyncProcessHandle:
                     break
                 event, self._finished = _to_event(response, self._finished)
                 yield event
+        except asyncio.CancelledError as e:
+            if current_task_is_cancelling():
+                raise
+            if self._closed:
+                raise SandboxClosedError("the process handle is closed") from e
+            raise local_cancellation_error("Start") from e
         except grpc.RpcError as e:
             # close() cancels the stream itself, so a cancelled read after
             # close is this handle's own doing, not a transport failure.

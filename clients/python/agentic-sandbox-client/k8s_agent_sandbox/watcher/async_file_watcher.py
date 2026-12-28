@@ -15,9 +15,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any, AsyncIterator
 
-from k8s_agent_sandbox._grpc_errors import classify_rpc_error
+from k8s_agent_sandbox._grpc_errors import (
+    classify_rpc_error,
+    current_task_is_cancelling,
+    local_cancellation_error,
+)
 from k8s_agent_sandbox.async_connector import AsyncSandboxConnector
 from k8s_agent_sandbox.models import FileEvent
 from k8s_agent_sandbox.trace_manager import trace as _otel_trace
@@ -123,6 +128,10 @@ class AsyncFileWatcher(ClosableClient):
                         path=proto_event.path,
                         error=proto_event.error,
                     )
+            except asyncio.CancelledError as e:
+                if current_task_is_cancelling():
+                    raise
+                raise local_cancellation_error("WatchDir") from e
             except grpc.RpcError as e:
                 # grpcio's type stubs declare code() on grpc.Call but not
                 # consistently on RpcError across versions, so read it the

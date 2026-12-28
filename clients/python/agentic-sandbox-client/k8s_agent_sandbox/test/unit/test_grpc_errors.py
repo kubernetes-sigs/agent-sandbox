@@ -14,8 +14,10 @@
 
 """Unit tests for the sandboxd gRPC status -> exception mapping."""
 
+import asyncio
 import pickle
 import unittest
+from unittest.mock import AsyncMock, MagicMock
 
 from k8s_agent_sandbox._grpc_errors import classify_rpc_error
 from k8s_agent_sandbox.exceptions import (
@@ -225,6 +227,112 @@ class TestTypedErrorsSurviveAProcessBoundary(unittest.TestCase):
         ):
             with self.subTest(cls=type(err).__name__):
                 self._round_trip(err)
+
+
+class TestAsyncStreamCancellation(unittest.IsolatedAsyncioTestCase):
+    """Async readers must tell the SDK's own cancellation from the caller's.
+
+    These tests use a real ``grpc.aio`` server because the behavior under test
+    is how ``grpc.aio`` reports a locally cancelled call.
+    """
+
+    async def asyncSetUp(self):
+        grpc = _require_grpc()
+        if grpc is None:
+            self.skipTest(
+                "grpc extra not installed; sandboxd gRPC path is opt-in")
+        from k8s_agent_sandbox.commands._process_stubs import (
+            process_pb2,
+            process_pb2_grpc,
+        )
+        from k8s_agent_sandbox.watcher._watcher_stubs import (
+            watcher_pb2,
+            watcher_pb2_grpc,
+        )
+
+        class ProcessService(process_pb2_grpc.ProcessServiceServicer):
+            async def Start(self, request, context):
+                response = process_pb2.StartResponse()
+                response.init.process_id = 7
+                yield response
+                await asyncio.Event().wait()
+
+        self.watching = asyncio.Event()
+        watching = self.watching
+
+        class FileWatcherService(watcher_pb2_grpc.FileWatcherServiceServicer):
+            async def WatchDir(self, request, context):
+                watching.set()
+                await asyncio.Event().wait()
+                yield
+
+        server = grpc.aio.server()
+        process_pb2_grpc.add_ProcessServiceServicer_to_server(
+            ProcessService(), server)
+        watcher_pb2_grpc.add_FileWatcherServiceServicer_to_server(
+            FileWatcherService(), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+        self.addAsyncCleanup(server.stop, None)
+        self.channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+        self.addAsyncCleanup(self.channel.close)
+        self.pb2 = process_pb2
+        self.stub = process_pb2_grpc.ProcessServiceStub(self.channel)
+
+    async def _read_in_task(self, events):
+        async def drain():
+            async for _ in events:
+                pass
+
+        task = asyncio.create_task(drain())
+        # Let the reader block on the stream before the test cancels it.
+        await asyncio.sleep(0.1)
+        self.assertFalse(task.done())
+        return task
+
+    async def _blocked_process_reader(self):
+        from k8s_agent_sandbox.commands._process_handle import AsyncProcessHandle
+
+        handle = await AsyncProcessHandle.from_stream(
+            self.stub, self.pb2, self.stub.Start(self.pb2.StartRequest()))
+        return handle, await self._read_in_task(handle.events())
+
+    async def _blocked_watch_reader(self):
+        from k8s_agent_sandbox.watcher.async_file_watcher import AsyncFileWatcher
+
+        connector = MagicMock()
+        connector.connect = AsyncMock()
+        connector.grpc_channel = AsyncMock(return_value=self.channel)
+        watcher = AsyncFileWatcher(connector, None, "sandbox-client")
+        task = await self._read_in_task(watcher.watch("."))
+        await asyncio.wait_for(self.watching.wait(), 5)
+        return task
+
+    async def test_closing_the_handle_reports_closed(self):
+        handle, task = await self._blocked_process_reader()
+        await handle.close()
+        with self.assertRaises(SandboxClosedError):
+            await asyncio.wait_for(task, 5)
+
+    async def test_cancelling_the_process_reader_propagates(self):
+        _, task = await self._blocked_process_reader()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+
+    async def test_closing_the_channel_disconnects_the_process_reader(self):
+        _, task = await self._blocked_process_reader()
+        await self.channel.close()
+        with self.assertRaises(SandboxConnectionError) as caught:
+            await asyncio.wait_for(task, 5)
+        self.assertEqual(caught.exception.kind, "socket")
+
+    async def test_closing_the_channel_disconnects_the_watch_reader(self):
+        task = await self._blocked_watch_reader()
+        await self.channel.close()
+        with self.assertRaises(SandboxConnectionError) as caught:
+            await asyncio.wait_for(task, 5)
+        self.assertEqual(caught.exception.kind, "socket")
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@
 Classification keys off the status *name* rather than identity against
 ``grpc.StatusCode``, so this module needs no grpcio import"""
 
+import asyncio
 from typing import Any
 
 from k8s_agent_sandbox.constants import ERROR_DETAIL_MAX_BYTES
@@ -137,3 +138,27 @@ def classify_rpc_error(
             f"{prefix}: process {process_id} not found", name, detail
         )
     return SandboxdRpcError(prefix, name, detail)
+
+
+def current_task_is_cancelling() -> bool:
+    """Report whether someone asked to cancel the running asyncio task.
+
+    ``grpc.aio`` raises ``asyncio.CancelledError`` both when the caller cancels
+    its task and when the SDK cancels the call or closes the channel. The
+    caller's own cancellation must propagate unchanged, so async readers use
+    this check to tell the two apart.
+    """
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
+def local_cancellation_error(operation: str) -> SandboxConnectionError:
+    """Build the error for a ``grpc.aio`` call that ended with its channel.
+
+    Sync gRPC reports this case as a ``CANCELLED`` status, which
+    :func:`classify_rpc_error` maps to the same exception and kind.
+    """
+    return SandboxConnectionError(
+        f"sandboxd {operation} failed: the gRPC session was disconnected",
+        "socket",
+    )

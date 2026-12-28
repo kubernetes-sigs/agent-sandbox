@@ -2020,7 +2020,7 @@ func TestIsSandboxStale_OrphanedSandboxVetting(t *testing.T) {
 	templateRefHash := SandboxTemplateRefHash(template.Name)
 
 	r := &SandboxWarmPoolReconciler{Scheme: scheme}
-	vettedHashes := make(map[string]bool)
+	vettedHashes := make(map[vettedHashKey]bool)
 
 	// Case 1: Orphaned sandbox with matching hash label but modified PodSpec (Spoofed).
 	// Should be detected as stale because unowned sandboxes must undergo full vetting.

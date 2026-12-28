@@ -16,6 +16,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"testing"
@@ -1348,6 +1349,119 @@ func TestReconcilePool_UpdatedReplicas_OrderIndependentAcrossSharedRawHash(t *te
 			}
 
 			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: poolKey})
+			require.NoError(t, err)
+
+			got := &extensionsv1beta1.SandboxWarmPool{}
+			require.NoError(t, c.Get(ctx, poolKey, got))
+			require.Equal(t, int32(2), got.Status.Replicas)
+			require.Equal(t, int32(2), got.Status.ReadyReplicas)
+			require.NotNil(t, got.Status.UpdatedReplicas)
+			require.NotNil(t, got.Status.UpdatedReadyReplicas)
+			require.Equal(t, int32(1), *got.Status.UpdatedReplicas)
+			require.Equal(t, int32(1), *got.Status.UpdatedReadyReplicas)
+		})
+	}
+}
+
+func TestReconcilePool_UpdatedReplicas_UpgradeFromLegacyRawHashWithMixedNetworkPolicy(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name               string
+		currentHasExplicit bool
+		reverseOrder       bool
+	}{
+		{name: "nil-to-explicit/forward", currentHasExplicit: true, reverseOrder: false},
+		{name: "nil-to-explicit/reverse", currentHasExplicit: true, reverseOrder: true},
+		{name: "explicit-to-nil/forward", currentHasExplicit: false, reverseOrder: false},
+		{name: "explicit-to-nil/reverse", currentHasExplicit: false, reverseOrder: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scheme := newTestScheme()
+			const ns, poolName = "default", "legacy-upgrade-pool"
+			poolNameHash := sandboxcontrollers.NameHash(poolName)
+
+			// Simulate pre-upgrade controller (8aa38cbe): computeSandboxBlueprintHash
+			// hashed raw template.Spec.SandboxBlueprint before ApplySandboxSecureDefaults,
+			// so toggling spec.networkPolicy between nil and {} gave both warm members
+			// the exact same SandboxTemplateHashLabel despite different DNS specs.
+			tmplImplicitDNS := createTemplate(ns)
+			tmplExplicitNP := tmplImplicitDNS.DeepCopy()
+			tmplExplicitNP.Spec.NetworkPolicy = &extensionsv1beta1.NetworkPolicySpec{}
+
+			rawJSON, err := json.Marshal(tmplImplicitDNS.Spec.SandboxBlueprint)
+			require.NoError(t, err)
+			legacyRawHash := sandboxcontrollers.NameHash(string(rawJSON))
+
+			currentTmpl := tmplImplicitDNS
+			if tc.currentHasExplicit {
+				currentTmpl = tmplExplicitNP
+			}
+			newEffectiveHash, err := computeSandboxBlueprintHash(currentTmpl)
+			require.NoError(t, err)
+			require.NotEqual(t, legacyRawHash, newEffectiveHash, "upgrade must miss the hash-equality fast path")
+
+			wp := newTestPool(poolName, currentTmpl.Name, 2)
+			wp.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
+				Type: extensionsv1beta1.OnReplenishSandboxWarmPoolUpdateStrategyType,
+			}
+
+			makeLegacySB := func(sbName string, tmpl *extensionsv1beta1.SandboxTemplate) *sandboxv1beta1.Sandbox {
+				sb := createPoolSandbox(poolName, ns, poolNameHash, tmpl, "-"+sbName)
+				sb.Name = sbName
+				sb.UID = types.UID("uid-" + sbName)
+				sb.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = legacyRawHash
+				sb.Labels[sandboxv1beta1.SandboxLaunchTypeLabel] = sandboxv1beta1.SandboxLaunchTypeWarm
+				sb.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: extensionsv1beta1.GroupVersion.String(),
+					Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+					Name:       poolName,
+					UID:        wp.UID,
+					Controller: new(true),
+				}}
+				sb.Status.Conditions = []metav1.Condition{{
+					Type:               string(sandboxv1beta1.SandboxConditionReady),
+					Status:             metav1.ConditionTrue,
+					LastTransitionTime: metav1.Time{Time: now.Add(-5 * time.Minute)},
+				}}
+				return sb
+			}
+
+			implicitSB := makeLegacySB("a-implicit-dns", tmplImplicitDNS)
+			explicitSB := makeLegacySB("b-explicit-np", tmplExplicitNP)
+			require.Equal(t,
+				implicitSB.Labels[sandboxv1beta1.SandboxTemplateHashLabel],
+				explicitSB.Labels[sandboxv1beta1.SandboxTemplateHashLabel],
+			)
+			require.NotEqual(t, implicitSB.Spec.PodTemplate.Spec.DNSPolicy, explicitSB.Spec.PodTemplate.Spec.DNSPolicy)
+
+			c := fake.NewClientBuilder().WithScheme(scheme).
+				WithStatusSubresource(&extensionsv1beta1.SandboxWarmPool{}, &sandboxv1beta1.Sandbox{}).
+				WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
+				WithObjects(wp, currentTmpl, implicitSB, explicitSB).
+				WithInterceptorFuncs(interceptor.Funcs{
+					List: func(ctx context.Context, cl client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						if err := cl.List(ctx, list, opts...); err != nil {
+							return err
+						}
+						if sbList, ok := list.(*sandboxv1beta1.SandboxList); ok && tc.reverseOrder && len(sbList.Items) == 2 {
+							sbList.Items[0], sbList.Items[1] = sbList.Items[1], sbList.Items[0]
+						}
+						return nil
+					},
+				}).
+				Build()
+
+			poolKey := types.NamespacedName{Namespace: ns, Name: poolName}
+			r := &SandboxWarmPoolReconciler{
+				Client:       c,
+				Scheme:       scheme,
+				MaxBatchSize: 300,
+				now:          func() time.Time { return now },
+			}
+
+			_, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: poolKey})
 			require.NoError(t, err)
 
 			got := &extensionsv1beta1.SandboxWarmPool{}

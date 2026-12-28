@@ -565,7 +565,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	// Shared per-reconcile cache of blueprint hash staleness results so both
 	// filterActiveSandboxes and status/rolling-update partitioning avoid
 	// repeating expensive semantic DeepEqual comparisons.
-	vettedHashes := make(map[string]bool)
+	vettedHashes := make(map[vettedHashKey]bool)
 
 	// Delete stale pods, filter pods by ownership and adopt orphans.
 	// inactiveReplicas counts members that cannot enter active status or delete
@@ -1405,14 +1405,14 @@ func setWarmLaunchTypeLabelIfNeeded(sb *sandboxv1beta1.Sandbox) {
 // could not be deleted, and orphans that could not be adopted. Non-active
 // members are excluded from status and delete paths, but the create path must
 // count them against spec.replicas (#1215).
-func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, poolKey types.NamespacedName, warmPool *extensionsv1beta1.SandboxWarmPool, sandboxes []sandboxv1beta1.Sandbox, template *extensionsv1beta1.SandboxTemplate, currentPodTemplateHash, currentSandboxBlueprintHash string, tmplErr error, vettedHashes map[string]bool) ([]sandboxv1beta1.Sandbox, int32, error) {
+func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, poolKey types.NamespacedName, warmPool *extensionsv1beta1.SandboxWarmPool, sandboxes []sandboxv1beta1.Sandbox, template *extensionsv1beta1.SandboxTemplate, currentPodTemplateHash, currentSandboxBlueprintHash string, tmplErr error, vettedHashes map[vettedHashKey]bool) ([]sandboxv1beta1.Sandbox, int32, error) {
 	logger := log.FromContext(ctx)
 	var activeSandboxes []sandboxv1beta1.Sandbox
 	inactiveReplicas := int32(0)
 	var allErrors error
 
 	if vettedHashes == nil {
-		vettedHashes = make(map[string]bool)
+		vettedHashes = make(map[vettedHashKey]bool)
 	}
 
 	var (
@@ -1813,15 +1813,45 @@ func (r *SandboxWarmPoolReconciler) getTemplate(ctx context.Context, warmPool *e
 	return template, nil
 }
 
+// vettedHashKey keys per-reconcile blueprint staleness verdicts on hash mismatch.
+// Including the fields mutated by ApplySandboxSecureDefaults ensures pre-upgrade
+// Sandboxes created under the legacy raw-blueprint hash (where toggling
+// spec.networkPolicy between nil and {} produced different DNS settings with the
+// same SandboxTemplateHashLabel) are vetted independently while preserving O(1)
+// staleness checks across large pools.
+type vettedHashKey struct {
+	sandboxHash  string
+	dnsPolicy    corev1.DNSPolicy
+	hasDNSConfig bool
+	automount    int8 // -1 = nil, 0 = false, 1 = true
+}
+
+func vettedKeyForSandbox(sandboxHash string, spec *corev1.PodSpec) vettedHashKey {
+	automount := int8(-1)
+	if spec.AutomountServiceAccountToken != nil {
+		if *spec.AutomountServiceAccountToken {
+			automount = 1
+		} else {
+			automount = 0
+		}
+	}
+	return vettedHashKey{
+		sandboxHash:  sandboxHash,
+		dnsPolicy:    spec.DNSPolicy,
+		hasDNSConfig: spec.DNSConfig != nil,
+		automount:    automount,
+	}
+}
+
 // isSandboxStale checks if the sandbox version matches the current template.
 // It uses a cache (vettedHashes) to avoid repeated expensive DeepEqual calls
-// for sandboxes with the same hash.
+// for sandboxes with the same hash and secure-defaults shape.
 func (r *SandboxWarmPoolReconciler) isSandboxStale(
 	ctx context.Context,
 	sandbox *sandboxv1beta1.Sandbox,
 	template *extensionsv1beta1.SandboxTemplate,
 	currentSandboxBlueprintHash string,
-	vettedHashes map[string]bool,
+	vettedHashes map[vettedHashKey]bool,
 ) bool {
 	sandboxHash := sandbox.Labels[sandboxv1beta1.SandboxTemplateHashLabel]
 
@@ -1853,8 +1883,10 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
 	}
 
 	// Check if we've already evaluated this specific old version.
+	var cacheKey vettedHashKey
 	if sandboxHash != "" {
-		if isStale, found := vettedHashes[sandboxHash]; found {
+		cacheKey = vettedKeyForSandbox(sandboxHash, &sandbox.Spec.PodTemplate.Spec)
+		if isStale, found := vettedHashes[cacheKey]; found {
 			return isStale
 		}
 	}
@@ -1864,9 +1896,9 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
 	// used during creation to avoid false positives from controller-injected fields.
 	isStale := !compareSandboxBlueprint(template, &sandbox.Spec.SandboxBlueprint)
 
-	// Save the result for the next sandbox with this same hash.
+	// Save the result for the next sandbox with this same hash and secure-defaults shape.
 	if sandboxHash != "" {
-		vettedHashes[sandboxHash] = isStale
+		vettedHashes[cacheKey] = isStale
 	}
 
 	return isStale

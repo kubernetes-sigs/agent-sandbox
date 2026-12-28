@@ -243,9 +243,17 @@ func (h *Handler) maybeBootstrapCookie(w http.ResponseWriter, r *http.Request, t
 	// segments; echoing r.URL verbatim would redirect outside cookiePath
 	// with the bootstrap query token stripped, causing an immediate 401.
 	if !strings.HasPrefix(redirectURL.EscapedPath(), cookiePath) {
-		redirectURL.Path = cookiePath + strings.TrimPrefix(upstreamPath, "/")
-		if upstreamRawPath != "" {
-			redirectURL.RawPath = cookiePath + strings.TrimPrefix(upstreamRawPath, "/")
+		decodedCookiePath := cookiePath
+		if unescaped, err := url.PathUnescape(cookiePath); err == nil {
+			decodedCookiePath = unescaped
+		}
+		redirectURL.Path = decodedCookiePath + strings.TrimPrefix(upstreamPath, "/")
+		rawRemainder := strings.TrimPrefix(upstreamRawPath, "/")
+		if upstreamRawPath == "" {
+			rawRemainder = strings.TrimPrefix((&url.URL{Path: upstreamPath}).EscapedPath(), "/")
+		}
+		if upstreamRawPath != "" || decodedCookiePath != cookiePath {
+			redirectURL.RawPath = cookiePath + rawRemainder
 		} else {
 			redirectURL.RawPath = ""
 		}
@@ -257,7 +265,11 @@ func (h *Handler) maybeBootstrapCookie(w http.ResponseWriter, r *http.Request, t
 	// preservation stripQueryParam exists for elsewhere in this file.
 	redirectURL.RawQuery = stripQueryParam(r.URL.RawQuery, h.cfg.AuthzCookieQueryParam)
 	w.Header().Set("Cache-Control", "no-store")
-	http.Redirect(w, r, redirectURL.String(), http.StatusFound)
+	// Write Location and 302 directly instead of http.Redirect so net/http
+	// does not run path.Clean over the upstream remainder (for example,
+	// collapsing intentional "//" segments in the sandbox path).
+	w.Header().Set("Location", redirectURL.String())
+	w.WriteHeader(http.StatusFound)
 	return true
 }
 

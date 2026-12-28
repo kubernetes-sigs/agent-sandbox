@@ -713,6 +713,13 @@ func TestBootstrapCookie_RedirectsInsideCookiePath(t *testing.T) {
 			wantBackend:  "/files/a%2Fb",
 			wantQuery:    "",
 		},
+		{
+			name:         "double slash in upstream remainder is not cleaned by redirect",
+			reqPath:      "/router/team/box-a/" + bu.Port() + "//files?token=" + tok,
+			wantLocation: "/router/team/box-a/" + bu.Port() + "//files",
+			wantBackend:  "//files",
+			wantQuery:    "",
+		},
 	}
 
 	for _, tc := range cases {
@@ -754,6 +761,67 @@ func TestBootstrapCookie_RedirectsInsideCookiePath(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("percent-encoded PathRoutingPrefix preserves RawPath and cookie scope", func(t *testing.T) {
+		encodedCfg := cfg
+		encodedCfg.PathRoutingPrefix = "/r%61uter"
+		encodedRouter := httptest.NewServer(NewHandler(Options{Config: &encodedCfg, Cache: lookup, Authorizer: a, Logger: logr.Discard()}))
+		defer encodedRouter.Close()
+
+		reqPath := "/r%61uter/te%61m/box-a/" + bu.Port() + "/files/a%2Fb?token=" + tok
+		wantLocation := "/r%61uter/team/box-a/" + bu.Port() + "/files/a%2Fb"
+
+		resp, err := noRedirectClient().Get(encodedRouter.URL + reqPath)
+		if err != nil {
+			t.Fatalf("no-redirect get: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusFound {
+			t.Fatalf("bootstrap status: got %d want %d", resp.StatusCode, http.StatusFound)
+		}
+		gotLocation := resp.Header.Get("Location")
+		if gotLocation != wantLocation {
+			t.Fatalf("Location: got %q want %q", gotLocation, wantLocation)
+		}
+		cookies := resp.Cookies()
+		if len(cookies) != 1 {
+			t.Fatalf("expected 1 Set-Cookie, got %d", len(cookies))
+		}
+		wantCookiePath := "/r%61uter/team/box-a/" + bu.Port() + "/"
+		if cookies[0].Path != wantCookiePath {
+			t.Fatalf("cookie Path: got %q want %q", cookies[0].Path, wantCookiePath)
+		}
+		if !strings.HasPrefix(gotLocation, cookies[0].Path) {
+			t.Fatalf("Location %q is not under cookie Path %q", gotLocation, cookies[0].Path)
+		}
+
+		// Follow the redirect manually with the bootstrapped cookie: Go's
+		// net/http/cookiejar compares decoded u.Path ("/rauter/...") against
+		// raw cookie.Path ("/r%61uter/..."), whereas RFC 6265 §5.1.4 matches
+		// the request-uri path.
+		mu.Lock()
+		gotPath, gotQuery = "", ""
+		mu.Unlock()
+		req, err := http.NewRequest(http.MethodGet, encodedRouter.URL+gotLocation, nil)
+		if err != nil {
+			t.Fatalf("new follow-up request: %v", err)
+		}
+		req.AddCookie(cookies[0])
+		finalResp, err := noRedirectClient().Do(req)
+		if err != nil {
+			t.Fatalf("follow-up do: %v", err)
+		}
+		finalResp.Body.Close()
+		if finalResp.StatusCode != http.StatusNoContent {
+			t.Fatalf("post-redirect status: got %d want %d", finalResp.StatusCode, http.StatusNoContent)
+		}
+		mu.Lock()
+		bp, bq := gotPath, gotQuery
+		mu.Unlock()
+		if bp != "/files/a%2Fb" || bq != "" {
+			t.Fatalf("backend saw path=%q query=%q, want path=%q query=%q", bp, bq, "/files/a%2Fb", "")
+		}
+	})
 }
 
 func TestValidCookieValue(t *testing.T) {

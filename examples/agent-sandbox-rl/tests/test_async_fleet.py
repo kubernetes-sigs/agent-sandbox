@@ -249,3 +249,18 @@ async def test_async_teardown_verify_reaches_the_sync_fleet(make_cluster, monkey
   assert await f.teardown() is None
   assert await f.teardown(verify=True) == {"solo": {"claims": 0}}
   assert await f.verify_teardown() == {"solo": {"claims": 0}}
+
+
+async def test_run_does_not_trip_breaker_when_pools_refill_behind_claims(make_cluster, monkeypatch):
+  from agent_sandbox_rl import ClusterRegistry
+  f = _fleet(ClusterRegistry([make_cluster("solo")]), max_concurrent=4, breaker_poll_s=0.02)
+  f.load_tasks(["i1", "i2"] * 4)
+  sync = f._fleet
+  monkeypatch.setattr(sync, "live_owned_count",
+                      lambda: sync.plan_.total_replicas + len(sync.handles()))
+
+  async def process(task, handle):
+    await asyncio.sleep(0.2)
+    return "ok"
+
+  assert await f.run(process, strategy="naive") == ["ok"] * 8

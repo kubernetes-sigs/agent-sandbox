@@ -6,6 +6,11 @@ All notable changes to `agent-sandbox-rl`. Format loosely follows
 ## [0.1.0.dev0] — unreleased
 
 ### Fixed
+- **The circuit breaker no longer trips on claimed sandboxes and terminating pods.**
+  Its ceiling covered only the planned warm replicas, so healthy runs were aborted
+  with the default config. The expected count now includes the run's concurrency, and
+  terminating pods are not counted. It can still trip when released sandboxes pile up
+  faster than Kubernetes deletes them.
 - **Concurrent first acquires build one `SandboxClient` per cluster.**
   `Cluster.sandbox_client` was built lazily with no lock, so a step of threads
   acquiring at once on a fresh fleet each built a client and loaded the kubeconfig

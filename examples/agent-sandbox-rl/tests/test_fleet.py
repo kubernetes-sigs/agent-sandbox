@@ -484,6 +484,27 @@ def test_circuit_breaker_trips_and_tears_down(make_cluster, monkeypatch):
   assert td.called                                          # tore down on trip
 
 
+def _run_with_live_pods(make_cluster, monkeypatch, extra):
+  # 2 images x 4 tasks at concurrency 4: a plan of 4 warm replicas, 4 claims on top.
+  import time
+  f = _fleet(ClusterRegistry([make_cluster("solo")]), max_concurrent=4, breaker_poll_s=0.02)
+  f.load_tasks(["i1", "i2"] * 4)
+  monkeypatch.setattr(
+      f, "live_owned_count",
+      lambda: f.plan_.total_replicas + len(f.handles()) + extra)
+  return f.run(lambda t, h: time.sleep(0.2) or "ok", strategy="naive")
+
+
+def test_run_does_not_trip_breaker_when_pools_refill_behind_claims(make_cluster, monkeypatch):
+  assert _run_with_live_pods(make_cluster, monkeypatch, extra=0) == ["ok"] * 8
+
+
+def test_run_still_trips_breaker_on_runaway(make_cluster, monkeypatch):
+  from agent_sandbox_rl import FleetOvercommitError
+  with pytest.raises(FleetOvercommitError, match="exceeded ceiling 12"):   # (4 + 4) x 1.5
+    _run_with_live_pods(make_cluster, monkeypatch, extra=10)
+
+
 def test_circuit_breaker_disabled_when_factor_zero(make_cluster, monkeypatch):
   c = make_cluster("solo")
   f = _fleet(ClusterRegistry([c]), overcommit_factor=0, max_live_sandboxes=None)

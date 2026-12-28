@@ -316,7 +316,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// WebSocket handshake, which cannot carry a header and, in any real
 	// browser flow, never carries this query parameter either — relies
 	// on the cookie a browser attaches automatically.
-	if h.maybeBootstrapCookie(w, r, target, credSrc, upgrade, pathRouted) {
+	if h.maybeBootstrapCookie(w, r, target, upstreamPath, upstreamRawPath, credSrc, upgrade, pathRouted) {
 		return
 	}
 

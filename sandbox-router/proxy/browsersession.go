@@ -177,7 +177,7 @@ func normalizeOrigin(o string) string {
 // not) would get redirected to a cookie whose Path can never match a
 // header-routed URL — stripping the only credential the retried
 // request had, with no way to get it back.
-func (h *Handler) maybeBootstrapCookie(w http.ResponseWriter, r *http.Request, target Target, credSrc authz.TokenSource, upgrade, pathRouted bool) bool {
+func (h *Handler) maybeBootstrapCookie(w http.ResponseWriter, r *http.Request, target Target, upstreamPath, upstreamRawPath string, credSrc authz.TokenSource, upgrade, pathRouted bool) bool {
 	if h.cfg.AuthzCookieName == "" || credSrc != authz.TokenSourceQuery || !pathRouted {
 		return false
 	}
@@ -216,6 +216,7 @@ func (h *Handler) maybeBootstrapCookie(w http.ResponseWriter, r *http.Request, t
 		return false
 	}
 
+	cookiePath := bootstrapCookiePath(h.cfg.PathRoutingPrefix, target)
 	http.SetCookie(w, &http.Cookie{
 		Name:  h.cfg.AuthzCookieName,
 		Value: token,
@@ -225,7 +226,7 @@ func (h *Handler) maybeBootstrapCookie(w http.ResponseWriter, r *http.Request, t
 		// browser to a request under a different sandbox's path, so
 		// the browser itself enforces per-sandbox isolation before the
 		// router's own per-request check ever runs.
-		Path:     bootstrapCookiePath(h.cfg.PathRoutingPrefix, target),
+		Path:     cookiePath,
 		HttpOnly: true,
 		Secure:   !h.cfg.AuthzCookieInsecure,
 		SameSite: sameSiteFor(h.cfg.AuthzCookieSameSite),
@@ -236,6 +237,19 @@ func (h *Handler) maybeBootstrapCookie(w http.ResponseWriter, r *http.Request, t
 	})
 
 	redirectURL := *r.URL
+	// Ensure the redirect target path-matches the Set-Cookie Path under
+	// RFC 6265 §5.1.4. ParsePathRoute accepts both bare URLs without a
+	// trailing slash (<prefix>/<ns>/<id>/<port>) and percent-encoded prefix
+	// segments; echoing r.URL verbatim would redirect outside cookiePath
+	// with the bootstrap query token stripped, causing an immediate 401.
+	if !strings.HasPrefix(redirectURL.EscapedPath(), cookiePath) {
+		redirectURL.Path = cookiePath + strings.TrimPrefix(upstreamPath, "/")
+		if upstreamRawPath != "" {
+			redirectURL.RawPath = cookiePath + strings.TrimPrefix(upstreamRawPath, "/")
+		} else {
+			redirectURL.RawPath = ""
+		}
+	}
 	// Reuse stripQueryParam rather than Query()+Encode(): the latter
 	// resorts every surviving parameter alphabetically and re-escapes
 	// each one, which can change a client's own encoding of a value it

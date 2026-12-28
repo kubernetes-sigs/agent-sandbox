@@ -17,6 +17,7 @@ package proxy
 import (
 	"crypto/tls"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"strings"
@@ -353,7 +354,7 @@ func TestBootstrapCookie_TokenNotAValidCookieValueSkipsBootstrap(t *testing.T) {
 	w := httptest.NewRecorder()
 	target := Target{Namespace: bootstrapNamespace, ID: bootstrapID, Port: 8080}
 
-	if bootstrapped := h.maybeBootstrapCookie(w, r, target, authz.TokenSourceQuery, false, true); bootstrapped {
+	if bootstrapped := h.maybeBootstrapCookie(w, r, target, "/workbench", "/workbench", authz.TokenSourceQuery, false, true); bootstrapped {
 		t.Fatal("expected maybeBootstrapCookie to decline, got true")
 	}
 	if w.Result().StatusCode != http.StatusOK {
@@ -636,6 +637,122 @@ func TestBootstrapCookiePath(t *testing.T) {
 	want := "/router/team/box-a/8080/"
 	if got != want {
 		t.Fatalf("got %q want %q", got, want)
+	}
+}
+
+// TestBootstrapCookie_RedirectsInsideCookiePath verifies that bootstrapping
+// a bare path-routed URL (without a trailing slash) or a URL with percent-encoded
+// prefix segments redirects to a canonical path under the Set-Cookie Path so an
+// RFC 6265 client attaches the cookie on the redirected request instead of
+// failing immediately with 401 Unauthorized.
+func TestBootstrapCookie_RedirectsInsideCookiePath(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		gotPath  string
+		gotQuery string
+	)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotPath = r.URL.EscapedPath()
+		gotQuery = r.URL.RawQuery
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	bu, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatalf("parse backend: %v", err)
+	}
+
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	tok, err := authz.MintScopedToken(secret, bootstrapNamespace, bootstrapID, time.Minute)
+	if err != nil {
+		t.Fatalf("mint: %v", err)
+	}
+	a, err := authz.NewScopedTokenAuthorizer(authz.ScopedTokenOptions{
+		Secret:         secret,
+		TokenLocations: authz.TokenLocations{QueryParam: "token", CookieName: "sid"},
+	})
+	if err != nil {
+		t.Fatalf("new authorizer: %v", err)
+	}
+	cfg := config.Defaults()
+	cfg.AllowLoopbackPodIP = true
+	cfg.ProxyTimeout = 2 * time.Second
+	cfg.UpstreamMaxRetries = 0
+	cfg.PathRoutingPrefix = "/router"
+	cfg.AuthzMode = config.AuthzScopedToken
+	cfg.AuthzCookieName = "sid"
+	cfg.AuthzCookieQueryParam = "token"
+	cfg.AuthzCookieInsecure = true // allow cookiejar to send over httptest plain HTTP
+
+	lookup := &stubLookup{entries: map[types.UID]cache.Entry{
+		"bootstrap-redirect-uid": {PodIP: bu.Hostname(), SandboxName: bootstrapID, Namespace: bootstrapNamespace},
+	}}
+	router := httptest.NewServer(NewHandler(Options{Config: &cfg, Cache: lookup, Authorizer: a, Logger: logr.Discard()}))
+	defer router.Close()
+
+	cases := []struct {
+		name         string
+		reqPath      string
+		wantLocation string
+		wantBackend  string
+		wantQuery    string
+	}{
+		{
+			name:         "bare path without trailing slash",
+			reqPath:      "/router/team/box-a/" + bu.Port() + "?foo=bar&token=" + tok,
+			wantLocation: "/router/team/box-a/" + bu.Port() + "/?foo=bar",
+			wantBackend:  "/",
+			wantQuery:    "foo=bar",
+		},
+		{
+			name:         "percent-encoded prefix preserves encoded slash in remainder",
+			reqPath:      "/router/te%61m/box%2Da/" + bu.Port() + "/files/a%2Fb?token=" + tok,
+			wantLocation: "/router/team/box-a/" + bu.Port() + "/files/a%2Fb",
+			wantBackend:  "/files/a%2Fb",
+			wantQuery:    "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, err := noRedirectClient().Get(router.URL + tc.reqPath)
+			if err != nil {
+				t.Fatalf("no-redirect get: %v", err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusFound {
+				t.Fatalf("bootstrap status: got %d want %d", resp.StatusCode, http.StatusFound)
+			}
+			if got := resp.Header.Get("Location"); got != tc.wantLocation {
+				t.Fatalf("Location: got %q want %q", got, tc.wantLocation)
+			}
+
+			jar, err := cookiejar.New(nil)
+			if err != nil {
+				t.Fatalf("cookiejar: %v", err)
+			}
+			client := &http.Client{Jar: jar}
+			mu.Lock()
+			gotPath, gotQuery = "", ""
+			mu.Unlock()
+
+			finalResp, err := client.Get(router.URL + tc.reqPath)
+			if err != nil {
+				t.Fatalf("cookiejar get: %v", err)
+			}
+			finalResp.Body.Close()
+			if finalResp.StatusCode != http.StatusNoContent {
+				t.Fatalf("post-redirect status: got %d want %d", finalResp.StatusCode, http.StatusNoContent)
+			}
+			mu.Lock()
+			bp, bq := gotPath, gotQuery
+			mu.Unlock()
+			if bp != tc.wantBackend || bq != tc.wantQuery {
+				t.Fatalf("backend saw path=%q query=%q, want path=%q query=%q", bp, bq, tc.wantBackend, tc.wantQuery)
+			}
+		})
 	}
 }
 

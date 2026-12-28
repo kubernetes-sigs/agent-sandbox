@@ -8,7 +8,7 @@ description: >
 ## The Purpose of Sandbox Volumes
 By default, containers are ephemeral, meaning any data generated or modified inside a Sandbox is lost when the Pod terminates. 
 
-The introduction of **`volumeClaimTemplates`** into the `SandboxTemplate` API solves this by allowing each Sandbox instance to dynamically provision its own Persistent Volume Claim (PVC). Using semantics identical to a Kubernetes `StatefulSet`, this functionality allows you to define a storage template once, and have the Sandbox controllers automatically create, attach, and manage independent storage volumes for every Sandbox spawned from that template.
+The introduction of **`volumeClaimTemplates`** into the `SandboxTemplate` API solves this by allowing each Sandbox instance to dynamically provision its own Persistent Volume Claim (PVC). You define a storage template once, and the Sandbox controller creates, attaches, and manages a separate volume for every Sandbox spawned from that template. Each PVC is named after its Sandbox and is deleted with it by default. To keep the PVCs of claimed Sandboxes, set `spec.persistentVolumeClaimRetentionPolicy.whenDeleted` to `Retain` in the `SandboxTemplate`.
 
 **Common Use Cases:**
 * **Caching dependencies:** Storing downloaded packages (like `node_modules` or `pip` caches) across agent runs to speed up executions.
@@ -19,7 +19,7 @@ The introduction of **`volumeClaimTemplates`** into the `SandboxTemplate` API so
 
 ## How It Works Under the Hood
 1. You define a `volumeClaimTemplates` list inside your `SandboxTemplate`.
-2. When a `SandboxClaim` requests a sandbox from this template (or a `SandboxWarmPool` provisions a new one), the volume claim templates are seamlessly propagated to the individual `Sandbox` Custom Resources.
+2. A `SandboxWarmPool` copies the volume claim templates into each `Sandbox` it creates. A `SandboxClaim` that finds the pool empty creates its own `Sandbox` the same way.
 3. The Sandbox controller then provisions the associated PVCs and merges these PVCs into the underlying Pod specifications, mounting them securely inside the container. 
 
 ---
@@ -96,7 +96,7 @@ kubectl apply -f sandbox-warmpool.yaml
 ```
 
 ### Spawn a Sandbox using a SandboxClaim
-Now that your warm pool is registered, you can spawn an actual sandbox instance by creating a `SandboxClaim`.
+Now that your warm pool is registered, request a sandbox from it by creating a `SandboxClaim`.
 
 Create a file named `sandbox-claim.yaml`:
 ```yaml
@@ -114,20 +114,20 @@ Apply the claim:
 kubectl apply -f sandbox-claim.yaml
 ```
 
-Wait for the claim to be ready, then save the name of its Pod. When the claim adopts a ready Sandbox from the warm pool, the Sandbox and its Pod keep the pool-generated name instead of `my-stateful-sandbox`:
+Wait for the claim to be ready, then save the name of its Pod. When the claim adopts a Sandbox from the warm pool, the Sandbox and its Pod keep the pool-generated name instead of `my-stateful-sandbox`:
 ```bash
 kubectl wait --for=condition=Ready sandboxclaim/my-stateful-sandbox --timeout=120s
 POD_NAME=$(kubectl get sandboxclaim my-stateful-sandbox -o jsonpath='{.status.sandbox.name}')
 ```
 
 ### Verify the Automatically Provisioned Storage
-When you applied the `SandboxClaim`, the Sandbox controller automatically intercepted the `volumeClaimTemplates` definition, created a dedicated Persistent Volume Claim, and attached it to your Sandbox's Pod.
+The Sandbox controller creates a PVC from `volumeClaimTemplates` for each Sandbox and attaches it to its Pod, so your claim's Sandbox already has one.
 
 You can verify the volume was successfully created by listing your PVCs:
 ```bash
 kubectl get pvc
 ```
-*You should see a newly bound PVC named dynamically based on the Sandbox Pod and the claim name (e.g., `agent-data-<pod-name>`).*
+*You should see a bound PVC named `agent-data-$POD_NAME`.*
 
 If you execute into the sandbox container, you can verify that the volume is mounted correctly at the `/data` directory:
 ```bash
@@ -158,9 +158,9 @@ kubectl delete pod $POD_NAME
 
 > **Note:** If the Pod remains in etcd with `phase=Failed` (for example after node-pressure eviction), the controller does **not** recreate it by default. Set `spec.failedPodPolicy: Recreate` on the Sandbox, or on the `SandboxTemplate` used by a claim, to delete the Failed Pod and create a replacement while keeping the Sandbox and its PVCs. See [KEP-729](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/docs/keps/729-opt-in-pod-recreation-on-failure/README.md).
 
-**4. Wait for the controller to recreate the sandbox**
-The Sandbox controller will detect that the pod is missing and automatically recreate it. Because `volumeClaimTemplates` use StatefulSet-like semantics, the controller will reattach the *exact same PVC* to the new pod.
-Watch your pods until the new one is running:
+**4. Wait for the controller to recreate the Pod**
+The Sandbox still exists, so the Sandbox controller creates a new Pod with the same name. The PVC is named after the Sandbox, so the new Pod uses the *exact same PVC*.
+Watch until the Pod named `$POD_NAME` is running again. The list also shows the warm pool's spare Pod:
 ```bash
 kubectl get pods -w
 ```

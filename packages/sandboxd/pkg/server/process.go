@@ -31,6 +31,7 @@ import (
 
 	"github.com/creack/pty"
 	"github.com/go-logr/logr"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -171,6 +172,23 @@ func (s *ProcessServer) buildCommand(_ context.Context, config *processv1.Proces
 	return cmd, nil
 }
 
+// nonblockingPTY replaces f with a PTY master that Close can interrupt, and
+// closes f. creack/pty calls f.Fd, which makes f blocking, and a blocking read
+// outlives Close. Fd would do so again on every resize unless the new file
+// comes from os.NewFile with a descriptor that is already non-blocking.
+func nonblockingPTY(f *os.File) (*os.File, error) {
+	defer func() { _ = f.Close() }()
+	fd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("duplicate PTY master: %w", err)
+	}
+	if err := unix.SetNonblock(fd, true); err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("set PTY master non-blocking: %w", err)
+	}
+	return os.NewFile(uintptr(fd), f.Name()), nil
+}
+
 // Start runs a command and streams stdout/stderr events until it exits.
 func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.ProcessService_StartServer) error {
 	cmd, err := s.buildCommand(stream.Context(), req.GetConfig())
@@ -221,6 +239,12 @@ func (s *ProcessServer) Start(req *processv1.StartRequest, stream processv1.Proc
 		}
 		if err != nil {
 			return mapCommandError(err, "failed to start command with PTY")
+		}
+		ptyFile, err = nonblockingPTY(ptyFile)
+		if err != nil {
+			_ = proc.Signal(syscall.SIGKILL)
+			_ = s.registry.WaitChild(cmd)
+			return status.Errorf(codes.Internal, "failed to set up PTY: %v", err)
 		}
 		proc.PTY = ptyFile
 		proc.Stdin = ptyFile

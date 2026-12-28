@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import type * as OtelApiModule from "@opentelemetry/api";
 import { noopLogger } from "./logger.js";
 import type { Logger } from "./types.js";
 
@@ -28,22 +29,10 @@ interface Tracer {
   startActiveSpan<T>(name: string, fn: (span: Span) => T): T;
 }
 
-interface OtelApi {
-  SpanStatusCode: { ERROR: number };
-  trace: {
-    getTracer(name: string): Tracer;
-    setSpanInContext(span: Span, ctx: unknown): unknown;
-    getSpan(ctx: unknown): Span | undefined;
-  };
-  context: {
-    active(): unknown;
-    with<T>(ctx: unknown, fn: () => T): T;
-    bind<T extends (...args: unknown[]) => unknown>(ctx: unknown, fn: T): T;
-  };
-  propagation: {
-    inject(ctx: unknown, carrier: Record<string, string>): void;
-  };
-}
+type OtelApi = Pick<
+  typeof OtelApiModule,
+  "SpanStatusCode" | "trace" | "context"
+>;
 
 class NoOpSpan implements Span {
   isRecording(): boolean {
@@ -72,13 +61,7 @@ function loadOtel(): Promise<OtelApi | null> {
     otelLoadPromise = (async () => {
       try {
         const api = await import("@opentelemetry/api");
-        otelApi = {
-          SpanStatusCode:
-            api.SpanStatusCode as unknown as OtelApi["SpanStatusCode"],
-          trace: api.trace as unknown as OtelApi["trace"],
-          context: api.context as unknown as OtelApi["context"],
-          propagation: api.propagation as unknown as OtelApi["propagation"],
-        };
+        otelApi = api;
         return otelApi;
       } catch {
         return null;
@@ -245,7 +228,10 @@ export async function withSpan<T>(
     });
 
   if (otelApi && parentContext != null) {
-    return await otelApi.context.with(parentContext, startSpan);
+    return await otelApi.context.with(
+      parentContext as OtelApiModule.Context,
+      startSpan,
+    );
   }
   return startSpan();
 }
@@ -275,9 +261,9 @@ export class TracerManager {
   startLifecycleSpan(): void {
     this.parentSpan = this.tracer.startSpan(this.lifecycleSpanName);
     if (otelApi && this.parentSpan) {
-      this.parentContext = otelApi.trace.setSpanInContext(
-        this.parentSpan,
+      this.parentContext = otelApi.trace.setSpan(
         otelApi.context.active(),
+        this.parentSpan as OtelApiModule.Span,
       );
     }
   }
@@ -290,11 +276,23 @@ export class TracerManager {
     this.parentContext = null;
   }
 
+  // Writes W3C traceparent and tracestate only, like the Go and Python SDKs,
+  // whatever propagators the application registered globally.
   getTraceContextJson(): string {
     if (!otelApi || !this.parentContext) return "";
-    const carrier: Record<string, string> = {};
-    otelApi.propagation.inject(this.parentContext, carrier);
-    return Object.keys(carrier).length > 0 ? JSON.stringify(carrier) : "";
+    const spanContext = otelApi.trace.getSpanContext(
+      this.parentContext as OtelApiModule.Context,
+    );
+    if (!spanContext || !otelApi.trace.isSpanContextValid(spanContext)) {
+      return "";
+    }
+    const flags = spanContext.traceFlags.toString(16).padStart(2, "0");
+    const carrier: Record<string, string> = {
+      traceparent: `00-${spanContext.traceId}-${spanContext.spanId}-${flags}`,
+    };
+    const traceState = spanContext.traceState?.serialize();
+    if (traceState) carrier.tracestate = traceState;
+    return JSON.stringify(carrier);
   }
 }
 

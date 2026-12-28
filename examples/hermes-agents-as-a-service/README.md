@@ -8,8 +8,9 @@ that is **provisioned in ~2 seconds from a warm pool, suspended when idle to
 save cost, and woken transparently when the user returns** — with all state
 (conversations, memory, skills) surviving on a PVC.
 
-Where the [hermes-agent](../hermes-agent) example runs one Hermes in one
-`Sandbox`, this example shows the **platform shape**: one template, one warm
+Where the [single Sandbox](#single-sandbox-one-hermes-without-the-platform)
+variant runs one Hermes in one `Sandbox`, this
+example shows the **platform shape**: one template, one warm
 pool, one tiny claim per user, and `operatingMode` as the cost dial. It ships
 in two layers:
 
@@ -318,6 +319,114 @@ Full cleanup:
 ```sh
 kill "$GW_PF_PID" 2>/dev/null || true
 kubectl delete namespace hermes-demo
+```
+
+## Single Sandbox: one Hermes without the platform
+
+The `single-sandbox/` directory runs one Hermes Agent in
+one `Sandbox`. It needs only the core agent-sandbox install, with no
+extensions, and it is independent of the walkthrough above. It also shows how
+to load a custom skill into the agent from a ConfigMap.
+
+You need `kubectl` configured to access your cluster and Python 3 for the
+verification and chat scripts. The manifest uses the
+`nousresearch/hermes-agent:latest` image and deploys into the current
+namespace.
+
+Files:
+
+- `sandbox.yaml`: The Kubernetes manifest for the `Sandbox` resource.
+- `k8s-developer.md`: The source file for the custom "Kubernetes Developer" skill.
+- `tester.py`: Automated Python script to verify the agent is running.
+- `chat_hermes.py`: Interactive Python script to chat with the agent via CLI.
+- `test_hermes.py`: Unit tests for `chat_hermes.py`, run by `make test-unit`.
+
+### Deploy the Sandbox
+
+`sandbox.yaml` mounts the "Kubernetes Developer" skill from a ConfigMap named
+`hermes-skills`. Create the ConfigMap from the file **before** you deploy the
+Sandbox:
+
+```sh
+cd single-sandbox
+kubectl create configmap hermes-skills --from-file=k8s-developer.md
+```
+
+`sandbox.yaml` reads `GEMINI_API_KEY` and `OPENAI_API_KEY` from a Secret named
+`hermes-agent-api-keys`. Create the Secret with your API keys:
+
+```sh
+kubectl create secret generic hermes-agent-api-keys \
+  --from-literal=GEMINI_API_KEY="your_gemini_key" \
+  --from-literal=OPENAI_API_KEY="your_openai_key"
+```
+
+To configure other environment variables, add them to the `env` section of
+`sandbox.yaml`. The existing entries show the Secret reference form:
+
+```yaml
+env:
+- name: GEMINI_API_KEY
+  valueFrom:
+    secretKeyRef:
+      name: hermes-agent-api-keys
+      key: GEMINI_API_KEY
+```
+
+Apply the manifest to your cluster:
+
+```sh
+kubectl apply -f sandbox.yaml
+```
+
+### Verify the deployment
+
+Run the provided verification script. It finds the pod, sets up
+port-forwarding, and queries the API:
+
+```sh
+python3 tester.py
+```
+
+To verify by hand, check that the Sandbox resource and Pod exist:
+
+```sh
+kubectl get sandboxes
+kubectl get pods
+```
+
+You should see a pod named `hermes-agent` (matching the Sandbox
+`metadata.name`).
+
+### Interact with the agent
+
+To chat from the CLI, find your pod name and start port-forwarding in a
+separate terminal:
+
+```sh
+kubectl get pods
+kubectl port-forward pod/<your-pod-name> 8642:8642
+```
+
+Then run the chat script:
+
+```sh
+python3 chat_hermes.py
+```
+
+The dashboard runs on port `9119`. Start port-forwarding, then open
+`http://localhost:9119` in your browser:
+
+```sh
+kubectl port-forward pod/<your-pod-name> 9119:9119
+```
+
+### Clean up
+
+```sh
+kubectl delete -f sandbox.yaml
+kubectl delete configmap hermes-skills
+kubectl delete secret hermes-agent-api-keys
 ```
 
 ## From demo to production

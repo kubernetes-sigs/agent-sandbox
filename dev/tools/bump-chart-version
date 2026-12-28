@@ -13,10 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Increments the patch version in helm/Chart.yaml.
+"""Increments the patch version in a Chart.yaml, helm/Chart.yaml by default.
 
-This is the remediation for a dev/tools/verify-chart-version failure. Bump the
-minor or major version by hand instead when the chart change warrants it.
+This is the remediation for a dev/tools/verify-chart-version failure. Pass the
+chart path (for example sandbox-router/helm/Chart.yaml) to bump another chart.
+Bump the minor or major version by hand instead when the chart change warrants
+it.
 """
 
 import re
@@ -24,22 +26,26 @@ import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CHART_FILE = REPO_ROOT / "helm" / "Chart.yaml"
+DEFAULT_CHART = "helm/Chart.yaml"
 
 VERSION_RE = re.compile(r"^(version:\s*[\"']?)(\d+)\.(\d+)\.(\d+)([\"']?[ \t]*)$", re.MULTILINE)
 
 
 def main():
-    if not CHART_FILE.exists():
-        print(f"ERROR: {CHART_FILE} does not exist.", file=sys.stderr)
+    if len(sys.argv) > 2:
+        print(f"usage: {sys.argv[0]} [CHART_YAML]", file=sys.stderr)
+        return 2
+    chart_file = Path(sys.argv[1]) if len(sys.argv) == 2 else REPO_ROOT / DEFAULT_CHART
+    if not chart_file.exists():
+        print(f"ERROR: {chart_file} does not exist.", file=sys.stderr)
         return 1
 
-    text = CHART_FILE.read_text()
+    text = chart_file.read_text()
     match = VERSION_RE.search(text)
     if not match:
         print(
             "ERROR: could not find a 'version: X.Y.Z' line in "
-            f"{CHART_FILE.relative_to(REPO_ROOT)}.",
+            f"{chart_file}.",
             file=sys.stderr,
         )
         return 1
@@ -48,7 +54,7 @@ def main():
     old = f"{major}.{minor}.{patch}"
     new = f"{major}.{minor}.{int(patch) + 1}"
 
-    CHART_FILE.write_text(
+    chart_file.write_text(
         text[: match.start()] + prefix + new + suffix + text[match.end():]
     )
     print(f"Bumped chart version: {old} -> {new}")

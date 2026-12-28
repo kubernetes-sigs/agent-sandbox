@@ -220,7 +220,8 @@ gVisor does not support direct pod port-forwarding. Use the Go Sandbox Router
 when direct access is unavailable. The Router forwards HTTP and WebSocket
 traffic to the sandbox pod.
 
-If you deployed with `scripts/apply.sh`, skip the installation commands below.
+If you deployed with `scripts/apply.sh` or installed the Router with its Helm
+chart, skip the installation commands below.
 For a manual installation, run them from `examples/vscode-sandbox`. If you
 started from the repository root, first run `cd examples/vscode-sandbox`.
 
@@ -240,6 +241,23 @@ Wait for the Router Deployment before connecting:
 kubectl -n agent-sandbox-system rollout status deployment/sandbox-router --timeout=180s
 ```
 
+A browser cannot add the Router's `X-Sandbox-*` headers when it opens a page,
+so turn on the Router's path routing. It is off by default, and both ways to
+connect below need it. If you installed the Router with its Helm chart, run
+the chart's
+[upgrade command](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/helm/README.md#upgrading)
+from the repository root with `--set router.pathRoutingPrefix=/sandboxes` in
+place of the `image.tag` setting. Otherwise add this flag to the container
+`args` in `../../sandbox-router/deploy/deployment.yaml`:
+
+```yaml
+- --path-routing-prefix=/sandboxes
+```
+
+After editing the file, re-run the `kubectl set image` command above, or
+`scripts/apply.sh` with the same arguments if you deployed with it, and wait
+for the rollout again.
+
 ##### Via Router Port-Forward Tunnel
 
 Port-forward to the Router Service:
@@ -251,14 +269,10 @@ kubectl -n agent-sandbox-system port-forward svc/sandbox-router-svc 8080:8080
 Check that the Router redirects you to the login page:
 
 ```bash
-curl -v -H "X-Sandbox-ID: sandbox-example" \
-        -H "X-Sandbox-Port: 13337" \
-        http://localhost:8080
+curl -v http://localhost:8080/sandboxes/default/sandbox-example/13337/
 ```
 
-For browser access, use a browser extension you trust to set the same routing
-headers on HTTP and WebSocket upgrade requests to `http://localhost:8080`. Open
-that address and sign in.
+Open the same URL in your browser and sign in. Keep the trailing slash.
 
 ##### Via an HTTPS Gateway
 
@@ -266,8 +280,15 @@ For external access, configure an [HTTPS Gateway listener](https://gateway-api.s
 with a certificate for your hostname. Before routing external traffic to
 `sandbox-router-svc` on port `8080`, configure
 [Router authorization](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/README.md#authorization)
-to limit access to the intended Sandbox and port. Scope the browser extension's
-routing headers to the HTTPS address, then open that address and sign in.
+to limit access to the intended Sandbox and port. A browser cannot send a
+bearer token header when it opens a page, so also set up
+[browser-session credentials](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/README.md#browser-session-credentials).
+The Gateway terminates TLS, so add `https://<your-hostname>` to
+`--authz-cookie-allowed-origins`.
+
+With [path routing](#option-b-access-through-the-sandbox-router) on, open
+`https://<your-hostname>/sandboxes/default/sandbox-example/13337/?<query-param>=<token>`
+and sign in.
 
 #### Option C: Desktop VS Code (Optional)
 

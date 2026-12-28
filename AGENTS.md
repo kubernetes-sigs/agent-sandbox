@@ -26,7 +26,7 @@ Guidance for AI coding agents working in this repository. Human contributors sho
 | [sandbox-router/](sandbox-router/) | Go reverse-proxy router (`bin/sandbox-router`) for HTTP/gRPC routing, authz, and TLS to sandboxes. |
 | [packages/sandboxd/](packages/sandboxd/) | Go in-sandbox daemon (`bin/sandboxd`) providing gRPC process execution, filesystem, and health APIs inside sandbox pods. |
 | [k8s/](k8s/) | Generated CRDs ([k8s/crds/](k8s/crds/)), RBAC (`*.generated.yaml`), and controller manifests. |
-| [helm/](helm/), [olm/](olm/) | Helm chart (`helm/crds/`, `helm/templates/`) and OLM bundle/config. Generated CRDs and RBAC are synced here by `make fix-go-generate`. |
+| [helm/](helm/), [olm/](olm/) | Helm chart (`helm/crds/`, `helm/files/`, `helm/templates/`) and OLM bundle/config. Generated CRDs and RBAC are synced here by `make fix-go-generate`. |
 | [clients/k8s/](clients/k8s/) | **Generated** Kubernetes-style clientset, listers, informers (output of `dev/tools/client-gen-go.sh`). Do not hand-edit. |
 | [clients/go/](clients/go/) | Hand-written high-level Go SDK that wraps the `SandboxClaim` lifecycle and exposes Gateway / port-forward / direct connectivity. Editable. |
 | [clients/python/agentic-sandbox-client/](clients/python/agentic-sandbox-client/) | Hand-written Python SDK. Directory is named `agentic-sandbox-client` but the package publishes to PyPI as **`k8s-agent-sandbox`** — that's the name to import in docs and examples. |
@@ -43,7 +43,7 @@ When in doubt about ownership, check the nearest `OWNERS` file.
 
 ## Agent Skills
 
-This repository provides specialized instructions for AI agents in [`.agents/skills/`](.agents/skills/), following the Agent Skills specification (`dev-rules`, `k8s-api-conventions`, `bump-go-version`, `fix-flakes`, `test-pyramid`, `triage-issues`). Note that [CLAUDE.md](CLAUDE.md) imports this file via `@AGENTS.md`.
+This repository provides specialized instructions for AI agents in [`.agents/skills/`](.agents/skills/), following the Agent Skills specification (`dev-rules`, `k8s-api-conventions`, `bump-go-version`, `fix-flakes`, `release-notes`, `review-pr`, `test-pyramid`, `triage-issues`). Note that [CLAUDE.md](CLAUDE.md) imports this file via `@AGENTS.md`.
 
 ## Build, test, lint
 
@@ -60,7 +60,7 @@ All standard tasks go through the [Makefile](Makefile). Prefer `make` targets ov
 - `make verify-chart-version` / `make bump-chart-version` — verify or bump `helm/Chart.yaml` when files under [helm/](helm/) change.
 - `make deploy-kind` — create a local kind cluster named `agent-sandbox`, build images, deploy the controller, and write the kubeconfig to `bin/KUBECONFIG` (which the e2e suite expects). `EXTENSIONS=true make deploy-kind` to include the extension controllers; `CONTROLLER_ARGS="..."` passes flags to the controller; `CONTROLLER_ONLY=true` (the default) builds/pushes only the controller image (skipping example sidecars; set `CONTROLLER_ONLY=false` to build them). `make delete-kind` tears it down.
 
-After editing anything in [api/](api/), [extensions/api/](extensions/api/), or kubebuilder markers in [controllers/](controllers/) / [extensions/controllers/](extensions/controllers/), run `make all` (or at least `make fix-go-generate`) to regenerate CRDs in [k8s/crds/](k8s/crds/) and [helm/crds/](helm/crds/), RBAC manifests in [k8s/](k8s/) and [helm/templates/](helm/templates/), deepcopy code, the typed clients in [clients/k8s/](clients/k8s/), and synced OLM config under [olm/config/](olm/config/). If [helm/](helm/) manifests change, run `make bump-chart-version`. The exact directives live in [codegen.go](codegen.go). Commit the regenerated output alongside the source change — never hand-edit `zz_generated_*.go`, `*.generated.yaml`, or files under [clients/k8s/](clients/k8s/).
+After editing anything in [api/](api/), [extensions/api/](extensions/api/), or kubebuilder markers in [controllers/](controllers/) / [extensions/controllers/](extensions/controllers/), run `make all` (or at least `make fix-go-generate`) to regenerate CRDs in [k8s/crds/](k8s/crds/) and [helm/crds/](helm/crds/), RBAC manifests in [k8s/](k8s/) and [helm/files/](helm/files/), deepcopy code, the typed clients in [clients/k8s/](clients/k8s/), and synced OLM config under [olm/config/](olm/config/). If [helm/](helm/) manifests change, run `make bump-chart-version`. The exact directives live in [codegen.go](codegen.go). Commit the regenerated output alongside the source change — never hand-edit `zz_generated_*.go`, `*.generated.yaml`, or files under [clients/k8s/](clients/k8s/).
 
 ## Docs site mounts
 
@@ -167,6 +167,7 @@ The TypeScript SDK lives at [clients/typescript/agentic-sandbox-client/](clients
 - This is a Kubernetes SIG project: contributors must have a signed [CNCF CLA](https://git.k8s.io/community/CLA.md). PRs without one are not reviewed.
 - CI runs through Prow (configured in [kubernetes/test-infra](https://github.com/kubernetes/test-infra)). The `k8s-ci-robot` merges PRs once they have `lgtm` + `approve` and presubmits pass. Default merge mode is squash; use `/label tide/merge-method-rebase` only when distinct commits matter.
 - CodeRabbit provides automated first-pass reviews on open PRs. **Never click "Commit suggestion" in the GitHub UI** — that adds the AI bot as a co-author, and AI bots cannot sign the Kubernetes CLA, so the CLA check will fail and block the PR. Instead: read the suggestion, apply the change manually in your local checkout, and push it as a normal commit authored by you.
+- If you create a PR, check the "AI usage disclosure" box in the PR template and remind the human author that they are responsible for all submitted changes. Do not add `Co-authored-by:` or `Assisted-by:` trailers for AI tools to commits.
 - Inactive PRs go stale after 15 days and close after 15 more. Reopen freely if you return to the work.
 - Keep PR titles short and conventional; the body should explain motivation and link any issue or KEP.
 - Commit messages must stand alone (and follow the "Writing" section above): a reader with only `git log` should understand what changed and why. Lead with the motivation — the problem or gap that prompted the change — rather than restating the diff, which the reader can see for themselves. Use the terminology already established in the code and docs; do not invent new names for existing concepts. Be clear and concise. Since the default merge mode is squash, the PR title and body usually become the commit message — write them to the same standard.

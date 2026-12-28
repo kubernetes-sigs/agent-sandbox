@@ -18,6 +18,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
+import xml.etree.ElementTree as ET
 
 from shared import utils
 
@@ -25,7 +27,13 @@ DEFAULT_PLATFORMS = "linux/amd64,linux/arm64"
 
 # Example images whose arm64 pip install under QEMU takes up to 25 minutes.
 # They are not promoted, so they default to amd64 only.
-AMD64_ONLY_IMAGES = {"aider-sandbox", "analytics-tool", "langchain"}
+AMD64_ONLY_IMAGES = {"aider-sandbox", "analytics-tool"}
+
+# Images that --published-only builds in addition to utils.IMAGES_TO_PROMOTE.
+# They are not promoted on release, but a document in the repo tells readers
+# to pull them from the staging registry: examples/kata-aks deploys the Python
+# router from its latest-main tag.
+STAGING_ONLY_IMAGES = ["sandbox-router"]
 
 
 def _platforms_for(args, service_name):
@@ -112,11 +120,15 @@ def build_and_push_image_with_docker_buildx(args, service_name, srcdir, dockerfi
             f"--cache-to=type=registry,ref={cache_ref},mode=max",
         ])
         build_cmd.append("--platform=" + _platforms_for(args, service_name))
-    image_name = utils.get_full_image_name(args, service_name, tag=image_tag)
-    build_cmd.extend(["-t", image_name])
-    for tag in args.extra_image_tags:  # additional image tags
-        extra_tag = utils.get_full_image_name(args, service_name, tag=tag)
-        build_cmd.extend(["-t", extra_tag])
+    # A build-only run exports no image, so it needs no image name and runs
+    # without --image-prefix.
+    image_name = None
+    if args.docker_build_output_type != "cacheonly":
+        image_name = utils.get_full_image_name(args, service_name, tag=image_tag)
+        build_cmd.extend(["-t", image_name])
+        for tag in args.extra_image_tags:  # additional image tags
+            extra_tag = utils.get_full_image_name(args, service_name, tag=tag)
+            build_cmd.extend(["-t", extra_tag])
     build_cmd.extend([
         "-f",
         # Resolve the Dockerfile relative to the build context (the command
@@ -188,8 +200,12 @@ REGISTRY_PUSH_ATTEMPTS = 2
 
 
 def build_and_push_image_with_retry(args, service_name, srcdir, dockerfile_path, image_tag):
-    """Builds one image, retrying a failed registry push once."""
-    attempts = REGISTRY_PUSH_ATTEMPTS if args.docker_build_output_type == "registry" else 1
+    """Builds one image, retrying a failed registry push or build-only build once."""
+    # A build-only run has no credential to refresh, but it pulls base images
+    # and packages for every image, and one network error must not report an
+    # image as broken.
+    retried_output_types = ("registry", "cacheonly")
+    attempts = REGISTRY_PUSH_ATTEMPTS if args.docker_build_output_type in retried_output_types else 1
     for attempt in range(1, attempts + 1):
         try:
             build_and_push_image(args, service_name, srcdir, dockerfile_path, image_tag)
@@ -210,6 +226,14 @@ def main(args):
                 "ERROR: --controller-only cannot request non-controller "
                 f"image(s) via --images: {sorted(non_controller_images)}"
             )
+
+    if args.published_only:
+        if args.controller_only or args.images:
+            sys.exit("ERROR: --published-only cannot be combined with "
+                     "--controller-only or --images")
+        # Reuse the --images selection, so a published image that lost its
+        # Dockerfile fails the run instead of going stale in the registry.
+        args.images = utils.IMAGES_TO_PROMOTE + STAGING_ONLY_IMAGES
 
     if args.container_engine == "podman" and not args.kind_cluster_name:
         sys.exit("ERROR: --container-engine=podman requires --kind-cluster-name "
@@ -238,7 +262,11 @@ def main(args):
     # Keep going after a failed image and report all failures at the end: one
     # flaky example image must not keep the images after it from being pushed.
     failed = []
+    results = []
+    junit_report = getattr(args, "junit_report", None)
     for service_name, context_dir, dockerfile_path in images:
+        started = time.monotonic()
+        failure = None
         print(f"--- Found Dockerfile at: {dockerfile_path}")
         print(f"--- Service Name: {service_name}")
         print(f"--- Context Dir: {context_dir}")
@@ -251,9 +279,58 @@ def main(args):
         except subprocess.CalledProcessError as e:
             print(f"ERROR: building image {service_name} failed: {e}", file=sys.stderr)
             failed.append(service_name)
+            failure = (f"{dockerfile_path}: exit status {e.returncode}", str(e))
+        results.append((service_name, time.monotonic() - started, failure))
+        # Rewrite the report after each image, so a run that crashes or times
+        # out still reports the images it finished.
+        if junit_report:
+            try:
+                write_junit_report(junit_report, results)
+            except OSError as e:
+                print(f"WARNING: writing {junit_report} failed: {e}", file=sys.stderr)
 
     if failed:
         sys.exit(f"ERROR: failed to build {len(failed)} of {len(images)} image(s): {failed}")
+
+
+def write_junit_report(path, results):
+    """Writes a JUnit XML report with one test case per image.
+
+    Without the report, TestGrid shows only whether the whole run passed, and
+    a reader must open the build log to learn which image broke. Each entry in
+    results is a (service_name, seconds, failure) tuple. failure is None when
+    the image built, and a (message, detail) tuple when it did not.
+    """
+    failures = sum(1 for _, _, failure in results if failure)
+    suite = ET.Element(
+        "testsuite",
+        name="build-images",
+        tests=str(len(results)),
+        failures=str(failures),
+        errors="0",
+        time=f"{sum(seconds for _, seconds, _ in results):.1f}",
+    )
+    for service_name, seconds, failure in results:
+        case = ET.SubElement(
+            suite, "testcase", classname="build-images", name=service_name, time=f"{seconds:.1f}")
+        if failure:
+            message, detail = failure
+            ET.SubElement(case, "failure", message=message).text = (
+                f"{detail}\nSee the build log for the output of the failed build.")
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    # main() rewrites the report after each image. Replace the file in one
+    # step, so a run that stops during a rewrite keeps the previous report.
+    # The temporary name must not match the junit_*.xml files that Prow reads.
+    tmp_path = os.path.join(parent, "tmp-" + os.path.basename(path) + ".partial")
+    try:
+        ET.ElementTree(suite).write(tmp_path, encoding="utf-8", xml_declaration=True)
+        os.replace(tmp_path, path)
+    except OSError:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
 
 
 def discover_images(args, excluded_dirs):
@@ -302,8 +379,7 @@ def discover_images(args, excluded_dirs):
                 context_dir = "."
 
             # The sandboxed-tools ACP server builds from the repo root (its
-            # module replaces the root module and the agentclientprotocol
-            # example), and takes a qualified name: "acp-server" alone says
+            # module replaces the root module), and takes a qualified name: "acp-server" alone says
             # nothing about which example it belongs to, and the manifest
             # and README refer to it as sandboxed-tools-acp-server.
             acp_server_dir = os.path.join(".", "examples", "sandboxed-tools", "cmd", "acp-server")
@@ -389,6 +465,12 @@ def make_parser():
                         dest="controller_only",
                         action="store_true",
                         help="Only build and push the agent-sandbox-controller image.")
+    parser.add_argument("--published-only",
+                        dest="published_only",
+                        action="store_true",
+                        help="Limit the run to the images that the project publishes: "
+                             "the images promoted on release, plus the staging-only "
+                             "images that documents in the repo pull.")
     parser.add_argument("--image-tag",
                         dest="image_tag",
                         help="Image tag for this build. If not set, a default tag is generated based on date and git commit",
@@ -405,7 +487,23 @@ def make_parser():
                              "Default: linux/amd64,linux/arm64. "
                              "Use the cluster's architecture to avoid QEMU "
                              "emulation of the others. Ignored with "
-                             "--kind-cluster-name (host platform only).",
+                             "--kind-cluster-name and --build-only (host "
+                             "platform only).",
+                        type=str,
+                        default=None)
+    parser.add_argument("--build-only",
+                        dest="build_only",
+                        action="store_true",
+                        help="Build each image for the host platform and discard "
+                             "the result. Nothing is pushed or loaded. Works with "
+                             "--images, --controller-only and --published-only. "
+                             "Needs no --image-prefix and ignores the image tag "
+                             "flags, because it names no image. "
+                             "Cannot be combined with --kind-cluster-name.")
+    parser.add_argument("--junit-report",
+                        dest="junit_report",
+                        help="Write a JUnit XML report to this path, with one "
+                             "test case per image.",
                         type=str,
                         default=None)
     parser.add_argument("--container-engine",
@@ -416,6 +514,20 @@ def make_parser():
                         choices=["docker", "podman"],
                         default=os.getenv("CONTAINER_ENGINE", "docker"))
     return parser
+
+
+def docker_build_output_type(args):
+    """Returns the buildx output type for the destination that args selects."""
+    if args.build_only:
+        if args.container_engine == "podman":
+            sys.exit("ERROR: --build-only requires --container-engine=docker")
+        if args.kind_cluster_name:
+            sys.exit("ERROR: --build-only cannot be combined with --kind-cluster-name")
+        # buildx runs the whole build and exports nothing.
+        return "cacheonly"
+    if args.kind_cluster_name:
+        return "docker"
+    return "registry"
 
 
 if __name__ == "__main__":
@@ -429,9 +541,6 @@ if __name__ == "__main__":
         sys.exit(f"ERROR: unsupported container engine {args.container_engine!r} "
                  "(choose docker or podman, or unset CONTAINER_ENGINE)")
 
-    if args.kind_cluster_name:
-        args.docker_build_output_type = "docker"
-    else:
-        args.docker_build_output_type = "registry"
+    args.docker_build_output_type = docker_build_output_type(args)
 
     main(args)

@@ -19,8 +19,8 @@
 # so a mutable tag is not good enough: anyone who could repoint
 # ghcr.io/footprintai/containarium-model-gateway:v0.78.1 would gain it.
 # `Dockerfile` in this directory builds the same binary from source at the
-# same tag if you would rather not run a prebuilt image (README: "Building
-# the gateway from source").
+# same tag if you would rather not run a prebuilt image (README: "Image
+# pins").
 apiVersion: apps/v1
 kind: Deployment
 metadata:

@@ -94,7 +94,7 @@ spec:
           # No resources block here to keep the example minimal, but a
           # real deployment should set one — headless Chromium's own
           # footprint alone is comfortably in the hundreds-of-MB range
-          # (examples/gke-swap sizes Chrome pods around 2Gi as a working
+          # (test/benchmarks/gke-swap sizes Chrome pods around 2Gi as a working
           # limit), before counting the target page's own memory use.
       restartPolicy: Never
 ```
@@ -145,12 +145,11 @@ the page, and the counter incrementing by 3.
 a real browser — no Docker build, Playwright install, or cluster needed:
 
 ```bash
-pip install pytest fastmcp playwright
+pip install -e . pytest
 python3 -m pytest test_bridge.py -v
 ```
 
-`dev/ci/presubmits/test-webmcp-bridge-sandbox` runs the same thing, matching
-`examples/mcp-server-sandbox`'s presubmit pattern.
+`make test-unit` runs the same tests in CI.
 
 ### On a cluster
 

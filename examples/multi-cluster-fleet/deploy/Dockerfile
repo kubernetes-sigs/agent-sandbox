@@ -9,10 +9,10 @@
 # the sibling SDK sources so `pip install` can resolve k8s-agent-sandbox from
 # source.
 #
-#   From fleet/:
-#     docker build -t multi-cluster-fleet-member:dev -f deploy/Dockerfile ..
+#   From examples/multi-cluster-fleet/:
+#     docker build -t multi-cluster-fleet-member:dev -f deploy/Dockerfile ../..
 #
-#   The `..` context lets us copy both the fleet package and
+#   The `../..` context lets us copy both the fleet package and
 #   clients/python/agentic-sandbox-client/ (the SDK) in one build.
 FROM python:3.12-slim AS build
 

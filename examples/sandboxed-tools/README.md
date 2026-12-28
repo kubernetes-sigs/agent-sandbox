@@ -112,9 +112,9 @@ create sessions, approve its own tool calls (including `run_command`), run comma
 Sandboxes under the server's RBAC, and spend the API key in the Secret. For that reason the
 manifest deliberately creates no Service: you reach the server with `kubectl port-forward` to
 the Deployment, so access is gated by your kubeconfig. The pod is still reachable by pod IP
-from inside the cluster network, so use a NetworkPolicy if that matters in your cluster. Do
-not add a Service, Ingress or Gateway in front of it without an authenticating proxy. Adding
-ACP authentication to the server itself is future work.
+from inside the cluster network, so restrict ingress to it with a NetworkPolicy or equivalent
+isolation. Do not add a Service, Ingress or Gateway in front of it without an authenticating
+proxy as well. Adding ACP authentication to the server itself is future work.
 
 The walkthrough below deploys to the `default` namespace, which is what the manifest
 hard-codes, so every `kubectl` command passes `-n default` explicitly rather than relying on
@@ -165,8 +165,8 @@ the fake LLM asks for a `run_command` tool call, the client prompts you to allow
 command runs in a freshly created Agent Sandbox.
 
 ```bash
-cd examples/agentclientprotocol
-go run . -addr localhost:8090
+cd examples/sandboxed-tools
+go run ./cmd/acp-client -addr localhost:8090
 ```
 
 ### 3. Switch to Gemini
@@ -191,6 +191,84 @@ same Secret, for example `OPENAI_BASE_URL` for a different OpenAI-compatible end
 `TOOLSET=geminicli` together with `SANDBOX_IMAGE` pointing at an image that contains
 `geminicli-toolbox` (see [Toolsets](#toolsets)). Sandboxes are created in the namespace the
 server runs in.
+
+## ACP Client
+
+`cmd/acp-client` is a small terminal client for the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). It can spawn an ACP agent such as `gemini --acp`, connect to one over TCP, or drive the ACP server above. The protocol implementation lives in `pkg/acp` and uses only the Go standard library. `kubeservice://` targets also use `client-go`.
+
+ACP standardizes how editors and other clients talk to AI coding agents, using JSON-RPC 2.0 over `stdio` or network streams. With Agent Sandbox, the agent runs in an isolated Sandbox, and any ACP client can reach it through `kubectl exec`, port forwarding, or a gateway route.
+
+In `pkg/acp`, one reader goroutine routes responses to pending calls by `id`, dispatches `session/update` notifications, and answers agent requests. It handles all three concurrently because the agent calls back into the client while a prompt runs.
+
+The client covers the core ACP flows:
+
+- **Handshake (`initialize`)**: negotiates the protocol version and declares the file system read/write capabilities.
+- **Authentication (`authenticate`)**: if `session/new` is rejected because auth is required, authenticates with the agent's first advertised method (override with `-auth-method`).
+- **Sessions (`session/new`, `session/load`)**: creates a session, or resumes one with `-session-id`.
+- **Prompting (`session/prompt`)**: sends prompts and streams replies, thoughts, tool calls, and plan updates to the console.
+- **Tool call approval (`session/request_permission`)**: shows the permission options and lets you choose. `-yolo` approves everything.
+- **File system proxy (`fs/read_text_file`, `fs/write_text_file`)**: serves the agent's file reads and writes from the client side, as an editor would.
+
+Run it from this example's directory, which is its own Go module:
+
+```bash
+cd examples/sandboxed-tools
+
+# Interactive session against `gemini --acp`
+go run ./cmd/acp-client
+
+# One-shot prompt with all tool calls approved
+go run ./cmd/acp-client -yolo -prompt "Summarize the README in this directory"
+
+# An agent inside a Sandbox pod, with stdio wired through kubectl exec
+go run ./cmd/acp-client -cmd "kubectl exec -i sandbox-claim-pod -c agent -- gemini --acp"
+```
+
+An interactive session looks like this:
+
+```text
+> create a file named proof.txt containing hello
+
+[permission] Agent wants to run: echo hello > proof.txt
+  1) Allow for this session [allow_always]
+  2) Allow [allow_once]
+  3) Reject [reject_once]
+Choose 1-3 (Enter = 1):
+[tool] run_shell_command__call_963059 → completed
+Done. proof.txt now contains "hello".
+[turn ended: end_turn]
+```
+
+| Flag | Description |
+|---|---|
+| `-cmd` | Agent command to spawn (default `gemini --acp`). The value is split on whitespace, so individual arguments cannot contain spaces. |
+| `-addr` | Address of an ACP agent to connect to instead of spawning one: a TCP address (for example `localhost:8090` behind `kubectl port-forward`) or a `kubeservice://` URL (see below). |
+| `-cwd` | Working directory for the session (default: current directory). |
+| `-prompt` | Send one prompt and exit instead of running interactively. |
+| `-session-id` | Resume an existing session instead of creating a new one. |
+| `-yolo` | Auto-approve all tool call permission requests. |
+| `-auth-method` | Auth method ID to use if the agent requires authentication. |
+| `-setup-timeout` | Timeout for the initialize, authenticate, and session setup calls (default `60s`). Prompt turns have no timeout. |
+| `-debug` | Show agent stderr, thoughts, and raw notification traffic. |
+
+### Connecting to a Service in a cluster (`kubeservice://`)
+
+Instead of running `kubectl port-forward`, `-addr` accepts a URL of the form
+
+```text
+kubeservice://<context>/<namespace>/<service>[:<port>]
+```
+
+The client loads your kubeconfig and opens a port-forward stream to a Pod behind the Service through the API server. No local port is opened and no `kubectl` subprocess starts.
+
+`<context>` is a kubeconfig context name, taken verbatim, so names with `:`, `/` or `@` work, such as EKS's `arn:aws:eks:us-west-2:123456789012:cluster/prod`. Leave it empty (`kubeservice:///<namespace>/<service>`) for the current context. `<port>` is a Service port number or name. You can omit it when the Service has a single port.
+
+The client uses only the Service's selector and port mapping, so a headless Service (`clusterIP: None`) is enough. It has no virtual IP, but its DNS name returns the pod IPs, so any workload in the cluster can reach the unauthenticated server through it. The manifest deliberately ships no Service (see the security notes above). Create this one only when a NetworkPolicy, or equivalent isolation, restricts ingress to the server pod. That is required in every case. An authenticating proxy is an additional layer, not a replacement. If you use one, expose the proxy pod through a Service and do not expose the server Deployment through a Service.
+
+```bash
+kubectl -n default expose deployment sandboxed-tools-acp-server --cluster-ip=None --port=8090
+go run ./cmd/acp-client -addr kubeservice:///default/sandboxed-tools-acp-server
+```
 
 ## Running the Example
 

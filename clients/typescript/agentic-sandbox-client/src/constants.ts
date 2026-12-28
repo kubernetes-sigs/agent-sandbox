@@ -22,6 +22,9 @@ export const SANDBOX_PLURAL_NAME = "sandboxes";
 
 export const POD_NAME_ANNOTATION = "agents.x-k8s.io/pod-name";
 
+// Groups a sandbox's snapshots across pod recreations; written to status.selector.
+export const SANDBOX_NAME_HASH_LABEL = "agents.x-k8s.io/sandbox-name-hash";
+
 // Maximum time (ms) allowed for cleanup operations (claim deletion, in-flight drain)
 export const CLEANUP_TIMEOUT_MS = 5_000;
 
@@ -59,7 +62,8 @@ export const DEFAULT_OPERATION_TIMEOUT_MS = 60_000;
 // Default budget for suspend() and resume(), matching the Go and Python SDKs.
 export const DEFAULT_LIFECYCLE_TIMEOUT_MS = 180_000;
 
-// How often suspend() and resume() re-read the Sandbox while they wait.
+// How long suspend() and resume() pause before they re-read the Sandbox after
+// a watch closes.
 export const LIFECYCLE_POLL_INTERVAL_MS = 500;
 
 // A single WriteStdin RPC carries at most this many bytes; larger writes are

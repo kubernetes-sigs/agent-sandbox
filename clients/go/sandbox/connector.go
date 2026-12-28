@@ -78,6 +78,10 @@ type connector struct {
 	// and gRPC call. Both are empty when no token is set.
 	authHeader string
 	authValue  string
+	// routerAuth is the Authorization value ("Bearer <token>") for the
+	// sandbox-router, sent on every REST request and gRPC call. Empty when
+	// no token is set.
+	routerAuth string
 	// grpcTarget is the dial address for sandboxd's gRPC services. The pod
 	// tunnel and in-cluster strategies publish it, and Connect publishes it
 	// for the router port-forward.
@@ -104,6 +108,7 @@ type connectorConfig struct {
 	SandboxdGRPCPort    int
 	RouterHeaders       bool
 	SandboxdAuthToken   string
+	RouterAuthToken     string
 	RequestTimeout      time.Duration
 	PerAttemptTimeout   time.Duration
 	HTTPTransport       http.RoundTripper
@@ -137,9 +142,14 @@ func newConnector(cfg connectorConfig) *connector {
 	default:
 		authHeader, authValue = "Authorization", "Bearer "+cfg.SandboxdAuthToken
 	}
+	var routerAuth string
+	if cfg.RouterAuthToken != "" {
+		routerAuth = "Bearer " + cfg.RouterAuthToken
+	}
 	return &connector{
 		authHeader:          authHeader,
 		authValue:           authValue,
+		routerAuth:          routerAuth,
 		strategy:            cfg.Strategy,
 		namespace:           cfg.Namespace,
 		serverPort:          cfg.ServerPort,
@@ -257,7 +267,10 @@ func (c *connector) GRPCConn() (*grpc.ClientConn, error) {
 		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(routerRouting{c: c}))
 	}
 	if c.authHeader != "" {
-		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(sandboxdAuth{key: strings.ToLower(c.authHeader), value: c.authValue}))
+		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(tokenAuth{key: strings.ToLower(c.authHeader), value: c.authValue}))
+	}
+	if c.routerAuth != "" {
+		dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(tokenAuth{key: "authorization", value: c.routerAuth}))
 	}
 	conn, err := grpc.NewClient(c.grpcTarget, dialOpts...)
 	if err != nil {
@@ -290,17 +303,17 @@ func (r routerRouting) GetRequestMetadata(context.Context, ...string) (map[strin
 // RequireTransportSecurity returns false because GRPCConn dials without TLS.
 func (routerRouting) RequireTransportSecurity() bool { return false }
 
-// sandboxdAuth sends the sandboxd token as metadata on every gRPC call.
-type sandboxdAuth struct {
+// tokenAuth sends a token as one metadata entry on every gRPC call.
+type tokenAuth struct {
 	key, value string
 }
 
-func (a sandboxdAuth) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+func (a tokenAuth) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
 	return map[string]string{a.key: a.value}, nil
 }
 
 // RequireTransportSecurity returns false because GRPCConn dials without TLS.
-func (sandboxdAuth) RequireTransportSecurity() bool { return false }
+func (tokenAuth) RequireTransportSecurity() bool { return false }
 
 // Close clears state (so concurrent SendRequests see ErrNotReady
 // immediately) then tears down the strategy.
@@ -474,6 +487,9 @@ func (c *connector) SendRequestWithHeaders(ctx context.Context, method, endpoint
 		}
 		if c.authHeader != "" {
 			req.Header.Set(c.authHeader, c.authValue)
+		}
+		if c.routerAuth != "" {
+			req.Header.Set("Authorization", c.routerAuth)
 		}
 		req.Header.Set(headerRequestID, reqID)
 		if contentType != "" {

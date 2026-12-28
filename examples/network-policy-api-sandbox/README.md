@@ -132,7 +132,7 @@ Versions are pinned in [env.sh](https://github.com/kubernetes-sigs/agent-sandbox
 |---|---|---|
 | network-policy-api | `v0.2.0` | `ClusterNetworkPolicy` CRD, **experimental channel** (`domainNames` is not in the standard channel yet) |
 | kube-network-policies | `v1.1.1` | `install-cnp.yaml` + image `…:v1.1.1-npa-v1alpha2`, with `--fail-open=false` added (see [notes](#notes-and-gotchas)) |
-| agent-sandbox | `v1.0.2` | core + extensions (`sandbox-with-extensions.yaml`); `AGENT_SANDBOX_VERSION=latest` picks the newest release |
+| agent-sandbox | `v1.0.14` | core + extensions (`sandbox-with-extensions.yaml`); `AGENT_SANDBOX_VERSION=latest` picks the newest release |
 
 ## Quick start
 

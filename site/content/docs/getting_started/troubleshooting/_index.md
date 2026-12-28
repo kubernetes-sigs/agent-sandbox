@@ -17,7 +17,7 @@ While standard errors are often surfaced directly in your script, the `k8s_agent
 ## Prerequisites
 
 - A running Kubernetes cluster with the [Agent Sandbox Controller]({{< ref "/docs/getting_started/overview" >}}) installed.
-- The [Sandbox Router](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/sandbox-router/README.md) deployed in your cluster.
+- The [Sandbox Router]({{< ref "/docs/getting_started/install_prerequisites" >}}) deployed in your cluster.
 - A `SandboxWarmPool` named `python-sandbox-pool` (backed by a `SandboxTemplate` named `python-sandbox-template`) applied to your cluster. See the [Filesystem]({{< ref "/docs/filesystem" >}}) guide for a minimal `kubectl apply` example, or the [Python Runtime Sandbox]({{< ref "/docs/runtime-templates/python" >}}) guide.
 - The [Python SDK]({{< ref "/docs/python-client" >}}) installed with the tracing extra: `pip install "k8s-agent-sandbox[tracing]"`.
 

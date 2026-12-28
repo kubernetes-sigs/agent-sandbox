@@ -30,7 +30,7 @@ export KUBE_NETWORK_POLICIES_VERSION="${KUBE_NETWORK_POLICIES_VERSION:-v1.1.1}"
 
 # agent-sandbox release tag the walkthrough was verified with. Set to "latest" to
 # auto-discover the newest GitHub release instead.
-export AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v1.0.2}"
+export AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v1.0.14}"
 
 # Not overridable: the namespaces are hard-coded in manifests/*.yaml and in the
 # README, so an override here would only desynchronise the scripts from them.

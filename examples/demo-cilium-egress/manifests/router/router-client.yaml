@@ -1,0 +1,10 @@
+# Identity for callers of the public Gateway. scripts/test-ingress.sh mints a
+# short-lived token for this ServiceAccount with the sandbox-router audience.
+# The ServiceAccount has no RBAC bindings. The router accepts only tokens minted
+# for the sandbox-router audience, and the Kubernetes API server does not accept
+# such a token as a credential for its own API.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sandbox-router-client
+  namespace: sandbox-demo

@@ -43,7 +43,7 @@ This is designed for running untrusted code safely:
 
 **Ingress (Incoming Traffic)**
 
-- **Allowed:**  Traffic is only allowed from the designated [Sandbox Router](../../../clients/python/agentic-sandbox-client/sandbox-router) (`app: sandbox-router`) residing in the `"agent-sandbox-system"` system namespace.
+- **Allowed:**  Traffic is only allowed from the designated [Sandbox Router](../../../sandbox-router/README.md) (`app: sandbox-router`) residing in the `"agent-sandbox-system"` system namespace.
 
 - **Blocked:** All other internal cluster traffic and external ingress is explicitly denied.
 

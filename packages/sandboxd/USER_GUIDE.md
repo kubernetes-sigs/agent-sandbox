@@ -122,8 +122,11 @@ explicitly as shown in [Agent Sandbox SDK access](#agent-sandbox-sdk-access).
 | `ResizeTTY` | Unary | Resize the pseudo-terminal window (`cols`, `rows`). |
 
 Errors surface as standard gRPC status codes (`NOT_FOUND` for unknown
-process IDs, `PERMISSION_DENIED` for a `cwd` escaping the sandbox root,
-`FAILED_PRECONDITION` for `ResizeTTY` on a process without a PTY).
+process IDs, `FAILED_PRECONDITION` for `ResizeTTY` on a process without a
+PTY). A `cwd` that escapes the sandbox root or that sandboxd lacks
+permission to access returns `PERMISSION_DENIED`. A `cwd` that is not a
+directory, contains a NUL byte, is too long, or loops through symbolic links
+returns `INVALID_ARGUMENT`.
 
 `exit_code` is the process's exit status, or `128+n` when signal `n` killed
 it (e.g. `137` for `SIGKILL`), as a shell reports it.
@@ -190,8 +193,9 @@ mode) also arrive as `ERROR` events, but the stream continues.
 
 Errors that prevent the watch from starting surface as standard gRPC
 status codes (`NOT_FOUND` for a non-existent path, `PERMISSION_DENIED`
-for a path escaping the sandbox root, `INVALID_ARGUMENT` for a
-non-directory path).
+for a path that escapes the sandbox root or that sandboxd lacks permission
+to access, `INVALID_ARGUMENT` for a non-directory path or one that contains
+a NUL byte, is too long, or loops through symbolic links).
 
 `FileWatcherService` is optional for compatible runtimes. The SDKs reject
 the call with `ErrUnsupportedByRuntime` (Go) / `RuntimeError` (Python) when
@@ -218,10 +222,15 @@ during iteration (TypeScript).
 All `{path}` values are resolved against the sandbox root (`/workspace` by
 default) via symlink-aware sanitization; traversal attempts return
 `403 {"code":"PERMISSION_DENIED"}`.
-A write that finds the sandbox filesystem full (or its quota exhausted)
-returns `507 {"code":"RESOURCE_EXHAUSTED"}`, and a path or path component
-longer than the filesystem allows returns `400 {"code":"INVALID_ARGUMENT"}`; other
-unexpected filesystem errors return `500 {"code":"INTERNAL"}`.
+A write that finds the sandbox filesystem full, its quota exhausted, or a file
+size limit reached returns `507 {"code":"RESOURCE_EXHAUSTED"}`.
+A path that contains a NUL byte, is longer than the filesystem allows, or loops
+through symbolic links returns `400 {"code":"INVALID_ARGUMENT"}`.
+A write or delete on a read-only filesystem, such as a read-only volume mounted
+under the root, returns `403 {"code":"PERMISSION_DENIED"}`.
+A path that is in use returns `409 {"code":"CONFLICT"}`, for example when a
+request moves a mount point or appends to a running executable.
+Other filesystem errors return `500 {"code":"INTERNAL"}`.
 
 For example, `GET /v1/files/notes.txt?stat=true` returns:
 

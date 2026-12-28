@@ -1,0 +1,5 @@
+huggingface_hub
+langchain
+langchain-google-genai
+kagglehub
+pandas

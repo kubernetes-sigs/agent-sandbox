@@ -170,3 +170,11 @@ def validate_tag(tag):
         print(f"❌ Error: Tag '{tag}' is invalid.")
         print("   Allowed examples: v0.1.0, v0.1.0rc1, v0.1.0.post1")
         sys.exit(1)
+
+
+_STABLE_RELEASE_TAG_RE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
+
+
+def is_stable_release_tag(tag):
+    """True if tag is an exact stable release version (e.g. v1.2.3)."""
+    return bool(_STABLE_RELEASE_TAG_RE.fullmatch(tag))

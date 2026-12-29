@@ -43,6 +43,7 @@ import (
 	extensionsclientset "sigs.k8s.io/agent-sandbox/clients/k8s/extensions/clientset/versioned"
 	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/clients/k8s/extensions/clientset/versioned/typed/api/v1beta1"
 	extv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
+	"sigs.k8s.io/agent-sandbox/internal/lifecycle"
 )
 
 const clientAnnotation = "agents.x-k8s.io/client-first-requested-at"
@@ -519,12 +520,14 @@ func (h *K8sHelper) drainClaimWatch(ctx context.Context, watcher watch.Interface
 }
 
 // WaitForSandboxReady waits until the named Sandbox has a true Ready condition.
-// sandboxName is the backing Sandbox name, not the SandboxClaim name. It does not
-// connect to the runtime. Use a context deadline to bound the wait; cancellation
-// and deadline errors are detectable with errors.Is. A missing Sandbox is waited
-// for, while deletion observed during the watch returns ErrSandboxDeleted.
-// A terminal Ready=False reason such as PodFailed returns ErrClaimFailed.
-// API list/watch failures are retried until ctx ends.
+// Pass the backing Sandbox name. The method leaves runtime connectivity to the
+// caller. It waits for a missing Sandbox and returns ErrSandboxDeleted if the
+// watch reports deletion. A terminal Ready=False reason such as PodFailed
+// causes the method to return ErrClaimFailed.
+// Use a context deadline to bound the wait and errors.Is to detect cancellation
+// and deadline errors. If Kubernetes denies the watch request, the method
+// returns Forbidden immediately. It retries other API list/watch failures
+// until ctx ends.
 func (h *K8sHelper) WaitForSandboxReady(ctx context.Context, sandboxName, namespace string) error {
 	if sandboxName == "" || namespace == "" {
 		return fmt.Errorf("sandbox: sandbox name and namespace are required")
@@ -560,8 +563,12 @@ func (h *K8sHelper) waitForSandboxReady(ctx context.Context, sandboxName, namesp
 		// Only a deadline maps to ErrTimeout. A caller cancellation (or a
 		// Close/Disconnect interrupt) must stay discoverable through
 		// errors.Is(err, context.Canceled), as in waitForSandboxSuspended.
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			err = fmt.Errorf("%w: sandbox %s did not become ready within %s: %v", ErrTimeout, sandboxName, timeout, err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			timeoutErr := fmt.Errorf("%w: sandbox %s did not become ready within %s: %v", ErrTimeout, sandboxName, timeout, err)
+			if _, denied := errors.AsType[*lifecycle.SandboxWatchForbiddenError](err); denied {
+				timeoutErr = &lifecycle.SandboxWatchForbiddenError{Err: timeoutErr}
+			}
+			err = timeoutErr
 		}
 		recordError(span, err)
 	}
@@ -593,7 +600,7 @@ func (h *K8sHelper) waitForSandboxSuspended(ctx context.Context, sandboxName, na
 		// Only a deadline maps to ErrTimeout. A caller cancellation (or a
 		// Close/Disconnect interrupt) must stay discoverable through
 		// errors.Is(err, context.Canceled).
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if errors.Is(err, context.DeadlineExceeded) {
 			err = fmt.Errorf("%w: sandbox %s did not suspend within %s: %v", ErrTimeout, sandboxName, timeout, err)
 		}
 		recordError(span, err)
@@ -677,7 +684,17 @@ func (h *K8sHelper) waitForSandboxState(ctx context.Context, sandboxName, namesp
 		if err != nil {
 			if ctx.Err() != nil {
 				retErr := fmt.Errorf("sandbox %s %s wait ended (last conditions: %s): %w", sandboxName, desc, lastConditions, ctx.Err())
+				// Context errors take precedence. Keep the denial marker so
+				// snapshot cleanup cannot drop a target before Pod creation.
+				if k8serrors.IsForbidden(err) {
+					retErr = &lifecycle.SandboxWatchForbiddenError{Err: retErr}
+				}
 				return nil, retErr
+			}
+			if k8serrors.IsForbidden(err) {
+				return nil, &lifecycle.SandboxWatchForbiddenError{
+					Err: fmt.Errorf("watch sandbox %s/%s: %w", namespace, sandboxName, err),
+				}
 			}
 			h.Log.V(1).Info("watch creation failed, retrying", "error", err, "sandbox", sandboxName)
 			listOpts.ResourceVersion = ""

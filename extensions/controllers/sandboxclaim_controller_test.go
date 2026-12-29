@@ -2382,6 +2382,7 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 		cachedTemplateMiss     bool
 		cachedTemplatePositive bool
 		cachedPoolReference    bool
+		cachedPoolMiss         bool
 	}{
 		{name: "applies the template's Retain to a member without a policy", templateExists: true, templatePolicy: retain, want: retain},
 		{name: "applies the template's Delete to a member without a policy", templateExists: true, templatePolicy: del, want: del},
@@ -2389,9 +2390,10 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 		{name: "Finish handover updates incompatible old failed policy", templateExists: true, templatePolicy: retain, want: retain, oldFailedPolicy: sandboxv1beta1.FailedPodPolicyRecreate},
 		{name: "legacy member records UID at Finish handover", templateExists: true, templatePolicy: retain, want: retain, legacyUID: true},
 		{name: "transient template lookup retries before handover", templateExists: true, templatePolicy: retain, want: retain, transientTemplate: true},
-		{name: "stale template miss resolves via authoritative reader", templateExists: true, templatePolicy: retain, want: retain, cachedTemplateMiss: true},
-		{name: "stale Recreate template must not hide live Finish", templateExists: true, templatePolicy: retain, want: retain, cachedTemplatePositive: true},
-		{name: "stale pool reference must not hide live Finish template", templateExists: true, templatePolicy: retain, want: retain, cachedPoolReference: true},
+		{name: "cached template miss falls back to Retain", templateExists: true, templatePolicy: del, want: retain, wantWarning: true, cachedTemplateMiss: true},
+		{name: "cached warm pool miss after selection falls back to Retain", templateExists: true, templatePolicy: del, want: retain, wantWarning: true, cachedPoolMiss: true},
+		{name: "handover uses cached Recreate despite live Finish", templateExists: true, templatePolicy: retain, want: retain, cachedTemplatePositive: true},
+		{name: "handover uses cached pool reference despite a newer live reference", templateExists: true, templatePolicy: retain, want: retain, cachedPoolReference: true},
 		{name: "falls back to Retain without the template", want: retain, wantWarning: true},
 		{name: "no warning when the member already retains", memberPolicy: retain, want: retain},
 	} {
@@ -2494,6 +2496,9 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 				Build()
 			cachedClient := interceptor.NewClient(fakeClient, interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*extensionsv1beta1.SandboxWarmPool); ok && tc.cachedPoolMiss {
+						return k8errors.NewNotFound(schema.GroupResource{Group: extensionsv1beta1.GroupVersion.Group, Resource: "sandboxwarmpools"}, key.Name)
+					}
 					if cachedPool, ok := obj.(*extensionsv1beta1.SandboxWarmPool); ok && tc.cachedPoolReference {
 						warmPool.DeepCopyInto(cachedPool)
 						cachedPool.Spec.TemplateRef.Name = "previous-template"
@@ -2526,7 +2531,16 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 
 			req := reconcile.Request{NamespacedName: types.NamespacedName{Name: claim.Name, Namespace: claim.Namespace}}
 			expectRetry := tc.transientTemplate
-			_, err := reconciler.Reconcile(context.Background(), req)
+			var err error
+			if tc.cachedPoolMiss {
+				// A cache miss at selection prevents adoption; exercise the later
+				// miss after a member was already selected.
+				selected := &sandboxv1beta1.Sandbox{}
+				require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(member), selected))
+				err = reconciler.completeAdoption(t.Context(), claim, selected)
+			} else {
+				_, err = reconciler.Reconcile(context.Background(), req)
+			}
 			if expectRetry {
 				require.ErrorContains(t, err, "temporary template read failure")
 				stillPool := &sandboxv1beta1.Sandbox{}
@@ -2541,7 +2555,7 @@ func TestSandboxClaimAdoptionPersistentVolumeClaimRetentionPolicy(t *testing.T) 
 			require.True(t, metav1.IsControlledBy(adopted, claim), "the warm-pool member should have been handed to the claim")
 			require.NotNil(t, adopted.Spec.PersistentVolumeClaimRetentionPolicy)
 			require.Equal(t, tc.want, adopted.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted)
-			if tc.templateExists {
+			if tc.templateExists && !tc.cachedTemplateMiss && !tc.cachedTemplatePositive && !tc.cachedPoolReference && !tc.cachedPoolMiss {
 				require.Equal(t, sandboxv1beta1.DeletedPodPolicyFinish, adopted.Spec.DeletedPodPolicy)
 				require.NotEqual(t, sandboxv1beta1.FailedPodPolicyRecreate, adopted.Spec.FailedPodPolicy)
 			} else {

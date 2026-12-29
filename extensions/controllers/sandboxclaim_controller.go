@@ -1555,18 +1555,9 @@ func (r *SandboxClaimReconciler) validateAdoptionMetadata(ctx context.Context, c
 }
 
 func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, adopted *v1beta1.Sandbox) error {
-	// Handover applies the current template policy permanently. A cache
-	// hit may still describe an older policy or template reference, so read
-	// both resources authoritatively before transferring ownership.
-	reader := r.authoritativeReader()
-	pool, templateErr := getWarmPoolWithReader(ctx, reader, claim)
-	var template *extensionsv1beta1.SandboxTemplate
-	if templateErr == nil {
-		template, templateErr = getTemplateForWarmPoolWithReader(ctx, reader, claim.Namespace, pool)
-	}
-	// Retry transient failures without transferring ownership; a genuinely
-	// missing template retains the existing fallback.
-
+	template, templateErr := r.getTemplate(ctx, claim)
+	// Retry transient failures without transferring ownership; a cache
+	// miss retains the existing fallback.
 	if templateErr != nil && !errors.Is(templateErr, ErrTemplateNotFound) && !errors.Is(templateErr, ErrWarmPoolNotFound) {
 		return templateErr
 	}
@@ -2630,12 +2621,8 @@ func (r *SandboxClaimReconciler) initializeSandboxLaunchTypeLabel(ctx context.Co
 }
 
 func (r *SandboxClaimReconciler) getWarmPool(ctx context.Context, claim *extensionsv1beta1.SandboxClaim) (*extensionsv1beta1.SandboxWarmPool, error) {
-	return getWarmPoolWithReader(ctx, r.Client, claim)
-}
-
-func getWarmPoolWithReader(ctx context.Context, reader client.Reader, claim *extensionsv1beta1.SandboxClaim) (*extensionsv1beta1.SandboxWarmPool, error) {
 	warmPool := &extensionsv1beta1.SandboxWarmPool{}
-	if err := reader.Get(ctx, client.ObjectKey{Namespace: claim.Namespace, Name: claim.Spec.WarmPoolRef.Name}, warmPool); err != nil {
+	if err := r.Get(ctx, client.ObjectKey{Namespace: claim.Namespace, Name: claim.Spec.WarmPoolRef.Name}, warmPool); err != nil {
 		if k8errors.IsNotFound(err) {
 			return nil, fmt.Errorf("SandboxWarmPool %q not found: %w", claim.Spec.WarmPoolRef.Name, ErrWarmPoolNotFound)
 		}
@@ -2653,17 +2640,13 @@ func (r *SandboxClaimReconciler) getTemplate(ctx context.Context, claim *extensi
 }
 
 func (r *SandboxClaimReconciler) getTemplateForWarmPool(ctx context.Context, namespace string, warmPool *extensionsv1beta1.SandboxWarmPool) (*extensionsv1beta1.SandboxTemplate, error) {
-	return getTemplateForWarmPoolWithReader(ctx, r.Client, namespace, warmPool)
-}
-
-func getTemplateForWarmPoolWithReader(ctx context.Context, reader client.Reader, namespace string, warmPool *extensionsv1beta1.SandboxWarmPool) (*extensionsv1beta1.SandboxTemplate, error) {
 	template := &extensionsv1beta1.SandboxTemplate{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: namespace,
 			Name:      warmPool.Spec.TemplateRef.Name,
 		},
 	}
-	if err := reader.Get(ctx, client.ObjectKeyFromObject(template), template); err != nil {
+	if err := r.Get(ctx, client.ObjectKeyFromObject(template), template); err != nil {
 		if k8errors.IsNotFound(err) {
 			return nil, fmt.Errorf(`SandboxTemplate %q not found: %w`, warmPool.Spec.TemplateRef.Name, ErrTemplateNotFound)
 		}

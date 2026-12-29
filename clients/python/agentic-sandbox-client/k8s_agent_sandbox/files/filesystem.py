@@ -320,7 +320,7 @@ def _stat_endpoint(connector: _RuntimeProbe, path: str) -> str:
 
 
 class _JSONResponse(Protocol):
-    """The part of a requests or httpx response that ``_stat_entry`` reads."""
+    """The part of a requests or httpx2 response that ``_stat_entry`` reads."""
 
     @property
     def text(self) -> str: ...

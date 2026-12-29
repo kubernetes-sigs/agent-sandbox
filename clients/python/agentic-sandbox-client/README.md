@@ -363,6 +363,11 @@ Install the async extras first:
 pip install "k8s-agent-sandbox[async]"
 ```
 
+The `async` extra now installs `httpx2` instead of `httpx`. If you supply your own
+`AsyncClient` or `Timeout`, use the `httpx2` equivalents. Update any `httpx` mocks
+and type checks on raw responses or exceptions, including `SandboxRequestError.response`
+and `__cause__`. The SDK still uses `certifi` by default for TLS verification.
+
 The async client requires an explicit connection config — `SandboxLocalTunnelConnectionConfig`
 is not supported because it relies on a synchronous `kubectl port-forward` subprocess. Use
 `SandboxGatewayConnectionConfig`, `SandboxDirectConnectionConfig`,

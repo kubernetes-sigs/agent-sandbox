@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import grpc
-import httpx
+import httpx2
 import pytest
 import requests
 from pydantic import ValidationError
@@ -233,7 +233,7 @@ async def test_rest_authentication(asynchronous, token, router):
     connector = client_type("sb", "ns", config, MagicMock())
     if asynchronous:
         connector._resolve_base_url = AsyncMock(return_value="http://sandbox:8080")
-        response = httpx.Response(200, request=httpx.Request("GET", "http://sandbox:8080/v1/files/a"))
+        response = httpx2.Response(200, request=httpx2.Request("GET", "http://sandbox:8080/v1/files/a"))
         send = connector.client.request = AsyncMock(return_value=response)
     else:
         connector.connect = MagicMock(return_value="http://sandbox:8080")
@@ -278,7 +278,7 @@ async def test_router_pod_ip_routing(rpc_server, asynchronous, pod_ip_routing):
     if asynchronous:
         connector.grpc_target = rpc_server.target
         connector._resolve_base_url = AsyncMock(return_value="http://sandbox:8080")
-        response = httpx.Response(200, request=httpx.Request("GET", "http://sandbox:8080/v1/files/a"))
+        response = httpx2.Response(200, request=httpx2.Request("GET", "http://sandbox:8080/v1/files/a"))
         send = connector.client.request = AsyncMock(return_value=response)
     else:
         connector.strategy.grpc_target = rpc_server.target
@@ -325,7 +325,7 @@ async def test_router_grpc_refreshes_pod_ip_after_failure(rpc_server, asynchrono
     if asynchronous:
         connector.grpc_target = rpc_server.target
         connector._resolve_base_url = AsyncMock(return_value="http://sandbox:8080")
-        response = httpx.Response(502, request=httpx.Request("GET", "http://sandbox:8080/v1/files/a"))
+        response = httpx2.Response(502, request=httpx2.Request("GET", "http://sandbox:8080/v1/files/a"))
         connector.client.request = AsyncMock(return_value=response)
     else:
         connector.strategy.grpc_target = rpc_server.target
@@ -416,7 +416,7 @@ async def test_router_sends_sandboxd_auth_token_separately(rpc_server, asynchron
     if asynchronous:
         connector.grpc_target = rpc_server.target
         connector._resolve_base_url = AsyncMock(return_value="http://sandbox:8080")
-        response = httpx.Response(200, request=httpx.Request("GET", "http://sandbox:8080/v1/files/a"))
+        response = httpx2.Response(200, request=httpx2.Request("GET", "http://sandbox:8080/v1/files/a"))
         send = connector.client.request = AsyncMock(return_value=response)
         channel = await connector.grpc_channel()
     else:

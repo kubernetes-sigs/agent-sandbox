@@ -2508,6 +2508,9 @@ var schemaYAML = typed.YAMLObject(`types:
 - name: io.k8s.sigs.agent-sandbox.api.v1beta1.SandboxSpec
   map:
     fields:
+    - name: deletedPodPolicy
+      type:
+        scalar: string
     - name: failedPodPolicy
       type:
         scalar: string
@@ -2545,6 +2548,9 @@ var schemaYAML = typed.YAMLObject(`types:
           elementType:
             namedType: Condition.v1.meta.apis.pkg.apimachinery.k8s.io
           elementRelationship: atomic
+    - name: lastPodUID
+      type:
+        scalar: string
     - name: nodeName
       type:
         scalar: string

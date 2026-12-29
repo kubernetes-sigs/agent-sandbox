@@ -281,6 +281,7 @@ type SandboxClaimReconciler struct {
 //+kubebuilder:rbac:groups=extensions.agents.x-k8s.io,resources=sandboxclaims/finalizers,verbs=get;update;patch
 //+kubebuilder:rbac:groups=extensions.agents.x-k8s.io,resources=sandboxclaims/status,verbs=get;update;patch
 //+kubebuilder:rbac:groups=agents.x-k8s.io,resources=sandboxes,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=agents.x-k8s.io,resources=sandboxes/status,verbs=patch
 //+kubebuilder:rbac:groups=extensions.agents.x-k8s.io,resources=sandboxtemplates,verbs=get;list;watch
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;update;patch
 //+kubebuilder:rbac:groups=core,resources=events,verbs=create;patch;update
@@ -1554,6 +1555,35 @@ func (r *SandboxClaimReconciler) validateAdoptionMetadata(ctx context.Context, c
 }
 
 func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, adopted *v1beta1.Sandbox) error {
+	template, templateErr := r.getTemplate(ctx, claim)
+	// Retry transient failures without transferring ownership; a cache
+	// miss retains the existing fallback.
+	if templateErr != nil && !errors.Is(templateErr, ErrTemplateNotFound) && !errors.Is(templateErr, ErrWarmPoolNotFound) {
+		return templateErr
+	}
+	if templateErr == nil && template != nil && template.Spec.DeletedPodPolicy == v1beta1.DeletedPodPolicyFinish &&
+		adopted.Status.LastPodUID == "" {
+		// A steady Recreate member from before the upgrade may not have
+		// backfilled its lastPodUID. Persist it before enabling Finish.
+		// The optimistic status patch also rejects a stale ownership view.
+		name := adopted.Annotations[v1beta1.SandboxPodNameAnnotation]
+		if name == "" {
+			name = adopted.Name
+		}
+		pod := &corev1.Pod{}
+		if err := r.authoritativeReader().Get(ctx, client.ObjectKey{Namespace: adopted.Namespace, Name: name}, pod); err != nil {
+			return fmt.Errorf("failed to read backing Pod before Finish handover: %w", err)
+		}
+		if !metav1.IsControlledBy(pod, adopted) || pod.UID == "" {
+			return fmt.Errorf("backing Pod %q is not owned by Sandbox %q", pod.Name, adopted.Name)
+		}
+		base := adopted.DeepCopy()
+		adopted.Status.LastPodUID = pod.UID
+		if err := r.Status().Patch(ctx, adopted, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+			return err
+		}
+	}
+
 	// Take a snapshot of the sandbox BEFORE we mutate it to generate a clean JSON Patch.
 	originalAdopted := adopted.DeepCopy()
 
@@ -1594,7 +1624,6 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 	adopted.Spec.PodTemplate.ObjectMeta.Labels = ensureClaimIdentityLabels(adopted.Spec.PodTemplate.ObjectMeta.Labels, claim)
 
 	// Resolve the template hash and metadata used by reconcileActive.
-	template, templateErr := r.getTemplate(ctx, claim)
 	if templateHash == "" && template != nil {
 		templateHash = SandboxTemplateRefHash(template.Name)
 	} else if templateHash == "" && templateErr != nil {
@@ -1636,6 +1665,13 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 		// A pool member carries no PVC retention policy. Apply the template's
 		// at handover, before the Sandbox holds a user's data.
 		adopted.Spec.PersistentVolumeClaimRetentionPolicy = template.Spec.PersistentVolumeClaimRetentionPolicy.DeepCopy()
+		adopted.Spec.DeletedPodPolicy = template.Spec.DeletedPodPolicy
+		// OnReplenish may hand over a member created before a policy change.
+		// Finish cannot coexist with failed-Pod recreation.
+		if adopted.Spec.DeletedPodPolicy == v1beta1.DeletedPodPolicyFinish &&
+			adopted.Spec.FailedPodPolicy == v1beta1.FailedPodPolicyRecreate {
+			adopted.Spec.FailedPodPolicy = template.Spec.FailedPodPolicy
+		}
 	} else {
 		// Fallback (just in case template is somehow missing)
 		if templateHash != "" {

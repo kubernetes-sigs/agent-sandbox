@@ -1648,6 +1648,7 @@ func TestClaimFailure(t *testing.T) {
 		{"InvalidConfiguration", ErrClaimFailed},
 		{"PodFailed", ErrClaimFailed},
 		{"PodSucceeded", ErrClaimFailed},
+		{"PodDeleted", ErrClaimFailed},
 		// The controller retries these, so waiting can still succeed.
 		{"AdoptionPending", nil},
 		{"SandboxMissing", nil},
@@ -1804,6 +1805,9 @@ func TestSandboxFailure(t *testing.T) {
 	}
 	if err := sandboxFailure(notReady("PodFailed")); !errors.Is(err, ErrClaimFailed) {
 		t.Fatalf("expected ErrClaimFailed, got: %v", err)
+	}
+	if err := sandboxFailure(notReady("PodDeleted")); !errors.Is(err, ErrClaimFailed) {
+		t.Fatalf("expected ErrClaimFailed for a deleted Pod, got: %v", err)
 	}
 	if err := sandboxFailure(notReady("DependenciesNotReady")); err != nil {
 		t.Fatalf("expected no failure for a transient reason, got: %v", err)

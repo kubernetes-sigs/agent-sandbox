@@ -18,6 +18,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // ConditionType is a type of condition for a resource.
@@ -136,15 +137,15 @@ const (
 	// is suspended, a Pod with its name that it does not own counts as absent.
 	SandboxReasonPodAbsent = "PodAbsent"
 
-	// SandboxConditionFinished reports whether the backing Pod reached a terminal phase.
-	// It is absent until the Pod first has Succeeded or Failed, and then set (Status
-	// True) with the reason recording which. Once set, it is never removed. It keeps
-	// its last value while the Sandbox is suspended, while its Pod is terminating, and
-	// when a later Pod read fails. Otherwise it is False with reason NotFinished until
-	// a later Pod finishes.
+	// SandboxConditionFinished reports whether a run ended. It first appears
+	// when the Pod succeeds, fails under Retain, or disappears under Finish.
+	// The controller preserves the last value during suspension, termination,
+	// and Pod read failures. A new run resets it to False with reason NotFinished.
 	SandboxConditionFinished ConditionType = "Finished"
 	// SandboxReasonPodSucceeded indicates the backing Pod completed successfully.
 	SandboxReasonPodSucceeded = "PodSucceeded"
+	// SandboxReasonPodDeleted indicates that the previously bound Pod was deleted.
+	SandboxReasonPodDeleted = "PodDeleted"
 	// SandboxReasonPodFailed indicates the backing Pod completed unsuccessfully.
 	SandboxReasonPodFailed = "PodFailed"
 	// SandboxReasonNotFinished indicates the Finished condition is False because the
@@ -346,6 +347,17 @@ const (
 	FailedPodPolicyRecreate FailedPodPolicy = "Recreate"
 )
 
+// DeletedPodPolicy controls recovery after external deletion of a backing Pod.
+// +kubebuilder:validation:Enum=Recreate;Finish
+type DeletedPodPolicy string
+
+const (
+	// DeletedPodPolicyRecreate replaces a missing Pod.
+	DeletedPodPolicyRecreate DeletedPodPolicy = "Recreate"
+	// DeletedPodPolicyFinish ends the run when its Pod disappears.
+	DeletedPodPolicyFinish DeletedPodPolicy = "Finish"
+)
+
 // NOTE: When adding, removing, or renaming a field in SandboxBlueprint,
 // also update compareSandboxBlueprint() in extensions/controllers/sandboxwarmpool_controller.go
 // so the SandboxWarmPool staleness check accounts for it. A field left out of that comparison
@@ -353,6 +365,7 @@ const (
 
 // SandboxBlueprint defines the configuration shared between Sandbox and SandboxTemplate.
 // It deliberately excludes runtime-only fields (operatingMode, lifecycle).
+// +kubebuilder:validation:XValidation:rule="!has(self.deletedPodPolicy) || self.deletedPodPolicy != 'Finish' || !has(self.failedPodPolicy) || self.failedPodPolicy != 'Recreate'",message="deletedPodPolicy Finish is incompatible with failedPodPolicy Recreate"
 type SandboxBlueprint struct {
 	// podTemplate describes the pod that will be created in the sandbox.
 	// Note: When provisioned via a SandboxTemplate (such as by a SandboxClaim or SandboxWarmPool),
@@ -423,6 +436,16 @@ type SandboxBlueprint struct {
 	// +kubebuilder:default=Retain
 	// +optional
 	FailedPodPolicy FailedPodPolicy `json:"failedPodPolicy,omitempty"`
+
+	// deletedPodPolicy controls recovery when a previously bound Pod disappears
+	// in Running mode. Recreate (default) starts a replacement. Finish sets
+	// Finished=True with reason PodDeleted after termination completes.
+	// Initial creation and resume from Suspended always start a Pod.
+	// Finish requires failedPodPolicy Retain. For a SandboxTemplate, unclaimed
+	// warm pool members use Recreate; the template policy is applied on claim handover.
+	// +kubebuilder:default=Recreate
+	// +optional
+	DeletedPodPolicy DeletedPodPolicy `json:"deletedPodPolicy,omitempty"`
 }
 
 // SandboxSpec defines the desired state of Sandbox.
@@ -495,6 +518,12 @@ type Lifecycle struct {
 
 // SandboxStatus defines the observed state of Sandbox.
 type SandboxStatus struct {
+	// lastPodUID records the UID of the last observed backing Pod of this run.
+	// It survives Pod deletion and is cleared after suspension removes the Pod.
+	// This field may lag the actual Pod and must not be used for live fencing.
+	// +optional
+	LastPodUID types.UID `json:"lastPodUID,omitempty"`
+
 	// serviceFQDN that is valid for default cluster settings
 	// The domain defaults to cluster.local but is configurable via the controller's --cluster-domain flag.
 	// +optional

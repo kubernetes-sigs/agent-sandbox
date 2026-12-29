@@ -329,6 +329,7 @@ var terminalReadyReasons = map[string]bool{
 	sandboxv1beta1.SandboxReasonInvalidConfiguration: true,
 	sandboxv1beta1.SandboxReasonPodFailed:            true,
 	sandboxv1beta1.SandboxReasonPodSucceeded:         true,
+	sandboxv1beta1.SandboxReasonPodDeleted:           true,
 }
 
 // currentNotReady returns the Ready=False condition, or nil if Ready is absent,

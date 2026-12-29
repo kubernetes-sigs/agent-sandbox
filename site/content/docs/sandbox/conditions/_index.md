@@ -16,7 +16,7 @@ A `Sandbox` reports its observed state in `status.conditions`. This page maps co
 | Is the sandbox ready to use? | `Ready=True` | `kubectl wait sandbox/<name> --for=condition=Ready --timeout=2m` |
 | Why isn't it ready? | `Ready` reason and message, plus `PodScheduled` (for example `Unschedulable`) | `kubectl get sandbox <name> -o jsonpath='{range .status.conditions[*]}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.message}{"\n"}{end}'` |
 | Has suspension finished? | `Suspended=True` | `kubectl wait sandbox/<name> --for=condition=Suspended --timeout=2m` |
-| Did the workload exit? | `Finished=True`, reason `PodSucceeded` or `PodFailed` | `kubectl wait sandbox/<name> --for=condition=Finished --timeout=2m`, then `kubectl get sandbox <name> -o jsonpath='{.status.conditions[?(@.type=="Finished")].reason}'` for the reason |
+| Did the workload finish? | `Finished=True`, reason `PodSucceeded`, `PodFailed`, or `PodDeleted` | `kubectl wait sandbox/<name> --for=condition=Finished --timeout=2m`, then `kubectl get sandbox <name> -o jsonpath='{.status.conditions[?(@.type=="Finished")].reason}'` for the reason |
 | Has it expired? | `Ready=False` with reason `SandboxExpired`, visible with the default `shutdownPolicy: Retain`. With `Delete`, the Sandbox is deleted on expiry and `kubectl get` returns `NotFound`. | `kubectl get sandbox <name> -o jsonpath='{.status.conditions[?(@.type=="Ready")].reason}'` |
 | Is this status current? | the condition's `observedGeneration` equals `metadata.generation` | `kubectl get sandbox <name> -o jsonpath='{.metadata.generation} {.status.conditions[?(@.type=="Ready")].observedGeneration}'` |
 
@@ -36,6 +36,7 @@ Summarizes whether the Sandbox can serve traffic. It is `True` only when the bac
 | `False` | `SandboxSuspended` | The Sandbox is suspending or suspended (`spec.operatingMode: Suspended`). |
 | `False` | `PodSucceeded` | The Pod completed successfully. |
 | `False` | `PodFailed` | The Pod failed. |
+| `False` | `PodDeleted` | A previously bound Pod was deleted and `spec.deletedPodPolicy: Finish` prevents automatic replacement. |
 | `False` | `PodTerminating` | The Pod has a deletion timestamp, even if it already reached Failed or Succeeded. `Finished` stays unchanged rather than reporting that phase. With `spec.failedPodPolicy: Recreate`, the controller replaces a Failed Pod instead, so Ready is `DependenciesNotReady` and `Finished` stays absent unless it was already set. |
 | `False` | `SandboxExpired` | `spec.shutdownTime` was reached. Resource cleanup may still be pending or in progress. See [shutdown time]({{< ref "/docs/sandbox/lifecycle" >}}). |
 
@@ -53,12 +54,13 @@ Reports progress of a suspension. It is never removed: a running Sandbox reports
 
 ### Finished
 
-Reports whether the backing Pod reached a terminal phase. It is absent until a Pod owned by the Sandbox first has `Succeeded` or `Failed`, and is never removed once set. While a Sandbox is suspended, `Finished` keeps its last value, so a SandboxClaim's `ttlSecondsAfterFinished` keeps running for a finished Sandbox and can delete it while suspended. `Finished` becomes `False` again when the Sandbox resumes. It also keeps its last value while its Pod is terminating, so deleting a running Pod or evicting it through the API (for example, `kubectl drain`) doesn't mark the Sandbox finished. Expiry keeps the last value when `shutdownPolicy: Retain` keeps the Sandbox. `Delete` removes the Sandbox.
+Reports whether the backing Pod reached a terminal phase or was deleted with `spec.deletedPodPolicy: Finish`. It is absent until a Pod owned by the Sandbox first has `Succeeded` or `Failed`, or a previously bound Pod is deleted with that policy, and is never removed once set. While a Sandbox is suspended, `Finished` keeps its last value, so a SandboxClaim's `ttlSecondsAfterFinished` keeps running for a finished Sandbox and can delete it while suspended. `Finished` becomes `False` again when the Sandbox resumes. It also keeps its last value while its Pod is terminating. With the default `spec.deletedPodPolicy: Recreate`, deleting a running Pod or evicting it through the API (for example, `kubectl drain`) does not mark the Sandbox finished. With `Finish`, the Sandbox reports `Finished=True` with reason `PodDeleted` only once the previously bound Pod is gone. Explicitly suspending and resuming a Sandbox finished with `PodDeleted` starts a new run. Expiry keeps the last value when `shutdownPolicy: Retain` keeps the Sandbox. `Delete` removes the Sandbox.
 
 | Status | Reason | Meaning |
 | --- | --- | --- |
 | `True` | `PodSucceeded` | The Pod completed successfully. |
 | `True` | `PodFailed` | The Pod failed. |
+| `True` | `PodDeleted` | A previously bound Pod was deleted and `spec.deletedPodPolicy: Finish` is set. |
 | `False` | `NotFinished` | `Finished` was set earlier, and the Pod has not reached a terminal phase or the Sandbox has no Pod, for example after the Sandbox resumes. |
 
 ### PodScheduled

@@ -5595,6 +5595,211 @@ func TestRecreateBackoffRunningObservationRestartsForNewPodUID(t *testing.T) {
 		"a different replacement Pod must get its own stable-Running window")
 }
 
+func TestLastPodUIDPersistsAndCoalescesUpgradeBackfill(t *testing.T) {
+	for _, policy := range []sandboxv1beta1.DeletedPodPolicy{"", sandboxv1beta1.DeletedPodPolicyRecreate, sandboxv1beta1.DeletedPodPolicyFinish} {
+		t.Run(string(policy), func(t *testing.T) {
+			sb, pod := recreatePolicySandboxAndFailedPod()
+			sb.Spec.FailedPodPolicy = sandboxv1beta1.FailedPodPolicyRetain
+			sb.Spec.DeletedPodPolicy = policy
+			pod.Status.Phase = corev1.PodRunning
+			pod.Labels[sandboxv1beta1.SandboxNameHashLabel] = NameHash(sb.Name)
+			pod.Status.PodIPs = []corev1.PodIP{{IP: "10.0.0.8"}}
+			pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+			c := newFakeClient(sb, pod)
+			r := SandboxReconciler{Client: c, APIReader: c, Scheme: Scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local"}
+			ctx := t.Context()
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+			reconcile := func() {
+				t.Helper()
+				_, err := r.Reconcile(ctx, req)
+				require.NoError(t, err)
+				require.NoError(t, c.Get(ctx, req.NamespacedName, sb))
+			}
+
+			reconcile()
+			require.Equal(t, pod.UID, sb.Status.LastPodUID)
+
+			// Simulate a steady Sandbox from before the status field existed.
+			sb.Status.LastPodUID = ""
+			require.NoError(t, c.Status().Update(ctx, sb))
+			before := sb.ResourceVersion
+			reconcile()
+			if policy == sandboxv1beta1.DeletedPodPolicyFinish {
+				require.Equal(t, pod.UID, sb.Status.LastPodUID)
+				require.NotEqual(t, before, sb.ResourceVersion)
+			} else {
+				require.Empty(t, sb.Status.LastPodUID)
+				require.Equal(t, before, sb.ResourceVersion, "no UID-only status write after upgrade")
+			}
+
+			require.NoError(t, c.Get(ctx, req.NamespacedName, pod))
+			pod.Status.PodIPs = []corev1.PodIP{{IP: "10.0.0.9"}}
+			require.NoError(t, c.Status().Update(ctx, pod))
+			reconcile()
+			require.Equal(t, pod.UID, sb.Status.LastPodUID)
+			require.Equal(t, []string{"10.0.0.9"}, sb.Status.PodIPs)
+		})
+	}
+}
+
+func TestLastPodUIDDuringSuspensionAndReplacement(t *testing.T) {
+	sb, pod := recreatePolicySandboxAndFailedPod()
+	sb.Spec.FailedPodPolicy = sandboxv1beta1.FailedPodPolicyRetain
+	sb.Spec.DeletedPodPolicy = sandboxv1beta1.DeletedPodPolicyFinish
+	sb.Status.LastPodUID = "older-pod-uid"
+	pod.Status.Phase = corev1.PodRunning
+	pod.Labels[sandboxv1beta1.SandboxNameHashLabel] = NameHash(sb.Name)
+	pod.Finalizers = []string{"example.com/hold"}
+	c := newFakeClient(sb, pod)
+	r := SandboxReconciler{Client: c, APIReader: c, Scheme: Scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local"}
+	ctx := t.Context()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+	reconcile := func() {
+		t.Helper()
+		_, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, c.Get(ctx, req.NamespacedName, sb))
+	}
+	reconcile()
+	require.Equal(t, pod.UID, sb.Status.LastPodUID, "a historical UID does not fence the actual owned Pod")
+	sb.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+	require.NoError(t, c.Update(ctx, sb))
+	reconcile()
+	require.Equal(t, pod.UID, sb.Status.LastPodUID, "the Pod is still terminating")
+	require.NoError(t, c.Get(ctx, req.NamespacedName, pod))
+	require.False(t, pod.DeletionTimestamp.IsZero())
+	pod.Finalizers = nil
+	require.NoError(t, c.Update(ctx, pod))
+	require.True(t, k8serrors.IsNotFound(c.Get(ctx, req.NamespacedName, &corev1.Pod{})))
+	// Clearing the old name annotation first can cause an optimistic status
+	// conflict; the next watch event retries it.
+	reconcile()
+	reconcile()
+	require.Empty(t, sb.Status.LastPodUID, "a completed suspension clears the run")
+}
+
+func TestDeletedPodPolicyAdoption(t *testing.T) {
+	sb, pod := recreatePolicySandboxAndFailedPod()
+	sb.Spec.FailedPodPolicy = sandboxv1beta1.FailedPodPolicyRetain
+	sb.Spec.DeletedPodPolicy = sandboxv1beta1.DeletedPodPolicyFinish
+	pod.OwnerReferences = nil
+	pod.Labels[sandboxv1beta1.SandboxAdoptableLabel] = "true"
+	pod.Name = "pool-pod"
+	pod.Status.Phase = corev1.PodRunning
+	sb.Annotations[sandboxv1beta1.SandboxPodNameAnnotation] = pod.Name
+	c := newFakeClient(sb, pod)
+	r := SandboxReconciler{Client: c, APIReader: c, Scheme: Scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local"}
+	ctx := t.Context()
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+	_, err := r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	require.NoError(t, c.Get(ctx, req.NamespacedName, sb))
+	require.Equal(t, pod.UID, sb.Status.LastPodUID)
+	require.NoError(t, c.Delete(ctx, pod))
+	// Clearing the adoption annotation changes resourceVersion. Allow the
+	// controller to retry its optimistic status patch on the next watch event.
+	for range 2 {
+		_, err = r.Reconcile(ctx, req)
+		require.NoError(t, err)
+	}
+	require.NoError(t, c.Get(ctx, req.NamespacedName, sb))
+	require.True(t, meta.IsStatusConditionTrue(sb.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished)))
+	require.True(t, k8serrors.IsNotFound(c.Get(ctx, req.NamespacedName, &corev1.Pod{})))
+}
+
+func TestDeletedPodPolicyCacheMiss(t *testing.T) {
+	sb, pod := recreatePolicySandboxAndFailedPod()
+	sb.Spec.FailedPodPolicy = sandboxv1beta1.FailedPodPolicyRetain
+	sb.Spec.DeletedPodPolicy = sandboxv1beta1.DeletedPodPolicyFinish
+	pod.Name = "adopted-pod"
+	sb.Status.LastPodUID = pod.UID
+	sb.Annotations[sandboxv1beta1.SandboxPodNameAnnotation] = pod.Name
+	now := metav1.Now()
+	pod.DeletionTimestamp = &now
+	pod.Finalizers = []string{"example.com/hold"}
+	pod.Labels[sandboxv1beta1.SandboxNameHashLabel] = NameHash(sb.Name)
+	pod.Labels[sandboxv1beta1.SandboxUIDLabel] = string(sb.UID)
+	live := newFakeClient(sb, pod)
+	cache := newFakeClientWithInterceptor(interceptor.Funcs{
+		Patch: func(ctx context.Context, _ client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			return live.Patch(ctx, obj, patch, opts...)
+		},
+	}, sb)
+	r := SandboxReconciler{Client: cache, APIReader: live, Scheme: Scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local"}
+	_, err := r.reconcileChildResources(t.Context(), sb, nil)
+	require.NoError(t, err)
+	ready := meta.FindStatusCondition(sb.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+	require.NotNil(t, ready)
+	require.Equal(t, sandboxv1beta1.SandboxReasonPodTerminating, ready.Reason)
+	require.False(t, meta.IsStatusConditionTrue(sb.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished)))
+	r.APIReader = newFakeClientWithInterceptor(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return fmt.Errorf("unavailable")
+		},
+	})
+	_, err = r.reconcileChildResources(t.Context(), sb, nil)
+	require.ErrorContains(t, err, "unavailable")
+	require.Equal(t, pod.UID, sb.Status.LastPodUID)
+	require.False(t, meta.IsStatusConditionTrue(sb.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished)))
+}
+
+func TestDeletedPodPolicy(t *testing.T) {
+	for _, policy := range []sandboxv1beta1.DeletedPodPolicy{"", sandboxv1beta1.DeletedPodPolicyRecreate, sandboxv1beta1.DeletedPodPolicyFinish} {
+		t.Run(string(policy), func(t *testing.T) {
+			sb, _ := recreatePolicySandboxAndFailedPod()
+			sb.Annotations = nil
+			sb.Spec.FailedPodPolicy = sandboxv1beta1.FailedPodPolicyRetain
+			sb.Spec.DeletedPodPolicy = policy
+			var nextUID int
+			c := newFakeClientWithInterceptor(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if pod, ok := obj.(*corev1.Pod); ok {
+						nextUID++
+						pod.UID = types.UID(fmt.Sprintf("pod-%d", nextUID))
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}, sb)
+			ctx := t.Context()
+			key := client.ObjectKeyFromObject(sb)
+			reconcile := func() {
+				t.Helper()
+				r := SandboxReconciler{Client: c, APIReader: c, Scheme: Scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local"}
+				_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+				require.NoError(t, err)
+				require.NoError(t, c.Get(ctx, key, sb))
+			}
+			reconcile()
+			pod := &corev1.Pod{}
+			require.NoError(t, c.Get(ctx, key, pod))
+			require.NoError(t, c.Delete(ctx, pod))
+			reconcile()
+			if policy != sandboxv1beta1.DeletedPodPolicyFinish {
+				require.NoError(t, c.Get(ctx, key, pod))
+				return
+			}
+			for range 2 {
+				require.True(t, k8serrors.IsNotFound(c.Get(ctx, key, pod)))
+				finished := meta.FindStatusCondition(sb.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
+				require.NotNil(t, finished)
+				require.Equal(t, metav1.ConditionTrue, finished.Status)
+				require.Equal(t, sandboxv1beta1.SandboxReasonPodDeleted, finished.Reason)
+				require.Equal(t, metav1.ConditionFalse, meta.FindStatusCondition(sb.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady)).Status)
+				reconcile()
+			}
+			sb.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+			require.NoError(t, c.Update(ctx, sb))
+			reconcile()
+			require.Empty(t, sb.Status.LastPodUID)
+			sb.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeRunning
+			require.NoError(t, c.Update(ctx, sb))
+			reconcile()
+			require.NoError(t, c.Get(ctx, key, pod))
+			require.False(t, meta.IsStatusConditionTrue(sb.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished)))
+		})
+	}
+}
+
 func TestReconcileFailedPodPolicyRetain(t *testing.T) {
 	for _, policy := range []sandboxv1beta1.FailedPodPolicy{"", sandboxv1beta1.FailedPodPolicyRetain} {
 		t.Run(string(policy), func(t *testing.T) {

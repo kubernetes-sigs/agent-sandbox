@@ -57,4 +57,5 @@ TERMINAL_CLAIM_READY_REASONS = frozenset({
     "InvalidConfiguration",  # core SandboxReasonInvalidConfiguration, forwarded to the claim
     "PodFailed",             # core SandboxReasonPodFailed, forwarded to the claim
     "PodSucceeded",          # core SandboxReasonPodSucceeded, forwarded to the claim
+    "PodDeleted",            # core SandboxReasonPodDeleted, forwarded to the claim
 })

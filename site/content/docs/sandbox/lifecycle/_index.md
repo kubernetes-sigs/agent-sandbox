@@ -221,6 +221,28 @@ With `failedPodPolicy: Recreate`, the controller deletes the controller-owned Fa
 
 `PodSucceeded` is unchanged (still terminal). Combining `Recreate` with `restartPolicy: Never` and a container that always exits non-zero can recreate repeatedly; the controller applies Deployment-style in-memory exponential backoff (5s, doubling up to 5m) between replacement Creates so a crash loop cannot hot-loop the API server. Backoff resets after the controller has continuously observed the same replacement Pod UID in `Running` for 10 minutes; time spent Pending does not count. See [KEP-729](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/docs/keps/729-opt-in-pod-recreation-on-failure/README.md).
 
+## External Pod deletion
+
+By default, the controller replaces a deleted Pod. If a fresh Pod would lose
+session state, set `spec.deletedPodPolicy` on the Sandbox or SandboxTemplate:
+
+```yaml
+spec:
+  deletedPodPolicy: Finish
+```
+
+The controller still creates the first Pod and starts a new one after suspension.
+Once it records the Pod UID in `status.lastPodUID`, deleting or evicting that Pod
+while the Sandbox is running ends the run. During termination, Ready is False
+with reason `PodTerminating`. Only after the Pod disappears does the controller
+set `Finished=True` with reason `PodDeleted`. A SandboxClaim then applies its
+configured `ttlSecondsAfterFinished`. Unclaimed warm pool members keep
+`Recreate`; the template's policy is applied when a SandboxClaim takes ownership.
+The status UID is historical and must not be used to fence live Pod operations.
+
+Keep `failedPodPolicy` at its default, `Retain`. The API rejects `Finish` with
+`failedPodPolicy: Recreate` because failure recovery itself deletes the Pod.
+
 ## Restart Policy and Cleanup Interaction
 
 The `restartPolicy` on a sandbox's pod template determines whether the container restarts after it exits. This directly affects which cleanup mechanisms work:

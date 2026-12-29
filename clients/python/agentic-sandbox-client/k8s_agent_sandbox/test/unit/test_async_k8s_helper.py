@@ -279,6 +279,7 @@ class TestAsyncK8sHelperResolveSandboxName(unittest.IsolatedAsyncioTestCase):
             ("InvalidConfiguration", "Service 'test-claim' is invalid: must be no more than 63 characters"),
             ("PodFailed", "Pod failed"),
             ("PodSucceeded", "Pod completed successfully"),
+            ("PodDeleted", "Pod was deleted"),
         ]
         for reason, message in cases:
             with self.subTest(reason=reason):

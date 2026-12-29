@@ -132,7 +132,8 @@ returns `INVALID_ARGUMENT`.
 it (e.g. `137` for `SIGKILL`), as a shell reports it.
 
 `ExecuteWithLimits` accepts optional positive `stdout_limit_bytes` and
-`stderr_limit_bytes`. Each stream keeps its prefix within its own byte budget.
+`stderr_limit_bytes`. Each stream keeps its head, its tail, or half of each end
+within its own byte budget, as `output_retention` selects (head by default).
 Additional output is drained and discarded without terminating the program.
 The response reports each stream's truncation flag and elapsed duration.
 Unspecified limits preserve unlimited capture until deployment policy is set.

@@ -403,6 +403,7 @@ func (s *ProcessServer) ExecuteWithLimits(ctx context.Context, req *processv1.Ex
 type executionLimits struct {
 	timeLimit                time.Duration
 	stdoutBytes, stderrBytes uint64
+	retention                processv1.OutputRetention
 }
 
 func requestedTimeLimit(d *durationpb.Duration) (time.Duration, error) {
@@ -421,10 +422,12 @@ func requestedTimeLimit(d *durationpb.Duration) (time.Duration, error) {
 	return v, nil
 }
 
-// executionStream accepts the entire stream while retaining only its prefix.
-// A zero internal limit preserves the unconfigured, unlimited behavior.
+// executionStream accepts the entire stream while retaining only the head,
+// the tail, or both ends of it. A zero limit preserves the unlimited behavior.
 type executionStream struct {
-	buffer         bytes.Buffer
+	head, tail     bytes.Buffer
+	headCap        uint64
+	tailCap        uint64
 	limit          uint64
 	truncated      bool
 	reader, writer *os.File
@@ -434,23 +437,52 @@ type executionStream struct {
 
 func (b *executionStream) Write(p []byte) (int, error) {
 	n := len(p)
-	if b.limit != 0 {
-		remaining := b.limit - uint64(b.buffer.Len())
-		if uint64(n) > remaining {
-			p = p[:int(remaining)]
-			b.truncated = true
-		}
+	if b.limit == 0 {
+		b.head.Write(p)
+		return n, nil
 	}
-	_, err := b.buffer.Write(p)
-	return n, err
+	if room := b.headCap - uint64(b.head.Len()); room > 0 {
+		k := min(room, uint64(len(p)))
+		b.head.Write(p[:k])
+		p = p[k:]
+	}
+	if len(p) == 0 {
+		return n, nil
+	}
+	if b.tailCap == 0 {
+		b.truncated = true
+		return n, nil
+	}
+	b.tail.Write(p)
+	if uint64(b.tail.Len()) > b.tailCap {
+		b.tail.Next(b.tail.Len() - int(b.tailCap))
+		b.truncated = true
+	}
+	return n, nil
 }
 
-func newExecutionStream(limit uint64) (*executionStream, error) {
+func (b *executionStream) retained() []byte {
+	if b.tail.Len() == 0 {
+		return b.head.Bytes()
+	}
+	return append(b.head.Bytes(), b.tail.Bytes()...)
+}
+
+func newExecutionStream(limit uint64, retention processv1.OutputRetention) (*executionStream, error) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
-	return &executionStream{limit: limit, reader: r, writer: w, done: make(chan struct{})}, nil
+	b := &executionStream{limit: limit, reader: r, writer: w, done: make(chan struct{})}
+	switch retention {
+	case processv1.OutputRetention_OUTPUT_RETENTION_TAIL:
+		b.tailCap = limit
+	case processv1.OutputRetention_OUTPUT_RETENTION_HEAD_AND_TAIL:
+		b.headCap, b.tailCap = limit-limit/2, limit/2
+	default:
+		b.headCap = limit
+	}
+	return b, nil
 }
 
 func (b *executionStream) close() {
@@ -502,12 +534,12 @@ func (s *ProcessServer) execute(ctx context.Context, config *processv1.ProcessCo
 		drainGrace = pipeDrainGrace
 	}
 
-	stdoutBuf, err := newExecutionStream(limits.stdoutBytes)
+	stdoutBuf, err := newExecutionStream(limits.stdoutBytes, limits.retention)
 	if err != nil {
 		return nil, mapCommandError(err, "create stdout pipe")
 	}
 	defer stdoutBuf.close()
-	stderrBuf, err := newExecutionStream(limits.stderrBytes)
+	stderrBuf, err := newExecutionStream(limits.stderrBytes, limits.retention)
 	if err != nil {
 		return nil, mapCommandError(err, "create stderr pipe")
 	}
@@ -554,12 +586,13 @@ func (s *ProcessServer) execute(ctx context.Context, config *processv1.ProcessCo
 
 	return &processv1.ExecuteWithLimitsResponse{
 		ExitCode:          outcome.exitCode,
-		Stdout:            stdoutBuf.buffer.Bytes(),
-		Stderr:            stderrBuf.buffer.Bytes(),
+		Stdout:            stdoutBuf.retained(),
+		Stderr:            stderrBuf.retained(),
 		TerminationReason: reason,
 		ElapsedDuration:   durationpb.New(time.Since(started)),
 		StdoutTruncated:   stdoutBuf.truncated,
 		StderrTruncated:   stderrBuf.truncated,
+		OutputRetention:   limits.retention,
 	}, nil
 }
 

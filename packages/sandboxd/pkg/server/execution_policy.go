@@ -82,7 +82,14 @@ func (p ExecutionPolicy) resolve(req *processv1.ExecuteWithLimitsRequest) (execu
 	if err != nil {
 		return executionLimits{}, err
 	}
-	return executionLimits{timeLimit: timeLimit, stdoutBytes: stdout, stderrBytes: stderr}, nil
+	retention := req.GetOutputRetention()
+	if retention == processv1.OutputRetention_OUTPUT_RETENTION_UNSPECIFIED {
+		retention = processv1.OutputRetention_OUTPUT_RETENTION_HEAD
+	}
+	if _, ok := processv1.OutputRetention_name[int32(retention)]; !ok {
+		return executionLimits{}, status.Error(codes.InvalidArgument, "unknown output_retention")
+	}
+	return executionLimits{timeLimit: timeLimit, stdoutBytes: stdout, stderrBytes: stderr, retention: retention}, nil
 }
 
 func resolveByteLimit(name string, requested *uint64, def, maxLimit uint64) (uint64, error) {

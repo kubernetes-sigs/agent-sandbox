@@ -314,6 +314,12 @@ Exit code of the command.
 
 True if the runtime killed the command for exceeding its time limit.
 
+<a id="k8s_agent_sandbox.models.ExecutionResult.stdout_truncated"></a>
+
+#### stdout\_truncated
+
+True if sandboxd dropped part of stdout to enforce a size limit.
+
 <a id="k8s_agent_sandbox.models.LegacyExecuteRequest"></a>
 
 ### LegacyExecuteRequest Objects

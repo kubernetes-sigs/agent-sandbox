@@ -175,3 +175,10 @@ func TestTokenFromRequestNilRequest(t *testing.T) {
 		t.Fatal("nil request should not produce a token")
 	}
 }
+
+func TestTokenFromRequestNilURL(t *testing.T) {
+	req := &http.Request{Header: http.Header{}}
+	if _, _, ok := TokenFromRequest(req, TokenLocations{QueryParam: "token", CookieName: "sid"}); ok {
+		t.Fatal("request with nil URL should not produce a token")
+	}
+}

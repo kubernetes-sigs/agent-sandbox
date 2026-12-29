@@ -4186,6 +4186,8 @@ spec:
             true
           rule: '!has(self.spec.service) || !self.spec.service || size(self.metadata.name)
             <= 63'
+    selectableFields:
+    - jsonPath: .spec.operatingMode
     served: true
     storage: true
     subresources:

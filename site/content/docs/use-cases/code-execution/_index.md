@@ -14,7 +14,7 @@ Agent Sandbox provides isolated Kubernetes pods where untrusted code runs safely
 
 ## Why Use a Sandbox for Code Execution?
 
-- **Security** — AI-generated code is unpredictable. Sandboxes prevent it from accessing your production systems, network, or data. Runtimes like [gVisor](/docs/use-cases/examples/gvisor/) or [Kata Containers](/docs/use-cases/examples/kata-containers/) provide additional kernel-level isolation.
+- **Security** — AI-generated code is unpredictable. Sandboxes prevent it from accessing your production systems, network, or data. Runtimes like [gVisor](/docs/use-cases/gvisor-isolation/) or [Kata Containers](/docs/use-cases/kata-containers-isolation/) provide additional kernel-level isolation.
 - **Isolation** — Each sandbox runs as its own Kubernetes pod with dedicated resources and an isolated environment.
 - **Stable identity and persistence** — Each sandbox has a stable hostname. Persistent storage can be attached for workloads that need to retain state across restarts.
 - **Fast startup** — `SandboxWarmPool` pre-warms sandbox pods so new environments can be allocated quickly.

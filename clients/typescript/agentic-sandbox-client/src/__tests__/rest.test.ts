@@ -366,7 +366,9 @@ describe("SandboxdRestClient.read", () => {
     );
     expect(new TextDecoder().decode(result)).toBe("hello");
     expect(activeServer.requests[0].method).toBe("GET");
-    expect(activeServer.requests[0].url).toBe(`/v1/files/dir/sub%20file.txt`);
+    expect(activeServer.requests[0].url).toBe(
+      `/v1/files/dir/sub%20file.txt?type=file`,
+    );
   });
 
   it("rejects the sandbox root before any request", async () => {
@@ -577,6 +579,8 @@ describe("SandboxdRestClient.readStream", () => {
     );
     const result = await drain(stream);
     expect(new TextDecoder().decode(result)).toBe("hello world");
+    expect(activeServer.requests[0].method).toBe("GET");
+    expect(activeServer.requests[0].url).toBe("/v1/files/big.bin?type=file");
   });
 
   it("resolves an already-closed stream for an empty file", async () => {
@@ -1529,7 +1533,7 @@ describe("SandboxdRestClient.list", () => {
     });
     const client = makeClient(activeServer.baseUrl);
     const listing = await client.list("dir", {}, new AbortController().signal);
-    expect(activeServer.requests[0].url).toBe("/v1/files/dir");
+    expect(activeServer.requests[0].url).toBe("/v1/files/dir?type=directory");
     expect(listing.path).toBe("/dir");
     expect(listing.entries).toHaveLength(2);
     expect(listing.entries[0]).toEqual({
@@ -1604,20 +1608,20 @@ describe("SandboxdRestClient.list", () => {
   });
 
   it.each([
-    { opts: { recursive: false }, query: "" },
-    { opts: { recursive: true }, query: "?recursive=true" },
+    { opts: { recursive: false }, query: "?type=directory" },
+    { opts: { recursive: true }, query: "?type=directory&recursive=true" },
     {
       opts: { recursive: true, maxDepth: 1 },
-      query: "?recursive=true&max_depth=1",
+      query: "?type=directory&recursive=true&max_depth=1",
     },
     {
       opts: { recursive: true, maxDepth: 3 },
-      query: "?recursive=true&max_depth=3",
+      query: "?type=directory&recursive=true&max_depth=3",
     },
-    { opts: { maxDepth: 2 }, query: "?max_depth=2" },
+    { opts: { maxDepth: 2 }, query: "?type=directory&max_depth=2" },
     {
       opts: { recursive: false, maxDepth: 2 },
-      query: "?max_depth=2",
+      query: "?type=directory&max_depth=2",
     },
   ])("sends list query '$query'", async ({ opts, query }) => {
     activeServer = await startServer((_req, res) => {
@@ -1659,7 +1663,7 @@ describe("SandboxdRestClient.list", () => {
       new AbortController().signal,
     );
     expect(activeServer.requests[0].url).toBe(
-      "/v1/files/dir/sub?recursive=true&max_depth=2",
+      "/v1/files/dir/sub?type=directory&recursive=true&max_depth=2",
     );
     expect(listing.path).toBe("/dir/sub");
     expect(listing.entries.map((entry) => entry.name)).toEqual([
@@ -1675,7 +1679,9 @@ describe("SandboxdRestClient.list", () => {
     });
     const client = makeClient(activeServer.baseUrl);
     await client.list(".", { recursive: true }, new AbortController().signal);
-    expect(activeServer.requests[0].url).toBe("/v1/files/?recursive=true");
+    expect(activeServer.requests[0].url).toBe(
+      "/v1/files/?type=directory&recursive=true",
+    );
   });
 
   it("propagates the server's recursive entry limit error without retrying", async () => {

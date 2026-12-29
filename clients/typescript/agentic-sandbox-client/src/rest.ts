@@ -762,6 +762,7 @@ export class SandboxdRestClient {
     const reqPath = `/v1/files/${encoded}`;
     const { response, controller } = await this.request("GET", reqPath, {
       signal,
+      query: { type: "file" },
     });
     if (response.status !== 200) {
       throw await this.buildApiError(
@@ -804,6 +805,7 @@ export class SandboxdRestClient {
     const reqPath = `/v1/files/${encoded}`;
     const { response, controller } = await this.request("GET", reqPath, {
       signal,
+      query: { type: "file" },
     });
     if (response.status !== 200) {
       throw await this.buildApiError(
@@ -1053,12 +1055,12 @@ export class SandboxdRestClient {
   ): Promise<DirectoryListing> {
     const encoded = resolveSandboxPath(path, "list");
     const reqPath = `/v1/files/${encoded}`;
-    const query: Record<string, string> = {};
+    const query: Record<string, string> = { type: "directory" };
     if (opts.recursive) query.recursive = "true";
     if (opts.maxDepth !== undefined) query.max_depth = String(opts.maxDepth);
     const { response, controller } = await this.request("GET", reqPath, {
       signal,
-      query: Object.keys(query).length > 0 ? query : undefined,
+      query,
     });
     if (response.status !== 200) {
       throw await this.buildApiError(

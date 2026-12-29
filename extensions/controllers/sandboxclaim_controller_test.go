@@ -2633,21 +2633,49 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 		return sb
 	}
 
+	// A pool with priorityClassName stamps the blueprint hash of the template
+	// with that class applied, so Recreate must hash it the same way.
+	priorityPool := warmPool.DeepCopy()
+	priorityPool.Spec.PriorityClassName = "warm-low"
+	priorityTemplate := template.DeepCopy()
+	priorityTemplate.Spec.PodTemplate.Spec.PriorityClassName = "warm-low"
+	priorityTemplate.Spec.PodTemplate.Spec.Priority = nil
+	priorityTemplate.Spec.PodTemplate.Spec.PreemptionPolicy = nil
+	priorityBlueprintHash, hashErr := computeSandboxBlueprintHash(priorityTemplate)
+	if hashErr != nil {
+		t.Fatalf("failed to compute blueprint hash: %v", hashErr)
+	}
+
+	withPoolPriority := func(sb *sandboxv1beta1.Sandbox) *sandboxv1beta1.Sandbox {
+		sb.Spec.PodTemplate.Spec.PriorityClassName = "warm-low"
+		sb.Spec.PodTemplate.Spec.Priority = new(int32(-10))
+		sb.Spec.PodTemplate.Spec.PreemptionPolicy = new(corev1.PreemptNever)
+		if sb.Annotations == nil {
+			sb.Annotations = map[string]string{}
+		}
+		sb.Annotations[poolPriorityClassAnnotation] = "warm-low"
+		return sb
+	}
+
 	recreateStrategy := &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{Type: extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType}
 	onReplenishStrategy := &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{Type: extensionsv1beta1.OnReplenishSandboxWarmPoolUpdateStrategyType}
 
 	testCases := []struct {
-		name                    string
-		existingObjects         []client.Object
-		warmPoolStrategy        *extensionsv1beta1.SandboxWarmPoolUpdateStrategy
-		expectSandboxAdoption   bool
-		expectedAdoptedSandbox  string
-		expectedAnnotations     map[string]string
-		expectedPodAnnotations  map[string]string
-		expectedLabels          map[string]string
-		expectedPodLabels       map[string]string
-		expectNewSandboxCreated bool
-		simulateConflicts       int
+		name                     string
+		existingObjects          []client.Object
+		warmPoolStrategy         *extensionsv1beta1.SandboxWarmPoolUpdateStrategy
+		warmPoolPriorityClass    string
+		expectedPriorityClass    string
+		expectedPriority         *int32
+		expectedPreemptionPolicy *corev1.PreemptionPolicy
+		expectSandboxAdoption    bool
+		expectedAdoptedSandbox   string
+		expectedAnnotations      map[string]string
+		expectedPodAnnotations   map[string]string
+		expectedLabels           map[string]string
+		expectedPodLabels        map[string]string
+		expectNewSandboxCreated  bool
+		simulateConflicts        int
 	}{
 		{
 			name: "adopts oldest ready sandbox from warm pool",
@@ -2933,6 +2961,19 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 			expectNewSandboxCreated: false,
 		},
 		{
+			name:                  "adopts fresh candidate under Recreate when the pool sets priorityClassName",
+			warmPoolStrategy:      recreateStrategy,
+			warmPoolPriorityClass: "warm-low",
+			existingObjects: []client.Object{
+				template,
+				claim,
+				withPoolPriority(withBlueprintHash(createWarmPoolSandbox("fresh-priority", metav1.Now(), true), priorityBlueprintHash)),
+			},
+			expectSandboxAdoption:   true,
+			expectedAdoptedSandbox:  "fresh-priority",
+			expectNewSandboxCreated: false,
+		},
+		{
 			// Regression for issue #764: a candidate whose blueprint-hash label is missing (e.g. a
 			// sandbox created by an older controller version before the label existed) but whose
 			// blueprint is still semantically current must be adopted, not dropped. The pool
@@ -2995,6 +3036,18 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 			expectNewSandboxCreated: false,
 		},
 		{
+			name:             "restores the template's priority after the pool unsets priorityClassName",
+			warmPoolStrategy: onReplenishStrategy,
+			existingObjects: []client.Object{
+				template,
+				claim,
+				withPoolPriority(withBlueprintHash(createWarmPoolSandbox("stale-priority", metav1.Now(), true), "stale-hash")),
+			},
+			expectSandboxAdoption:   true,
+			expectedAdoptedSandbox:  "stale-priority",
+			expectNewSandboxCreated: false,
+		},
+		{
 			name:             "adopts stale candidate when warm pool strategy unset (defaults to OnReplenish)",
 			warmPoolStrategy: nil,
 			existingObjects: []client.Object{
@@ -3015,6 +3068,7 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 			// the claim controller reads the intended strategy (issue #764).
 			caseWarmPool := warmPool.DeepCopy()
 			caseWarmPool.Spec.UpdateStrategy = tc.warmPoolStrategy
+			caseWarmPool.Spec.PriorityClassName = tc.warmPoolPriorityClass
 			var fakeClient client.Client = fake.NewClientBuilder().
 				WithScheme(scheme).
 				WithObjects(append(tc.existingObjects, caseWarmPool)...).
@@ -3107,6 +3161,12 @@ func TestSandboxClaimSandboxAdoption(t *testing.T) {
 						t.Errorf("expected eviction annotation to be removed from adopted sandbox")
 					}
 				}
+
+				// A pool priorityClassName is for idle Pods, so adoption swaps in the
+				// template's priority. Without one, the candidate keeps its own.
+				require.Equal(t, tc.expectedPriorityClass, adoptedSandbox.Spec.PodTemplate.Spec.PriorityClassName)
+				require.Equal(t, tc.expectedPriority, adoptedSandbox.Spec.PodTemplate.Spec.Priority)
+				require.Equal(t, tc.expectedPreemptionPolicy, adoptedSandbox.Spec.PodTemplate.Spec.PreemptionPolicy)
 
 				// 2. Verify SandboxID label was added to pod template
 				expectedUID := string(types.UID("claim-uid"))
@@ -3432,6 +3492,87 @@ func TestSandboxClaimWarmCandidateGrace(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSandboxClaimAdoptionFailsWhenPriorityLookupFails(t *testing.T) {
+	scheme := newScheme(t)
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "claim-uid"},
+		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-pool"}},
+	}
+	warmPool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pool", Namespace: "default"},
+		Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+			TemplateRef:       extensionsv1beta1.SandboxTemplateRef{Name: "missing-template"},
+			PriorityClassName: "warm-low",
+		},
+	}
+	adopted := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-sb", Namespace: "default", Annotations: map[string]string{poolPriorityClassAnnotation: "warm-low"}},
+		Spec: sandboxv1beta1.SandboxSpec{SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{PodTemplate: sandboxv1beta1.PodTemplate{
+			Spec: corev1.PodSpec{PriorityClassName: "warm-low"},
+		}}},
+	}
+
+	tests := []struct {
+		name    string
+		objs    []client.Object
+		wantErr error
+	}{
+		{name: "template unreadable", objs: []client.Object{claim, warmPool, adopted}, wantErr: ErrTemplateNotFound},
+		{name: "pool unreadable", objs: []client.Object{claim, adopted}, wantErr: ErrWarmPoolNotFound},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.objs...).Build()
+			r := &SandboxClaimReconciler{Client: c, Scheme: scheme, Tracer: asmetrics.NewNoOp()}
+
+			// The pool class must not stick to a claimed Sandbox: adoption fails and retries instead.
+			err := r.completeAdoption(context.Background(), claim, adopted.DeepCopy())
+			require.ErrorIs(t, err, tc.wantErr)
+
+			var got sandboxv1beta1.Sandbox
+			require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(adopted), &got))
+			require.Empty(t, got.OwnerReferences)
+		})
+	}
+}
+
+func TestSandboxClaimAdoptionIgnoresUnreadablePoolWithoutPriorityClass(t *testing.T) {
+	scheme := newScheme(t)
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "claim-uid"},
+		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-pool"}},
+	}
+	adopted := &sandboxv1beta1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "pool-sb", Namespace: "default"}}
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim, adopted).Build()
+	r := &SandboxClaimReconciler{Client: c, Scheme: scheme, Tracer: asmetrics.NewNoOp()}
+
+	require.NoError(t, r.completeAdoption(context.Background(), claim, adopted.DeepCopy()))
+
+	var got sandboxv1beta1.Sandbox
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(adopted), &got))
+	require.True(t, metav1.IsControlledBy(&got, claim))
+}
+
+func TestSandboxClaimAdoptionIgnoresUnreadableLookupsWhenTemplateSetsPriorityClass(t *testing.T) {
+	scheme := newScheme(t)
+	claim := &extensionsv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-claim", Namespace: "default", UID: "claim-uid"},
+		Spec:       extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "test-pool"}},
+	}
+	adopted := &sandboxv1beta1.Sandbox{ObjectMeta: metav1.ObjectMeta{Name: "pool-sb", Namespace: "default"}}
+	adopted.Spec.PodTemplate.Spec.PriorityClassName = "high"
+
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(claim, adopted).Build()
+	r := &SandboxClaimReconciler{Client: c, Scheme: scheme, Tracer: asmetrics.NewNoOp()}
+
+	require.NoError(t, r.completeAdoption(context.Background(), claim, adopted.DeepCopy()))
+
+	var got sandboxv1beta1.Sandbox
+	require.NoError(t, c.Get(context.Background(), client.ObjectKeyFromObject(adopted), &got))
+	require.True(t, metav1.IsControlledBy(&got, claim))
 }
 
 func TestSandboxClaimDefaults(t *testing.T) {

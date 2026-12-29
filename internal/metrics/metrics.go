@@ -87,8 +87,10 @@ var claimLatencyBuckets = []float64{10, 25, 50, 100, 250, 500, 750, 1000, 1250, 
 // their names until a breaking-change window allows the rename (#2340).
 var (
 	// ClaimStartupLatency measures the time from the webhook first observing the SandboxClaim to SandboxClaim Ready state.
+	// Requires: --extensions
 	// Labels:
-	// - launch_type: "warm", "cold", "unknown"
+	// - launch_type: "warm" when the Sandbox came from a SandboxWarmPool, "cold" otherwise, or "unknown"
+	//   when no Sandbox was resolved.
 	// - sandbox_template: the resolved SandboxTemplateRef used to create the Sandbox, or "__unknown__"
 	//   when the Sandbox carries no template annotation, or when no Sandbox was resolved at all.
 	ClaimStartupLatency = prometheus.NewHistogramVec(
@@ -103,8 +105,10 @@ var (
 	)
 
 	// ClaimControllerStartupLatency measures the time from controller first observed timestamp to SandboxClaim Ready state.
+	// Requires: --extensions
 	// Labels:
-	// - launch_type: "warm", "cold", "unknown"
+	// - launch_type: "warm" when the Sandbox came from a SandboxWarmPool, "cold" otherwise, or "unknown"
+	//   when no Sandbox was resolved.
 	// - sandbox_template: the resolved SandboxTemplateRef used to create the Sandbox, or "__unknown__"
 	//   when the Sandbox carries no template annotation, or when no Sandbox was resolved at all.
 	ClaimControllerStartupLatency = prometheus.NewHistogramVec(
@@ -117,8 +121,10 @@ var (
 	)
 
 	// ClientClaimStartupLatency measures the time from client request to SandboxClaim Ready state.
+	// Requires: --extensions
 	// Labels:
-	// - launch_type: "warm", "cold", "unknown"
+	// - launch_type: "warm" when the Sandbox came from a SandboxWarmPool, "cold" otherwise, or "unknown"
+	//   when no Sandbox was resolved.
 	// - sandbox_template: the resolved SandboxTemplateRef used to create the Sandbox, or "__unknown__"
 	//   when the Sandbox carries no template annotation, or when no Sandbox was resolved at all.
 	ClientClaimStartupLatency = prometheus.NewHistogramVec(
@@ -134,9 +140,11 @@ var (
 	)
 
 	// SandboxCreationLatency measures the time from Sandbox creation to the Sandbox Ready condition.
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
-	// - launch_type: "warm" | "cold" (defaults to cold when the launch-type label is absent)
+	// - launch_type: "warm" when the Sandbox came from a SandboxWarmPool, "cold" otherwise,
+	//   including when it has no launch-type label.
 	// - sandbox_template: the SandboxTemplateRef, or "__unknown__" when the Sandbox carries no template annotation.
 	//
 	// Recorded once by the core Sandbox reconciler for newly observed Sandboxes
@@ -155,10 +163,11 @@ var (
 	)
 
 	// SandboxSuspendTotal counts Sandbox suspend lifecycle transitions by result.
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
-	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
+	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None" when neither controls the Sandbox.
 	// - result: "requested" | "pod_terminated" | "error".
 	SandboxSuspendTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -172,10 +181,11 @@ var (
 
 	// SandboxSuspendLatency measures the time from the controller first observing operatingMode=Suspended
 	// to the Sandbox reaching Suspended=True (PodTerminated).
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
-	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
+	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None" when neither controls the Sandbox.
 	SandboxSuspendLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{ //nolint:promlinter // _ms name has shipped; rename to _seconds tracked in #2340.
 			Name: "agent_sandbox_suspend_latency_ms",
@@ -189,10 +199,11 @@ var (
 	)
 
 	// SandboxResumeTotal counts Sandbox resume lifecycle transitions by result.
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
-	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
+	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None" when neither controls the Sandbox.
 	// - result: "requested" | "ready" | "error".
 	SandboxResumeTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -206,10 +217,11 @@ var (
 
 	// SandboxResumeLatency measures the time from the controller first observing a Sandbox leaving
 	// a fully-suspended state (operatingMode set back to Running) to the Sandbox Ready condition becoming True.
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
-	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
+	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None" when neither controls the Sandbox.
 	SandboxResumeLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{ //nolint:promlinter // _ms name has shipped; rename to _seconds tracked in #2340.
 			Name: "agent_sandbox_resume_latency_ms",
@@ -223,10 +235,11 @@ var (
 	)
 
 	// SandboxFinishedTotal counts Sandboxes whose backing Pod reached a terminal phase (Finished=True).
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
-	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
+	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None" when neither controls the Sandbox.
 	// - reason: "PodSucceeded" | "PodFailed".
 	SandboxFinishedTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
@@ -237,11 +250,12 @@ var (
 	)
 
 	// SandboxExpiredTotal counts Sandboxes that reached their shutdownTime and expired.
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
-	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
-	// - shutdown_policy: "Delete" | "Retain".
+	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None" when neither controls the Sandbox.
+	// - shutdown_policy: "Delete" | "Retain", from spec.shutdownPolicy. "Retain" when unset.
 	SandboxExpiredTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "agent_sandbox_expired_total",
@@ -252,17 +266,18 @@ var (
 	)
 
 	// SandboxClaimCreationTotal counts the Sandboxes created or adopted for a SandboxClaim.
+	// Requires: --extensions
 	// Labels:
 	// - namespace: the namespace of the claim
-	// - sandbox_template: the SandboxTemplateRef, or "__unknown__" when the created or adopted
-	//   Sandbox carries no template annotation.
-	// - launch_type: "warm", "cold"
-	// - warmpool_name: for warm launches, the SandboxWarmPool owning the adopted Sandbox; always
-	//   set, because verifySandboxCandidate rejects a candidate with no pool owner before adoption.
-	//   For cold launches, the requested warm pool reference name (from
-	//   SandboxClaim spec.warmPoolRef.name).
+	// - sandbox_template: the SandboxTemplateRef, or "__unknown__" when the Sandbox carries no template annotation.
+	// - launch_type: "warm" when the Sandbox came from a SandboxWarmPool, "cold" otherwise.
+	// - warmpool_name: the claim's spec.warmPoolRef.name. On a warm launch the adopted Sandbox's owning
+	//   SandboxWarmPool is guaranteed to match it, since verifySandboxCandidate rejects a candidate
+	//   owned by any other pool.
 	// - pod_condition: "ready" when the Sandbox has Ready=True at creation/adoption time; otherwise "not_ready".
-	// - created_by: the component that created the claim (e.g. "go-client", "python-client", "controller", "unknown").
+	//   Despite the name this reads the Sandbox's Ready condition rather than the Pod's. Cold launches
+	//   are always "not_ready".
+	// - created_by: the component that created the claim, normalized to "go-client" | "python-client" | "controller" | "unknown".
 	SandboxClaimCreationTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "agent_sandbox_claim_creation_total",
@@ -272,17 +287,20 @@ var (
 	)
 
 	// AgentSandboxesDesc describes the agent_sandboxes metric point-in-time counts.
+	// Requires: none
 	// Labels:
 	// - namespace: the namespace of the sandbox
-	// - ready_condition: "true" | "false"
-	// - expired: "true" | "false"
-	// - operating_mode: "Running" | "Suspended", from spec.operatingMode.
-	// - launch_type: "warm" | "cold"
-	// - sandbox_template: sandboxTemplateRef, or "unknown" when the Sandbox carries no template annotation.
+	// - ready_condition: "true" | "false", from the Ready condition of the Sandbox.
+	// - expired: "true" when the Ready condition reason is SandboxExpired, otherwise "false".
+	// - operating_mode: "Running" | "Suspended", from spec.operatingMode. A Sandbox in Suspended mode
+	//   frees its node capacity only once its Suspended condition is True.
+	// - launch_type: "warm" when the Sandbox came from a SandboxWarmPool, "cold" otherwise,
+	//   including when it has no launch-type label.
+	// - sandbox_template: the SandboxTemplateRef, or "unknown" when the Sandbox carries no template annotation.
 	//   Note this sentinel differs from the "__unknown__" the SandboxClaim metrics use, so the two
 	//   families do not join on sandbox_template for templateless Sandboxes.
-	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
-	// - created_by: the component that created the sandbox (e.g. "go-client", "python-client", "controller", "unknown").
+	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None" when neither controls the Sandbox.
+	// - created_by: the component that created the sandbox, normalized to "go-client" | "python-client" | "controller" | "unknown".
 	AgentSandboxesDesc = prometheus.NewDesc(
 		"agent_sandboxes",
 		"Monitor the point-in-time number of sandboxes in the cluster.",
@@ -291,11 +309,14 @@ var (
 	)
 
 	// AgentSandboxWarmPoolSizeDesc describes the agent_sandbox_warmpool_size metric.
+	// Requires: --extensions
 	// Labels:
 	// - namespace: the namespace of the warm pool
 	// - warmpool_name: the name of the warm pool
-	// - sandbox_template: the SandboxTemplateRef
-	// - sandbox_status: "ready" | "pending" | "succeeded" | "failed".
+	// - sandbox_template: the SandboxTemplateRef annotation of the Sandbox, or the template of the warm pool
+	//   when the Sandbox carries no template annotation.
+	// - sandbox_status: "succeeded" | "failed" once the Sandbox has finished, "ready" when its Ready
+	//   condition is True, otherwise "pending".
 	AgentSandboxWarmPoolSizeDesc = prometheus.NewDesc(
 		"agent_sandbox_warmpool_size",
 		"Number of sandboxes currently in each warm pool, labeled by sandbox status.",
@@ -306,6 +327,14 @@ var (
 	buildVersionInfo = version.Get()
 
 	// BuildInfo exposes agent-sandbox-controller build metadata as a constant gauge.
+	// Requires: none
+	// Labels:
+	// - git_version: the controller version.
+	// - git_commit: the short Git commit SHA of the build.
+	// - build_date: the build date in ISO 8601 format.
+	// - go_version: the Go version used for the build.
+	// - compiler: the Go compiler used for the build.
+	// - platform: the operating system and architecture of the binary.
 	BuildInfo = prometheus.NewGaugeFunc(
 		prometheus.GaugeOpts{
 			Name: "agent_sandbox_build_info",

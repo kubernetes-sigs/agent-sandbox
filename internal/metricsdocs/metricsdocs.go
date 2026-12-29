@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package metricsdocs extracts Prometheus metric definitions from Go source and
-// renders them as a Markdown reference table.
+// renders them as Markdown reference tables.
 //
 // Extraction is fail-closed: a metric declaration it cannot fully
 // resolve, and a declaration form it does not model at all, are both reported as
@@ -50,10 +50,14 @@ type family struct {
 	Name string
 	Type familyType
 	Help string
+	// Requires is the controller flag the family needs, or "none".
+	Requires string
 	// Labels holds the variable label names in declaration order.
 	Labels []string
 	// ConstLabels holds the constant label names, sorted.
 	ConstLabels []string
+	// LabelDocs describes the values of each label, keyed by label name.
+	LabelDocs map[string]string
 }
 
 // Generate renders the metric definitions found in sourceDir to outputPath.

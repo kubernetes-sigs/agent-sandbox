@@ -7,19 +7,55 @@ Metric families declared by the `agent-sandbox-controller` for its metrics endpo
 runtime, process, and `controller-runtime` metrics that every controller-runtime manager exposes
 are not listed here.
 
-| Metric | Type | Help | Labels |
-| --- | --- | --- | --- |
-| `agent_sandbox_build_info` | Gauge | Agent sandbox controller build metadata exposed as labels with a constant value of 1. | `build_date`, `compiler`, `git_commit`, `git_version`, `go_version`, `platform` |
-| `agent_sandbox_claim_controller_startup_latency_ms` | Histogram | Latency from the controller first observing the SandboxClaim to the claim reaching Ready in milliseconds. | `launch_type`, `sandbox_template` |
-| `agent_sandbox_claim_creation_total` | Counter | Total number of Sandboxes created or adopted for a SandboxClaim. | `namespace`, `sandbox_template`, `launch_type`, `warmpool_name`, `pod_condition`, `created_by` |
-| `agent_sandbox_claim_startup_latency_ms` | Histogram | End-to-end latency from a mutating admission webhook first observing the SandboxClaim (the agents.x-k8s.io/webhook-first-observed-at annotation) to the claim reaching Ready in milliseconds. Note: Only recorded for claims carrying that annotation. | `launch_type`, `sandbox_template` |
-| `agent_sandbox_client_claim_startup_latency_ms` | Histogram | End-to-end latency from the client-recorded request time (the agents.x-k8s.io/client-first-requested-at annotation) to the claim reaching Ready in milliseconds. Note: Only recorded for claims carrying that annotation, and may be affected by clock skew between the client and controller. | `launch_type`, `sandbox_template` |
-| `agent_sandbox_creation_latency_ms` | Histogram | Latency from Sandbox creation to its first transition to Ready in milliseconds; source timestamps have second-level Kubernetes precision. Sandboxes in the controller's initial inventory are excluded, so startups spanning restarts, upgrades, or leader failover may be omitted. Readiness flaps do not record another sample. For warm-pool sandboxes, observed at pool-member Ready (including unclaimed pool sandboxes), not at claim adoption. | `namespace`, `launch_type`, `sandbox_template` |
-| `agent_sandbox_expired_total` | Counter | Total number of Sandboxes that reached their spec.shutdownTime and expired. Note: SandboxClaim lifecycle expiry is not counted. | `namespace`, `sandbox_template`, `owned_by`, `shutdown_policy` |
-| `agent_sandbox_finished_total` | Counter | Total number of Sandboxes whose backing Pod reached a terminal phase (Finished=True). | `namespace`, `sandbox_template`, `owned_by`, `reason` |
-| `agent_sandbox_resume_latency_ms` | Histogram | Latency from the controller first observing operatingMode=Running (after a fully-suspended state) to Sandbox Ready, in milliseconds. Note: Not recorded across controller restarts or leader changes, or for transitions that complete in the pass that starts them. | `namespace`, `sandbox_template`, `owned_by` |
-| `agent_sandbox_resume_total` | Counter | Total number of Sandbox resume lifecycle events by result (requested: resume initiated from Suspended=True; ready: Sandbox reached Ready=True; error: resume hit an error reason, counted at most once per resume). Note: ready and error are not recorded across controller restarts or leader changes. | `namespace`, `sandbox_template`, `owned_by`, `result` |
-| `agent_sandbox_suspend_latency_ms` | Histogram | Latency from the controller first observing operatingMode=Suspended to the Sandbox reaching Suspended=True (PodTerminated), in milliseconds. Note: Not recorded across controller restarts or leader changes, or for transitions that complete in the pass that starts them. | `namespace`, `sandbox_template`, `owned_by` |
-| `agent_sandbox_suspend_total` | Counter | Total number of Sandbox suspend lifecycle events by result (requested: suspend initiated; pod_terminated: backing Pod terminated and Suspended=True reached; error: suspend hit an error reason, counted at most once per suspend). Note: pod_terminated and error are not recorded across controller restarts or leader changes. | `namespace`, `sandbox_template`, `owned_by`, `result` |
-| `agent_sandbox_warmpool_size` | Gauge | Number of sandboxes currently in each warm pool, labeled by sandbox status. | `namespace`, `warmpool_name`, `sandbox_template`, `sandbox_status` |
-| `agent_sandboxes` | Gauge | Monitor the point-in-time number of sandboxes in the cluster. | `namespace`, `ready_condition`, `expired`, `operating_mode`, `launch_type`, `sandbox_template`, `owned_by`, `created_by` |
+| Metric | Type | Requires | Help | Labels |
+| --- | --- | --- | --- | --- |
+| `agent_sandbox_build_info` | Gauge | None | Agent sandbox controller build metadata exposed as labels with a constant value of 1. | `build_date`, `compiler`, `git_commit`, `git_version`, `go_version`, `platform` |
+| `agent_sandbox_claim_controller_startup_latency_ms` | Histogram | `--extensions` | Latency from the controller first observing the SandboxClaim to the claim reaching Ready in milliseconds. | `launch_type`, `sandbox_template` |
+| `agent_sandbox_claim_creation_total` | Counter | `--extensions` | Total number of Sandboxes created or adopted for a SandboxClaim. | `namespace`, `sandbox_template`, `launch_type`, `warmpool_name`, `pod_condition`, `created_by` |
+| `agent_sandbox_claim_startup_latency_ms` | Histogram | `--extensions` | End-to-end latency from a mutating admission webhook first observing the SandboxClaim (the agents.x-k8s.io/webhook-first-observed-at annotation) to the claim reaching Ready in milliseconds. Note: Only recorded for claims carrying that annotation. | `launch_type`, `sandbox_template` |
+| `agent_sandbox_client_claim_startup_latency_ms` | Histogram | `--extensions` | End-to-end latency from the client-recorded request time (the agents.x-k8s.io/client-first-requested-at annotation) to the claim reaching Ready in milliseconds. Note: Only recorded for claims carrying that annotation, and may be affected by clock skew between the client and controller. | `launch_type`, `sandbox_template` |
+| `agent_sandbox_creation_latency_ms` | Histogram | None | Latency from Sandbox creation to its first transition to Ready in milliseconds; source timestamps have second-level Kubernetes precision. Sandboxes in the controller's initial inventory are excluded, so startups spanning restarts, upgrades, or leader failover may be omitted. Readiness flaps do not record another sample. For warm-pool sandboxes, observed at pool-member Ready (including unclaimed pool sandboxes), not at claim adoption. | `namespace`, `launch_type`, `sandbox_template` |
+| `agent_sandbox_expired_total` | Counter | None | Total number of Sandboxes that reached their spec.shutdownTime and expired. Note: SandboxClaim lifecycle expiry is not counted. | `namespace`, `sandbox_template`, `owned_by`, `shutdown_policy` |
+| `agent_sandbox_finished_total` | Counter | None | Total number of Sandboxes whose backing Pod reached a terminal phase (Finished=True). | `namespace`, `sandbox_template`, `owned_by`, `reason` |
+| `agent_sandbox_resume_latency_ms` | Histogram | None | Latency from the controller first observing operatingMode=Running (after a fully-suspended state) to Sandbox Ready, in milliseconds. Note: Not recorded across controller restarts or leader changes, or for transitions that complete in the pass that starts them. | `namespace`, `sandbox_template`, `owned_by` |
+| `agent_sandbox_resume_total` | Counter | None | Total number of Sandbox resume lifecycle events by result (requested: resume initiated from Suspended=True; ready: Sandbox reached Ready=True; error: resume hit an error reason, counted at most once per resume). Note: ready and error are not recorded across controller restarts or leader changes. | `namespace`, `sandbox_template`, `owned_by`, `result` |
+| `agent_sandbox_suspend_latency_ms` | Histogram | None | Latency from the controller first observing operatingMode=Suspended to the Sandbox reaching Suspended=True (PodTerminated), in milliseconds. Note: Not recorded across controller restarts or leader changes, or for transitions that complete in the pass that starts them. | `namespace`, `sandbox_template`, `owned_by` |
+| `agent_sandbox_suspend_total` | Counter | None | Total number of Sandbox suspend lifecycle events by result (requested: suspend initiated; pod_terminated: backing Pod terminated and Suspended=True reached; error: suspend hit an error reason, counted at most once per suspend). Note: pod_terminated and error are not recorded across controller restarts or leader changes. | `namespace`, `sandbox_template`, `owned_by`, `result` |
+| `agent_sandbox_warmpool_size` | Gauge | `--extensions` | Number of sandboxes currently in each warm pool, labeled by sandbox status. | `namespace`, `warmpool_name`, `sandbox_template`, `sandbox_status` |
+| `agent_sandboxes` | Gauge | None | Monitor the point-in-time number of sandboxes in the cluster. | `namespace`, `ready_condition`, `expired`, `operating_mode`, `launch_type`, `sandbox_template`, `owned_by`, `created_by` |
+
+## Label values
+
+| Label | Metrics | Values |
+| --- | --- | --- |
+| `build_date` | `agent_sandbox_build_info` | The build date in ISO 8601 format. |
+| `compiler` | `agent_sandbox_build_info` | The Go compiler used for the build. |
+| `created_by` | `agent_sandbox_claim_creation_total` | The component that created the claim, normalized to `go-client` \| `python-client` \| `controller` \| `unknown`. |
+| `created_by` | `agent_sandboxes` | The component that created the sandbox, normalized to `go-client` \| `python-client` \| `controller` \| `unknown`. |
+| `expired` | `agent_sandboxes` | `true` when the Ready condition reason is SandboxExpired, otherwise `false`. |
+| `git_commit` | `agent_sandbox_build_info` | The short Git commit SHA of the build. |
+| `git_version` | `agent_sandbox_build_info` | The controller version. |
+| `go_version` | `agent_sandbox_build_info` | The Go version used for the build. |
+| `launch_type` | `agent_sandbox_claim_controller_startup_latency_ms`, `agent_sandbox_claim_startup_latency_ms`, `agent_sandbox_client_claim_startup_latency_ms` | `warm` when the Sandbox came from a SandboxWarmPool, `cold` otherwise, or `unknown` when no Sandbox was resolved. |
+| `launch_type` | `agent_sandbox_claim_creation_total` | `warm` when the Sandbox came from a SandboxWarmPool, `cold` otherwise. |
+| `launch_type` | `agent_sandbox_creation_latency_ms`, `agent_sandboxes` | `warm` when the Sandbox came from a SandboxWarmPool, `cold` otherwise, including when it has no launch-type label. |
+| `namespace` | `agent_sandbox_claim_creation_total` | The namespace of the claim. |
+| `namespace` | `agent_sandbox_creation_latency_ms`, `agent_sandbox_expired_total`, `agent_sandbox_finished_total`, `agent_sandbox_resume_latency_ms`, `agent_sandbox_resume_total`, `agent_sandbox_suspend_latency_ms`, `agent_sandbox_suspend_total`, `agent_sandboxes` | The namespace of the sandbox. |
+| `namespace` | `agent_sandbox_warmpool_size` | The namespace of the warm pool. |
+| `operating_mode` | `agent_sandboxes` | `Running` \| `Suspended`, from spec.operatingMode. A Sandbox in Suspended mode frees its node capacity only once its Suspended condition is True. |
+| `owned_by` | `agent_sandbox_expired_total`, `agent_sandbox_finished_total`, `agent_sandbox_resume_latency_ms`, `agent_sandbox_resume_total`, `agent_sandbox_suspend_latency_ms`, `agent_sandbox_suspend_total`, `agent_sandboxes` | `SandboxClaim` \| `SandboxWarmPool` \| `None` when neither controls the Sandbox. |
+| `platform` | `agent_sandbox_build_info` | The operating system and architecture of the binary. |
+| `pod_condition` | `agent_sandbox_claim_creation_total` | `ready` when the Sandbox has Ready=True at creation/adoption time; otherwise `not_ready`. Despite the name this reads the Sandbox's Ready condition rather than the Pod's. Cold launches are always `not_ready`. |
+| `ready_condition` | `agent_sandboxes` | `true` \| `false`, from the Ready condition of the Sandbox. |
+| `reason` | `agent_sandbox_finished_total` | `PodSucceeded` \| `PodFailed`. |
+| `result` | `agent_sandbox_resume_total` | `requested` \| `ready` \| `error`. |
+| `result` | `agent_sandbox_suspend_total` | `requested` \| `pod_terminated` \| `error`. |
+| `sandbox_status` | `agent_sandbox_warmpool_size` | `succeeded` \| `failed` once the Sandbox has finished, `ready` when its Ready condition is True, otherwise `pending`. |
+| `sandbox_template` | `agent_sandbox_claim_controller_startup_latency_ms`, `agent_sandbox_claim_startup_latency_ms`, `agent_sandbox_client_claim_startup_latency_ms` | The resolved SandboxTemplateRef used to create the Sandbox, or `__unknown__` when the Sandbox carries no template annotation, or when no Sandbox was resolved at all. |
+| `sandbox_template` | `agent_sandbox_claim_creation_total`, `agent_sandbox_creation_latency_ms` | The SandboxTemplateRef, or `__unknown__` when the Sandbox carries no template annotation. |
+| `sandbox_template` | `agent_sandbox_expired_total`, `agent_sandbox_finished_total`, `agent_sandbox_resume_latency_ms`, `agent_sandbox_resume_total`, `agent_sandbox_suspend_latency_ms`, `agent_sandbox_suspend_total` | The SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or `unknown` when absent or unowned. |
+| `sandbox_template` | `agent_sandbox_warmpool_size` | The SandboxTemplateRef annotation of the Sandbox, or the template of the warm pool when the Sandbox carries no template annotation. |
+| `sandbox_template` | `agent_sandboxes` | The SandboxTemplateRef, or `unknown` when the Sandbox carries no template annotation. Note this sentinel differs from the `__unknown__` the SandboxClaim metrics use, so the two families do not join on sandbox_template for templateless Sandboxes. |
+| `shutdown_policy` | `agent_sandbox_expired_total` | `Delete` \| `Retain`, from spec.shutdownPolicy. `Retain` when unset. |
+| `warmpool_name` | `agent_sandbox_claim_creation_total` | The claim's spec.warmPoolRef.name. On a warm launch the adopted Sandbox's owning SandboxWarmPool is guaranteed to match it, since verifySandboxCandidate rejects a candidate owned by any other pool. |
+| `warmpool_name` | `agent_sandbox_warmpool_size` | The name of the warm pool. |

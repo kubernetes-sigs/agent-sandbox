@@ -8,6 +8,8 @@ metadata:
 spec:
   group: extensions.agents.x-k8s.io
   names:
+    categories:
+    - agent-sandbox
     kind: SandboxClaim
     listKind: SandboxClaimList
     plural: sandboxclaims

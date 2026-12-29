@@ -86,6 +86,55 @@ The two versions differ: the sandboxed workload is running inside its own VM wit
 
 Note on resources: the `kata-vm-isolation` RuntimeClass declares a fixed pod overhead for the VM and host-side components. For finer control, AKS supports [custom runtime classes with tuned overheads](https://learn.microsoft.com/azure/aks/considerations-pod-sandboxing#resource-management) on the same `kata` handler.
 
+## Variant: persist a workspace with Azure Files
+
+Last verified: v1.0.14 on AKS 1.35.10 (standard containerd workspace lifecycle).
+Kata v1 was tested separately with the AKS Agent Sandbox extension v1.0.7.
+
+Use this variant to keep `/workspace` when you delete and recreate a sandbox.
+It requires the Azure Files CSI driver v1.35.0 or later and network access
+from the nodes to the NFS 4.1 share. Run these commands from this directory
+with the `default` namespace selected. The PVC provisions a billable 100 GiB
+share. Use a fresh demo environment, not an existing workspace.
+
+```bash
+kubectl apply -f storage-azurefiles.yaml
+kubectl wait --for=jsonpath='{.status.phase}'=Bound pvc/agent-workspace-af --timeout=120s
+kubectl apply -f sandbox-azurefiles.yaml
+kubectl wait --for=condition=Ready sandbox/agent-af-turn1 --timeout=180s
+kubectl exec agent-af-turn1 -- sh -c 'echo preserved > /workspace/state.txt'
+kubectl delete sandbox agent-af-turn1 --cascade=foreground
+kubectl apply -f sandbox-azurefiles.yaml
+kubectl wait --for=condition=Ready sandbox/agent-af-turn1 --timeout=180s
+kubectl exec agent-af-turn1 -- cat /workspace/state.txt
+```
+
+Expect `preserved`. The replacement sandbox mounts the same `agents/agent-1`
+directory on the PVC. The PVC outlives the sandbox.
+
+Optionally, with the Agent Sandbox extensions installed, create a warm pool
+and a claim. The pool mounts the entire share, including the previous
+workspace. Use it only for workloads that trust each other.
+
+```bash
+kubectl apply -f warmpool-azurefiles.yaml
+kubectl wait --for=condition=Ready sandboxclaim/agent-session-claim-1 --timeout=180s
+```
+
+Before removing the node pool, clean up the variant. **Deleting this PVC
+deletes the backing share and all its data** because the StorageClass uses
+`Delete`. Wait for the PV to disappear and verify the share is gone in Azure.
+
+```bash
+# Run the next command only if you deployed the warm pool.
+kubectl delete -f warmpool-azurefiles.yaml --ignore-not-found --cascade=foreground
+kubectl delete -f sandbox-azurefiles.yaml --cascade=foreground
+pv=$(kubectl get pvc agent-workspace-af -o jsonpath='{.spec.volumeName}')
+kubectl delete pvc agent-workspace-af
+kubectl wait --for=delete "pv/$pv" --timeout=180s
+kubectl delete storageclass azurefiles-agent-nfs-v2
+```
+
 ## Cleanup
 
 ```shell

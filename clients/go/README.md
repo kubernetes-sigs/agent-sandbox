@@ -377,6 +377,13 @@ defer keep.DeleteAll(ctx)
 
 Passing an empty namespace uses the client's `Options.Namespace`.
 
+A claim name can be reused once its claim is deleted, for example by
+`kubectl delete`. `Close()`, `DeleteAll()` and auto-cleanup delete only the
+claim a handle holds, and leave a same-name replacement alone.
+`DeleteSandbox()` takes a name, so it deletes whichever claim has that name.
+`GetSandbox()` reads the claim on every call and returns the cached handle only
+if it holds that claim.
+
 ## Configuration
 
 All options are documented on the `Options` struct in
@@ -484,9 +491,10 @@ This is useful for suspending a session (e.g., between user requests in a
 web service) while keeping the sandbox warm. `Close()` deletes the claim;
 `Disconnect(ctx)` preserves it.
 
-Set `Options.WaitForTermination` to make `Close()` return only after the claim
-is gone. Foreground deletion holds the claim only for dependents the garbage
-collector has already seen, so this does not promise the Pod has stopped.
+Set `Options.WaitForTermination` to make `Close()` and `DeleteSandbox()` return
+only after the claim is gone. Foreground deletion holds the claim only for
+dependents the garbage collector has already seen, so this does not promise the
+Pod has stopped.
 
 ## Suspend and Resume
 

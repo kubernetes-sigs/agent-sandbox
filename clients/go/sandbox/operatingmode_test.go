@@ -459,7 +459,7 @@ func TestClient_GetSandbox_Suspended_AdoptsRacingSuspendedHandle(t *testing.T) {
 	cr := newOperatingModeCR("sbx-1", sandboxv1beta1.SandboxOperatingModeSuspended, suspendedCond(seedGeneration))
 	c, extCS := newGetSandboxTestClient(t, cr)
 	key := Key{Namespace: "default", ClaimName: "claim-1"}
-	tracked := &Sandbox{log: logr.Discard(), connector: &connector{}, suspended: true}
+	tracked := &Sandbox{log: logr.Discard(), connector: &connector{}, suspended: true, claimUID: testClaimUID("claim-1")}
 
 	// The second claim get comes from resolveSandboxName, after GetSandbox
 	// checked the registry and before it registers its own handle.
@@ -870,12 +870,15 @@ func TestClient_KeepsSuspendedHandles(t *testing.T) {
 	// Client must not treat it as stale: evicting it makes GetSandbox try to
 	// re-Open a sandbox whose pod is gone, and pruning it makes DeleteAll
 	// miss the claim.
-	c, _ := newTestClient(t)
+	c, _ := newTestClient(t, &extv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "suspended-claim", Namespace: "default", UID: testClaimUID("suspended-claim")},
+	})
 	key := Key{Namespace: "default", ClaimName: "suspended-claim"}
 
 	sb := &Sandbox{log: logr.Discard(), opts: c.opts}
 	sb.connector = &connector{}
 	sb.claimName = key.ClaimName
+	sb.claimUID = testClaimUID(key.ClaimName)
 	sb.sandboxName = "sbx-1"
 	sb.setSuspendedLocally(true)
 	c.mu.Lock()

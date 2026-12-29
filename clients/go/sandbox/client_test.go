@@ -186,6 +186,7 @@ func trackConnectedHandle(c *Client, claimName string) *Sandbox {
 	}
 	sb.connector.baseURL = "http://fake"
 	sb.claimName = claimName
+	sb.claimUID = testClaimUID(claimName)
 	sb.sandboxName = "sb-" + claimName
 	c.mu.Lock()
 	c.registry[Key{Namespace: "default", ClaimName: claimName}] = sb
@@ -349,9 +350,7 @@ func TestClient_GetSandboxFailedReattach(t *testing.T) {
 			c, extensionsCS := newTestClient(t)
 			deletes := recordClaimDeletes(extensionsCS)
 			extensionsCS.PrependReactor("get", "sandboxclaims", tc.getClaim)
-			sb := trackConnectedHandle(c, "dead-claim")
-			sb.claimUID = testClaimUID("dead-claim")
-			sb.connector.SetLastError(ErrPortForwardDied)
+			trackConnectedHandle(c, "dead-claim")
 
 			if _, err := c.GetSandbox(context.Background(), "dead-claim", "default"); err == nil {
 				t.Fatal("GetSandbox succeeded, want an error")
@@ -603,12 +602,109 @@ func TestClient_DeleteSandboxSkipsHandleThatMovedOn(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("DeleteSandbox: %v", err)
 	}
-	if got := deletes(); len(got) != 0 {
-		t.Fatalf("DeleteSandbox(claim-a) sent deletes %+v, want none", got)
+	if got := deletes(); len(got) != 1 || got[0].name != "claim-a" {
+		t.Errorf("DeleteSandbox(claim-a) sent deletes %+v, want one for claim-a", got)
 	}
 	if !sb.IsReady() {
 		t.Error("DeleteSandbox(claim-a) closed the handle that holds claim-c")
 	}
+}
+
+// enforceDeletePreconditions makes claim deletes fail with a conflict when
+// their UID precondition does not match, as kube-apiserver does. The fake
+// tracker ignores preconditions.
+func enforceDeletePreconditions(cs *fakeextensions.Clientset) {
+	cs.PrependReactor("delete", "sandboxclaims", func(action ktesting.Action) (bool, runtime.Object, error) {
+		da := action.(ktesting.DeleteAction)
+		pre := da.GetDeleteOptions().Preconditions
+		if pre == nil || pre.UID == nil {
+			return false, nil, nil
+		}
+		obj, err := cs.Tracker().Get(claimGVR, da.GetNamespace(), da.GetName())
+		if err != nil {
+			return false, nil, nil
+		}
+		if uid := obj.(*extv1beta1.SandboxClaim).UID; uid != *pre.UID {
+			return true, nil, k8serrors.NewConflict(claimGVR.GroupResource(), da.GetName(), fmt.Errorf("the UID in the precondition (%s) does not match the UID in record (%s)", *pre.UID, uid))
+		}
+		return false, nil, nil
+	})
+}
+
+// replaceClaim deletes the claim name and creates another claim with that
+// name, as kubectl or another client would.
+func replaceClaim(t *testing.T, cs *fakeextensions.Clientset, name string) types.UID {
+	t.Helper()
+	_ = cs.Tracker().Delete(claimGVR, "default", name)
+	uid := types.UID("replacement-" + name)
+	if err := cs.Tracker().Add(&extv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: uid},
+		Spec:       extv1beta1.SandboxClaimSpec{WarmPoolRef: extv1beta1.SandboxWarmPoolRef{Name: "test-warmpool"}},
+		Status:     extv1beta1.SandboxClaimStatus{SandboxStatus: extv1beta1.SandboxStatus{Name: name}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return uid
+}
+
+// A handle deletes only the claim it holds, so Close leaves a same-name
+// replacement alone. DeleteSandbox takes a name, so it deletes the
+// replacement, also with WaitForTermination.
+func TestClient_ReplacedClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		wait        bool
+		cleanup     func(*Client, *Sandbox) error
+		wantDeleted bool
+	}{
+		{"Close", false, func(_ *Client, sb *Sandbox) error { return sb.Close(context.Background()) }, false},
+		{"DeleteSandboxWaitForTermination", true, func(c *Client, _ *Sandbox) error { return c.DeleteSandbox(context.Background(), "job", "default") }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, extensionsCS := newTestClient(t)
+			c.opts.WaitForTermination = tc.wait
+			enforceDeletePreconditions(extensionsCS)
+			sb := trackConnectedHandle(c, "job")
+			replaceClaim(t, extensionsCS, "job")
+
+			if err := tc.cleanup(c, sb); err != nil {
+				t.Fatalf("cleanup: %v", err)
+			}
+
+			_, err := extensionsCS.Tracker().Get(claimGVR, "default", "job")
+			if deleted := k8serrors.IsNotFound(err); deleted != tc.wantDeleted {
+				t.Errorf("replacement deleted = %v, want %v", deleted, tc.wantDeleted)
+			}
+			if n := len(c.registry); n != 0 {
+				t.Errorf("registry has %d handles, want the stale handle dropped", n)
+			}
+		})
+	}
+}
+
+// A tracked handle whose claim was replaced must not stand in for the
+// replacement, however ready its transport looks.
+func TestClient_StaleHandleDoesNotShadowReplacement(t *testing.T) {
+	c, extensionsCS := newTestClient(t)
+	agentsCS := fakeagents.NewClientset()
+	c.k8s.AgentsClient = agentsCS.AgentsV1beta1()
+	setupWatchWithReactor(agentsCS, extensionsCS, readySandbox("job"))
+	agentsCS.PrependReactor("get", "sandboxes", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, readySandbox("job"), nil
+	})
+	enforceDeletePreconditions(extensionsCS)
+	stale := trackConnectedHandle(c, "job")
+	uid := replaceClaim(t, extensionsCS, "job")
+
+	sb, err := c.CreateSandbox(context.Background(), "test-warmpool", "default", WithClaimName("job"), WithAdoptExisting())
+	if err != nil {
+		t.Fatalf("CreateSandbox: %v", err)
+	}
+	if sb == stale || sb.heldClaimUID() != uid {
+		t.Fatalf("CreateSandbox returned a handle holding %q, want the replacement %q", sb.heldClaimUID(), uid)
+	}
+	c.DeleteAll(context.Background())
+	requireClaimGone(t, extensionsCS, "job")
 }
 
 func TestClient_ListAllSandboxes(t *testing.T) {
@@ -1143,17 +1239,10 @@ func TestSandbox_Open_Reconnect_ReplacedClaim_ForgetsClaim(t *testing.T) {
 }
 
 func TestClient_GetSandbox_ReturnsCached(t *testing.T) {
-	c, _ := newTestClient(t)
-
-	// Inject a connected handle.
-	key := Key{Namespace: "default", ClaimName: "cached-claim"}
-	sb := &Sandbox{log: logr.Discard()}
-	sb.connector = &connector{}
-	sb.connector.baseURL = "http://fake"
-
-	c.mu.Lock()
-	c.registry[key] = sb
-	c.mu.Unlock()
+	c, _ := newTestClient(t, &extv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: "cached-claim", Namespace: "default", UID: testClaimUID("cached-claim")},
+	})
+	sb := trackConnectedHandle(c, "cached-claim")
 
 	got, err := c.GetSandbox(context.Background(), "cached-claim", "default")
 	if err != nil {
@@ -1227,7 +1316,7 @@ func TestClient_DeleteSandbox_RetryResumesFailedClose(t *testing.T) {
 		return true, nil, nil
 	})
 	deletes := recordClaimDeletes(extensionsCS)
-	trackConnectedHandle(c, claimName).claimUID = testClaimUID(claimName)
+	trackConnectedHandle(c, claimName)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
@@ -1243,6 +1332,68 @@ func TestClient_DeleteSandbox_RetryResumesFailedClose(t *testing.T) {
 		t.Fatalf("claim deletes = %d, want 2", got)
 	}
 	requireForegroundDeletes(t, deletes())
+}
+
+// With WaitForTermination, DeleteSandbox also waits for a claim it deletes by
+// name, such as one the Client doesn't track.
+func TestClient_DeleteSandbox_WaitsForClaimDeletedByName(t *testing.T) {
+	deleting := metav1.Now()
+	c, extensionsCS := newTestClient(t, &extv1beta1.SandboxClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "job", Namespace: "default", UID: testClaimUID("job"),
+			DeletionTimestamp: &deleting, Finalizers: []string{metav1.FinalizerDeleteDependents},
+		},
+	})
+	c.opts.WaitForTermination = true
+	extensionsCS.PrependReactor("delete", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, nil
+	})
+	deletes := recordClaimDeletes(extensionsCS)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := c.DeleteSandbox(ctx, "job", "default"); !errors.Is(err, ErrTimeout) {
+		t.Fatalf("DeleteSandbox: got %v, want ErrTimeout while the claim is still there", err)
+	}
+	all := deletes()
+	if len(all) != 1 || all[0].opts.PropagationPolicy == nil || *all[0].opts.PropagationPolicy != metav1.DeletePropagationForeground {
+		t.Errorf("deletes = %+v, want one foreground delete", all)
+	}
+}
+
+// A handle that reopens on another claim while GetSandbox reads the claim
+// keeps its registry entry and isn't served for the claim that was read.
+func TestClient_GetSandboxRechecksHandleAfterClaimRead(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		read func() (runtime.Object, error)
+	}{
+		{"ClaimGone", func() (runtime.Object, error) {
+			return nil, k8serrors.NewNotFound(claimGVR.GroupResource(), "job")
+		}},
+		{"StaleClaim", func() (runtime.Object, error) {
+			return &extv1beta1.SandboxClaim{ObjectMeta: metav1.ObjectMeta{Name: "job", Namespace: "default", UID: testClaimUID("job")}}, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, extensionsCS := newTestClient(t)
+			sb := trackConnectedHandle(c, "job")
+			extensionsCS.PrependReactor("get", "sandboxclaims", func(ktesting.Action) (bool, runtime.Object, error) {
+				sb.mu.Lock()
+				sb.claimUID = "reopened"
+				sb.mu.Unlock()
+				obj, err := tc.read()
+				return true, obj, err
+			})
+
+			if got, _ := c.GetSandbox(context.Background(), "job", "default"); got == sb {
+				t.Error("GetSandbox served the handle that reopened on another claim")
+			}
+			if c.registry[Key{Namespace: "default", ClaimName: "job"}] != sb {
+				t.Error("GetSandbox stopped tracking the handle that reopened on another claim")
+			}
+		})
+	}
 }
 
 // TestClient_CreateSandbox_RedundantHandleKeepsSharedClaim guards the registry

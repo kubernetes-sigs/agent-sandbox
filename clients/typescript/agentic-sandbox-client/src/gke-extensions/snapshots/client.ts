@@ -155,9 +155,14 @@ export class PodSnapshotSandboxClient {
   }
 
   /** Deletes all tracked claims, then cleans up the closed handles' triggers. */
-  async deleteAll(): Promise<void> {
+  deleteAll(): Promise<void> {
+    return this.releaseAll(() => this.core.deleteAll());
+  }
+
+  /** Runs the core cleanup, then cleans up the triggers of closed handles. */
+  private async releaseAll(releaseCore: () => Promise<void>): Promise<void> {
     const covered = [...this.engines.entries()];
-    await this.core.deleteAll();
+    await releaseCore();
     const closed: SnapshotEngine[] = [];
     for (const [key, cached] of covered) {
       // Evict only handles the core actually closed; failed closes keep
@@ -203,8 +208,12 @@ export class PodSnapshotSandboxClient {
     };
   }
 
+  /**
+   * Like {@link deleteAll}, but leaves caller-named claims in the cluster, as
+   * disposing the core client does. Their triggers are still cleaned up.
+   */
   async [Symbol.asyncDispose](): Promise<void> {
-    await this.deleteAll();
+    await this.releaseAll(() => this.core[Symbol.asyncDispose]());
   }
 
   /**

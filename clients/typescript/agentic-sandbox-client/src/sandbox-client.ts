@@ -14,6 +14,7 @@
 
 import * as crypto from "node:crypto";
 import * as k8s from "@kubernetes/client-node";
+import { validateTimeoutMs } from "./commands.js";
 import { resolveInClusterHost, selectPodIP } from "./connection.js";
 import {
   CLAIM_API_GROUP,
@@ -385,6 +386,7 @@ type WatchPassResult<V> =
 /** What a Ready Sandbox object tells us about how to reach it. */
 interface ReadySandbox {
   sandboxName: string;
+  sandboxUid?: string;
   podName: string;
   /** True when podName came from the pod-name annotation. */
   podNameFromAnnotation: boolean;
@@ -420,6 +422,7 @@ function readSandbox(
   const podIPs = Array.isArray(status.podIPs) ? status.podIPs : [];
   return {
     sandboxName,
+    sandboxUid: typeof metadata.uid === "string" ? metadata.uid : undefined,
     podName: podNameAnnotation || sandboxName,
     podNameFromAnnotation: Boolean(podNameAnnotation),
     podIP: selectPodIP(podIPs),
@@ -460,6 +463,8 @@ export function loadDefaultKubeConfig(): k8s.KubeConfig {
 export class SandboxClient {
   private readonly defaultNamespace: string;
   private readonly defaultSandboxReadyTimeout: number;
+  private readonly waitForTermination: boolean;
+  private readonly terminationTimeoutMs?: number;
   private readonly enableTracing: boolean;
   private readonly traceServiceName: string;
   private readonly logger: Logger;
@@ -472,6 +477,12 @@ export class SandboxClient {
   protected readonly kubeConfig: k8s.KubeConfig;
   protected readonly customObjectsApi: k8s.CustomObjectsApi;
 
+  /**
+   * Handles by `namespace/claimName`. A handle leaves the registry only once
+   * its claim is deleted, gone or replaced, or when auto-cleanup releases a
+   * caller-named claim. A handle whose close() failed therefore stays here, and
+   * a later deleteSandbox() or deleteAll() retries it.
+   */
   private readonly registry: Map<string, Sandbox> = new Map();
 
   /**
@@ -503,6 +514,19 @@ export class SandboxClient {
    */
   private readonly namedClaims: Set<string> = new Set();
 
+  /**
+   * Registry keys of claims that a failed createSandbox() could not roll back.
+   * They have no handle, so deleteAll() and auto-cleanup delete them by name.
+   */
+  private readonly orphanedClaims: Set<string> = new Set();
+
+  /**
+   * Handles and orphaned claims that auto-cleanup has already tried to delete.
+   * Node emits "beforeExit" again after each asynchronous cleanup, so retrying
+   * a failed delete there would keep the process from exiting.
+   */
+  private readonly exitAttempts: Set<Sandbox | string> = new Set();
+
   constructor(options: SandboxClientOptions = {}) {
     validateSandboxReadyTimeout(options.sandboxReadyTimeout);
     if (options.namespace !== undefined && options.namespace.length === 0) {
@@ -525,6 +549,11 @@ export class SandboxClient {
     this.traceServiceName = options.traceServiceName ?? "sandbox-client";
     this.logger = resolveLogger(options.logger, options.quiet);
     this.sandboxdOptions = normalizeSandboxdOptions(options.sandboxd);
+    this.waitForTermination = options.waitForTermination ?? false;
+    if (options.terminationTimeoutMs !== undefined) {
+      validateTimeoutMs("terminationTimeoutMs", options.terminationTimeoutMs);
+    }
+    this.terminationTimeoutMs = options.terminationTimeoutMs;
 
     this.kubeConfig = options.kubeConfig ?? loadDefaultKubeConfig();
     this.customObjectsApi = this.kubeConfig.makeApiClient(k8s.CustomObjectsApi);
@@ -615,6 +644,8 @@ export class SandboxClient {
     });
     this.attaching.set(key, provision);
     this.provisioning.add(key);
+    // This call decides what happens to the name from here on.
+    this.orphanedClaims.delete(key);
     return provision;
   }
 
@@ -638,13 +669,13 @@ export class SandboxClient {
       await this.beginSandboxTracing();
 
     let ready: ReadySandbox;
+    let expectedUid: string | undefined;
     const named = opts?.claimName !== undefined;
     let swept = false;
 
     try {
       const traceContextStr =
         sandboxTracingManager?.getTraceContextJson() ?? "";
-      let expectedUid: string | undefined;
       try {
         const created = await this.createClaim(
           claimName,
@@ -716,6 +747,7 @@ export class SandboxClient {
         // never reached the apiserver. Nothing to roll back, and nothing worth
         // reporting.
         if (!isK8s404(cleanupErr)) {
+          this.orphanedClaims.add(`${ns}/${claimName}`);
           this.logger.error(
             `Failed to delete orphaned SandboxClaim '${claimName}': ${cleanupErr}`,
           );
@@ -731,13 +763,19 @@ export class SandboxClient {
       ready,
       sandboxTracingManager,
       await this.ensureMetrics(),
+      expectedUid,
     );
 
     // A repeated create of a named claim finds its handle already registered.
-    // Keep it, so its connections survive, unless the claim now has a new Sandbox.
+    // Keep its connections only while the Claim and Sandbox still match.
     const key = `${ns}/${claimName}`;
     const prior = this.registry.get(key);
-    if (prior?.isActive && prior.sandboxName === ready.sandboxName) {
+    if (
+      prior?.isActive &&
+      prior.sandboxName === ready.sandboxName &&
+      prior.matchesClaimUid(expectedUid) &&
+      prior.matchesSandboxUid(ready.sandboxUid)
+    ) {
       sandboxTracingManager?.endLifecycleSpan();
       return prior;
     }
@@ -756,6 +794,8 @@ export class SandboxClient {
    * unless an in-cluster mode attached it before the Sandbox had an address.
    * Port-forward and router-port-forward keep a handle with no pod IP.
    * A concurrent call for the same claim joins the attach already in flight.
+   * If the re-attach fails, the client keeps tracking the previous handle, so
+   * deleteAll() still deletes its claim, unless the claim is gone or replaced.
    */
   async getSandbox(
     claimName: string,
@@ -803,25 +843,30 @@ export class SandboxClient {
   ): Promise<Sandbox> {
     const existing = this.registry.get(key);
     if (existing?.isActive) {
-      // Verify the claim still exists and check if the sandbox name has changed.
-      let claimObj: unknown;
+      // Verify that the name still refers to the same Claim and Sandbox.
+      let claimObj:
+        | {
+            metadata?: { uid?: string };
+            status?: { sandbox?: { name?: string } };
+          }
+        | undefined;
       try {
-        claimObj = await this.customObjectsApi.getNamespacedCustomObject({
+        claimObj = (await this.customObjectsApi.getNamespacedCustomObject({
           group: CLAIM_API_GROUP,
           version: CLAIM_API_VERSION,
           namespace: ns,
           plural: CLAIM_PLURAL_NAME,
           name: claimName,
-        });
+        })) as typeof claimObj;
       } catch (err) {
-        // Only a confirmed 404 proves the handle is stale, so only then is it
-        // closed and evicted. Any other error (network, auth, 5xx) says nothing
+        // Only a confirmed 404 proves the claim is gone, so only then is the
+        // handle closed and evicted. Any other error (network, auth, 5xx) says nothing
         // about whether the sandbox still exists: closing on those would make a
         // live handle the caller is using permanently inactive because of a
         // transient blip, so leave it registered and let the caller retry.
         if (isK8s404(err)) {
           await existing.closeLocal().catch(() => {});
-          this.registry.delete(key);
+          this.untrack(key, existing);
           throw new SandboxNotFoundError(
             `SandboxClaim '${claimName}' not found in namespace '${ns}'.`,
             { cause: err },
@@ -833,34 +878,36 @@ export class SandboxClient {
         );
       }
 
-      // Detect sandboxRef name change since the handle was cached.
-      const claimStatus =
-        ((claimObj as Record<string, unknown>)?.status as Record<
-          string,
-          unknown
-        >) ?? {};
-      const sandboxStatus =
-        (claimStatus.sandbox as Record<string, unknown>) ?? {};
-      const currentSandboxName = sandboxStatus.name as string | undefined;
+      const currentSandboxName = claimObj?.status?.sandbox?.name;
 
-      if (!currentSandboxName || currentSandboxName === existing.sandboxName) {
+      if (!existing.matchesClaimUid(claimObj?.metadata?.uid)) {
+        this.logger.info(
+          `SandboxClaim '${claimName}' was replaced; re-attaching.`,
+        );
+      } else if (
+        !currentSandboxName ||
+        currentSandboxName === existing.sandboxName
+      ) {
         // Name unchanged (or not yet set) — additionally verify that the
         // underlying Sandbox object still exists. The claim and the sandbox
         // can drift if the Sandbox CR is externally deleted while the claim
         // status has not yet been reconciled.
+        let sandboxUid: string | undefined;
         try {
-          await this.customObjectsApi.getNamespacedCustomObject({
-            group: SANDBOX_API_GROUP,
-            version: SANDBOX_API_VERSION,
-            namespace: ns,
-            plural: SANDBOX_PLURAL_NAME,
-            name: existing.sandboxName,
-          });
+          const sandbox =
+            (await this.customObjectsApi.getNamespacedCustomObject({
+              group: SANDBOX_API_GROUP,
+              version: SANDBOX_API_VERSION,
+              namespace: ns,
+              plural: SANDBOX_PLURAL_NAME,
+              name: existing.sandboxName,
+            })) as { metadata?: { uid?: string } } | undefined;
+          sandboxUid = sandbox?.metadata?.uid;
         } catch (err) {
-          // As above: evict only on a confirmed 404, keep the handle otherwise.
+          // As above: close only on a confirmed 404. The claim still exists,
+          // so the closed handle stays tracked for deleteAll().
           if (isK8s404(err)) {
             await existing.closeLocal().catch(() => {});
-            this.registry.delete(key);
             throw new SandboxNotFoundError(
               `Underlying Sandbox '${existing.sandboxName}' for claim '${claimName}' ` +
                 `not found in namespace '${ns}'.`,
@@ -873,42 +920,43 @@ export class SandboxClient {
             { cause: err },
           );
         }
-        if (this.hasConnectionAddress(existing)) {
+        if (!existing.matchesSandboxUid(sandboxUid)) {
+          this.logger.info(
+            `Sandbox '${existing.sandboxName}' was replaced; re-attaching.`,
+          );
+        } else if (this.hasConnectionAddress(existing)) {
           return existing;
+        } else {
+          // A handle attached before its address was ready needs a new connection target.
+          this.logger.info(
+            `Sandbox '${existing.sandboxName}' handle has no in-cluster address; re-attaching.`,
+          );
         }
-        // Attached with waitForReady: false before the Sandbox had an address.
-        // A handle's connection target is fixed when it is built, so replace it.
-        this.logger.info(
-          `Sandbox '${existing.sandboxName}' handle has no in-cluster address; re-attaching.`,
-        );
       } else {
-        // The sandbox name has changed; evict and fall through to re-attach below.
+        // The sandbox name has changed; close and fall through to re-attach below.
         this.logger.info(
           `SandboxClaim '${claimName}' sandboxRef changed ` +
             `from '${existing.sandboxName}' to '${currentSandboxName}'; re-attaching.`,
         );
       }
       await existing.closeLocal().catch(() => {});
-      this.registry.delete(key);
     }
 
-    // Evict stale handle
-    if (existing) {
-      this.registry.delete(key);
-    }
-
-    // Verify the claim exists in Kubernetes
+    // Verify the claim exists in Kubernetes and pin the handle to its UID.
+    let claimUid: string | undefined;
     try {
-      await this.customObjectsApi.getNamespacedCustomObject({
+      const claim = (await this.customObjectsApi.getNamespacedCustomObject({
         group: CLAIM_API_GROUP,
         version: CLAIM_API_VERSION,
         namespace: ns,
         plural: CLAIM_PLURAL_NAME,
         name: claimName,
-      });
+      })) as { metadata?: { uid?: string } };
+      claimUid = claim?.metadata?.uid;
     } catch (err) {
       // Distinguish 404 (not found) from other K8s errors.
       if (isK8s404(err)) {
+        if (existing) this.untrack(key, existing);
         throw new SandboxNotFoundError(
           `SandboxClaim '${claimName}' not found in namespace '${ns}'.`,
           { cause: err },
@@ -918,6 +966,12 @@ export class SandboxClient {
         `Failed to verify SandboxClaim '${claimName}' in namespace '${ns}'.`,
         { cause: err },
       );
+    }
+
+    // The previous handle does not own a replacement claim, so deleteAll() must
+    // not delete the replacement through it if the attach below fails.
+    if (existing && !existing.matchesClaimUid(claimUid)) {
+      this.untrack(key, existing);
     }
 
     const { sandboxTracingManager, sandboxTracer } =
@@ -936,6 +990,7 @@ export class SandboxClient {
           ? opts.resolveTimeout * 1000
           : undefined,
         opts?.waitForReady ?? true,
+        claimUid,
       );
     } catch (err) {
       sandboxTracingManager?.endLifecycleSpan();
@@ -949,6 +1004,7 @@ export class SandboxClient {
         ready,
         sandboxTracingManager,
         await this.ensureMetrics(),
+        claimUid,
       ),
     );
 
@@ -1024,17 +1080,22 @@ export class SandboxClient {
     );
   }
 
+  /** Stops tracking `sandbox`, unless another handle has taken its key. */
+  private untrack(key: string, sandbox: Sandbox): void {
+    if (this.registry.get(key) === sandbox) {
+      this.registry.delete(key);
+    }
+  }
+
   /**
-   * Returns keys of sandboxes currently tracked and still active.
-   * Prunes inactive handles from the registry.
+   * Returns the keys of tracked sandboxes whose handle is still active. The
+   * client keeps tracking a closed handle until its claim is deleted, but does
+   * not list it.
    */
   listActiveSandboxes(): Array<{ namespace: string; claimName: string }> {
     const active: Array<{ namespace: string; claimName: string }> = [];
     for (const [key, sandbox] of this.registry) {
-      if (!sandbox.isActive) {
-        this.registry.delete(key);
-        continue;
-      }
+      if (!sandbox.isActive) continue;
       const slashIdx = key.indexOf("/");
       active.push({
         namespace: key.slice(0, slashIdx),
@@ -1116,6 +1177,8 @@ export class SandboxClient {
 
   /**
    * Closes the sandbox handle (if tracked) and deletes the Kubernetes resources.
+   * If closing a tracked handle fails, the client keeps tracking it, so calling
+   * deleteSandbox() or deleteAll() again resumes the close.
    */
   async deleteSandbox(claimName: string, namespace?: string): Promise<void> {
     // An empty or "." name would DELETE the collection URL and remove every
@@ -1127,7 +1190,6 @@ export class SandboxClient {
     const key = `${ns}/${claimName}`;
 
     const sandbox = this.registry.get(key);
-    this.registry.delete(key);
     this.namedClaims.delete(key);
 
     if (sandbox) {
@@ -1152,24 +1214,30 @@ export class SandboxClient {
 
   /**
    * Closes and deletes all tracked sandboxes, including the ones still being
-   * created and caller-named ones. Best-effort.
+   * created and caller-named ones. Best-effort: a failed delete is logged, and
+   * the client keeps tracking that claim so a later deleteAll() retries it.
    */
   async deleteAll(): Promise<void> {
     await this.sweep(false);
   }
 
   /**
-   * What auto-cleanup runs: like {@link deleteAll}, but a caller-named claim is
-   * only released locally and stays in the cluster.
+   * What auto-cleanup and `await using` run: like {@link deleteAll}, but a
+   * caller-named claim is only released locally and stays in the cluster.
    */
   private async releaseOnExit(): Promise<void> {
     await this.sweep(true);
   }
 
-  private async sweep(keepNamed: boolean): Promise<void> {
+  /** `skip` lists the handles and orphaned claims to leave alone. */
+  private async sweep(
+    keepNamed: boolean,
+    skip?: ReadonlySet<Sandbox | string>,
+  ): Promise<void> {
     const isKept = (key: string) => keepNamed && this.namedClaims.has(key);
-    const snapshot = new Map(this.registry);
-    this.registry.clear();
+    const handles = [...this.registry]
+      .filter(([, sandbox]) => !skip?.has(sandbox))
+      .map(([key, sandbox]) => ({ key, sandbox, keep: isKept(key) }));
 
     // Sweep in-flight createSandbox() calls too: their claim is not in the
     // registry yet, so closing handles alone would leave a Sandbox running
@@ -1184,18 +1252,32 @@ export class SandboxClient {
     for (const { key } of pending) {
       this.cancelledProvisions.add(key);
     }
+    const orphaned = [...this.orphanedClaims].filter((key) => !skip?.has(key));
 
-    const results = await Promise.allSettled([
-      ...[...snapshot].map(([key, sandbox]) =>
-        isKept(key) ? sandbox.closeLocal() : sandbox.close(),
-      ),
-      ...pending.map(({ key }) => this.deleteProvisioningClaim(key)),
-    ]);
-    for (const key of [...snapshot.keys(), ...pending.map((p) => p.key)]) {
-      if (!isKept(key)) {
+    for (const { key, sandbox, keep } of handles) {
+      // A released claim is the caller's, so a later deleteAll() keeps it.
+      if (keep) this.untrack(key, sandbox);
+    }
+    if (!keepNamed) {
+      for (const { key } of [...handles, ...pending]) {
         this.namedClaims.delete(key);
       }
     }
+
+    const deletedPending = new Set<string>();
+    const results = await Promise.allSettled([
+      ...handles.map(({ sandbox, keep }) =>
+        keep ? sandbox.closeLocal() : sandbox.close(),
+      ),
+      ...pending.map(async ({ key }) => {
+        await this.deleteClaimByKey(key);
+        deletedPending.add(key);
+      }),
+      ...orphaned.map(async (key) => {
+        await this.deleteClaimByKey(key);
+        this.orphanedClaims.delete(key);
+      }),
+    ]);
 
     for (const result of results) {
       if (result.status === "rejected") {
@@ -1205,14 +1287,14 @@ export class SandboxClient {
 
     // Wait for the swept creates to unwind so callers (and the signal handler)
     // do not return while a handle is still being built. A create that resolves
-    // anyway raced the sweep: its claim is gone, so drop the handle it
-    // registered and end its lifecycle span locally.
+    // anyway raced the sweep, so end its lifecycle span locally, and drop the
+    // handle it registered if its claim is gone.
     await raceWithTimeout(
       Promise.allSettled(
         pending.map(async ({ key, inFlight }) => {
           const sandbox = await inFlight;
           if (sandbox) {
-            this.registry.delete(key);
+            if (deletedPending.has(key)) this.untrack(key, sandbox);
             await sandbox.closeLocal();
           }
         }),
@@ -1223,10 +1305,10 @@ export class SandboxClient {
   }
 
   /**
-   * Deletes the SandboxClaim of an in-flight createSandbox() directly: no
-   * handle exists yet, so there is nothing to close.
+   * Deletes the SandboxClaim of an in-flight or failed createSandbox()
+   * directly: there is no handle to close.
    */
-  private async deleteProvisioningClaim(key: string): Promise<void> {
+  private async deleteClaimByKey(key: string): Promise<void> {
     const slashIdx = key.indexOf("/");
     const namespace = key.slice(0, slashIdx);
     const name = key.slice(slashIdx + 1);
@@ -1376,7 +1458,9 @@ export class SandboxClient {
     // participant phase belong to a subsequent pass, not this one.
     const clients = [...SandboxClient.autoCleanupClients];
     await SandboxClient.runShutdownParticipants();
-    await Promise.allSettled(clients.map((client) => client.releaseOnExit()));
+    await Promise.allSettled(
+      clients.map((client) => client.releaseBeforeExit()),
+    );
   }
 
   /**
@@ -1401,8 +1485,21 @@ export class SandboxClient {
     };
   }
 
+  /** Runs {@link releaseOnExit}, trying each claim once per process exit. */
+  private async releaseBeforeExit(): Promise<void> {
+    const skip = new Set(this.exitAttempts);
+    for (const item of [...this.registry.values(), ...this.orphanedClaims]) {
+      this.exitAttempts.add(item);
+    }
+    await this.sweep(true, skip);
+  }
+
+  /**
+   * Deletes what the client tracks, like {@link deleteAll}, but only closes the
+   * handles of caller-named claims and leaves those claims in the cluster.
+   */
   async [Symbol.asyncDispose](): Promise<void> {
-    await this.deleteAll();
+    await this.releaseOnExit();
   }
 
   // -------------------------------------------------------------------------
@@ -1458,10 +1555,16 @@ export class SandboxClient {
     ready: ReadySandbox,
     tracingManager: TracerManager | null,
     metricsManager: MetricsManager,
+    claimUid?: string,
   ): SandboxInit {
+    const key = `${namespace}/${claimName}`;
     return {
       claimName,
+      claimUid,
       sandboxName: ready.sandboxName,
+      sandboxUid: ready.sandboxUid,
+      waitForTermination: this.waitForTermination,
+      terminationTimeoutMs: this.terminationTimeoutMs,
       podName: ready.podName,
       podIP: ready.podIP,
       serviceFQDN: ready.serviceFQDN,
@@ -1473,6 +1576,8 @@ export class SandboxClient {
       traceServiceName: this.traceServiceName,
       metricsManager,
       logger: this.logger,
+      isCallerNamed: () => this.namedClaims.has(key),
+      onClaimDeleted: (sandbox) => this.untrack(key, sandbox),
     };
   }
 

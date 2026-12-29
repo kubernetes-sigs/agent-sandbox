@@ -900,9 +900,14 @@ describe("SandboxWithSnapshotSupport.close", () => {
 
   it("forwards every public core member (compile-time guard)", () => {
     // Fails typecheck when the core Sandbox gains a public member the
-    // wrapper does not forward.
+    // wrapper does not forward. The excluded members are @internal checks that
+    // only the core client calls.
+    type Internal = "matchesClaimUid" | "matchesSandboxUid";
     type NoMissing =
-      Exclude<keyof Sandbox, keyof SandboxWithSnapshotSupport> extends never
+      Exclude<
+        keyof Sandbox,
+        keyof SandboxWithSnapshotSupport | Internal
+      > extends never
         ? true
         : false;
     const guard: NoMissing = true;

@@ -199,7 +199,9 @@ class K8sAgentSandbox(BaseSandbox):
         establish the command's exit status.
         """
 
-        inner_shell_command = f"cd {shlex.quote(self._root_dir)} && {command}"
+        # With "cd dir && command", an "&" in the command would also put the cd in
+        # the background and leave the rest running in the wrong directory.
+        inner_shell_command = f"cd {shlex.quote(self._root_dir)} || exit; {command}"
         wrapped = f"sh -c {shlex.quote(inner_shell_command)}"
 
         effective_timeout = timeout or self._default_timeout_seconds

@@ -104,4 +104,5 @@ At every `step()`, the environment returns an `info` dictionary containing rich 
 - `stderr` (str): Full standard error.
 - `elapsed_ms` (int): Command execution time in milliseconds.
 - `step` (int): The current step index in the episode.
+- `timed_out` (bool): `True` if the sandbox stopped the command for exceeding `step_timeout_seconds`. `exit_code` is then 124.
 - `env_error` (bool): `True` if the integration lost connection or the sandbox errored unexpectedly out-of-band.

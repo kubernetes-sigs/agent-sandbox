@@ -54,7 +54,7 @@ class RLEnvironmentWorker:
         """
         # 1. Apply the Agent's action to the environment
         self.sandbox.files.write("agent_action.py", action_code)
-        result = self.sandbox.commands.run("python agent_action.py", timeout=5)
+        result = self.sandbox.commands.run("python agent_action.py", timeout=5, command_timeout=5)
         
         # 2. Formulate the Observation
         observation = {

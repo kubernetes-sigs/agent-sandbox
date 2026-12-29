@@ -139,15 +139,21 @@ class SandboxEnv(gym.Env):
         t0 = time.monotonic()
 
         try:
-            result     = self._sandbox.commands.run(action, timeout=self._step_timeout_seconds)
+            result     = self._sandbox.commands.run(
+                action,
+                timeout=self._step_timeout_seconds,
+                command_timeout=self._step_timeout_seconds,
+            )
             stdout     = result.stdout or ""
             stderr     = result.stderr or ""
             exit_code  = result.exit_code
+            timed_out  = result.timed_out
             env_error  = False
         except Exception as exc:
             stdout     = ""
             stderr     = str(exc)
             exit_code  = -1
+            timed_out  = False
             env_error  = True
             logger.warning("Failed to run action in sandbox (%s). Exception: %s", getattr(self._sandbox, "claim_name", "unknown"), exc)
 
@@ -163,6 +169,7 @@ class SandboxEnv(gym.Env):
 
         info = {
             "exit_code":  exit_code,
+            "timed_out":  timed_out,
             "stdout":     stdout,
             "stderr":     stderr,
             "elapsed_ms": elapsed_ms,

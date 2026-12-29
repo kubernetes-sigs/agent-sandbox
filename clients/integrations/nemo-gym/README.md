@@ -113,9 +113,10 @@ Implementation notes:
   through a relative temp name and copying via exec — this assumes the file-API root and
   the exec working directory are the same directory, which holds for the reference
   runtime image (both come from its `SANDBOX_BASE_DIR`, default `/app`).
-- An exec that exceeds its timeout abandons the HTTP request, but the process may keep
-  running inside the pod (the runtime API has no server-side kill); the result carries
-  `error_type="timeout"` and return code 125.
+- The runtime stops a command that exceeds its timeout. The result carries
+  `error_type="timeout"`, return code 125, and the output the runtime kept. A runtime too
+  old to enforce the limit may leave the process running in the pod, and the client waits the
+  timeout plus 10 seconds before it gives up.
 
 ## Development
 

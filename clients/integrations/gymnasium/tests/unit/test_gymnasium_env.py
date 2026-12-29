@@ -47,6 +47,7 @@ def mock_sandbox():
     result.stdout = "test output"
     result.stderr = ""
     result.exit_code = 0
+    result.timed_out = False
 
     sandbox.commands.run.return_value = result
     return sandbox
@@ -125,7 +126,9 @@ def test_env_step(mock_client, mock_sandbox):
 
     obs, reward, terminated, truncated, info = env.step("echo hello")
 
-    mock_sandbox.commands.run.assert_called_once_with("echo hello", timeout=60)
+    mock_sandbox.commands.run.assert_called_once_with(
+        "echo hello", timeout=60, command_timeout=60
+    )
 
     assert obs == "test output"
     assert reward == 1.0
@@ -136,6 +139,21 @@ def test_env_step(mock_client, mock_sandbox):
     assert info["stderr"] == ""
     assert info["step"] == 1
     assert not info["env_error"]
+
+def test_env_step_timed_out_command(mock_client, mock_sandbox):
+    result = mock_sandbox.commands.run.return_value
+    result.exit_code = 124
+    result.timed_out = True
+    env = SandboxEnv(
+        reward_fn=MockReward(), termination_fn=MockTermination(), client=mock_client
+    )
+    env.reset()
+
+    info = env.step("sleep 100")[4]
+
+    assert info["timed_out"] is True
+    assert info["exit_code"] == 124
+    assert info["env_error"] is False
 
 def test_env_step_error_handling(mock_client, mock_sandbox):
     reward_fn = MockReward()

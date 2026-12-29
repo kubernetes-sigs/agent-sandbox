@@ -80,7 +80,7 @@ class SecureEnvironmentActor:
         
         # 2. Execution Phase: Command the sandbox to run the code
         t_exec_start = time.time()
-        res = self.sandbox.commands.run("python agent_action.py", timeout=5)
+        res = self.sandbox.commands.run("python agent_action.py", timeout=5, command_timeout=5)
         exec_latency = time.time() - t_exec_start
         
         # 3. Observation & Reward Extraction

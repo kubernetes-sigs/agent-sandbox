@@ -1270,6 +1270,8 @@ func (r *SandboxWarmPoolReconciler) syncPoolPodMetadata(ctx context.Context, sb 
 	}
 	updated := sb.DeepCopy()
 	desired.DeepCopyInto(&updated.Spec.PodTemplate.ObjectMeta)
+	// Carry the warm launch-type label if the earlier backfill update failed transiently.
+	setWarmLaunchTypeLabelIfNeeded(updated)
 	updated.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel] = desired.Labels[sandboxv1beta1.DeprecatedSandboxPodTemplateHashLabel]
 	updated.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = desired.Labels[sandboxv1beta1.SandboxTemplateHashLabel]
 	if err := r.Update(ctx, updated); err != nil {

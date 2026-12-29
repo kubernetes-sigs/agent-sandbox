@@ -511,6 +511,53 @@ func TestWarmPoolReconcilePreservesCachedObjects(t *testing.T) {
 		require.Equal(t, c.updatedSnapshots[sbKey][0].GetResourceVersion(), *pc.ResourceVersion)
 	})
 
+	t.Run("failed launch-type backfill carries warm label into metadata sync", func(t *testing.T) {
+		scheme := newTestScheme()
+		template := createTemplate(namespace)
+		template.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{"note": "v1"}
+		warmPool := newWarmPool(0, extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType)
+
+		sb := createPoolSandbox(poolName, namespace, poolNameHash, template, "-backfill-fail")
+		sb.UID = "sb-backfill-fail"
+		markReady(sb)
+		require.NoError(t, controllerutil.SetControllerReference(warmPool, sb, scheme))
+		template.Spec.PodTemplate.ObjectMeta.Annotations = map[string]string{"note": "v2"}
+
+		c := newSharedCacheClient(t, scheme, warmPool, template, sb)
+		var calls int
+		c.onUpdate = func(obj client.Object) error {
+			calls++
+			if calls == 1 {
+				obj.SetResourceVersion("rejected-rv")
+				return errors.New("injected backfill failure")
+			}
+			return nil
+		}
+
+		r := &SandboxWarmPoolReconciler{
+			Client:       c,
+			Scheme:       scheme,
+			MaxBatchSize: sandboxCreateDeleteMaxBatchSize,
+			now:          func() time.Time { return now },
+		}
+
+		_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: poolKey})
+		require.Error(t, err)
+		c.assertUnchanged(t)
+
+		sbKey := client.ObjectKeyFromObject(sb)
+		require.Equal(t, 2, calls)
+		require.Len(t, c.updatedSnapshots[sbKey], 1)
+		synced := c.updatedSnapshots[sbKey][0].(*sandboxv1beta1.Sandbox)
+		require.Equal(t, sandboxv1beta1.SandboxLaunchTypeWarm, synced.Labels[sandboxv1beta1.SandboxLaunchTypeLabel])
+		require.Equal(t, "v2", synced.Spec.PodTemplate.ObjectMeta.Annotations["note"])
+
+		pc, deleted := c.deletePreconditions[sbKey]
+		require.True(t, deleted)
+		require.NotNil(t, pc.ResourceVersion)
+		require.Equal(t, synced.ResourceVersion, *pc.ResourceVersion)
+	})
+
 	t.Run("hash-only drift and metadata sync conflict preserve cache", func(t *testing.T) {
 		scheme := newTestScheme()
 		template := createTemplate(namespace)

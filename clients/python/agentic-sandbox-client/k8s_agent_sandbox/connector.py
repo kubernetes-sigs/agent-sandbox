@@ -30,7 +30,7 @@ from abc import ABC, abstractmethod
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from .metrics import sandbox_client_discovery_latency_ms
+from .metrics import sandbox_client_discovery_latency
 from .models import (
     SandboxConnectionConfig,
     SandboxDirectConnectionConfig,
@@ -210,7 +210,7 @@ class GatewayConnectionStrategy(ConnectionStrategy):
             raise
         finally:
             latency = (time.monotonic() - start_time) * 1000
-            sandbox_client_discovery_latency_ms.labels(mode="gateway", status=status).observe(latency)
+            sandbox_client_discovery_latency.labels(mode="gateway", status=status).observe(latency)
 
     def close(self) -> None:
         self.base_url = None
@@ -377,7 +377,7 @@ class LocalTunnelConnectionStrategy(ConnectionStrategy):
             raise
         finally:
             latency = (time.monotonic() - start_time) * 1000
-            sandbox_client_discovery_latency_ms.labels(mode="port_forward", status=status).observe(latency)
+            sandbox_client_discovery_latency.labels(mode="port_forward", status=status).observe(latency)
 
     def close(self) -> None:
         with self._lock:
@@ -552,7 +552,7 @@ class SandboxdPodTunnelStrategy(ConnectionStrategy):
             raise
         finally:
             latency = (time.monotonic() - start_time) * 1000
-            sandbox_client_discovery_latency_ms.labels(
+            sandbox_client_discovery_latency.labels(
                 mode="sandboxd_pod_tunnel", status=status).observe(latency)
 
     def close(self) -> None:

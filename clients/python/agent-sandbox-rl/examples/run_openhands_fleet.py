@@ -29,7 +29,7 @@ cluster access alone. Env-configured:
   LLM_API_KEY=... LLM_MODEL=... NAMESPACE=default python run_openhands_fleet.py
 
 Requires: Python >= 3.12 (the openhands-sdk floor) and
-pip install -e ../../../clients/integrations/openhands  (plus openhands-tools
+pip install -e ../../../integrations/openhands  (plus openhands-tools
 for the conversation mode). The agent-server image tag should match the
 installed openhands-sdk release.
 """

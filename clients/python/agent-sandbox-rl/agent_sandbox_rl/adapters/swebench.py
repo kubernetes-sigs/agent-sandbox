@@ -70,8 +70,9 @@ class SweBenchSource:
       from datasets import load_dataset
     except ImportError as e:  # pragma: no cover
       raise ImportError(
-          "SweBenchSource requires the 'swebench' extra: "
-          "pip install 'agent-sandbox-rl[swebench]'") from e
+          "SweBenchSource requires the 'swebench' extra. From the repository "
+          "root, run: pip install -e 'clients/python/agent-sandbox-rl[swebench]'"
+          ) from e
     # Use HF split slicing so a small limit/offset doesn't materialize the whole
     # split. `limit=None` (default) = all; `limit=0` = none (handled above).
     split = self.split

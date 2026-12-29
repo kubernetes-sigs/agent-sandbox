@@ -202,7 +202,7 @@ up). Leaving key and `api_key` unset is acceptable only on a private, trusted ne
   `--sandbox-warm-pool-concurrent-workers`) — see `docs/configuration.md`.
 - **Per-task images at high cardinality** (e.g. SWE-bench-style pools per repo
   image) and rolling warm windows are the territory of
-  [`examples/agent-sandbox-rl`](../../../examples/agent-sandbox-rl) — use its fleet
+  [`agent-sandbox-rl`](../../python/agent-sandbox-rl) — use its fleet
   as the off-cluster pre-warmer and claim here by per-image pool name.
 
 ## Troubleshooting

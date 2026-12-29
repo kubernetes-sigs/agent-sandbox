@@ -14,7 +14,7 @@
 
 """Cluster placement policies.
 
-Harvested from `examples/agent-sandbox-rl/agent_sandbox_rl/placement.py` and
+Harvested from `clients/python/agent-sandbox-rl/agent_sandbox_rl/placement.py` and
 rebased on a lightweight `PlannerCluster` (a snapshot of a cluster's live state
 read from GCS capacity reports) instead of the k8s-connected `Cluster` in
 that PoC.

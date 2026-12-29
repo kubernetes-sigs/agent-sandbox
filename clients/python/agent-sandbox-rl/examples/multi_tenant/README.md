@@ -98,8 +98,8 @@ A kind cluster with the extension controllers, from the repository root:
 ```bash
 EXTENSIONS=true make deploy-kind
 export KUBECONFIG=$PWD/bin/KUBECONFIG
-pip install -e clients/python/agentic-sandbox-client -e examples/agent-sandbox-rl
-cd examples/agent-sandbox-rl/examples/multi_tenant
+pip install -e clients/python/agentic-sandbox-client -e clients/python/agent-sandbox-rl
+cd clients/python/agent-sandbox-rl/examples/multi_tenant
 ```
 
 **1. The admin provisions two tenants** and a kubeconfig for each. A tenant

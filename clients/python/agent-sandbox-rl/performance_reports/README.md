@@ -24,7 +24,7 @@ produced by `SandboxFleet.run(...)`). Two emitters write here:
 Generate reports:
 
 ```bash
-cd examples/agent-sandbox-rl
+cd clients/python/agent-sandbox-rl
 
 # single run (run_swebench_fleet.py)
 PYTHONPATH="$(pwd)" \

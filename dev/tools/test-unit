@@ -158,13 +158,13 @@ PYTHON_TEST_SUITES = [
     },
     {
         "name": "agent-sandbox-rl",
-        "dir": os.path.join("examples", "agent-sandbox-rl"),
+        "dir": os.path.join("clients", "python", "agent-sandbox-rl"),
         # Editable installs (in order): the in-repo SDK first (so we don't depend
-        # on a PyPI build), then the example package with its test extra. The
+        # on a PyPI build), then the RL package with its test extra. The
         # mocked suite needs neither datasets nor r2egym (both stubbed in tests).
         "editable_installs": [
             (PYTHON_SDK_DIR, ""),
-            (os.path.join("examples", "agent-sandbox-rl"), "[test]"),
+            (os.path.join("clients", "python", "agent-sandbox-rl"), "[test]"),
         ],
     },
     {

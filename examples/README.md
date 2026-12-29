@@ -5,7 +5,6 @@ This directory contains examples of how to use the Agent Sandbox. Each subdirect
 To add or change an example, read [CONTRIBUTING.md](CONTRIBUTING.md) first. It says what belongs here, what every example needs, and when the project removes one.
 
 - [**agent-sandbox-gymnasium**](./agent-sandbox-gymnasium): A Gymnasium environment backed by Agent Sandbox warm pools for RL agent training and evaluation.
-- [**agent-sandbox-rl**](./agent-sandbox-rl): Generic, multi-cluster batch orchestration for running SWE-bench-style RL/eval workloads on Agent Sandbox warm pools. Includes a namespace-wide `NetworkPolicy` example for fleets with many templates.
 - [**agents-net-dra**](./agents-net-dra): Confine `Sandbox` and `SandboxWarmPool` egress to an mTLS Policy Enforcement Point with [`dra.agents.net`](https://github.com/aojea/agents.net) and DRA, without sidecars or `HTTP_PROXY`.
 - [**aider-sandbox**](./aider-sandbox): An example of running the Aider coding agent in a sandbox using the template/claim pattern.
 - [**aio-sandbox**](./aio-sandbox): An example of running All-in-One (AIO) Sandbox using agent-sandbox.

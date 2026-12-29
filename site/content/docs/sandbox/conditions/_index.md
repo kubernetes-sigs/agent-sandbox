@@ -35,7 +35,7 @@ Summarizes whether the Sandbox can serve traffic. It is `True` only when the bac
 | `False` | `MultiplePods` | More than one Pod is controlled by the Sandbox and the controller cannot pick one safely. |
 | `False` | `SandboxSuspended` | The Sandbox is suspending or suspended (`spec.operatingMode: Suspended`). |
 | `False` | `PodSucceeded` | The Pod completed successfully. |
-| `False` | `PodFailed` | The Pod failed. |
+| `False` | `PodFailed` | The Pod failed. If the Pod has a reason or message, the condition message includes it, for example `Pod failed: Evicted: Pod ephemeral local storage usage exceeds the total limit of containers 256Mi.` |
 | `False` | `PodTerminating` | The Pod has a deletion timestamp, even if it already reached Failed or Succeeded. `Finished` stays unchanged rather than reporting that phase. With `spec.failedPodPolicy: Recreate`, the controller replaces a Failed Pod instead, so Ready is `DependenciesNotReady` and `Finished` stays absent unless it was already set. |
 | `False` | `SandboxExpired` | `spec.shutdownTime` was reached. Resource cleanup may still be pending or in progress. See [shutdown time]({{< ref "/docs/sandbox/lifecycle" >}}). |
 
@@ -58,7 +58,7 @@ Reports whether the backing Pod reached a terminal phase. It is absent until a P
 | Status | Reason | Meaning |
 | --- | --- | --- |
 | `True` | `PodSucceeded` | The Pod completed successfully. |
-| `True` | `PodFailed` | The Pod failed. |
+| `True` | `PodFailed` | The Pod failed. The message includes the Pod's reason and message, as for `Ready`. |
 | `False` | `NotFinished` | `Finished` was set earlier, and the Pod has not reached a terminal phase or the Sandbox has no Pod, for example after the Sandbox resumes. |
 
 ### PodScheduled

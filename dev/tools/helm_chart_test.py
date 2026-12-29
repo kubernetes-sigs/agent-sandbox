@@ -67,6 +67,36 @@ class HelmChartTest(unittest.TestCase):
             "team", deployment["spec"]["template"]["metadata"]["labels"]
         )
 
+    def test_deployment_renders_when_release_values_lack_deployment_labels(self):
+        # `helm upgrade --reuse-values` from a release that predates
+        # deploymentLabels renders without the key, as setting it to null does.
+        helm_binary = self._helm_binary()
+        result = subprocess.run(
+            [
+                helm_binary,
+                "template",
+                "agent-sandbox",
+                str(REPO_ROOT / "helm"),
+                "--set",
+                "image.tag=v0.0.0-test",
+                "--set",
+                "deploymentLabels=null",
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        deployment = next(
+            document
+            for document in yaml.safe_load_all(result.stdout)
+            if document and document["kind"] == "Deployment"
+        )
+        self.assertEqual(
+            deployment["metadata"]["labels"]["app.kubernetes.io/name"],
+            "agent-sandbox",
+        )
+
     def test_source_chart_requires_image_tag(self):
         helm_binary = self._helm_binary()
         result = subprocess.run(

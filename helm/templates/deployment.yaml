@@ -5,7 +5,7 @@ metadata:
   namespace: {{ include "agent-sandbox.namespace" . }}
   labels:
     {{- $labels := include "agent-sandbox.labels" . | fromYaml }}
-    {{- toYaml (merge (dict) $labels .Values.deploymentLabels) | nindent 4 }}
+    {{- toYaml (merge (dict) $labels (.Values.deploymentLabels | default dict)) | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
   selector:

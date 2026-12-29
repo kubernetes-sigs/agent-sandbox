@@ -309,6 +309,24 @@ class TestAsyncKubectlKubeconfigArgs(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(user["token"], "header-secret")
 
+    async def test_bearer_token_whitespace_is_trimmed_and_blank_ignored(self):
+        cfg = async_client.Configuration()
+        api_client_padded = SimpleNamespace(
+            configuration=cfg,
+            default_headers={"Authorization": "Bearer   padded-secret  "},
+        )
+        async with async_kubectl_kubeconfig_args(api_client_padded) as args:
+            _, user = _cluster_and_user(_read_kubeconfig(args))
+        self.assertEqual(user["token"], "padded-secret")
+
+        api_client_blank = SimpleNamespace(
+            configuration=cfg,
+            default_headers={"Authorization": "Bearer    "},
+        )
+        async with async_kubectl_kubeconfig_args(api_client_blank) as args:
+            _, user = _cluster_and_user(_read_kubeconfig(args))
+        self.assertNotIn("token", user)
+
     async def test_async_refresh_hook_is_awaited(self):
         cfg = self._configuration()
 

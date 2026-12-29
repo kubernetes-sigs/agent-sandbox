@@ -269,6 +269,12 @@ func RegisterFlags(fs *flag.FlagSet, c *Config, lookup LookupEnvFunc) {
 		fs.StringVar(&c.Kubeconfig, "kubeconfig", c.Kubeconfig,
 			"Path to a kubeconfig file used to build the informer client. "+
 				"Empty means use in-cluster config. Honors "+EnvKubeconfig+".")
+	} else if c.Kubeconfig != "" {
+		// controller-runtime owns the flag and bound it to its own variable, so
+		// the env-applied value is not visible through the flag yet. Mirror it
+		// onto the flag so config-file reporting compares against the effective
+		// baseline instead of the parser's zero value.
+		_ = fs.Lookup("kubeconfig").Value.Set(c.Kubeconfig)
 	}
 
 	fs.BoolVar(&c.AccessLog, "access-log", c.AccessLog,
@@ -338,6 +344,34 @@ func ApplyPostParseEnvDefaults(fs *flag.FlagSet, c *Config, lookup LookupEnvFunc
 			c.Kubeconfig = v // no CLI override; pick up any default the flag carries
 		}
 	}
+}
+
+// BaselineSnapshot records the values the router would use without the config
+// file: environment-derived defaults plus the OTel auto-enablement that
+// ApplyPostParseEnvDefaults applies later. It does not set any flag, so the
+// defaults it adds are not marked explicit.
+func BaselineSnapshot(fs *flag.FlagSet, lookup LookupEnvFunc) map[string]string {
+	values := make(map[string]string)
+	fs.VisitAll(func(f *flag.Flag) { values[f.Name] = f.Value.String() })
+	if lookup == nil {
+		return values
+	}
+	endpointSet := func(specific string) bool {
+		if v, ok := lookup(specific); ok && v != "" {
+			return true
+		}
+		if v, ok := lookup(EnvOTLPEndpoint); ok && v != "" {
+			return true
+		}
+		return false
+	}
+	if fs.Lookup("enable-tracing") != nil && endpointSet(EnvOTLPTracesEndpoint) {
+		values["enable-tracing"] = "true"
+	}
+	if fs.Lookup("enable-otel-metrics") != nil && endpointSet(EnvOTLPMetricsEndpoint) {
+		values["enable-otel-metrics"] = "true"
+	}
+	return values
 }
 
 // applyEnvDefaults overrides c's defaults with values pulled from the

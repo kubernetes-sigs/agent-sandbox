@@ -503,6 +503,36 @@ One structured log line per request is emitted to the `sandbox-router.access` lo
 
 In addition to flags and env vars, the router accepts a YAML config file via `--config FILE` or the `SANDBOX_ROUTER_CONFIG` environment variable. Keys are kebab-case and match flag names one-to-one. Unknown keys cause startup failure (no silent typos).
 
+A missing file is not an error: the router logs `config file not found; using flags, environment, and defaults` and starts with the command-line flags and environment values it was given, using built-in defaults only where neither sets a value. The OLM bundle and the sample Deployment mount a user-created `sandbox-router-config` ConfigMap with `optional: true` but do not ship it, so edits to that ConfigMap survive operator upgrades.
+
+The ConfigMap key must match the file name in the `--config` path. The default path is `/etc/sandbox-router/config.yaml`, so the key is `config.yaml`.
+
+Create it in the router namespace, for example:
+
+```sh
+kubectl -n agent-sandbox-system create configmap sandbox-router-config \
+  --from-file=config.yaml=./config.yaml
+```
+
+This procedure applies to the OLM bundle and the sample Deployment. The Helm chart in `sandbox-router/helm/` does not mount `sandbox-router-config` or pass `--config`; set `authz.mode` and the other `router.*` values there, or use `router.extraArgs`, `extraVolumes`, and `extraVolumeMounts` for settings the chart does not model.
+
+The router reads the file only at startup. Creating or editing `sandbox-router-config` after the router started does not apply the new settings, and the active authorizer keeps running until the Pod restarts. Restart the Deployment after each change and wait for the rollout to finish:
+
+```sh
+kubectl -n agent-sandbox-system rollout restart deployment/sandbox-router
+kubectl -n agent-sandbox-system rollout status deployment/sandbox-router
+```
+
+Replace `agent-sandbox-system` with the namespace where the sandbox-router runs.
+
+A ConfigMap edit can take a moment to reach the node. A Pod that starts before the kubelet reflects the edit reads the previous file, and because the router never reloads it, checking the mounted file later does not reveal the stale settings. After the rollout completes, inspect the new Pods' startup logs:
+
+```sh
+kubectl -n agent-sandbox-system logs -l app=sandbox-router --tail=-1 --prefix | grep 'config file'
+```
+
+`--tail=-1` reads the whole log, so access-log lines cannot push the startup line out of the default ten-line window, and `--prefix` shows which Pod wrote each line. The startup line lists the settings the file applied (`old -> new`) and, separately, any it found but did not apply because a command-line flag overrides them (`overriddenByCLI`). A setting equal to the environment or built-in default value is not listed. Confirm that the settings you rely on (`authz-mode`, `mtls-mode`, and so on) are in effect, and restart the Deployment again if the line shows the previous values or reports the file as not found.
+
 ```yaml
 # /etc/sandbox-router/config.yaml
 http-bind-address: ":8080"
@@ -523,6 +553,10 @@ enable-otel-metrics: true
 ```
 
 **Precedence (highest wins):** CLI flags > file > env vars > built-in defaults.
+
+An explicit flag always beats the file, so a key for a flag the Deployment already passes on the command line has no effect. The sample [Deployment](deploy/deployment.yaml) passes `--http-bind-address`, `--metrics-bind-address`, `--health-probe-bind-address`, `--cluster-domain`, `--proxy-timeout`, `--upstream-max-retries`, and `--cache-enabled`; to control one of those from `sandbox-router-config`, remove the corresponding argument from the Deployment. Keys for flags the Deployment does not set, such as `mtls-mode` or `tls-min-version`, do take effect.
+
+The sample Deployment passes `--config=/etc/sandbox-router/config.yaml` and mounts a user-created `sandbox-router-config` ConfigMap with `optional: true`. Create that ConfigMap to override flags; the router logs that it is using its defaults when the ConfigMap is absent.
 
 ## Deployment
 

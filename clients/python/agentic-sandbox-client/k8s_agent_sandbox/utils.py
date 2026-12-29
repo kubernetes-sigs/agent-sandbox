@@ -180,10 +180,17 @@ def sandbox_handle_options(
 
 def claim_uid(claim: Mapping[str, Any] | None) -> str | None:
     """Returns the UID of a SandboxClaim object, or ``None`` if it is missing."""
-    if not claim:
+    if not isinstance(claim, Mapping):
         return None
     uid = (claim.get("metadata") or {}).get("uid")
     return uid if isinstance(uid, str) and uid else None
+
+
+def pin_claim_uid(sandbox: Any, claim: Mapping[str, Any] | None) -> None:
+    """Makes a waiting ``terminate()`` delete only this claim, even if its name is reused."""
+    uid = claim_uid(claim)
+    if uid and sandbox._wait_for_termination:
+        sandbox._claim_uid_to_delete = uid
 
 
 def claim_delete_options(

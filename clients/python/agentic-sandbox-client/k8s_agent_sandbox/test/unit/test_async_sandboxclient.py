@@ -332,6 +332,43 @@ class TestAsyncSandboxClient(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.client._handle_options(), {"wait_for_termination": True, "termination_timeout": 30})
 
+    def _waiting_client(self, *claims):
+        """Makes the client build real waiting handles. Any lookup after ``claims`` times out."""
+        self.client.sandbox_class = AsyncSandbox
+        self.client._wait_for_termination = True
+        self.mock_k8s_helper.wait_for_claim_ready = AsyncMock(return_value="my-sandbox")
+        self.mock_k8s_helper.resolve_sandbox_name = AsyncMock(return_value="my-sandbox")
+        self.mock_k8s_helper.get_sandbox = AsyncMock(return_value={"metadata": {}})
+        self.mock_k8s_helper.get_sandbox_claim = AsyncMock(
+            side_effect=[*claims, TimeoutError("lookup timed out")])
+        self.mock_k8s_helper.delete_sandbox_claim_and_wait = AsyncMock()
+
+    async def _assert_terminate_deletes_only(self, sandbox, uid):
+        await sandbox.terminate()
+        self.mock_k8s_helper.delete_sandbox_claim_and_wait.assert_awaited_once_with("my-claim", "ns", ANY, uid)
+
+    async def test_created_handle_terminates_only_its_own_claim(self):
+        self._waiting_client()
+        with patch.object(self.client, "_create_claim", AsyncMock(return_value={
+                "metadata": {"name": "my-claim", "uid": "u1", "resourceVersion": "1"},
+                "spec": {"warmPoolRef": {"name": "pool"}}})):
+            sandbox = await self.client.create_sandbox("pool", "ns", claim_name="my-claim")
+
+        await self._assert_terminate_deletes_only(sandbox, "u1")
+
+    async def test_attached_handle_terminates_only_its_own_claim(self):
+        self._waiting_client({"metadata": {"uid": "u1"}})
+
+        await self._assert_terminate_deletes_only(await self.client.get_sandbox("my-claim", "ns"), "u1")
+
+    async def test_reattached_handle_terminates_the_replacement_claim(self):
+        self._waiting_client({"metadata": {"uid": "u1"}}, {"metadata": {"uid": "u2"}})
+        sandbox = await self.client.get_sandbox("my-claim", "ns")
+
+        self.assertIs(await self.client.get_sandbox("my-claim", "ns"), sandbox)
+
+        await self._assert_terminate_deletes_only(sandbox, "u2")
+
     async def test_handle_options_leave_out_defaults(self):
         self.assertEqual(self.client._handle_options(), {})
 

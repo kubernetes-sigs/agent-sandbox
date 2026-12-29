@@ -43,7 +43,7 @@ from .models import (
 )
 from .k8s_helper import K8sHelper
 from .pod_metadata import build_pod_metadata, validate_labels
-from .utils import construct_sandbox_claim_lifecycle_spec, run_cleanup_on_sigterm, sandbox_handle_options
+from .utils import construct_sandbox_claim_lifecycle_spec, pin_claim_uid, run_cleanup_on_sigterm, sandbox_handle_options
 from .exceptions import SandboxMetadataError, SandboxNotFoundError
 
 logger = logging.getLogger(__name__)
@@ -296,6 +296,7 @@ class SandboxClient(Generic[T]):
 
             existing = self._active_connection_sandboxes.get((namespace, claim_name))
             if existing and existing.is_active and existing.sandbox_id == sandbox_id:
+                pin_claim_uid(existing, created_claim)
                 # Preserve extension state (for example snapshot trigger cleanup).
                 return existing
 
@@ -308,6 +309,7 @@ class SandboxClient(Generic[T]):
                 k8s_helper=self.k8s_helper,
                 **self._handle_options(),
             )
+            pin_claim_uid(sandbox, created_claim)
         except BaseException:
             if cleanup_generated:
                 # Preserve legacy rollback even if the create response was lost.
@@ -373,6 +375,7 @@ class SandboxClient(Generic[T]):
 
         # Reuse the tracked handle only while it is active and still bound to the claim's current Sandbox
         if existing and existing.is_active and existing.sandbox_id == sandbox_id:
+            pin_claim_uid(existing, claim_object)
             return existing
 
         # Close the inactive or stale handle. A failed close must not block its replacement.
@@ -392,6 +395,7 @@ class SandboxClient(Generic[T]):
             k8s_helper=self.k8s_helper,
             **self._handle_options(),
         )
+        pin_claim_uid(new_handle, claim_object)
 
         new_handle._on_terminated = functools.partial(self._untrack, self._active_connection_sandboxes)
         self._active_connection_sandboxes[key] = new_handle

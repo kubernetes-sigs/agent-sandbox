@@ -41,7 +41,7 @@ from .async_sandbox import AsyncSandbox
 from .exceptions import SandboxNotFoundError
 from .k8s_helper import K8sHelper
 from .pod_metadata import build_pod_metadata, validate_labels
-from .utils import construct_sandbox_claim_lifecycle_spec, run_cleanup_on_sigterm, sandbox_handle_options
+from .utils import construct_sandbox_claim_lifecycle_spec, pin_claim_uid, run_cleanup_on_sigterm, sandbox_handle_options
 from .models import AdditionalPodMetadata, SandboxConnectionConfig, SandboxFileConfig, SandboxTracerConfig
 from .trace_manager import async_trace_span, create_tracer_manager, initialize_tracer, trace
 
@@ -420,6 +420,7 @@ class AsyncSandboxClient(Generic[T]):
             async with self._lock:
                 existing = self._active_connection_sandboxes.get((namespace, claim_name))
             if existing and existing.is_active and existing.sandbox_id == sandbox_id:
+                pin_claim_uid(existing, created_claim)
                 # Preserve extension state across serial retries on this client.
                 return existing
 
@@ -433,6 +434,7 @@ class AsyncSandboxClient(Generic[T]):
                 **self._handle_options(),
             )
             self._attach_handle(sandbox)
+            pin_claim_uid(sandbox, created_claim)
         except (Exception, asyncio.CancelledError):
             if cleanup_generated:
                 # Preserve legacy rollback even if the create response was lost.
@@ -530,6 +532,7 @@ class AsyncSandboxClient(Generic[T]):
         # Reuse the tracked handle only while it is active and still bound to
         # the claim's current Sandbox.
         if existing and existing.is_active and existing.sandbox_id == sandbox_id:
+            pin_claim_uid(existing, claim_object)
             return existing
 
         # Close the inactive or stale handle. A failed close must not block its
@@ -553,6 +556,7 @@ class AsyncSandboxClient(Generic[T]):
             **self._handle_options(),
         )
         self._attach_handle(new_handle)
+        pin_claim_uid(new_handle, claim_object)
 
         # A concurrent call may have tracked a handle for this Sandbox while
         # this one awaited the API server. Share it rather than leave the new

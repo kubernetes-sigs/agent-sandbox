@@ -317,6 +317,43 @@ class TestSandboxClient(unittest.TestCase):
         self.assertEqual(
             self.client._handle_options(), {"wait_for_termination": True, "termination_timeout": 30})
 
+    def _waiting_client(self):
+        """Makes the client build real waiting handles, with the first UID lookup timing out."""
+        self.client.sandbox_class = Sandbox
+        self.client._wait_for_termination = True
+        self.mock_k8s_helper.wait_for_claim_ready.return_value = "my-sandbox"
+        self.mock_k8s_helper.resolve_sandbox_name.return_value = "my-sandbox"
+        self.mock_k8s_helper.get_sandbox_claim_uid.side_effect = [TimeoutError("lookup timed out"), "replacement"]
+
+    def _assert_terminate_deletes_only(self, sandbox, uid):
+        sandbox.terminate()
+        self.mock_k8s_helper.delete_sandbox_claim_and_wait.assert_called_once_with("my-claim", "ns", ANY, uid)
+
+    def test_created_handle_terminates_only_its_own_claim(self):
+        self._waiting_client()
+        with patch.object(self.client, "_create_claim", return_value={
+                "metadata": {"name": "my-claim", "uid": "u1", "resourceVersion": "1"},
+                "spec": {"warmPoolRef": {"name": "pool"}}}):
+            sandbox = self.client.create_sandbox("pool", "ns", claim_name="my-claim")
+
+        self._assert_terminate_deletes_only(sandbox, "u1")
+
+    def test_attached_handle_terminates_only_its_own_claim(self):
+        self._waiting_client()
+        self.mock_k8s_helper.get_sandbox_claim.return_value = {"metadata": {"uid": "u1"}}
+
+        self._assert_terminate_deletes_only(self.client.get_sandbox("my-claim", "ns"), "u1")
+
+    def test_reattached_handle_terminates_the_replacement_claim(self):
+        self._waiting_client()
+        self.mock_k8s_helper.get_sandbox_claim.side_effect = [
+            {"metadata": {"uid": "u1"}}, {"metadata": {"uid": "u2"}}]
+        sandbox = self.client.get_sandbox("my-claim", "ns")
+
+        self.assertIs(self.client.get_sandbox("my-claim", "ns"), sandbox)
+
+        self._assert_terminate_deletes_only(sandbox, "u2")
+
     def test_handle_options_leave_out_defaults(self):
         self.assertEqual(self.client._handle_options(), {})
 

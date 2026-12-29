@@ -5340,6 +5340,61 @@ func TestReconcilePodPrefersOwnedPodOverStaleAdoptionTarget(t *testing.T) {
 	assert.Empty(t, liveSandbox.Annotations[sandboxv1beta1.SandboxPodNameAnnotation])
 }
 
+// TestReconcilePodAlreadyExistsReadsLivePod runs reconcilePod when an earlier
+// pass created the Pod but the cache has not seen it yet. Create returns
+// AlreadyExists and the Pod must be fetched from the API server.
+func TestReconcilePodAlreadyExistsReadsLivePod(t *testing.T) {
+	const (
+		sandboxName = "sandbox-name"
+		sandboxNs   = "sandbox-ns"
+	)
+	nameHash := NameHash(sandboxName)
+
+	sandbox := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: sandboxName, Namespace: sandboxNs, UID: sandboxUID},
+		Spec: sandboxv1beta1.SandboxSpec{
+			SandboxBlueprint: sandboxv1beta1.SandboxBlueprint{
+				PodTemplate: sandboxv1beta1.PodTemplate{
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container"}}},
+				},
+			},
+			OperatingMode: sandboxv1beta1.SandboxOperatingModeRunning,
+		},
+	}
+	livePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      sandboxName,
+			Namespace: sandboxNs,
+			UID:       "live-pod-uid",
+			Labels: map[string]string{
+				sandboxv1beta1.SandboxNameHashLabel: nameHash,
+				sandboxv1beta1.SandboxUIDLabel:      string(sandboxUID),
+			},
+			OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sandboxName)},
+		},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "test-container"}}},
+	}
+
+	r := &SandboxReconciler{
+		Client: newFakeClientWithInterceptor(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*corev1.Pod); ok {
+					return k8serrors.NewAlreadyExists(corev1.Resource("pods"), obj.GetName())
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}, sandbox),
+		APIReader: newFakeClient(livePod),
+		Scheme:    Scheme,
+		Tracer:    asmetrics.NewNoOp(),
+	}
+
+	pod, _, err := r.reconcilePod(t.Context(), sandbox.DeepCopy(), nameHash, nil)
+	require.NoError(t, err)
+	require.NotNil(t, pod)
+	assert.Equal(t, livePod.UID, pod.UID)
+}
+
 func TestReconcilePodFailsClosedForMultipleOwnedPods(t *testing.T) {
 	const (
 		sandboxName = "sandbox-name"

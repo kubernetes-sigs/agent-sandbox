@@ -1371,11 +1371,16 @@ func TestReconcilePool_UpdatedReplicas_UpgradeFromLegacyRawHashWithMixedNetworkP
 		name               string
 		currentHasExplicit bool
 		reverseOrder       bool
+		pinTokenMount      bool
 	}{
 		{name: "nil-to-explicit/forward", currentHasExplicit: true, reverseOrder: false},
 		{name: "nil-to-explicit/reverse", currentHasExplicit: true, reverseOrder: true},
+		{name: "nil-to-explicit/pinned-forward", currentHasExplicit: true, pinTokenMount: true},
+		{name: "nil-to-explicit/pinned-reverse", currentHasExplicit: true, pinTokenMount: true, reverseOrder: true},
 		{name: "explicit-to-nil/forward", currentHasExplicit: false, reverseOrder: false},
 		{name: "explicit-to-nil/reverse", currentHasExplicit: false, reverseOrder: true},
+		{name: "explicit-to-nil/pinned-forward", currentHasExplicit: false, pinTokenMount: true},
+		{name: "explicit-to-nil/pinned-reverse", currentHasExplicit: false, pinTokenMount: true, reverseOrder: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scheme := newTestScheme()
@@ -1387,6 +1392,9 @@ func TestReconcilePool_UpdatedReplicas_UpgradeFromLegacyRawHashWithMixedNetworkP
 			// so toggling spec.networkPolicy between nil and {} gave both warm members
 			// the exact same SandboxTemplateHashLabel despite different DNS specs.
 			tmplImplicitDNS := createTemplate(ns)
+			if tc.pinTokenMount {
+				tmplImplicitDNS.Spec.PodTemplate.Spec.AutomountServiceAccountToken = new(false)
+			}
 			tmplExplicitNP := tmplImplicitDNS.DeepCopy()
 			tmplExplicitNP.Spec.NetworkPolicy = &extensionsv1beta1.NetworkPolicySpec{}
 
@@ -1400,7 +1408,7 @@ func TestReconcilePool_UpdatedReplicas_UpgradeFromLegacyRawHashWithMixedNetworkP
 			}
 			newEffectiveHash, err := computeSandboxBlueprintHash(currentTmpl)
 			require.NoError(t, err)
-			require.NotEqual(t, legacyRawHash, newEffectiveHash, "upgrade must miss the hash-equality fast path")
+			require.NotEqual(t, legacyRawHash, newEffectiveHash, "domain-separated effective hash must never collide with legacy raw hash")
 
 			wp := newTestPool(poolName, currentTmpl.Name, 2)
 			wp.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
@@ -1600,4 +1608,210 @@ func TestReconcilePool_RollingUpdate_InvalidBoundsPausesAndEmitsWarning(t *testi
 	default:
 		t.Fatal("expected InvalidRollingUpdate Warning event to be recorded")
 	}
+}
+
+func TestReconcilePool_RecreateUpgradeWithPinnedAutomountAndNetworkPolicyChange(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+
+	t.Run("networkPolicy nil to empty rejects and replaces legacy member", func(t *testing.T) {
+		scheme := newTestScheme()
+		const ns, poolName = "default", "recreate-pinned-upgrade"
+		poolNameHash := sandboxcontrollers.NameHash(poolName)
+
+		// Pre-upgrade template explicitly pins automountServiceAccountToken=false
+		// with networkPolicy=nil (so ApplySandboxSecureDefaults injects DNSPolicy=None
+		// and DNSConfig={8.8.8.8, 1.1.1.1}).
+		tmplImplicitDNS := createTemplate(ns)
+		tmplImplicitDNS.Spec.PodTemplate.Spec.AutomountServiceAccountToken = new(false)
+
+		// Upgraded template sets networkPolicy={} (so ApplySandboxSecureDefaults
+		// is a no-op and leaves DNSPolicy="" / ClusterFirst).
+		tmplExplicitNP := tmplImplicitDNS.DeepCopy()
+		tmplExplicitNP.Spec.NetworkPolicy = &extensionsv1beta1.NetworkPolicySpec{}
+
+		rawJSON, err := json.Marshal(tmplImplicitDNS.Spec.SandboxBlueprint)
+		require.NoError(t, err)
+		legacyRawHash := sandboxcontrollers.NameHash(string(rawJSON))
+
+		newEffectiveHash, err := computeSandboxBlueprintHash(tmplExplicitNP)
+		require.NoError(t, err)
+		require.NotEqual(t, legacyRawHash, newEffectiveHash)
+
+		wp := newTestPool(poolName, tmplExplicitNP.Name, 1)
+		wp.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
+			Type: extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType,
+		}
+
+		legacySB := createPoolSandbox(poolName, ns, poolNameHash, tmplImplicitDNS, "-legacy")
+		legacySB.Name = "legacy-implicit-dns"
+		legacySB.UID = "uid-legacy-implicit-dns"
+		legacySB.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = legacyRawHash
+		legacySB.Labels[sandboxv1beta1.SandboxLaunchTypeLabel] = sandboxv1beta1.SandboxLaunchTypeWarm
+		legacySB.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: extensionsv1beta1.GroupVersion.String(),
+			Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+			Name:       poolName,
+			UID:        wp.UID,
+			Controller: new(true),
+		}}
+		legacySB.Status.PodIPs = []string{"10.0.0.2"}
+		legacySB.Status.Conditions = []metav1.Condition{{
+			Type:               string(sandboxv1beta1.SandboxConditionReady),
+			Status:             metav1.ConditionTrue,
+			LastTransitionTime: metav1.Time{Time: now.Add(-5 * time.Minute)},
+		}}
+		require.Equal(t, corev1.DNSNone, legacySB.Spec.PodTemplate.Spec.DNSPolicy)
+
+		claim := &extensionsv1beta1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "claim-1", Namespace: ns},
+			Spec: extensionsv1beta1.SandboxClaimSpec{
+				WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: poolName},
+			},
+		}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&extensionsv1beta1.SandboxWarmPool{}, &sandboxv1beta1.Sandbox{}).
+			WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
+			WithObjects(wp, tmplExplicitNP, legacySB, claim).
+			Build()
+
+		// 1. SandboxClaimReconciler.getCandidate under Recreate must reject the
+		// legacy DNSPolicy=None member rather than adopting it via hash match.
+		warmQ := queue.NewSimpleSandboxQueue()
+		poolQueueKey := queue.GetNamespacedWarmPoolName(ns, poolName)
+		warmQ.Add(poolQueueKey, sandboxKeyFromSandbox(legacySB))
+
+		claimReconciler := &SandboxClaimReconciler{
+			Client:           c,
+			Scheme:           scheme,
+			WarmSandboxQueue: warmQ,
+		}
+		adopted, _, _, err := claimReconciler.getCandidate(ctx, claim)
+		require.NoError(t, err)
+		require.Nil(t, adopted, "Recreate claim adoption must not adopt stale legacy DNSPolicy=None member")
+		_, stillQueued := warmQ.Get(poolQueueKey)
+		require.False(t, stillQueued, "stale legacy candidate should be dropped from the Recreate warm queue")
+
+		// 2. SandboxWarmPoolReconciler under Recreate must delete the stale
+		// legacy member on pass 1 and create a fresh ClusterFirst replacement
+		// on pass 2.
+		poolKey := types.NamespacedName{Namespace: ns, Name: poolName}
+		poolReconciler := &SandboxWarmPoolReconciler{
+			Client:       c,
+			Scheme:       scheme,
+			MaxBatchSize: 300,
+			now:          func() time.Time { return now },
+		}
+		_, err = poolReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: poolKey})
+		require.NoError(t, err)
+		poolReconciler.exp().Forget(poolKey)
+
+		list := &sandboxv1beta1.SandboxList{}
+		require.NoError(t, c.List(ctx, list, client.InNamespace(ns)))
+		require.Empty(t, list.Items, "Recreate pass 1 must delete the stale legacy member before creating replacement")
+
+		_, err = poolReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: poolKey})
+		require.NoError(t, err)
+
+		list = &sandboxv1beta1.SandboxList{}
+		require.NoError(t, c.List(ctx, list, client.InNamespace(ns)))
+		require.Len(t, list.Items, 1)
+		require.NotEqual(t, legacySB.Name, list.Items[0].Name, "legacy member must be replaced")
+		require.Empty(t, list.Items[0].Spec.PodTemplate.Spec.DNSPolicy)
+		require.Nil(t, list.Items[0].Spec.PodTemplate.Spec.DNSConfig)
+		require.Equal(t, newEffectiveHash, list.Items[0].Labels[sandboxv1beta1.SandboxTemplateHashLabel])
+	})
+
+	t.Run("unchanged template across upgrade has zero churn", func(t *testing.T) {
+		scheme := newTestScheme()
+		const ns, poolName = "default", "recreate-pinned-no-churn"
+		poolNameHash := sandboxcontrollers.NameHash(poolName)
+
+		tmplExplicitNP := createTemplate(ns)
+		tmplExplicitNP.Spec.PodTemplate.Spec.AutomountServiceAccountToken = new(false)
+		tmplExplicitNP.Spec.NetworkPolicy = &extensionsv1beta1.NetworkPolicySpec{}
+
+		rawJSON, err := json.Marshal(tmplExplicitNP.Spec.SandboxBlueprint)
+		require.NoError(t, err)
+		legacyRawHash := sandboxcontrollers.NameHash(string(rawJSON))
+
+		wp := newTestPool(poolName, tmplExplicitNP.Name, 1)
+		wp.Spec.UpdateStrategy = &extensionsv1beta1.SandboxWarmPoolUpdateStrategy{
+			Type: extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType,
+		}
+
+		// Member created pre-upgrade from the exact same template (ClusterFirst DNS),
+		// stamped with legacyRawHash.
+		legacySB := createPoolSandbox(poolName, ns, poolNameHash, tmplExplicitNP, "-legacy-ok")
+		legacySB.Name = "legacy-matching"
+		legacySB.UID = "uid-legacy-matching"
+		legacySB.Labels[sandboxv1beta1.SandboxTemplateHashLabel] = legacyRawHash
+		legacySB.Labels[sandboxv1beta1.SandboxLaunchTypeLabel] = sandboxv1beta1.SandboxLaunchTypeWarm
+		legacySB.OwnerReferences = []metav1.OwnerReference{{
+			APIVersion: extensionsv1beta1.GroupVersion.String(),
+			Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+			Name:       poolName,
+			UID:        wp.UID,
+			Controller: new(true),
+		}}
+		legacySB.Status.PodIPs = []string{"10.0.0.3"}
+		legacySB.Status.Conditions = []metav1.Condition{{
+			Type:               string(sandboxv1beta1.SandboxConditionReady),
+			Status:             metav1.ConditionTrue,
+			LastTransitionTime: metav1.Time{Time: now.Add(-5 * time.Minute)},
+		}}
+
+		claim := &extensionsv1beta1.SandboxClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "claim-2", Namespace: ns},
+			Spec: extensionsv1beta1.SandboxClaimSpec{
+				WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: poolName},
+			},
+		}
+
+		c := fake.NewClientBuilder().WithScheme(scheme).
+			WithStatusSubresource(&extensionsv1beta1.SandboxWarmPool{}, &sandboxv1beta1.Sandbox{}).
+			WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
+			WithObjects(wp, tmplExplicitNP, legacySB, claim).
+			Build()
+
+		// Pool reconcile must recognize the unchanged member via compareSandboxBlueprint
+		// without replacing it.
+		poolKey := types.NamespacedName{Namespace: ns, Name: poolName}
+		poolReconciler := &SandboxWarmPoolReconciler{
+			Client:       c,
+			Scheme:       scheme,
+			MaxBatchSize: 300,
+			now:          func() time.Time { return now },
+		}
+		_, err = poolReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: poolKey})
+		require.NoError(t, err)
+
+		got := &extensionsv1beta1.SandboxWarmPool{}
+		require.NoError(t, c.Get(ctx, poolKey, got))
+		require.NotNil(t, got.Status.UpdatedReplicas)
+		require.NotNil(t, got.Status.UpdatedReadyReplicas)
+		require.Equal(t, int32(1), *got.Status.UpdatedReplicas)
+		require.Equal(t, int32(1), *got.Status.UpdatedReadyReplicas)
+
+		list := &sandboxv1beta1.SandboxList{}
+		require.NoError(t, c.List(ctx, list, client.InNamespace(ns)))
+		require.Len(t, list.Items, 1)
+		require.Equal(t, legacySB.Name, list.Items[0].Name, "unchanged pre-upgrade member must not be churned")
+
+		// Claim adoption under Recreate must still adopt the matching legacy member.
+		warmQ := queue.NewSimpleSandboxQueue()
+		poolQueueKey := queue.GetNamespacedWarmPoolName(ns, poolName)
+		warmQ.Add(poolQueueKey, sandboxKeyFromSandbox(legacySB))
+
+		claimReconciler := &SandboxClaimReconciler{
+			Client:           c,
+			Scheme:           scheme,
+			WarmSandboxQueue: warmQ,
+		}
+		adopted, _, _, err := claimReconciler.getCandidate(ctx, claim)
+		require.NoError(t, err)
+		require.NotNil(t, adopted)
+		require.Equal(t, legacySB.Name, adopted.Name)
+	})
 }

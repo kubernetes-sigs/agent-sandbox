@@ -1662,7 +1662,11 @@ func computePodTemplateHash(template *extensionsv1beta1.SandboxTemplate) (string
 // computeSandboxBlueprintHash computes a hash of the sandbox template's
 // effective Spec.SandboxBlueprint (after ApplySandboxSecureDefaults, so changes
 // to NetworkPolicy / NetworkPolicyManagement that alter injected DNS settings
-// produce a distinct hash).
+// produce a distinct hash). The domain prefix ensures the effective hash never
+// collides with legacy raw-blueprint hashes stamped by older controllers (e.g.
+// when a template explicitly sets automountServiceAccountToken: false and later
+// changes networkPolicy from nil to {}), preventing pre-upgrade members from
+// bypassing staleness checks via the matching-label fast path.
 func computeSandboxBlueprintHash(template *extensionsv1beta1.SandboxTemplate) (string, error) {
 	bp := template.Spec.SandboxBlueprint.DeepCopy()
 	ApplySandboxSecureDefaults(template, &bp.PodTemplate.Spec)
@@ -1670,7 +1674,7 @@ func computeSandboxBlueprintHash(template *extensionsv1beta1.SandboxTemplate) (s
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal sandbox blueprint for hashing: %w", err)
 	}
-	return sandboxcontrollers.NameHash(string(specJSON)), nil
+	return sandboxcontrollers.NameHash("effective-v1:" + string(specJSON)), nil
 }
 
 // fetchTemplateAndHash fetches the sandbox template and computes its hash.

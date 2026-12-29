@@ -1301,11 +1301,11 @@ describe("Sandbox files.list()", () => {
     await sandbox.files.list("list-dir", { maxDepth: 3 });
 
     expect(restBackend.fileRequests).toEqual([
-      "GET /v1/files/list-dir",
-      "GET /v1/files/list-dir",
-      "GET /v1/files/list-dir?recursive=true&max_depth=2",
-      "GET /v1/files/list-dir?recursive=true",
-      "GET /v1/files/list-dir?max_depth=3",
+      "GET /v1/files/list-dir?type=directory",
+      "GET /v1/files/list-dir?type=directory",
+      "GET /v1/files/list-dir?type=directory&recursive=true&max_depth=2",
+      "GET /v1/files/list-dir?type=directory&recursive=true",
+      "GET /v1/files/list-dir?type=directory&max_depth=3",
     ]);
     expect(restBackend.healthHits).toBe(1);
     expect(events).toContain("attr:sandbox.file.operation=list");

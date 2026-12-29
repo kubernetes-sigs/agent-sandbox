@@ -1053,12 +1053,14 @@ export class SandboxdRestClient {
   ): Promise<DirectoryListing> {
     const encoded = resolveSandboxPath(path, "list");
     const reqPath = `/v1/files/${encoded}`;
-    const query: Record<string, string> = {};
+    // type=directory makes sandboxd answer 409 for a file instead of
+    // streaming its contents back.
+    const query: Record<string, string> = { type: "directory" };
     if (opts.recursive) query.recursive = "true";
     if (opts.maxDepth !== undefined) query.max_depth = String(opts.maxDepth);
     const { response, controller } = await this.request("GET", reqPath, {
       signal,
-      query: Object.keys(query).length > 0 ? query : undefined,
+      query,
     });
     if (response.status !== 200) {
       throw await this.buildApiError(
@@ -1069,6 +1071,7 @@ export class SandboxdRestClient {
         signal,
       );
     }
+    // A sandboxd without the type query returns the file itself.
     if (
       mediaType(response.headers.get("content-type")) !== "application/json"
     ) {

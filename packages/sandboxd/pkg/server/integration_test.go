@@ -25,12 +25,15 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	processv1 "sigs.k8s.io/agent-sandbox/packages/sandboxd/spec/process/v1"
 )
@@ -149,6 +152,32 @@ func TestSandboxdIntegration(t *testing.T) {
 	srv.SetReady(true)
 }
 
+func TestShutdownProcessesSkipsGraceWhenIdle(t *testing.T) {
+	srv, err := New(Options{RootDir: t.TempDir(), Log: logr.Discard()})
+	require.NoError(t, err)
+
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		srv.ShutdownProcesses(context.Background())
+		require.Zero(t, time.Since(start))
+	})
+}
+
+func TestShutdownProcessesRejectsLateCommands(t *testing.T) {
+	srv, err := New(Options{RootDir: t.TempDir(), Log: logr.Discard()})
+	require.NoError(t, err)
+	client := newAuthGRPCClient(t, srv)
+	srv.ShutdownProcesses(t.Context())
+
+	cfg := &processv1.ProcessConfig{Command: []string{"true"}}
+	_, err = client.Execute(t.Context(), &processv1.ExecuteRequest{Config: cfg})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	stream, err := client.Start(t.Context(), &processv1.StartRequest{Config: cfg})
+	require.NoError(t, err)
+	_, err = stream.Recv()
+	require.Equal(t, codes.Unavailable, status.Code(err))
+}
+
 // TestShutdownProcessesTerminatesChildren verifies that daemon shutdown
 // SIGTERMs managed processes so their Start streams end.
 func TestShutdownProcessesTerminatesChildren(t *testing.T) {
@@ -177,7 +206,6 @@ func TestShutdownProcessesTerminatesChildren(t *testing.T) {
 	msg, err := stream.Recv()
 	require.NoError(t, err)
 	require.NotNil(t, msg.GetInit())
-
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
 	srv.ShutdownProcesses(shutdownCtx)
@@ -192,6 +220,62 @@ func TestShutdownProcessesTerminatesChildren(t *testing.T) {
 		if exit := msg.GetExit(); exit != nil {
 			sawExit = true
 			require.NotEqual(t, int32(0), exit.GetExitCode())
+		}
+	}
+	require.True(t, sawExit, "expected an ExitEvent after shutdown")
+
+	require.NoError(t, conn.Close())
+	grpcServer.GracefulStop()
+	_ = lis.Close()
+}
+
+func TestShutdownProcessesStopsWaitingWhenChildrenExit(t *testing.T) {
+	root := t.TempDir()
+	srv, err := New(Options{RootDir: root, MetadataEnvPrefix: "SANDBOX_", Log: logr.Discard()})
+	require.NoError(t, err)
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	grpcServer := grpc.NewServer()
+	srv.RegisterGRPC(grpcServer)
+	go func() { _ = grpcServer.Serve(lis) }()
+
+	conn, err := grpc.NewClient(lis.Addr().String(),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	client := processv1.NewProcessServiceClient(conn)
+
+	stream, err := client.Start(testCtx(t), &processv1.StartRequest{
+		Config: &processv1.ProcessConfig{Command: []string{"sh", "-c", "trap 'exit 7' TERM; echo READY; while true; do :; done"}},
+	})
+	require.NoError(t, err)
+	msg, err := stream.Recv()
+	require.NoError(t, err)
+	require.NotNil(t, msg.GetInit())
+	for {
+		msg, err = stream.Recv()
+		require.NoError(t, err)
+		if event := msg.GetEvent(); event != nil {
+			if stdout, ok := event.(*processv1.StartResponse_Stdout); ok {
+				require.Contains(t, string(stdout.Stdout), "READY")
+				break
+			}
+		}
+	}
+
+	started := time.Now()
+	srv.ShutdownProcesses(context.Background())
+	require.Less(t, time.Since(started), processShutdownGrace)
+
+	sawExit := false
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			break
+		}
+		if exit := msg.GetExit(); exit != nil {
+			sawExit = true
+			require.Equal(t, int32(7), exit.GetExitCode())
 		}
 	}
 	require.True(t, sawExit, "expected an ExitEvent after shutdown")

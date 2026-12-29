@@ -123,10 +123,11 @@ explicitly as shown in [Agent Sandbox SDK access](#agent-sandbox-sdk-access).
 
 Errors surface as standard gRPC status codes (`NOT_FOUND` for unknown
 process IDs, `FAILED_PRECONDITION` for `ResizeTTY` on a process without a
-PTY). A `cwd` that escapes the sandbox root or that sandboxd lacks
-permission to access returns `PERMISSION_DENIED`. A `cwd` that is not a
-directory, contains a NUL byte, is too long, or loops through symbolic links
-returns `INVALID_ARGUMENT`.
+PTY, and `UNAVAILABLE` when a `Start`, `Execute`, or `ExecuteWithLimits` request
+arrives after sandboxd shutdown has begun). A `cwd` that escapes the sandbox
+root or that sandboxd lacks permission to access returns `PERMISSION_DENIED`.
+A `cwd` that is not a directory, contains a NUL byte, is too long, or loops
+through symbolic links returns `INVALID_ARGUMENT`.
 
 `exit_code` is the process's exit status, or `128+n` when signal `n` killed
 it (e.g. `137` for `SIGKILL`), as a shell reports it.

@@ -2724,9 +2724,12 @@ func (r *SandboxClaimReconciler) mapWarmPoolToClaims(ctx context.Context, obj cl
 	return requests
 }
 
+// listClaimsForWarmPool lists SandboxClaims referencing warmPool without
+// deep-copying. Callers must treat the returned items as read-only or DeepCopy
+// them before mutating them or passing them to write operations.
 func (r *SandboxClaimReconciler) listClaimsForWarmPool(ctx context.Context, warmPool *extensionsv1beta1.SandboxWarmPool) ([]extensionsv1beta1.SandboxClaim, error) {
 	var claims extensionsv1beta1.SandboxClaimList
-	if err := r.List(ctx, &claims, client.InNamespace(warmPool.Namespace), client.MatchingFields{extensionsv1beta1.WarmPoolRefField: warmPool.Name}); err != nil {
+	if err := r.List(ctx, &claims, client.InNamespace(warmPool.Namespace), client.MatchingFields{extensionsv1beta1.WarmPoolRefField: warmPool.Name}, client.UnsafeDisableDeepCopy); err != nil {
 		return nil, err
 	}
 	return claims.Items, nil
@@ -2745,7 +2748,7 @@ func (r *SandboxClaimReconciler) mapSandboxTemplateToClaims(ctx context.Context,
 	}
 
 	var warmPools extensionsv1beta1.SandboxWarmPoolList
-	if err := r.List(ctx, &warmPools, client.InNamespace(template.Namespace), client.MatchingFields{extensionsv1beta1.TemplateRefField: template.Name}); err != nil {
+	if err := r.List(ctx, &warmPools, client.InNamespace(template.Namespace), client.MatchingFields{extensionsv1beta1.TemplateRefField: template.Name}, client.UnsafeDisableDeepCopy); err != nil {
 		log.FromContext(ctx).Error(err, "failed to list SandboxWarmPools for SandboxTemplate", "namespace", template.Namespace, "name", template.Name)
 		return nil
 	}

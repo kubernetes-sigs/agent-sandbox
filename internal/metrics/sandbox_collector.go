@@ -41,6 +41,7 @@ type AgentSandboxesMetricKey struct {
 	OperatingMode  string
 	LaunchType     string
 	Template       string
+	WarmPoolName   string
 	OwnedBy        string
 	CreatedBy      string
 }
@@ -57,6 +58,7 @@ func NewAgentSandboxesConstMetric(count int, key AgentSandboxesMetricKey) promet
 		key.OperatingMode,
 		key.LaunchType,
 		key.Template,
+		key.WarmPoolName,
 		key.OwnedBy,
 		key.CreatedBy,
 	)
@@ -132,6 +134,7 @@ func (c *SandboxCollector) Collect(ch chan<- prometheus.Metric) {
 		}
 
 		sandboxTemplateStr := SandboxTemplateLabel(&sandbox)
+		warmPoolNameStr := SandboxWarmPoolNameLabel(&sandbox)
 		ownedByStr := SandboxOwnedByLabel(&sandbox)
 
 		createdByStr := "unknown"
@@ -146,6 +149,7 @@ func (c *SandboxCollector) Collect(ch chan<- prometheus.Metric) {
 			OperatingMode:  operatingModeStr,
 			LaunchType:     launchTypeStr,
 			Template:       sandboxTemplateStr,
+			WarmPoolName:   warmPoolNameStr,
 			OwnedBy:        ownedByStr,
 			CreatedBy:      createdByStr,
 		}

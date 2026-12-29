@@ -160,6 +160,9 @@ const (
 	SandboxPodNameAnnotation = "agents.x-k8s.io/pod-name"
 	// SandboxTemplateRefAnnotation is the annotation used to track the sandbox template ref.
 	SandboxTemplateRefAnnotation = "agents.x-k8s.io/sandbox-template-ref"
+	// SandboxWarmPoolNameAnnotation records the SandboxWarmPool that provisioned or is
+	// requested for the Sandbox. It is retained after claim adoption so metrics keep pool provenance.
+	SandboxWarmPoolNameAnnotation = "agents.x-k8s.io/warm-pool-name"
 	// SandboxLaunchTypeLabel is the label used to track whether the Sandbox was cold-created or originated from a warm pool.
 	SandboxLaunchTypeLabel = "agents.x-k8s.io/launch-type"
 	// CreatedByLabel is the label used to track which component created the resource (e.g. client, controller, etc.).

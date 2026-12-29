@@ -8923,7 +8923,7 @@ func TestSandboxCreationMetricsStatusRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, r.pendingCreationMetrics)
 	collected := &dto.Metric{}
-	metric := asmetrics.SandboxCreationLatency.WithLabelValues("default", "cold", "__unknown__").(prometheus.Metric)
+	metric := asmetrics.SandboxCreationLatency.WithLabelValues("default", "cold", "__unknown__", "").(prometheus.Metric)
 	require.NoError(t, metric.Write(collected))
 	assert.Equal(t, uint64(1), collected.GetHistogram().GetSampleCount())
 
@@ -9772,23 +9772,52 @@ func TestRecordLifecycleMetrics_SuspendAndResume(t *testing.T) {
 
 			r.recordLifecycleMetrics(context.Background(), tc.oldStatus, tc.sandbox)
 
-			assert.InDelta(t, tc.wantSuspendRequested, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "requested")), 0.001)
-			assert.InDelta(t, tc.wantSuspendTerminated, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "pod_terminated")), 0.001)
-			assert.InDelta(t, tc.wantSuspendError, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "error")), 0.001)
+			assert.InDelta(t, tc.wantSuspendRequested, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "requested")), 0.001)
+			assert.InDelta(t, tc.wantSuspendTerminated, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "pod_terminated")), 0.001)
+			assert.InDelta(t, tc.wantSuspendError, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "error")), 0.001)
 			assert.Equal(t, tc.wantSuspendLatencyObs, testutil.CollectAndCount(asmetrics.SandboxSuspendLatency))
 
 			suspendEntry, _ := r.suspendStartTimes.Load(key)
 			assert.Equal(t, tc.wantSuspendEntryUID, suspendEntry.uid)
 
-			assert.InDelta(t, tc.wantResumeRequested, testutil.ToFloat64(asmetrics.SandboxResumeTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "requested")), 0.001)
-			assert.InDelta(t, tc.wantResumeReady, testutil.ToFloat64(asmetrics.SandboxResumeTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "ready")), 0.001)
-			assert.InDelta(t, tc.wantResumeError, testutil.ToFloat64(asmetrics.SandboxResumeTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "error")), 0.001)
+			assert.InDelta(t, tc.wantResumeRequested, testutil.ToFloat64(asmetrics.SandboxResumeTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "requested")), 0.001)
+			assert.InDelta(t, tc.wantResumeReady, testutil.ToFloat64(asmetrics.SandboxResumeTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "ready")), 0.001)
+			assert.InDelta(t, tc.wantResumeError, testutil.ToFloat64(asmetrics.SandboxResumeTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "error")), 0.001)
 			assert.Equal(t, tc.wantResumeLatencyObs, testutil.CollectAndCount(asmetrics.SandboxResumeLatency))
 
 			resumeEntry, _ := r.resumeStartTimes.Load(key)
 			assert.Equal(t, tc.wantResumeEntryUID, resumeEntry.uid)
 		})
 	}
+}
+
+func TestRecordLifecycleMetrics_WarmPoolLabel(t *testing.T) {
+	asmetrics.SandboxFinishedTotal.Reset()
+	r := &SandboxReconciler{}
+	sb := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "sb-pool",
+			Namespace: "pool-ns",
+			UID:       sandboxUID,
+			Annotations: map[string]string{
+				sandboxv1beta1.SandboxWarmPoolNameAnnotation: "pool-a",
+				sandboxv1beta1.SandboxTemplateRefAnnotation:  "my-tmpl",
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: extensionsv1beta1.GroupVersion.String(),
+				Kind:       extensionsv1beta1.SandboxClaimKind,
+				Name:       "claim-a",
+				Controller: new(true),
+			}},
+		},
+	}
+	meta.SetStatusCondition(&sb.Status.Conditions, metav1.Condition{
+		Type:   string(sandboxv1beta1.SandboxConditionFinished),
+		Status: metav1.ConditionTrue,
+		Reason: sandboxv1beta1.SandboxReasonPodSucceeded,
+	})
+	r.recordLifecycleMetrics(context.Background(), &sandboxv1beta1.SandboxStatus{}, sb)
+	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxFinishedTotal.WithLabelValues("pool-ns", "my-tmpl", "pool-a", "SandboxClaim", "PodSucceeded")), 0.001)
 }
 
 func TestRecordLifecycleMetrics_FinishedAndExpired(t *testing.T) {
@@ -9825,11 +9854,11 @@ func TestRecordLifecycleMetrics_FinishedAndExpired(t *testing.T) {
 
 		oldStatus := &sandboxv1beta1.SandboxStatus{}
 		r.recordLifecycleMetrics(context.Background(), oldStatus, sb)
-		require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxFinishedTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "PodSucceeded")), 0.001)
+		require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxFinishedTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "PodSucceeded")), 0.001)
 
 		// Repeating with identical Finished status must not double-count.
 		r.recordLifecycleMetrics(context.Background(), sb.Status.DeepCopy(), sb)
-		require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxFinishedTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "PodSucceeded")), 0.001)
+		require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxFinishedTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "PodSucceeded")), 0.001)
 
 		// After a resume resets Finished to False, a later finish arrives as False to True.
 		notFinished := sb.Status.DeepCopy()
@@ -9839,13 +9868,13 @@ func TestRecordLifecycleMetrics_FinishedAndExpired(t *testing.T) {
 			Reason: sandboxv1beta1.SandboxReasonNotFinished,
 		})
 		r.recordLifecycleMetrics(context.Background(), notFinished, sb)
-		require.InDelta(t, 2.0, testutil.ToFloat64(asmetrics.SandboxFinishedTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "PodSucceeded")), 0.001)
+		require.InDelta(t, 2.0, testutil.ToFloat64(asmetrics.SandboxFinishedTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "PodSucceeded")), 0.001)
 
 		// Direct Sandbox (owned_by=None) ignores user-supplied template annotation.
 		directSB := sb.DeepCopy()
 		directSB.OwnerReferences = nil
 		r.recordLifecycleMetrics(context.Background(), oldStatus, directSB)
-		require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxFinishedTotal.WithLabelValues(ns, "unknown", "None", "PodSucceeded")), 0.001)
+		require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxFinishedTotal.WithLabelValues(ns, "unknown", "", "None", "PodSucceeded")), 0.001)
 	})
 
 	t.Run("Expired transitions clear timers and record policy", func(t *testing.T) {
@@ -9879,7 +9908,7 @@ func TestRecordLifecycleMetrics_FinishedAndExpired(t *testing.T) {
 
 		oldStatus := &sandboxv1beta1.SandboxStatus{}
 		r.recordLifecycleMetrics(context.Background(), oldStatus, sb)
-		require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxExpiredTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "Delete")), 0.001)
+		require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxExpiredTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "Delete")), 0.001)
 
 		_, hasSuspend := r.suspendStartTimes.Load(key)
 		_, hasResume := r.resumeStartTimes.Load(key)
@@ -9888,7 +9917,7 @@ func TestRecordLifecycleMetrics_FinishedAndExpired(t *testing.T) {
 
 		// Repeating with Reason=SandboxExpired already in oldStatus must not double-count.
 		r.recordLifecycleMetrics(context.Background(), sb.Status.DeepCopy(), sb)
-		require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxExpiredTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "Delete")), 0.001)
+		require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxExpiredTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "Delete")), 0.001)
 	})
 }
 
@@ -10009,12 +10038,12 @@ func TestReconcile_LifecycleMetricsEndToEnd(t *testing.T) {
 
 	_, err = r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
-	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "requested")), 0.001)
+	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "requested")), 0.001)
 	require.Equal(t, 0, testutil.CollectAndCount(asmetrics.SandboxSuspendLatency))
 
 	_, err = r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
-	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "pod_terminated")), 0.001)
+	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "pod_terminated")), 0.001)
 	require.Equal(t, 1, testutil.CollectAndCount(asmetrics.SandboxSuspendLatency))
 
 	// 3. Resume requested: pass 1 creates Pod (not Ready yet); pass 2 sees Pod Ready.
@@ -10024,7 +10053,7 @@ func TestReconcile_LifecycleMetricsEndToEnd(t *testing.T) {
 
 	_, err = r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
-	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxResumeTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "requested")), 0.001)
+	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxResumeTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "requested")), 0.001)
 	require.Equal(t, 0, testutil.CollectAndCount(asmetrics.SandboxResumeLatency))
 
 	createdPod := &corev1.Pod{}
@@ -10038,7 +10067,7 @@ func TestReconcile_LifecycleMetricsEndToEnd(t *testing.T) {
 
 	_, err = r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
-	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxResumeTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "ready")), 0.001)
+	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxResumeTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "ready")), 0.001)
 	require.Equal(t, 1, testutil.CollectAndCount(asmetrics.SandboxResumeLatency))
 
 	// 4. Sandbox expires -> SandboxExpired.
@@ -10049,7 +10078,7 @@ func TestReconcile_LifecycleMetricsEndToEnd(t *testing.T) {
 
 	_, err = r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
-	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxExpiredTotal.WithLabelValues(ns, tmpl, "SandboxClaim", "Retain")), 0.001)
+	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxExpiredTotal.WithLabelValues(ns, tmpl, "", "SandboxClaim", "Retain")), 0.001)
 }
 
 func TestSandboxStaleStatusPatchConflictDroppedWithoutMetrics(t *testing.T) {
@@ -10119,14 +10148,14 @@ func TestSandboxStaleStatusPatchConflictDroppedWithoutMetrics(t *testing.T) {
 	_, err := r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
 	require.Equal(t, 1, statusPatchAttempts)
-	require.InDelta(t, 0.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues("default", "unknown", "None", "requested")), 0.001)
+	require.InDelta(t, 0.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues("default", "unknown", "", "None", "requested")), 0.001)
 
 	// Pass 2 runs on the converged view (annotation cleared) and commits Suspended=True once.
 	_, err = r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
 	require.Equal(t, 2, statusPatchAttempts)
-	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues("default", "unknown", "None", "requested")), 0.001)
-	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues("default", "unknown", "None", "pod_terminated")), 0.001)
+	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues("default", "unknown", "", "None", "requested")), 0.001)
+	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues("default", "unknown", "", "None", "pod_terminated")), 0.001)
 
 	// Pass 3 reads the frozen stale view (still carrying SandboxPodNameAnnotation).
 	// clearPodNameAnnotation patches metadata and refreshes sandbox.ResourceVersion
@@ -10136,8 +10165,8 @@ func TestSandboxStaleStatusPatchConflictDroppedWithoutMetrics(t *testing.T) {
 	_, err = r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
 	require.Equal(t, 3, statusPatchAttempts)
-	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues("default", "unknown", "None", "requested")), 0.001)
-	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues("default", "unknown", "None", "pod_terminated")), 0.001)
+	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues("default", "unknown", "", "None", "requested")), 0.001)
+	require.InDelta(t, 1.0, testutil.ToFloat64(asmetrics.SandboxSuspendTotal.WithLabelValues("default", "unknown", "", "None", "pod_terminated")), 0.001)
 }
 
 func TestExpiredSandboxAppliesPVCRetention(t *testing.T) {

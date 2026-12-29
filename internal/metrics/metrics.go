@@ -91,6 +91,7 @@ var (
 	// - launch_type: "warm", "cold", "unknown"
 	// - sandbox_template: the resolved SandboxTemplateRef used to create the Sandbox, or "__unknown__"
 	//   when the Sandbox carries no template annotation, or when no Sandbox was resolved at all.
+	// - warmpool_name: the SandboxWarmPool that provisioned or was requested for the Sandbox, or empty when none.
 	ClaimStartupLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{ //nolint:promlinter // _ms name has shipped; rename to _seconds tracked in #2340.
 			Name: "agent_sandbox_claim_startup_latency_ms",
@@ -99,7 +100,7 @@ var (
 				"Note: Only recorded for claims carrying that annotation.",
 			Buckets: claimLatencyBuckets,
 		},
-		[]string{"launch_type", "sandbox_template"},
+		[]string{"launch_type", "sandbox_template", "warmpool_name"},
 	)
 
 	// ClaimControllerStartupLatency measures the time from controller first observed timestamp to SandboxClaim Ready state.
@@ -107,13 +108,14 @@ var (
 	// - launch_type: "warm", "cold", "unknown"
 	// - sandbox_template: the resolved SandboxTemplateRef used to create the Sandbox, or "__unknown__"
 	//   when the Sandbox carries no template annotation, or when no Sandbox was resolved at all.
+	// - warmpool_name: the SandboxWarmPool that provisioned or was requested for the Sandbox, or empty when none.
 	ClaimControllerStartupLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{ //nolint:promlinter // _ms name has shipped; rename to _seconds tracked in #2340.
 			Name:    "agent_sandbox_claim_controller_startup_latency_ms",
 			Help:    "Latency from the controller first observing the SandboxClaim to the claim reaching Ready in milliseconds.",
 			Buckets: claimLatencyBuckets,
 		},
-		[]string{"launch_type", "sandbox_template"},
+		[]string{"launch_type", "sandbox_template", "warmpool_name"},
 	)
 
 	// ClientClaimStartupLatency measures the time from client request to SandboxClaim Ready state.
@@ -121,6 +123,7 @@ var (
 	// - launch_type: "warm", "cold", "unknown"
 	// - sandbox_template: the resolved SandboxTemplateRef used to create the Sandbox, or "__unknown__"
 	//   when the Sandbox carries no template annotation, or when no Sandbox was resolved at all.
+	// - warmpool_name: the SandboxWarmPool that provisioned or was requested for the Sandbox, or empty when none.
 	ClientClaimStartupLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{ //nolint:promlinter // _ms name has shipped; rename to _seconds tracked in #2340.
 			Name: "agent_sandbox_client_claim_startup_latency_ms",
@@ -130,7 +133,7 @@ var (
 				"between the client and controller.",
 			Buckets: claimLatencyBuckets,
 		},
-		[]string{"launch_type", "sandbox_template"},
+		[]string{"launch_type", "sandbox_template", "warmpool_name"},
 	)
 
 	// SandboxCreationLatency measures the time from Sandbox creation to the Sandbox Ready condition.
@@ -138,6 +141,7 @@ var (
 	// - namespace: the namespace of the sandbox
 	// - launch_type: "warm" | "cold" (defaults to cold when the launch-type label is absent)
 	// - sandbox_template: the SandboxTemplateRef, or "__unknown__" when the Sandbox carries no template annotation.
+	// - warmpool_name: the SandboxWarmPool that provisioned or was requested for the Sandbox, or empty when none.
 	//
 	// Recorded once by the core Sandbox reconciler for newly observed Sandboxes
 	// outside its initial inventory. In-memory UID eligibility prevents readiness
@@ -151,13 +155,14 @@ var (
 			Help:    "Latency from Sandbox creation to its first transition to Ready in milliseconds; source timestamps have second-level Kubernetes precision. Sandboxes in the controller's initial inventory are excluded, so startups spanning restarts, upgrades, or leader failover may be omitted. Readiness flaps do not record another sample. For warm-pool sandboxes, observed at pool-member Ready (including unclaimed pool sandboxes), not at claim adoption.",
 			Buckets: []float64{50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 240000, 300000, 600000},
 		},
-		[]string{"namespace", "launch_type", "sandbox_template"},
+		[]string{"namespace", "launch_type", "sandbox_template", "warmpool_name"},
 	)
 
 	// SandboxSuspendTotal counts Sandbox suspend lifecycle transitions by result.
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
+	// - warmpool_name: the SandboxWarmPool that provisioned or was requested for the Sandbox, or empty when none.
 	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
 	// - result: "requested" | "pod_terminated" | "error".
 	SandboxSuspendTotal = prometheus.NewCounterVec(
@@ -167,7 +172,7 @@ var (
 				"pod_terminated: backing Pod terminated and Suspended=True reached; error: suspend hit an error reason, " +
 				"counted at most once per suspend). Note: pod_terminated and error are not recorded across controller restarts or leader changes.",
 		},
-		[]string{"namespace", "sandbox_template", "owned_by", "result"},
+		[]string{"namespace", "sandbox_template", "warmpool_name", "owned_by", "result"},
 	)
 
 	// SandboxSuspendLatency measures the time from the controller first observing operatingMode=Suspended
@@ -175,6 +180,7 @@ var (
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
+	// - warmpool_name: the SandboxWarmPool that provisioned or was requested for the Sandbox, or empty when none.
 	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
 	SandboxSuspendLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{ //nolint:promlinter // _ms name has shipped; rename to _seconds tracked in #2340.
@@ -185,13 +191,14 @@ var (
 			// Buckets for latency from 50ms to 10 minutes
 			Buckets: []float64{50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 240000, 300000, 600000},
 		},
-		[]string{"namespace", "sandbox_template", "owned_by"},
+		[]string{"namespace", "sandbox_template", "warmpool_name", "owned_by"},
 	)
 
 	// SandboxResumeTotal counts Sandbox resume lifecycle transitions by result.
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
+	// - warmpool_name: the SandboxWarmPool that provisioned or was requested for the Sandbox, or empty when none.
 	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
 	// - result: "requested" | "ready" | "error".
 	SandboxResumeTotal = prometheus.NewCounterVec(
@@ -201,7 +208,7 @@ var (
 				"ready: Sandbox reached Ready=True; error: resume hit an error reason, counted at most once per resume). " +
 				"Note: ready and error are not recorded across controller restarts or leader changes.",
 		},
-		[]string{"namespace", "sandbox_template", "owned_by", "result"},
+		[]string{"namespace", "sandbox_template", "warmpool_name", "owned_by", "result"},
 	)
 
 	// SandboxResumeLatency measures the time from the controller first observing a Sandbox leaving
@@ -209,6 +216,7 @@ var (
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
+	// - warmpool_name: the SandboxWarmPool that provisioned or was requested for the Sandbox, or empty when none.
 	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
 	SandboxResumeLatency = prometheus.NewHistogramVec(
 		prometheus.HistogramOpts{ //nolint:promlinter // _ms name has shipped; rename to _seconds tracked in #2340.
@@ -219,13 +227,14 @@ var (
 			// Buckets for latency from 50ms to 10 minutes; resume recreates the Pod.
 			Buckets: []float64{50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 240000, 300000, 600000},
 		},
-		[]string{"namespace", "sandbox_template", "owned_by"},
+		[]string{"namespace", "sandbox_template", "warmpool_name", "owned_by"},
 	)
 
 	// SandboxFinishedTotal counts Sandboxes whose backing Pod reached a terminal phase (Finished=True).
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
+	// - warmpool_name: the SandboxWarmPool that provisioned or was requested for the Sandbox, or empty when none.
 	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
 	// - reason: "PodSucceeded" | "PodFailed".
 	SandboxFinishedTotal = prometheus.NewCounterVec(
@@ -233,13 +242,14 @@ var (
 			Name: "agent_sandbox_finished_total",
 			Help: "Total number of Sandboxes whose backing Pod reached a terminal phase (Finished=True).",
 		},
-		[]string{"namespace", "sandbox_template", "owned_by", "reason"},
+		[]string{"namespace", "sandbox_template", "warmpool_name", "owned_by", "reason"},
 	)
 
 	// SandboxExpiredTotal counts Sandboxes that reached their shutdownTime and expired.
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
+	// - warmpool_name: the SandboxWarmPool that provisioned or was requested for the Sandbox, or empty when none.
 	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
 	// - shutdown_policy: "Delete" | "Retain".
 	SandboxExpiredTotal = prometheus.NewCounterVec(
@@ -248,7 +258,7 @@ var (
 			Help: "Total number of Sandboxes that reached their spec.shutdownTime and expired. " +
 				"Note: SandboxClaim lifecycle expiry is not counted.",
 		},
-		[]string{"namespace", "sandbox_template", "owned_by", "shutdown_policy"},
+		[]string{"namespace", "sandbox_template", "warmpool_name", "owned_by", "shutdown_policy"},
 	)
 
 	// SandboxClaimCreationTotal counts the Sandboxes created or adopted for a SandboxClaim.
@@ -281,12 +291,13 @@ var (
 	// - sandbox_template: sandboxTemplateRef, or "unknown" when the Sandbox carries no template annotation.
 	//   Note this sentinel differs from the "__unknown__" the SandboxClaim metrics use, so the two
 	//   families do not join on sandbox_template for templateless Sandboxes.
+	// - warmpool_name: the SandboxWarmPool that provisioned or was requested for the Sandbox, or empty when none.
 	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
 	// - created_by: the component that created the sandbox (e.g. "go-client", "python-client", "controller", "unknown").
 	AgentSandboxesDesc = prometheus.NewDesc(
 		"agent_sandboxes",
 		"Monitor the point-in-time number of sandboxes in the cluster.",
-		[]string{"namespace", "ready_condition", "expired", "operating_mode", "launch_type", "sandbox_template", "owned_by", "created_by"},
+		[]string{"namespace", "ready_condition", "expired", "operating_mode", "launch_type", "sandbox_template", "warmpool_name", "owned_by", "created_by"},
 		nil,
 	)
 
@@ -340,29 +351,29 @@ func init() {
 }
 
 // RecordClaimStartupLatency records the duration since the provided start time.
-func RecordClaimStartupLatency(startTime time.Time, launchType, templateName string) {
-	recordLatencyDuration(ClaimStartupLatency, time.Since(startTime), launchType, templateName)
+func RecordClaimStartupLatency(startTime time.Time, launchType, templateName, warmPoolName string) {
+	recordLatencyDuration(ClaimStartupLatency, time.Since(startTime), launchType, templateName, warmPoolName)
 }
 
 // RecordClaimControllerStartupLatency records the duration since the provided controller start time.
-func RecordClaimControllerStartupLatency(startTime time.Time, launchType, templateName string) {
-	recordLatencyDuration(ClaimControllerStartupLatency, time.Since(startTime), launchType, templateName)
+func RecordClaimControllerStartupLatency(startTime time.Time, launchType, templateName, warmPoolName string) {
+	recordLatencyDuration(ClaimControllerStartupLatency, time.Since(startTime), launchType, templateName, warmPoolName)
 }
 
 // RecordClientClaimStartupLatency records the duration since the client request time.
-func RecordClientClaimStartupLatency(ctx context.Context, startTime time.Time, launchType, templateName string) {
+func RecordClientClaimStartupLatency(ctx context.Context, startTime time.Time, launchType, templateName, warmPoolName string) {
 	duration := float64(time.Since(startTime).Milliseconds())
 	if duration < 0 {
 		logger := log.FromContext(ctx)
-		logger.V(1).Info("negative latency", "duration", duration, "launchType", launchType, "templateName", templateName)
+		logger.V(1).Info("negative latency", "duration", duration, "launchType", launchType, "templateName", templateName, "warmPoolName", warmPoolName)
 		return
 	}
-	ClientClaimStartupLatency.WithLabelValues(launchType, templateName).Observe(duration)
+	ClientClaimStartupLatency.WithLabelValues(launchType, templateName, warmPoolName).Observe(duration)
 }
 
 // RecordSandboxCreationLatency records the measured latency duration for a sandbox creation.
-func RecordSandboxCreationLatency(duration time.Duration, namespace, launchType, templateName string) {
-	recordLatencyDuration(SandboxCreationLatency, duration, namespace, launchType, templateName)
+func RecordSandboxCreationLatency(duration time.Duration, namespace, launchType, templateName, warmPoolName string) {
+	recordLatencyDuration(SandboxCreationLatency, duration, namespace, launchType, templateName, warmPoolName)
 }
 
 func recordLatencyDuration(histogram *prometheus.HistogramVec, duration time.Duration, labelValues ...string) {
@@ -381,6 +392,38 @@ func NormalizeCreatedBy(createdBy string) string {
 	default:
 		return "unknown"
 	}
+}
+
+// SandboxWarmPoolNameLabel extracts the warmpool_name label value for a Sandbox.
+// It prefers the provenance annotation so the value survives claim adoption,
+// then falls back to a SandboxWarmPool owner reference for legacy pre-adoption Sandboxes.
+func SandboxWarmPoolNameLabel(sandbox *sandboxv1beta1.Sandbox) string {
+	if sandbox == nil || SandboxOwnedByLabel(sandbox) == OwnedByNone {
+		return ""
+	}
+	if poolName := sandbox.Annotations[sandboxv1beta1.SandboxWarmPoolNameAnnotation]; poolName != "" {
+		return poolName
+	}
+	for i := range sandbox.OwnerReferences {
+		ref := &sandbox.OwnerReferences[i]
+		if utils.MatchesGroupKind(ref, extensionsv1beta1.GroupVersion.Group, extensionsv1beta1.SandboxWarmPoolKind) {
+			return ref.Name
+		}
+	}
+	return ""
+}
+
+// ClaimWarmPoolNameLabel extracts the warmpool_name label value for a SandboxClaim.
+// It prefers the Sandbox's provisioned pool provenance and otherwise falls back to
+// the claim's requested warm pool reference.
+func ClaimWarmPoolNameLabel(claim *extensionsv1beta1.SandboxClaim, sandbox *sandboxv1beta1.Sandbox) string {
+	if poolName := SandboxWarmPoolNameLabel(sandbox); poolName != "" {
+		return poolName
+	}
+	if claim != nil {
+		return claim.Spec.WarmPoolRef.Name
+	}
+	return ""
 }
 
 // SandboxTemplateLabel extracts the sandbox_template label value from a Sandbox's annotations,
@@ -425,33 +468,33 @@ func SandboxOperatingModeLabel(sandbox *sandboxv1beta1.Sandbox) string {
 }
 
 // RecordSandboxSuspend increments the total count of Sandbox suspend lifecycle events.
-func RecordSandboxSuspend(namespace, templateName, ownedBy, result string) {
-	SandboxSuspendTotal.WithLabelValues(namespace, templateName, ownedBy, result).Inc()
+func RecordSandboxSuspend(namespace, templateName, warmPoolName, ownedBy, result string) {
+	SandboxSuspendTotal.WithLabelValues(namespace, templateName, warmPoolName, ownedBy, result).Inc()
 }
 
 // RecordSandboxSuspendLatency records the measured latency duration for a Sandbox suspend.
-func RecordSandboxSuspendLatency(duration time.Duration, namespace, templateName, ownedBy string) {
-	recordLatencyDuration(SandboxSuspendLatency, duration, namespace, templateName, ownedBy)
+func RecordSandboxSuspendLatency(duration time.Duration, namespace, templateName, warmPoolName, ownedBy string) {
+	recordLatencyDuration(SandboxSuspendLatency, duration, namespace, templateName, warmPoolName, ownedBy)
 }
 
 // RecordSandboxResume increments the total count of Sandbox resume lifecycle events.
-func RecordSandboxResume(namespace, templateName, ownedBy, result string) {
-	SandboxResumeTotal.WithLabelValues(namespace, templateName, ownedBy, result).Inc()
+func RecordSandboxResume(namespace, templateName, warmPoolName, ownedBy, result string) {
+	SandboxResumeTotal.WithLabelValues(namespace, templateName, warmPoolName, ownedBy, result).Inc()
 }
 
 // RecordSandboxResumeLatency records the measured latency duration for a Sandbox resume.
-func RecordSandboxResumeLatency(duration time.Duration, namespace, templateName, ownedBy string) {
-	recordLatencyDuration(SandboxResumeLatency, duration, namespace, templateName, ownedBy)
+func RecordSandboxResumeLatency(duration time.Duration, namespace, templateName, warmPoolName, ownedBy string) {
+	recordLatencyDuration(SandboxResumeLatency, duration, namespace, templateName, warmPoolName, ownedBy)
 }
 
 // RecordSandboxFinished increments the total count of Sandboxes reaching Finished=True.
-func RecordSandboxFinished(namespace, templateName, ownedBy, reason string) {
-	SandboxFinishedTotal.WithLabelValues(namespace, templateName, ownedBy, reason).Inc()
+func RecordSandboxFinished(namespace, templateName, warmPoolName, ownedBy, reason string) {
+	SandboxFinishedTotal.WithLabelValues(namespace, templateName, warmPoolName, ownedBy, reason).Inc()
 }
 
 // RecordSandboxExpired increments the total count of Sandboxes that expired.
-func RecordSandboxExpired(namespace, templateName, ownedBy, shutdownPolicy string) {
-	SandboxExpiredTotal.WithLabelValues(namespace, templateName, ownedBy, shutdownPolicy).Inc()
+func RecordSandboxExpired(namespace, templateName, warmPoolName, ownedBy, shutdownPolicy string) {
+	SandboxExpiredTotal.WithLabelValues(namespace, templateName, warmPoolName, ownedBy, shutdownPolicy).Inc()
 }
 
 // RecordSandboxClaimCreation increments the total count of Sandboxes created or adopted for a SandboxClaim.

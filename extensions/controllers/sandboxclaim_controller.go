@@ -1585,6 +1585,9 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 	if adopted.Annotations == nil {
 		adopted.Annotations = make(map[string]string)
 	}
+	if adopted.Annotations[v1beta1.SandboxWarmPoolNameAnnotation] == "" && claim.Spec.WarmPoolRef.Name != "" {
+		adopted.Annotations[v1beta1.SandboxWarmPoolNameAnnotation] = claim.Spec.WarmPoolRef.Name
+	}
 	if traceContext, ok := r.claimTraceContext(ctx, claim); ok {
 		adopted.Annotations[asmetrics.TraceContextAnnotation] = traceContext
 	}
@@ -2075,8 +2078,11 @@ func (r *SandboxClaimReconciler) createSandbox(ctx context.Context, claim *exten
 		sandbox.Annotations[asmetrics.TraceContextAnnotation] = traceContext
 	}
 
-	// Track the sandbox template ref to be used by metrics collector
+	// Track the sandbox template ref and requested warm pool to be used by metrics collectors
 	sandbox.Annotations[v1beta1.SandboxTemplateRefAnnotation] = template.Name
+	if claim.Spec.WarmPoolRef.Name != "" {
+		sandbox.Annotations[v1beta1.SandboxWarmPoolNameAnnotation] = claim.Spec.WarmPoolRef.Name
+	}
 
 	sandbox.Spec.SandboxBlueprint = *template.Spec.SandboxBlueprint.DeepCopy()
 	// Merge volumeClaimTemplates from template and claim according to the template policy
@@ -2943,7 +2949,7 @@ func getLaunchType(sandbox *v1beta1.Sandbox) string {
 }
 
 // recordClaimStartupLatency records the startup latency based on webhook annotation.
-func (r *SandboxClaimReconciler) recordClaimStartupLatency(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, launchType string, templateName string) {
+func (r *SandboxClaimReconciler) recordClaimStartupLatency(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, launchType, templateName, warmPoolName string) {
 	logger := log.FromContext(ctx)
 	webhookSeenTimeStr := claim.Annotations[asmetrics.WebhookAnnotation]
 	if webhookSeenTimeStr == "" {
@@ -2960,11 +2966,11 @@ func (r *SandboxClaimReconciler) recordClaimStartupLatency(ctx context.Context, 
 		logger.Error(errors.New("negative duration"), "Webhook seen time is in the future", "duration", duration, "webhookSeenTime", webhookSeenTime)
 		return
 	}
-	asmetrics.RecordClaimStartupLatency(webhookSeenTime, launchType, templateName)
+	asmetrics.RecordClaimStartupLatency(webhookSeenTime, launchType, templateName, warmPoolName)
 }
 
 // recordControllerStartupLatency records the controller startup latency based on observed time.
-func (r *SandboxClaimReconciler) recordControllerStartupLatency(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, launchType string, templateName string) {
+func (r *SandboxClaimReconciler) recordControllerStartupLatency(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, launchType, templateName, warmPoolName string) {
 	logger := log.FromContext(ctx)
 	if observedTimeString := r.claimObservedTime(claim); observedTimeString != "" {
 		defer r.drainObservedTime(claim)
@@ -2974,7 +2980,7 @@ func (r *SandboxClaimReconciler) recordControllerStartupLatency(ctx context.Cont
 			logger.Error(err, "Failed to parse controller observation time", "value", observedTimeString)
 			return
 		}
-		asmetrics.RecordClaimControllerStartupLatency(observedTime, launchType, templateName)
+		asmetrics.RecordClaimControllerStartupLatency(observedTime, launchType, templateName, warmPoolName)
 	}
 }
 
@@ -3038,7 +3044,7 @@ func (r *SandboxClaimReconciler) backfillFirstReadyAnnotation(ctx context.Contex
 }
 
 // recordClientClaimStartupLatency records the client claim startup latency based on annotation.
-func (r *SandboxClaimReconciler) recordClientClaimStartupLatency(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, launchType string, templateName string) {
+func (r *SandboxClaimReconciler) recordClientClaimStartupLatency(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, launchType, templateName, warmPoolName string) {
 	logger := log.FromContext(ctx)
 	clientRequestTime := claim.Annotations[asmetrics.ClientAnnotation]
 	if clientRequestTime == "" {
@@ -3050,7 +3056,7 @@ func (r *SandboxClaimReconciler) recordClientClaimStartupLatency(ctx context.Con
 		logger.V(1).Info("Failed to parse client request time", "value", clientRequestTime, "error", err)
 		return
 	}
-	asmetrics.RecordClientClaimStartupLatency(ctx, requestTime, launchType, templateName)
+	asmetrics.RecordClientClaimStartupLatency(ctx, requestTime, launchType, templateName, warmPoolName)
 }
 
 // recordCreationLatencyMetric detects and records transitions to Ready state.
@@ -3104,12 +3110,13 @@ func (r *SandboxClaimReconciler) recordCreationLatencyMetric(
 	}
 
 	templateName := r.resolveTemplateName(sandbox)
+	warmPoolName := asmetrics.ClaimWarmPoolNameLabel(claim, sandbox)
 
-	logger.V(1).Info("SandboxClaim is marked as Ready", "claim", claim.Name, "sandbox", sandboxName, "duration", time.Since(claim.CreationTimestamp.Time))
+	logger.V(1).Info("SandboxClaim is marked as Ready", "claim", claim.Name, "sandbox", sandboxName, "duration", time.Since(claim.CreationTimestamp.Time), "warmPoolName", warmPoolName)
 
-	r.recordClaimStartupLatency(ctx, claim, launchType, templateName)
-	r.recordControllerStartupLatency(ctx, claim, launchType, templateName)
-	r.recordClientClaimStartupLatency(ctx, claim, launchType, templateName)
+	r.recordClaimStartupLatency(ctx, claim, launchType, templateName, warmPoolName)
+	r.recordControllerStartupLatency(ctx, claim, launchType, templateName, warmPoolName)
+	r.recordClientClaimStartupLatency(ctx, claim, launchType, templateName, warmPoolName)
 
 	// Stamp the first-ready annotation to prevent duplicate metric recording on
 	// re-Ready events (e.g. readiness probe flaps).

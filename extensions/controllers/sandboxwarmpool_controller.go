@@ -1332,7 +1332,8 @@ func (r *SandboxWarmPoolReconciler) buildSandboxCR(
 
 	// Build annotations for the Sandbox CR
 	sandboxAnnotations := map[string]string{
-		sandboxv1beta1.SandboxTemplateRefAnnotation: warmPool.Spec.TemplateRef.Name,
+		sandboxv1beta1.SandboxTemplateRefAnnotation:  warmPool.Spec.TemplateRef.Name,
+		sandboxv1beta1.SandboxWarmPoolNameAnnotation: warmPool.Name,
 	}
 
 	sandbox := &sandboxv1beta1.Sandbox{

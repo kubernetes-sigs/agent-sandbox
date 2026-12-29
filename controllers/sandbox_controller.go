@@ -1110,8 +1110,9 @@ func (r *SandboxReconciler) recordSandboxCreationMetrics(ctx context.Context, sa
 		templateName = tmpl
 	}
 
-	logger.V(1).Info("Sandbox reached Ready state", "sandbox", sandbox.Name, "launchType", launchType)
-	asmetrics.RecordSandboxCreationLatency(latency, sandbox.Namespace, launchType, templateName)
+	warmPoolName := asmetrics.SandboxWarmPoolNameLabel(sandbox)
+	logger.V(1).Info("Sandbox reached Ready state", "sandbox", sandbox.Name, "launchType", launchType, "warmPoolName", warmPoolName)
+	asmetrics.RecordSandboxCreationLatency(latency, sandbox.Namespace, launchType, templateName, warmPoolName)
 }
 
 func (r *SandboxReconciler) recordReadyTransitionEvent(sandbox *sandboxv1beta1.Sandbox, oldStatus *sandboxv1beta1.SandboxStatus) {
@@ -1151,6 +1152,7 @@ func (r *SandboxReconciler) recordLifecycleMetrics(ctx context.Context, oldStatu
 	logger := log.FromContext(ctx).WithName("lifecycle-metrics").WithValues("uid", string(sandbox.UID))
 
 	ownedBy := asmetrics.SandboxOwnedByLabel(sandbox)
+	warmPoolName := asmetrics.SandboxWarmPoolNameLabel(sandbox)
 	templateName := asmetrics.UnknownTemplateSentinel
 	// On direct Sandboxes this annotation is user input, not a template name.
 	if ownedBy != asmetrics.OwnedByNone {
@@ -1164,14 +1166,14 @@ func (r *SandboxReconciler) recordLifecycleMetrics(ctx context.Context, oldStatu
 	newFinished := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionFinished))
 	if newFinished != nil && newFinished.Status == metav1.ConditionTrue &&
 		(oldFinished == nil || oldFinished.Status != metav1.ConditionTrue || oldFinished.Reason != newFinished.Reason) {
-		asmetrics.RecordSandboxFinished(sandbox.Namespace, templateName, ownedBy, newFinished.Reason)
+		asmetrics.RecordSandboxFinished(sandbox.Namespace, templateName, warmPoolName, ownedBy, newFinished.Reason)
 	}
 
 	if newReady != nil && newReady.Reason == sandboxv1beta1.SandboxReasonExpired &&
 		(oldReady == nil || oldReady.Reason != sandboxv1beta1.SandboxReasonExpired) {
 		r.suspendStartTimes.Delete(key)
 		r.resumeStartTimes.Delete(key)
-		asmetrics.RecordSandboxExpired(sandbox.Namespace, templateName, ownedBy, asmetrics.SandboxShutdownPolicyLabel(sandbox))
+		asmetrics.RecordSandboxExpired(sandbox.Namespace, templateName, warmPoolName, ownedBy, asmetrics.SandboxShutdownPolicyLabel(sandbox))
 		return
 	}
 
@@ -1184,7 +1186,7 @@ func (r *SandboxReconciler) recordLifecycleMetrics(ctx context.Context, oldStatu
 		wasJustAnchored := false
 		if oldSuspended != nil && oldSuspended.Reason == sandboxv1beta1.SandboxReasonNotSuspended &&
 			newSuspended != nil && newSuspended.Reason != sandboxv1beta1.SandboxReasonNotSuspended {
-			asmetrics.RecordSandboxSuspend(sandbox.Namespace, templateName, ownedBy, asmetrics.SuspendResultRequested)
+			asmetrics.RecordSandboxSuspend(sandbox.Namespace, templateName, warmPoolName, ownedBy, asmetrics.SuspendResultRequested)
 			wasJustAnchored = r.suspendStartTimes.anchor(key, sandbox.UID, time.Now())
 			logger.V(4).Info("Observed Sandbox suspend requested", "justAnchored", wasJustAnchored)
 		}
@@ -1193,17 +1195,17 @@ func (r *SandboxReconciler) recordLifecycleMetrics(ctx context.Context, oldStatu
 			(newSuspended.Reason == sandboxv1beta1.SandboxReasonSuspendedPodStateUnknown ||
 				newSuspended.Reason == sandboxv1beta1.SandboxReasonSuspendedPodNotOwned) &&
 			r.suspendStartTimes.markError(key, sandbox.UID) {
-			asmetrics.RecordSandboxSuspend(sandbox.Namespace, templateName, ownedBy, asmetrics.SuspendResultError)
+			asmetrics.RecordSandboxSuspend(sandbox.Namespace, templateName, warmPoolName, ownedBy, asmetrics.SuspendResultError)
 		}
 
 		if oldSuspended != nil && oldSuspended.Status != metav1.ConditionTrue &&
 			newSuspended != nil && newSuspended.Status == metav1.ConditionTrue {
 			if startTime, ok := r.suspendStartTimes.take(key, sandbox.UID); ok {
-				asmetrics.RecordSandboxSuspend(sandbox.Namespace, templateName, ownedBy, asmetrics.SuspendResultPodTerminated)
+				asmetrics.RecordSandboxSuspend(sandbox.Namespace, templateName, warmPoolName, ownedBy, asmetrics.SuspendResultPodTerminated)
 				if !wasJustAnchored {
 					duration := time.Since(startTime)
 					logger.V(4).Info("Recording Sandbox suspend latency", "duration_ms", duration.Milliseconds())
-					asmetrics.RecordSandboxSuspendLatency(duration, sandbox.Namespace, templateName, ownedBy)
+					asmetrics.RecordSandboxSuspendLatency(duration, sandbox.Namespace, templateName, warmPoolName, ownedBy)
 				}
 			}
 		}
@@ -1215,18 +1217,18 @@ func (r *SandboxReconciler) recordLifecycleMetrics(ctx context.Context, oldStatu
 	wasJustAnchored := false
 	if oldSuspended != nil && oldSuspended.Status == metav1.ConditionTrue &&
 		newSuspended != nil && newSuspended.Status == metav1.ConditionFalse {
-		asmetrics.RecordSandboxResume(sandbox.Namespace, templateName, ownedBy, asmetrics.ResumeResultRequested)
+		asmetrics.RecordSandboxResume(sandbox.Namespace, templateName, warmPoolName, ownedBy, asmetrics.ResumeResultRequested)
 		wasJustAnchored = r.resumeStartTimes.anchor(key, sandbox.UID, time.Now())
 		logger.V(4).Info("Observed Sandbox resume requested", "justAnchored", wasJustAnchored)
 	}
 
 	if meta.IsStatusConditionTrue(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady)) {
 		if startTime, ok := r.resumeStartTimes.take(key, sandbox.UID); ok {
-			asmetrics.RecordSandboxResume(sandbox.Namespace, templateName, ownedBy, asmetrics.ResumeResultReady)
+			asmetrics.RecordSandboxResume(sandbox.Namespace, templateName, warmPoolName, ownedBy, asmetrics.ResumeResultReady)
 			if !wasJustAnchored {
 				duration := time.Since(startTime)
 				logger.V(4).Info("Recording Sandbox resume latency", "duration_ms", duration.Milliseconds())
-				asmetrics.RecordSandboxResumeLatency(duration, sandbox.Namespace, templateName, ownedBy)
+				asmetrics.RecordSandboxResumeLatency(duration, sandbox.Namespace, templateName, warmPoolName, ownedBy)
 			}
 		}
 		return
@@ -1237,7 +1239,7 @@ func (r *SandboxReconciler) recordLifecycleMetrics(ctx context.Context, oldStatu
 			newReady.Reason == sandboxv1beta1.SandboxReasonInvalidConfiguration ||
 			newReady.Reason == sandboxv1beta1.SandboxReasonMultiplePods
 		if isErrReason && r.resumeStartTimes.markError(key, sandbox.UID) {
-			asmetrics.RecordSandboxResume(sandbox.Namespace, templateName, ownedBy, asmetrics.ResumeResultError)
+			asmetrics.RecordSandboxResume(sandbox.Namespace, templateName, warmPoolName, ownedBy, asmetrics.ResumeResultError)
 		}
 	}
 }

@@ -49,7 +49,7 @@ Those last two measure across a process boundary and inherit any clock skew betw
 | `expired` | `true` when the `Ready` condition reason is `SandboxExpired`, otherwise `false`. |
 | `operating_mode` | `Running` or `Suspended`, from `spec.operatingMode`. A Sandbox in `Suspended` mode frees its node capacity only once its `Suspended` condition is `True`. |
 | `pod_condition` | `ready` when the adopted Sandbox was already Ready at adoption, `not_ready` otherwise. Despite the name this reads the Sandbox's `Ready` condition rather than the Pod's, and cold launches are always recorded as `not_ready`. |
-| `warmpool_name` | The claim's `spec.warmPoolRef.name`. On a warm launch the adopted Sandbox's owning `SandboxWarmPool` is guaranteed to match it, since `verifySandboxCandidate` rejects a candidate owned by any other pool. |
+| `warmpool_name` | The SandboxWarmPool that provisioned the Sandbox or that the SandboxClaim requested. The controller records it on the Sandbox when a warm pool creates it or a claim creates or adopts it, so the value survives claim adoption. It is empty for Sandboxes with no pool association, including direct Sandboxes. |
 | `git_version`, `git_commit`, `build_date`, `go_version`, `compiler`, `platform` | Build metadata baked into the controller binary. Constant for the lifetime of a process. |
 
 `agent_sandbox_claim_creation_total` is incremented once per Sandbox the controller creates or adopts for a claim, not once per claim reaching Ready. Claim latency histograms use the `agents.x-k8s.io/claim-first-ready-at` annotation to record only the first time a claim goes Ready.

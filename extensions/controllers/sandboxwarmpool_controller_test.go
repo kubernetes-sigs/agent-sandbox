@@ -1012,6 +1012,8 @@ func TestCreatePoolSandboxPropagatesVolumeClaimTemplates(t *testing.T) {
 		"an unclaimed pool member should not carry the template's Retain policy")
 	require.Equal(t, templateName, sb.Annotations[sandboxv1beta1.SandboxTemplateRefAnnotation],
 		"sandbox should have template ref annotation for metrics")
+	require.Equal(t, poolName, sb.Annotations[sandboxv1beta1.SandboxWarmPoolNameAnnotation],
+		"sandbox should have warm pool name annotation for metrics")
 }
 
 func TestCreatePoolSandboxAppliesSecureDefaults(t *testing.T) {

@@ -2203,6 +2203,9 @@ func TestCreateSandboxPropagatesVolumeClaimTemplates(t *testing.T) {
 	if sandbox.Spec.FailedPodPolicy != sandboxv1beta1.FailedPodPolicyRecreate {
 		t.Fatalf("expected failedPodPolicy Recreate, got %#v", sandbox.Spec.FailedPodPolicy)
 	}
+	if got := sandbox.Annotations[sandboxv1beta1.SandboxWarmPoolNameAnnotation]; got != "vct-warmpool" {
+		t.Errorf("expected warm pool name annotation %q, got %q", "vct-warmpool", got)
+	}
 }
 
 // testNetworkedPodIP is a placeholder Pod IP used by warm-pool sandbox

@@ -430,6 +430,13 @@ func TestDisableFlagsWarmAdoptionClaimWrites(t *testing.T) {
 		if err := fakeClient.Get(context.Background(), req.NamespacedName, updatedClaim); err != nil {
 			t.Fatalf("get claim: %v", err)
 		}
+		updatedSandbox := &sandboxv1beta1.Sandbox{}
+		if err := fakeClient.Get(context.Background(), types.NamespacedName{Name: "warm-sb", Namespace: "default"}, updatedSandbox); err != nil {
+			t.Fatalf("get adopted sandbox: %v", err)
+		}
+		if got := updatedSandbox.Annotations[sandboxv1beta1.SandboxWarmPoolNameAnnotation]; got != "test-pool" {
+			t.Errorf("adopted sandbox warm pool name annotation = %q, want %q", got, "test-pool")
+		}
 		return obsPatches, latencyStampPatches, claimUpdates, updatedClaim
 	}
 

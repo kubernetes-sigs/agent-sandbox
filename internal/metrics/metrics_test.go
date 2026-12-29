@@ -27,6 +27,9 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
+	extensionsv1beta1 "sigs.k8s.io/agent-sandbox/extensions/api/v1beta1"
 	"sigs.k8s.io/agent-sandbox/internal/version"
 )
 
@@ -48,14 +51,14 @@ func TestClaimLatencyRecording(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			ClaimStartupLatency.Reset()
-			ClaimStartupLatency.WithLabelValues(tc.launchType, "test-tmpl").Observe(1000)
+			ClaimStartupLatency.WithLabelValues(tc.launchType, "test-tmpl", "test-pool").Observe(1000)
 
 			if testutil.CollectAndCount(ClaimStartupLatency) != 1 {
 				t.Errorf("Expected 1 observation for ClaimStartupLatency")
 			}
 
 			ClaimControllerStartupLatency.Reset()
-			ClaimControllerStartupLatency.WithLabelValues(tc.launchType, "test-tmpl").Observe(1000)
+			ClaimControllerStartupLatency.WithLabelValues(tc.launchType, "test-tmpl", "test-pool").Observe(1000)
 
 			if testutil.CollectAndCount(ClaimControllerStartupLatency) != 1 {
 				t.Errorf("Expected 1 observation for ClaimControllerStartupLatency")
@@ -78,7 +81,7 @@ func TestClientClaimLatencyRecording(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			ClientClaimStartupLatency.Reset()
-			RecordClientClaimStartupLatency(ctx, time.Now().Add(-1*time.Second), tc.launchType, "test-tmpl")
+			RecordClientClaimStartupLatency(ctx, time.Now().Add(-1*time.Second), tc.launchType, "test-tmpl", "test-pool")
 
 			if testutil.CollectAndCount(ClientClaimStartupLatency) != 1 {
 				t.Errorf("Expected 1 observation")
@@ -100,7 +103,7 @@ func TestSandboxCreationLatencyRecording(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			SandboxCreationLatency.Reset()
-			RecordSandboxCreationLatency(1000*time.Millisecond, "default", tc.launchType, "test-tmpl")
+			RecordSandboxCreationLatency(1000*time.Millisecond, "default", tc.launchType, "test-tmpl", "test-pool")
 
 			if testutil.CollectAndCount(SandboxCreationLatency) != 1 {
 				t.Errorf("Expected 1 observation")
@@ -112,13 +115,13 @@ func TestSandboxCreationLatencyRecording(t *testing.T) {
 func TestLatencyHelpersSkipNegativeDurations(t *testing.T) {
 	t.Run("claim controller startup skips future observed time", func(t *testing.T) {
 		ClaimControllerStartupLatency.Reset()
-		RecordClaimControllerStartupLatency(time.Now().Add(1*time.Second), LaunchTypeCold, "test-tmpl")
+		RecordClaimControllerStartupLatency(time.Now().Add(1*time.Second), LaunchTypeCold, "test-tmpl", "test-pool")
 		require.Equal(t, 0, testutil.CollectAndCount(ClaimControllerStartupLatency))
 	})
 
 	t.Run("sandbox creation skips negative duration", func(t *testing.T) {
 		SandboxCreationLatency.Reset()
-		RecordSandboxCreationLatency(-1*time.Second, "default", LaunchTypeCold, "test-tmpl")
+		RecordSandboxCreationLatency(-1*time.Second, "default", LaunchTypeCold, "test-tmpl", "test-pool")
 		require.Equal(t, 0, testutil.CollectAndCount(SandboxCreationLatency))
 	})
 
@@ -144,6 +147,62 @@ func TestSandboxClaimCreationRecording(t *testing.T) {
 			if testutil.CollectAndCount(SandboxClaimCreationTotal) != 1 {
 				t.Errorf("Expected 1 observation")
 			}
+		})
+	}
+}
+
+func TestSandboxWarmPoolNameLabel(t *testing.T) {
+	controller := true
+	testCases := []struct {
+		name     string
+		sandbox  *sandboxv1beta1.Sandbox
+		claim    *extensionsv1beta1.SandboxClaim
+		wantName string
+	}{
+		{
+			name: "annotation survives claim adoption",
+			sandbox: &sandboxv1beta1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+				Annotations: map[string]string{sandboxv1beta1.SandboxWarmPoolNameAnnotation: "pool-annotation"},
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: extensionsv1beta1.GroupVersion.String(),
+					Kind:       extensionsv1beta1.SandboxClaimKind,
+					Name:       "claim",
+					Controller: &controller,
+				}},
+			}},
+			wantName: "pool-annotation",
+		},
+		{
+			name: "warm pool owner fallback",
+			sandbox: &sandboxv1beta1.Sandbox{ObjectMeta: metav1.ObjectMeta{
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: extensionsv1beta1.GroupVersion.String(),
+					Kind:       extensionsv1beta1.SandboxWarmPoolKind,
+					Name:       "pool-owner",
+					Controller: &controller,
+				}},
+			}},
+			wantName: "pool-owner",
+		},
+		{
+			name:     "claim warm pool ref fallback",
+			sandbox:  &sandboxv1beta1.Sandbox{},
+			claim:    &extensionsv1beta1.SandboxClaim{Spec: extensionsv1beta1.SandboxClaimSpec{WarmPoolRef: extensionsv1beta1.SandboxWarmPoolRef{Name: "pool-claim"}}},
+			wantName: "pool-claim",
+		},
+		{
+			name:     "unattributed sandbox",
+			sandbox:  &sandboxv1beta1.Sandbox{},
+			wantName: "",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.claim != nil {
+				require.Equal(t, tc.wantName, ClaimWarmPoolNameLabel(tc.claim, tc.sandbox))
+				return
+			}
+			require.Equal(t, tc.wantName, SandboxWarmPoolNameLabel(tc.sandbox))
 		})
 	}
 }

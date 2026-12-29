@@ -1040,17 +1040,23 @@ class MainChartPromotionTest(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def test_stable_release_promotes_chart_alongside_all_images(self):
+        charts = {
+            "charts/agent-sandbox": "sha256:controller-chart",
+            "charts/sandbox-router": "sha256:router-chart",
+        }
+        def fake_get_chart_digest(chart, version):
+            return charts[chart]
+        self.mocks["get_chart_digest"].side_effect = fake_get_chart_digest
         with mock.patch.object(sys, "argv", ["tag-promote-images", "--tag", "v1.2.3"]):
             tag_promote.main()
-        charts = {"charts/agent-sandbox", "charts/sandbox-router"}
         self.assertEqual(
             {c.args for c in self.mocks["get_chart_digest"].call_args_list},
             {(chart, "1.2.3") for chart in charts},
         )
         collected = self.mocks["update_images_yaml"].call_args.args[2]
-        self.assertEqual(set(collected), set(tag_promote.IMAGES_TO_PROMOTE) | charts)
-        for chart in charts:
-            self.assertEqual(collected[chart], ("sha256:chart", ["1.2.3"]))
+        self.assertEqual(set(collected), set(tag_promote.IMAGES_TO_PROMOTE) | set(charts))
+        for chart, digest in charts.items():
+            self.assertEqual(collected[chart], (digest, ["1.2.3"]))
 
     def test_prerelease_does_not_wait_for_chart(self):
         with mock.patch.object(sys, "argv", ["tag-promote-images", "--tag", "v1.2.3rc1"]):
@@ -1060,11 +1066,17 @@ class MainChartPromotionTest(unittest.TestCase):
         self.assertEqual(set(collected), set(tag_promote.IMAGES_TO_PROMOTE))
 
     def test_chart_timeout_aborts_before_modifying_k8s_io(self):
-        self.mocks["get_chart_digest"].return_value = None
+        def fake_get_chart_digest(chart, version):
+            if chart == "charts/sandbox-router":
+                return None
+            else:
+                return "sha256:chart"
+        self.mocks["get_chart_digest"].side_effect = fake_get_chart_digest
         with mock.patch.object(sys, "argv", ["tag-promote-images", "--tag", "v1.2.3"]):
             with self.assertRaises(SystemExit) as cm:
                 tag_promote.main()
         self.assertEqual(cm.exception.code, 1)
+        self.mocks["get_chart_digest"].assert_called_with("charts/sandbox-router", "1.2.3")
         self.mocks["update_images_yaml"].assert_not_called()
         self.mocks["run_command"].assert_not_called()
 

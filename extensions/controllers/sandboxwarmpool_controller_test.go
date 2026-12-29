@@ -3160,6 +3160,91 @@ func TestReconcilePoolReplenishDelay(t *testing.T) {
 		require.Equal(t, replicas, warmPool.Status.Replicas)
 	})
 
+	t.Run("partial delivery of a batch does not defer scale-up", func(t *testing.T) {
+		now := time.Now()
+		pool := newReplenishTestPool(10)
+		r := newReconciler(12*time.Second, &now, createTemplate(poolNamespace))
+		r.MaxBatchSize = 5
+		r.MaxRefillRate = 5
+
+		// Pass 1: initial batch creates 5 sandboxes and raises 5 creation expectations.
+		requeue, err := r.reconcilePool(ctx, pool)
+		require.NoError(t, err)
+		require.Zero(t, requeue)
+		require.Equal(t, 5, countPoolOwnedSandboxes(ctx, t, r.Client, poolNamespace, poolNameHash, pool.UID))
+
+		// Pass 2: only 1 of 5 creates is visible in List, and the remaining 4
+		// watch events arrive during List (after expectationsSatisfiedBeforeList
+		// was already sampled as false). Drop detection must be skipped.
+		key := client.ObjectKeyFromObject(pool)
+		r.exp().CreationObserved(key)
+		api := r.Client.(client.WithWatch)
+		r.Client = interceptor.NewClient(api, interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if err := c.List(ctx, list, opts...); err != nil {
+					return err
+				}
+				if sb, ok := list.(*sandboxv1beta1.SandboxList); ok {
+					sb.Items = sb.Items[:1]
+					for range 4 {
+						r.exp().CreationObserved(key)
+					}
+				}
+				return nil
+			},
+		})
+
+		now = now.Add(250 * time.Millisecond)
+		requeue, err = r.reconcilePool(ctx, pool)
+		require.NoError(t, err)
+		require.Equal(t, expectationsPendingRequeueDelay, requeue)
+		require.Equal(t, int32(1), pool.Status.Replicas)
+		require.Equal(t, 5, countPoolOwnedSandboxes(ctx, t, api, poolNamespace, poolNameHash, pool.UID))
+
+		// Pass 3: cache has caught up and expectations are satisfied.
+		// Refill continues immediately with the accrued token, without a 12s hold.
+		r.Client = api
+		requeue, err = r.reconcilePool(ctx, pool)
+		require.NoError(t, err)
+		require.Zero(t, requeue)
+		require.Equal(t, int32(5), pool.Status.Replicas)
+		require.Equal(t, 6, countPoolOwnedSandboxes(ctx, t, api, poolNamespace, poolNameHash, pool.UID))
+	})
+
+	t.Run("adoption during partial delivery still triggers delay once adds settle", func(t *testing.T) {
+		const delay = 12 * time.Second
+		now := time.Now()
+		pool := newReplenishTestPool(10)
+		r := newReconciler(delay, &now, createTemplate(poolNamespace))
+		r.MaxBatchSize = 5
+		r.MaxRefillRate = 5
+
+		requeue, err := r.reconcilePool(ctx, pool)
+		require.NoError(t, err)
+		require.Zero(t, requeue)
+		require.Equal(t, 5, countPoolOwnedSandboxes(ctx, t, r.Client, poolNamespace, poolNameHash, pool.UID))
+
+		// A claim adopts one member while expectations are still unsatisfied.
+		key := client.ObjectKeyFromObject(pool)
+		r.exp().CreationObserved(key)
+		adoptN(t, r, pool, 1)
+
+		now = now.Add(250 * time.Millisecond)
+		requeue, err = r.reconcilePool(ctx, pool)
+		require.NoError(t, err)
+		require.Equal(t, expectationsPendingRequeueDelay, requeue)
+		require.Equal(t, 4, countPoolOwnedSandboxes(ctx, t, r.Client, poolNamespace, poolNameHash, pool.UID))
+
+		// Remaining adds settle: comparing 4 against baseline 5 catches the adoption.
+		for range 4 {
+			r.exp().CreationObserved(key)
+		}
+		requeue, err = r.reconcilePool(ctx, pool)
+		require.NoError(t, err)
+		require.Equal(t, delay, requeue)
+		require.Equal(t, 4, countPoolOwnedSandboxes(ctx, t, r.Client, poolNamespace, poolNameHash, pool.UID))
+	})
+
 	t.Run("further drops re-arm the hold", func(t *testing.T) {
 		const delay = 5 * time.Second
 		now := time.Now()
@@ -3262,8 +3347,8 @@ func TestObserveMembersForReplenish(t *testing.T) {
 		// First observation: deficit but no baseline -> immediate.
 		require.Zero(t, r.observeMembersForReplenish(key, 0, 5, base))
 
-		// Creates recorded -> baseline rises to 5; a stale read of 3 counts as a
-		// drop and defers instead of duplicating creates.
+		// Creates recorded -> baseline rises to 5; once expectations settle,
+		// seeing only 3 active members means 2 left the pool and arms a hold.
 		r.noteReplenishCreates(key, 5)
 		require.Equal(t, delay, r.observeMembersForReplenish(key, 3, 5, base))
 

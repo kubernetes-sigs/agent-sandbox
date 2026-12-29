@@ -25,36 +25,6 @@ resources:
   - crds/extensions.agents.x-k8s.io_sandboxwarmpools.yaml
 
 patches:
-  # Enable the extensions controllers on the single controller Deployment, and
-  # mount the optional agent-sandbox-config ConfigMap. This makes the patched
-  # controller equivalent to extensions.controller.yaml: same args, same
-  # volumes, so sandbox-with-extensions.yaml and the sequential `kubectl apply`
-  # path converge on the same Deployment spec.
-  #
-  # Keep this patch in lockstep with extensions.controller.yaml: if its args or
-  # volumes change, update them here as well (the release tool's drift guard only
-  # checks that the resource file set stays in sync, not the controller's
-  # container spec).
-  - patch: |-
-      apiVersion: apps/v1
-      kind: Deployment
-      metadata:
-        name: agent-sandbox-controller
-        namespace: agent-sandbox-system
-      spec:
-        template:
-          spec:
-            containers:
-              - name: agent-sandbox-controller
-                args:
-                  - --leader-elect=true
-                  - --extensions
-                volumeMounts:
-                  - name: config-volume
-                    mountPath: /etc/sandbox-config
-                    readOnly: true
-            volumes:
-              - name: config-volume
-                configMap:
-                  name: agent-sandbox-config
-                  optional: true
+  # This keeps sandbox-with-extensions.yaml and the sequential `kubectl apply`
+  # path on the same Deployment spec.
+  - path: extensions.controller.yaml

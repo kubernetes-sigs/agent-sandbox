@@ -1381,6 +1381,32 @@ func TestReconcilePoolGCStuckSandboxes(t *testing.T) {
 		require.Equal(t, replicas, poolCount)
 	})
 
+	// A member whose PVC is terminating keeps a scheduled, running Pod, so it
+	// is neither unschedulable nor gated. Claims skip it, so the pool must
+	// replace it.
+	t.Run("deletes a scheduled member whose PVC is terminating", func(t *testing.T) {
+		member := createSandboxWithAge("-pvc-terminating", metav1.ConditionFalse, 10*time.Minute)
+		member.Status.Conditions[0].Reason = sandboxv1beta1.SandboxReasonPVCTerminating
+		member.Status.Conditions = append(member.Status.Conditions, metav1.Condition{
+			Type:               string(sandboxv1beta1.SandboxConditionPodScheduled),
+			Status:             metav1.ConditionTrue,
+			Reason:             sandboxv1beta1.SandboxReasonPodScheduled,
+			LastTransitionTime: metav1.NewTime(time.Now().Add(-9 * time.Minute)),
+		})
+		r := SandboxWarmPoolReconciler{
+			Client:       newFakeClient(scheme, template, member, createSandboxWithAge("-healthy", metav1.ConditionTrue, 10*time.Minute)),
+			Scheme:       scheme,
+			MaxBatchSize: sandboxCreateDeleteMaxBatchSize,
+		}
+
+		ctx := context.Background()
+		_, err := r.reconcilePool(ctx, warmPool)
+		require.NoError(t, err)
+
+		err = r.Get(ctx, client.ObjectKeyFromObject(member), &sandboxv1beta1.Sandbox{})
+		require.True(t, k8serrors.IsNotFound(err), "the pool should delete a member whose PVC is terminating, got %v", err)
+	})
+
 	t.Run("keeps non-ready sandbox within grace period", func(t *testing.T) {
 		r := SandboxWarmPoolReconciler{
 			Client: newFakeClient(scheme,

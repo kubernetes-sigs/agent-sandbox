@@ -141,12 +141,13 @@ class K8sHttpTransport:
         client_timeout_s = max(1, int(math.ceil(effective)))
 
         try:
-            result = await self._sandbox.commands.run(command, timeout=client_timeout_s)
+            result = await self._sandbox.commands.run(
+                command, timeout=client_timeout_s, command_timeout=client_timeout_s
+            )
         except Exception as e:
             if self._is_timeout(e):
-                # Bounds the HTTP request only: the execute payload carries no timeout, so
-                # the command runs on in the pod under the server's own limit. Reported as
-                # applied, since `None` would read as "no timeout".
+                # The HTTP request timed out, so the server may not have stopped the
+                # command. Reported as applied, since `None` would read as "no timeout".
                 raise ExecTimeoutError(
                     command=reported_command,
                     timeout_s=float(client_timeout_s),
@@ -154,6 +155,13 @@ class K8sHttpTransport:
                     cause=e,
                 ) from e
             raise ExecTransportError(command=reported_command, cause=e) from e
+
+        if result.timed_out:
+            raise ExecTimeoutError(
+                command=reported_command,
+                timeout_s=float(client_timeout_s),
+                context={"enforced_by": "server"},
+            )
 
         # ExecutionResult carries text, not bytes. Binary payloads must never travel
         # this path — read_file()/write_file() exist for that.

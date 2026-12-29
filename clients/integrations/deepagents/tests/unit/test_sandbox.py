@@ -51,6 +51,7 @@ def test_execute(lifecycle_manager, mock_sandbox, method, exit_code):
     if method == "aexecute":
         result = asyncio.run(result)
 
+    assert mock_sandbox.commands.run.call_args.kwargs == {"timeout": 180, "command_timeout": 180}
     assert result == ExecuteResponse(
         output='some output\n<stderr>\nsome logs\n</stderr>', 
         exit_code=exit_code,

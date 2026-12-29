@@ -94,7 +94,7 @@ async def execute_command(
     sandbox = await get_sandbox(ctx, sandbox_claim_name, namespace)
 
     try:
-        execution_result = await sandbox.commands.run(command, timeout=timeout)
+        execution_result = await sandbox.commands.run(command, timeout=timeout, command_timeout=timeout)
     except Exception as e:
         raise RuntimeError(f"Failed to execute command in sandbox: {e}") from e
 

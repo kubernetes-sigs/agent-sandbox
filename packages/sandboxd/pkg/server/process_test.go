@@ -599,6 +599,55 @@ func TestStartWithPTY_InitialSizeVisibleImmediately(t *testing.T) {
 	}
 }
 
+// TestStartWithPTY_BackgroundChildDoesNotDelayExit guards against a background
+// child that keeps the terminal open and delays the ExitEvent until it ends,
+// because closing a blocking PTY master does not interrupt the read. It also
+// resizes, because a resize can put the master back into blocking mode.
+func TestStartWithPTY_BackgroundChildDoesNotDelayExit(t *testing.T) {
+	for name, resize := range map[string]bool{"no resize": false, "after resize": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := newProcessClient(t, t.TempDir())
+			pidFile := filepath.Join(t.TempDir(), "background.pid")
+			t.Cleanup(func() {
+				data, err := os.ReadFile(pidFile)
+				if err != nil {
+					return
+				}
+				if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 0 {
+					_ = syscall.Kill(pid, syscall.SIGKILL)
+				}
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), 2*pipeDrainGrace)
+			defer cancel()
+
+			stream, err := client.Start(ctx, &processv1.StartRequest{
+				// The sleep inherits the ignored SIGHUP, so it survives the
+				// shell's exit and keeps the terminal open.
+				Config: &processv1.ProcessConfig{Command: []string{"sh", "-c",
+					"trap '' HUP; read _; sleep 60 & echo $! > " + pidFile + "; echo done"}},
+				Pty: &processv1.PTY{Cols: 80, Rows: 24},
+			})
+			require.NoError(t, err)
+			pid := recvInit(t, stream)
+
+			if resize {
+				_, err = client.ResizeTTY(ctx, &processv1.ResizeTTYRequest{ProcessId: pid, Cols: 120, Rows: 40})
+				require.NoError(t, err)
+			}
+			_, err = client.WriteStdin(ctx, &processv1.WriteStdinRequest{
+				ProcessId: pid,
+				Payload:   &processv1.WriteStdinRequest_Input{Input: []byte("\n")},
+			})
+			require.NoError(t, err)
+
+			res := drainStart(t, stream)
+			require.Equal(t, int32(0), res.exitCode)
+			require.Contains(t, res.stdout.String(), "done")
+		})
+	}
+}
+
 func TestResizeTTYWithPTY(t *testing.T) {
 	client := newProcessClient(t, t.TempDir())
 	ctx := testCtx(t)

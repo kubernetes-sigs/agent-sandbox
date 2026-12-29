@@ -1,0 +1,8 @@
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxClaim
+metadata:
+  name: agent
+  namespace: egress-demo
+spec:
+  warmPoolRef:
+    name: verified-egress

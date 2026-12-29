@@ -1,0 +1,71 @@
+apiVersion: extensions.agents.x-k8s.io/v1beta1
+kind: SandboxTemplate
+metadata:
+  name: verified-egress
+  namespace: egress-demo
+spec:
+  # The rules under test: the tool server and nothing else, not even DNS.
+  networkPolicy:
+    egress:
+    - to:
+      - podSelector:
+          matchLabels:
+            app: tool-server
+      ports:
+      - protocol: TCP
+        port: 8080
+  podTemplate:
+    spec:
+      automountServiceAccountToken: false
+      initContainers:
+      # restartPolicy: Always makes this a sidecar. It shares the network
+      # namespace of the agent, so its connections meet the same rules.
+      - name: egress-verifier
+        image: registry.k8s.io/e2e-test-images/agnhost:2.53
+        restartPolicy: Always
+        args: ["pause"]
+        env:
+        - name: ALLOW_TCP
+          value: $(TOOL_SERVER_SERVICE_HOST):8080
+        # A public address, the cloud metadata server, and the API server.
+        - name: DENY_TCP
+          value: 1.1.1.1:443 169.254.169.254:80 $(KUBERNETES_SERVICE_HOST):443
+        - name: DENY_DNS
+          value: example.com
+        # Kubelet does not start the agent container before this probe passes.
+        startupProbe:
+          exec:
+            command: ["/scripts/check-egress.sh"]
+          periodSeconds: 2
+          timeoutSeconds: 5
+          failureThreshold: 60
+        # The sandbox is Ready only while this probe passes.
+        readinessProbe:
+          exec:
+            command: ["/scripts/check-egress.sh"]
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 1
+        securityContext: &restricted
+          runAsNonRoot: true
+          runAsUser: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: scripts
+          mountPath: /scripts
+          readOnly: true
+      containers:
+      # Replace this container with your agent. Keep NET_ADMIN and NET_RAW
+      # dropped: with them, the agent could block only the addresses that the
+      # verifier tests, and the checks would pass.
+      - name: agent
+        image: registry.k8s.io/e2e-test-images/agnhost:2.53
+        args: ["pause"]
+        securityContext: *restricted
+      volumes:
+      - name: scripts
+        configMap:
+          name: check-egress
+          defaultMode: 0555

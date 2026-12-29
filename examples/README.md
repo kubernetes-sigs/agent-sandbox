@@ -22,6 +22,7 @@ To add or change an example, read [CONTRIBUTING.md](CONTRIBUTING.md) first. It s
 - [**deer-flow-sandbox**](./deer-flow-sandbox): An example of running DeerFlow agent turns with shell and file tools executing inside Agent Sandbox pods (drop-in `SandboxProvider` replacing the OpenSandbox backend; per user+thread claim scoping).
 - [**demo-cilium-egress**](./demo-cilium-egress): A demo of enforcing sandbox egress rules with Cilium network policies.
 - [**docker-sbx**](./docker-sbx): An example of running Docker Sandboxes (the `sbx` CLI) inside an Agent Sandbox, giving each coding agent its own microVM, network policy, and Docker daemon on a KVM-enabled node.
+- [**egress-verification**](./egress-verification): Report a sandbox as `Ready` only while its egress rules work, and hold the agent until they do, with a sidecar and two probes.
 - [**envd-sandbox**](./envd-sandbox): An example of running E2B's envd daemon as the container entrypoint, providing an E2B-compatible REST and gRPC API for filesystem, process execution, and metrics.
 - [**firecracker-sandbox**](./firecracker-sandbox): An example of running a sandbox on Kata Containers with the Firecracker VMM (`kata-fc`) plus a small Python HTTP runtime for command execution and file transfer.
 - [**gemini-cu-sandbox**](./gemini-cu-sandbox): An example of a Python runtime sandbox for Gemini Computer Use Agent.

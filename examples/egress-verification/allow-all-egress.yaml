@@ -1,0 +1,12 @@
+# The mistake to detect. NetworkPolicies only add permissions, so this one opens
+# all egress for every pod in the namespace, whatever the template says.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: temporary-debug
+  namespace: egress-demo
+spec:
+  podSelector: {}
+  policyTypes: ["Egress"]
+  egress:
+  - {}

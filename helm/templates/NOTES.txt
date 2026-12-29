@@ -1,30 +1,97 @@
 agent-sandbox has been installed.
-
 {{- if .Values.controller.watchNamespace }}
+{{- $controllerNs := include "agent-sandbox.namespace" . }}
+{{- $watchNamespaces := include "agent-sandbox.watchNamespaces" . | fromJsonArray }}
 
 NOTE: Namespaced mode is enabled (watchNamespace={{ .Values.controller.watchNamespace }}).
-
-{{- $controllerNamespace := include "agent-sandbox.namespace" . }}
-{{- $leaderElectionNamespace := include "agent-sandbox.leaderElectionNamespace" . }}
-
-NOTE: ClusterRoles and ClusterRoleBindings are not rendered in namespaced mode.
-The chart does not generate workload or leader-election Roles and RoleBindings
-for that mode. Advanced users must set up the appropriate Roles and RoleBindings
-for the watched namespace(s) ({{ .Values.controller.watchNamespace }}) and bind
-them to the agent-sandbox-controller ServiceAccount in {{ $controllerNamespace }}.
-{{- if .Values.controller.leaderElect }}
-
-WARNING: Leader election is enabled (controller.leaderElect=true, the
-default). The controller will attempt to acquire a Lease in
-{{ $leaderElectionNamespace }} on startup, but this chart does not render the
-required Role/RoleBinding granting `coordination.k8s.io/leases` permissions
-there. Without it, the controller pod will run but fail to acquire leadership
-(403 Forbidden) and will never reconcile. You must create a Role/RoleBinding
-granting get/list/watch/create/update/patch on `leases` in
-{{ $leaderElectionNamespace }}, bound to the agent-sandbox-controller
-ServiceAccount in {{ $controllerNamespace }} — or set
-controller.leaderElect=false if running a single replica without leader
-election.
+The chart does not render ClusterRoles or ClusterRoleBindings in this mode.
+{{- $crossNs := list }}
+{{- range $watchNamespaces }}
+{{- if ne . $controllerNs }}
+{{- $crossNs = append $crossNs . }}
 {{- end }}
+{{- end }}
+{{- if $crossNs }}
 
+================================================================================
+  ACTION REQUIRED: Cross-namespace RBAC
+================================================================================
+
+The chart creates the controller Role and RoleBinding only in its own
+namespace ({{ $controllerNs }}). The controller waits until it can list and
+watch resources in every watched namespace, so it reconciles nothing, in any
+namespace, until you apply the following RBAC:
+
+  kubectl apply -f - <<'EOF'
+{{- range $crossNs }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-sandbox-controller
+  namespace: {{ . }}
+rules:
+{{ $.Files.Get "files/rbac.namespaced.generated.yaml" }}
+{{- if $.Values.controller.extensions }}
+{{ $.Files.Get "files/extensions-rbac.namespaced.generated.yaml" }}
+{{- end -}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-sandbox-controller
+  namespace: {{ . }}
+subjects:
+- kind: ServiceAccount
+  name: agent-sandbox-controller
+  namespace: {{ $controllerNs }}
+roleRef:
+  kind: Role
+  name: agent-sandbox-controller
+  apiGroup: rbac.authorization.k8s.io
+{{- end }}
+  EOF
+{{- end }}
+{{- if or (not (hasKey .Values.controller "leaderElect")) .Values.controller.leaderElect }}
+{{- $leNs := include "agent-sandbox.leaderElectionNamespace" . }}
+{{- if ne $leNs $controllerNs }}
+
+================================================================================
+  ACTION REQUIRED: Leader election RBAC
+================================================================================
+
+Leader election is enabled, and its namespace ({{ $leNs }}) differs from the
+controller namespace ({{ $controllerNs }}). The chart creates the leader-election
+Role only in the controller namespace. The controller cannot acquire leadership
+until you apply the following RBAC:
+
+  kubectl apply -f - <<'EOF'
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent-sandbox-controller-leader-election
+  namespace: {{ $leNs }}
+rules:
+{{ $.Files.Get "files/rbac.le.generated.yaml" }}
+{{- if $.Values.controller.extensions }}
+{{ $.Files.Get "files/extensions-rbac.le.generated.yaml" }}
+{{- end -}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent-sandbox-controller-leader-election
+  namespace: {{ $leNs }}
+subjects:
+- kind: ServiceAccount
+  name: agent-sandbox-controller
+  namespace: {{ $controllerNs }}
+roleRef:
+  kind: Role
+  name: agent-sandbox-controller-leader-election
+  apiGroup: rbac.authorization.k8s.io
+  EOF
+{{- end }}
+{{- end }}
 {{- end }}

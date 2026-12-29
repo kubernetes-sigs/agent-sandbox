@@ -41,7 +41,14 @@ controller:
   # clusterDomain: "cluster.local"
   leaderElect: true
   # leaderElectionNamespace: ""
-  # watchNamespace: ""  # Namespace(s) to watch. Comma-separated for multi-namespace mode. Empty means cluster-scoped.
+  # watchNamespace restricts the controller to a comma-separated list of
+  # namespaces. Empty (the default) means cluster-scoped. When set, the chart
+  # replaces the ClusterRole and ClusterRoleBinding with a Role and RoleBinding
+  # in the controller namespace (namespace.name) only, and only if that
+  # namespace is in the list. For every other watched namespace, apply the
+  # Role and RoleBinding YAML that the install NOTES print. Until every
+  # watched namespace has that RBAC, the controller reconciles nothing.
+  # watchNamespace: "agent-sandbox-system,team-a"
   extensions: false
   # enableTracing: false
   # enablePprof: false

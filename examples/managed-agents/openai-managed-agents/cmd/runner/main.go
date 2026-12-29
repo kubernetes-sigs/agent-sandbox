@@ -30,7 +30,7 @@ import (
 
 	"github.com/go-logr/logr/slogr"
 
-	"sigs.k8s.io/agent-sandbox/examples/managed-agents/openai-managed-agents/internal/ports"
+	"sigs.k8s.io/agent-sandbox/examples/managed-agents/common/ports"
 	"sigs.k8s.io/agent-sandbox/examples/managed-agents/openai-managed-agents/internal/runner"
 )
 

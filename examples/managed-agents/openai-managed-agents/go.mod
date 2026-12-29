@@ -6,12 +6,15 @@ go 1.26.0
 // the in-repo Go SDK via the replace.
 replace sigs.k8s.io/agent-sandbox => ../../..
 
+replace sigs.k8s.io/agent-sandbox/examples/managed-agents/common => ../common
+
 require (
 	github.com/go-logr/logr v1.4.4
 	github.com/openai/openai-go/v3 v3.105.0
 	k8s.io/apimachinery v0.37.2
 	k8s.io/client-go v0.37.2
 	sigs.k8s.io/agent-sandbox v0.0.0-00010101000000-000000000000
+	sigs.k8s.io/agent-sandbox/examples/managed-agents/common v0.0.0-00010101000000-000000000000
 )
 
 require (

@@ -28,6 +28,7 @@ import (
 	"github.com/go-logr/logr"
 
 	sdk "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
+	"sigs.k8s.io/agent-sandbox/examples/managed-agents/common/podforward"
 )
 
 // statusPollInterval is how often WaitWorkFinished polls the runner.
@@ -42,7 +43,7 @@ const statusMaxConsecutiveErrors = 15
 // Go SDK and an apiserver-brokered port-forward to the runner.
 type HandleFactory struct {
 	Client     *sdk.Client
-	Forwarder  *PodPortForwarder
+	Forwarder  *podforward.Forwarder
 	Namespace  string
 	WarmPool   string
 	RunnerPort int

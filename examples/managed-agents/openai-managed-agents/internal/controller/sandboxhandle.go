@@ -34,6 +34,7 @@ import (
 
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	sdk "sigs.k8s.io/agent-sandbox/clients/go/sandbox"
+	"sigs.k8s.io/agent-sandbox/examples/managed-agents/common/podforward"
 )
 
 const (
@@ -70,7 +71,7 @@ type HandleFactory struct {
 	// claim, and suspending one whose handle was never opened. Nil disables
 	// both (tests).
 	K8s        *sdk.K8sHelper
-	Forwarder  *PodPortForwarder
+	Forwarder  *podforward.Forwarder
 	Namespace  string
 	WarmPool   string
 	RunnerPort int

@@ -38,7 +38,7 @@ import (
 
 	"github.com/go-logr/logr"
 
-	"sigs.k8s.io/agent-sandbox/examples/managed-agents/openai-managed-agents/internal/ports"
+	"sigs.k8s.io/agent-sandbox/examples/managed-agents/common/ports"
 )
 
 // DefaultAllowedRemoteHost is the OpenAI Agents API self-hosted platform

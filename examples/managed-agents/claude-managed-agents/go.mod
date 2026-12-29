@@ -9,11 +9,14 @@ toolchain go1.27.4
 // replace of sigs.k8s.io/agent-sandbox.
 replace sigs.k8s.io/agent-sandbox => ../../..
 
+replace sigs.k8s.io/agent-sandbox/examples/managed-agents/common => ../common
+
 require (
 	github.com/anthropics/anthropic-sdk-go v1.84.0
 	github.com/go-logr/logr v1.4.4
 	k8s.io/client-go v0.37.2
 	sigs.k8s.io/agent-sandbox v0.0.0-00010101000000-000000000000
+	sigs.k8s.io/agent-sandbox/examples/managed-agents/common v0.0.0-00010101000000-000000000000
 )
 
 require (

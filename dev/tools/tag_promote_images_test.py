@@ -1076,7 +1076,13 @@ class MainChartPromotionTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm:
                 tag_promote.main()
         self.assertEqual(cm.exception.code, 1)
-        self.mocks["get_chart_digest"].assert_called_with("charts/sandbox-router", "1.2.3")
+        self.assertEqual(
+            self.mocks["get_chart_digest"].call_args_list,
+            [
+                mock.call("charts/agent-sandbox", "1.2.3"),
+                mock.call("charts/sandbox-router", "1.2.3"),
+            ],
+        )
         self.mocks["update_images_yaml"].assert_not_called()
         self.mocks["run_command"].assert_not_called()
 

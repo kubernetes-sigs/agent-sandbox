@@ -4165,12 +4165,16 @@ spec:
                   - type
                   type: object
                 type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               nodeName:
                 type: string
               podIPs:
                 items:
                   type: string
                 type: array
+                x-kubernetes-list-type: atomic
               selector:
                 type: string
               service:

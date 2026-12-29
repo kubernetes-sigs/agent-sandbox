@@ -25,6 +25,7 @@ linters:
             enable:
               - "nobools"
               - "commentstart"
+              - "conditions"
               - "conflictingmarkers"
               - "duplicatemarkers"
               - "nofloats"
@@ -37,9 +38,13 @@ linters:
               - "nonullable"
               - "forbiddenmarkers"
               - "nomaps"
+              - "ssatags"
             disable:
               - "*"
           lintersConfig:
+            conditions:
+              # CRDs do not support protobuf serialization.
+              useProtobuf: Ignore
             conflictingmarkers:
               conflicts:
               - name: "default_vs_required"

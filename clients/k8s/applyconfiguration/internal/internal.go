@@ -2544,7 +2544,9 @@ var schemaYAML = typed.YAMLObject(`types:
         list:
           elementType:
             namedType: Condition.v1.meta.apis.pkg.apimachinery.k8s.io
-          elementRelationship: atomic
+          elementRelationship: associative
+          keys:
+          - type
     - name: nodeName
       type:
         scalar: string

@@ -399,6 +399,71 @@ func TestReconcilePool_MissingTemplate(t *testing.T) {
 		}
 	})
 
+	t.Run("waits for the template before adopting an orphan", func(t *testing.T) {
+		ctx := context.Background()
+		pool := newPool()
+		template := createTemplate(poolNamespace)
+		template.Name = templateName
+		orphan := createPoolSandbox(poolName, poolNamespace, poolNameHash, template, "-orphan")
+		orphan.Status.Conditions = []metav1.Condition{{
+			Type:   string(sandboxv1beta1.SandboxConditionReady),
+			Status: metav1.ConditionTrue,
+		}}
+		r := SandboxWarmPoolReconciler{
+			Client:       newFakeClient(scheme, orphan),
+			Scheme:       scheme,
+			MaxBatchSize: sandboxCreateDeleteMaxBatchSize,
+		}
+
+		requeue, err := r.reconcilePool(ctx, pool)
+		require.NoError(t, err)
+		live := &sandboxv1beta1.Sandbox{}
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(orphan), live))
+		require.Nil(t, metav1.GetControllerOf(live))
+		require.Zero(t, pool.Status.Replicas)
+		require.Zero(t, pool.Status.ReadyReplicas)
+		require.Equal(t, missingTemplateRequeueDelay, requeue)
+
+		require.NoError(t, r.Create(ctx, template))
+		requeue, err = r.reconcilePool(ctx, pool)
+		require.NoError(t, err)
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(orphan), live))
+		require.True(t, metav1.IsControlledBy(live, pool))
+		require.Equal(t, int32(1), pool.Status.ReadyReplicas)
+		require.Zero(t, requeue)
+	})
+
+	t.Run("replaces an incompatible orphan after the template appears", func(t *testing.T) {
+		ctx := context.Background()
+		pool := newPool()
+		template := createTemplate(poolNamespace)
+		template.Name = templateName
+		orphan := createPoolSandbox(poolName, poolNamespace, poolNameHash, template, "-old")
+		template.Spec.PodTemplate.Spec.Containers[0].Image = "new-image"
+		r := SandboxWarmPoolReconciler{
+			Client:       newFakeClient(scheme, orphan),
+			Scheme:       scheme,
+			MaxBatchSize: sandboxCreateDeleteMaxBatchSize,
+		}
+
+		_, err := r.reconcilePool(ctx, pool)
+		require.NoError(t, err)
+		require.NoError(t, r.Create(ctx, template))
+		requeue, err := r.reconcilePool(ctx, pool)
+		require.NoError(t, err)
+		require.Equal(t, orphanDeletionRequeueDelay, requeue, "recheck promptly after deleting a stale orphan")
+		list := &sandboxv1beta1.SandboxList{}
+		require.NoError(t, r.List(ctx, list))
+		require.Empty(t, list.Items, "the orphan occupies capacity until its deletion is observed")
+
+		_, err = r.reconcilePool(ctx, pool)
+		require.NoError(t, err)
+		require.NoError(t, r.List(ctx, list))
+		require.Len(t, list.Items, 1)
+		require.True(t, metav1.IsControlledBy(&list.Items[0], pool))
+		require.Equal(t, "new-image", list.Items[0].Spec.PodTemplate.Spec.Containers[0].Image)
+	})
+
 	t.Run("full pool does not warn or requeue for a missing template", func(t *testing.T) {
 		warmPool := newPool()
 		existing := createPoolSandbox(poolName, poolNamespace, poolNameHash, nil, "-full")

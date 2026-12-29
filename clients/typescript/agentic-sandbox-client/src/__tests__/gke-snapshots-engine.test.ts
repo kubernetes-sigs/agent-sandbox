@@ -397,6 +397,54 @@ describe("SnapshotEngine.list", () => {
     expect(mockList).not.toHaveBeenCalled();
   });
 
+  it("times out while reading the Sandbox and ignores a late response", async () => {
+    vi.useFakeTimers();
+    const read = Promise.withResolvers<unknown>();
+    mockGet.mockReturnValueOnce(read.promise);
+    const rejected = vi.fn();
+    newEngine().list(undefined, { timeoutMs: 150 }).catch(rejected);
+
+    await vi.advanceTimersByTimeAsync(150);
+    expect(rejected).toHaveBeenCalledWith(expect.any(SandboxTimeoutError));
+    read.resolve(sandboxCR());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mockList).not.toHaveBeenCalled();
+  });
+
+  it("propagates cancellation while waiting for the PodSnapshot list", async () => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    mockList.mockReturnValueOnce(new Promise(() => {}));
+    const rejected = vi.fn();
+    newEngine().list(undefined, { signal: controller.signal }).catch(rejected);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mockList).toHaveBeenCalledOnce();
+
+    controller.abort("stop");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rejected).toHaveBeenCalledWith("stop");
+  });
+
+  it("checks the deadline after filtering the snapshots", async () => {
+    vi.useFakeTimers();
+    const snapshot = snapObj("slow");
+    mockList.mockResolvedValueOnce({
+      items: [
+        {
+          ...snapshot,
+          get metadata() {
+            // Simulate slow filtering without running the timeout callback.
+            vi.setSystemTime(Date.now() + 150);
+            return snapshot.metadata;
+          },
+        },
+      ],
+    });
+    await expect(
+      newEngine().list(undefined, { timeoutMs: 150 }),
+    ).rejects.toBeInstanceOf(SandboxTimeoutError);
+  });
+
   it("rejects invalid date bounds before deleting", async () => {
     await expect(
       newEngine().list({ createdBefore: new Date("invalid") }),

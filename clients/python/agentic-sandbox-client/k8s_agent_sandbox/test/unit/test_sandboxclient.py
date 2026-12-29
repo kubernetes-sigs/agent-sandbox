@@ -254,9 +254,20 @@ class TestSandboxClient(unittest.TestCase):
         
         self.client.delete_sandbox("test-claim", "test-namespace")
         
-        mock_sandbox.terminate.assert_called_once()
+        mock_sandbox.terminate.assert_called_once_with()
         self.assertNotIn(("test-namespace", "test-claim"), self.client._active_connection_sandboxes)
         self.mock_k8s_helper.delete_sandbox_claim.assert_not_called()
+
+    def test_delete_sandbox_keeps_replacement_handle(self):
+        key = ("test-namespace", "test-claim")
+        replacement = MagicMock()
+        mock_sandbox = MagicMock()
+        mock_sandbox.terminate.side_effect = lambda: self.client._active_connection_sandboxes.__setitem__(key, replacement)
+        self.client._active_connection_sandboxes[key] = mock_sandbox
+
+        self.client.delete_sandbox("test-claim", "test-namespace")
+
+        self.assertIs(self.client._active_connection_sandboxes[key], replacement)
 
     def test_delete_sandbox_not_in_registry_success(self):
         with patch.object(self.client, '_delete_claim') as mock_delete_claim:
@@ -298,6 +309,53 @@ class TestSandboxClient(unittest.TestCase):
         # Caller-owned claims keep their Claim and only lose the connection.
         explicit.terminate.assert_not_called()
         explicit.close_connection.assert_called_once()
+
+    def test_wait_for_termination_is_passed_to_new_handles(self):
+        self.client._wait_for_termination = True
+        self.client._termination_timeout = 30
+
+        self.assertEqual(
+            self.client._handle_options(), {"wait_for_termination": True, "termination_timeout": 30})
+
+    def _waiting_client(self):
+        """Makes the client build real waiting handles, with the first UID lookup timing out."""
+        self.client.sandbox_class = Sandbox
+        self.client._wait_for_termination = True
+        self.mock_k8s_helper.wait_for_claim_ready.return_value = "my-sandbox"
+        self.mock_k8s_helper.resolve_sandbox_name.return_value = "my-sandbox"
+        self.mock_k8s_helper.get_sandbox_claim_uid.side_effect = [TimeoutError("lookup timed out"), "replacement"]
+
+    def _assert_terminate_deletes_only(self, sandbox, uid):
+        sandbox.terminate()
+        self.mock_k8s_helper.delete_sandbox_claim_and_wait.assert_called_once_with("my-claim", "ns", ANY, uid)
+
+    def test_created_handle_terminates_only_its_own_claim(self):
+        self._waiting_client()
+        with patch.object(self.client, "_create_claim", return_value={
+                "metadata": {"name": "my-claim", "uid": "u1", "resourceVersion": "1"},
+                "spec": {"warmPoolRef": {"name": "pool"}}}):
+            sandbox = self.client.create_sandbox("pool", "ns", claim_name="my-claim")
+
+        self._assert_terminate_deletes_only(sandbox, "u1")
+
+    def test_attached_handle_terminates_only_its_own_claim(self):
+        self._waiting_client()
+        self.mock_k8s_helper.get_sandbox_claim.return_value = {"metadata": {"uid": "u1"}}
+
+        self._assert_terminate_deletes_only(self.client.get_sandbox("my-claim", "ns"), "u1")
+
+    def test_reattached_handle_terminates_the_replacement_claim(self):
+        self._waiting_client()
+        self.mock_k8s_helper.get_sandbox_claim.side_effect = [
+            {"metadata": {"uid": "u1"}}, {"metadata": {"uid": "u2"}}]
+        sandbox = self.client.get_sandbox("my-claim", "ns")
+
+        self.assertIs(self.client.get_sandbox("my-claim", "ns"), sandbox)
+
+        self._assert_terminate_deletes_only(sandbox, "u2")
+
+    def test_handle_options_leave_out_defaults(self):
+        self.assertEqual(self.client._handle_options(), {})
 
     def test_context_manager_cleans_up_on_exception(self):
         automatic, _ = self._track_sandboxes()

@@ -59,6 +59,8 @@ class TestLifecycleIntegration(unittest.TestCase):
         sandbox_client.tracer = MagicMock()
         sandbox_client.connection_config = MagicMock()
         sandbox_client.file_config = None
+        sandbox_client._wait_for_termination = False
+        sandbox_client._termination_timeout = 180
         sandbox_client.tracer_config = MagicMock()
         sandbox_client.tracer_config.enable_tracing = False
         sandbox_client._active_connection_sandboxes = {}
@@ -108,6 +110,8 @@ class TestLifecycleIntegration(unittest.TestCase):
         sandbox_client.tracer = MagicMock()
         sandbox_client.connection_config = MagicMock()
         sandbox_client.file_config = None
+        sandbox_client._wait_for_termination = False
+        sandbox_client._termination_timeout = 180
         sandbox_client.tracer_config = MagicMock()
         sandbox_client.tracer_config.enable_tracing = False
         sandbox_client._active_connection_sandboxes = {}
@@ -141,6 +145,8 @@ class TestLifecycleIntegration(unittest.TestCase):
         sandbox_client.tracer = MagicMock()
         sandbox_client.connection_config = MagicMock()
         sandbox_client.file_config = None
+        sandbox_client._wait_for_termination = False
+        sandbox_client._termination_timeout = 180
         sandbox_client.tracer_config = MagicMock()
         sandbox_client.tracer_config.enable_tracing = False
         sandbox_client._active_connection_sandboxes = {}

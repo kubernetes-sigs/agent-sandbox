@@ -3,7 +3,7 @@
 Generic, **multi-cluster** batch orchestration for running SWE-bench-style RL and
 evaluation workloads on [Agent Sandbox](https://agent-sandbox.sigs.k8s.io/).
 
-It builds on [`k8s-agent-sandbox`](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/python/agentic-sandbox-client)
+It builds on [`k8s-agent-sandbox`](../../clients/python/agentic-sandbox-client/)
 and turns the full run lifecycle into a small, framework-agnostic API:
 
 > **load images → configure cluster(s) → compute replicas → preflight → warm
@@ -15,9 +15,9 @@ point is a `SandboxHandle` (stable hostname, endpoint, router-free `exec`). Sync
 **and** async; low-level **primitives** *and* a managed **runner**; one cluster
 or many. Targets the **v1beta1 ("beta")** Agent Sandbox API.
 
-- Design: [`docs/design.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/design.md)
-- Architecture & lifecycle: [`docs/architecture.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/architecture.md)
-- RL-framework integration: [`examples/rl_integration.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/examples/rl_integration.md)
+- Design: [`docs/design.md`](docs/design.md)
+- Architecture & lifecycle: [`docs/architecture.md`](docs/architecture.md)
+- RL-framework integration: [`examples/rl_integration.md`](examples/rl_integration.md)
 
 ## Why
 
@@ -96,7 +96,7 @@ install it from its checkout (`pip install -e path/to/R2E-Gym`); the adapter
 raises a clear error if it's missing. (No `r2egym` extra for that reason.)
 
 The **OpenHands adapter** (`adapters.openhands`) likewise imports lazily and
-needs the [`openhands-k8s-agent-sandbox`](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/clients/integrations/openhands)
+needs the [`openhands-k8s-agent-sandbox`](../../clients/integrations/openhands/)
 integration (`pip install -e clients/integrations/openhands`), which pulls the
 OpenHands agent SDK — note the SDK requires **Python >= 3.12**. Its
 `agent_server_template(...)` builds the `TemplateSpec` such pools need (agent-server
@@ -229,7 +229,7 @@ when the image set is too big for disk** (windowed = fits by construction), with
 for RL.
 For repeated passes over the same dataset (RL epochs), use **`epochs=N`** to keep
 pools resident between passes (re-pulls then hit the node layer cache — see
-[Strategies & tuning](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/strategies.md)), or **`keep_warm=True`** to drive your
+[Strategies & tuning](docs/strategies.md)), or **`keep_warm=True`** to drive your
 own loop:
 
 ```python
@@ -434,7 +434,7 @@ fleet = SandboxFleet(FleetConfig(
 fleet.run(rollout_fn, strategy="naive", keep_warm=True)       # reuse across steps
 ```
 
-The [load test](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/tests/loadtest.py) reproduces both: `--tasks-per-image 1` (eval) vs
+The [load test](tests/loadtest.py) reproduces both: `--tasks-per-image 1` (eval) vs
 `--tasks-per-image G --warm-per-task --colocate` (RL). Add `reuse` to `--strategies`
 (e.g. `--strategies naive,pipelined,reuse`) to compare recycling against the warm-pool
 strategies in the same run (`--max-reuses`/`--reset-timeout`/`--check-env` tune it).
@@ -748,7 +748,7 @@ fleet.load_tasks(source, image_rewrite=make_rewriter(
   cold-start time goes — `wait_pool_ready` dominates a cold run (the sample report
   shows it as ~34 s of a 48 s run), so pre-pulling (or a persistent node-level
   image cache) is the single biggest lever for repeated/RL runs. See
-  [docs/strategies.md §4](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/strategies.md#4-caching--amortization-levers-avoid-the-pull).
+  [docs/strategies.md §4](docs/strategies.md#4-caching--amortization-levers-avoid-the-pull).
 - **Watch-based readiness**: `wait_for_pool_ready` watches the WarmPool and
   returns at the `readyReplicas` event (near-exact timing, no fixed poll grid),
   reconnecting and falling back to a short re-check on watch drops.
@@ -785,7 +785,7 @@ Workload Identity bucket grants (`storage.bucketViewer` + `storage.objectUser`);
 what deletes snapshot objects — without that grant deleted `PodSnapshot`s hang in
 `Terminating` on their finalizer, so `release(h, delete_snapshots=True)` burns its full
 timeout per sandbox and leaks the snapshots. See
-[examples/podsnapshot-golden-warmpool](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/podsnapshot-golden-warmpool/README.md#2-snapshot-storage-bucket--iam)
+[examples/podsnapshot-golden-warmpool](../podsnapshot-golden-warmpool/README.md#2-snapshot-storage-bucket--iam)
 for the exact bindings, and the SDK extension's README and the
 [site docs](https://agent-sandbox.sigs.k8s.io/docs/sandbox/snapshots/) for manifests.
 
@@ -908,7 +908,7 @@ Three layers, mirroring the `k8s-agent-sandbox` SDK so traces/metrics interopera
 
    `examples/run_swebench_fleet.py` writes a timestamped `.txt` + `.json` report
    to `REPORT_DIR` when that env var is set. See
-   [`performance_reports/README.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/performance_reports/README.md) for a full
+   [`performance_reports/README.md`](performance_reports/README.md) for a full
    breakdown of every phase and metric. (Note: per-phase totals are *summed*
    durations, so under concurrency they exceed the wall-clock `TOTAL`.)
 
@@ -943,11 +943,11 @@ Three layers, mirroring the `k8s-agent-sandbox` SDK so traces/metrics interopera
 
 ## Performance tuning
 
-**[docs/strategies.md](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/strategies.md)** is the consolidated reference — every
+**[docs/strategies.md](docs/strategies.md)** is the consolidated reference — every
 strategy, sizing mode, and caching/infra lever, with the workload each fits and the
-exact flag. It opens with a [decision table](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/strategies.md#1-pick-your-config-decision-table)
+exact flag. It opens with a [decision table](docs/strategies.md#1-pick-your-config-decision-table)
 (workload → strategy → flags) and an
-[all-levers-at-a-glance](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/strategies.md#all-levers-at-a-glance) table.
+[all-levers-at-a-glance](docs/strategies.md#all-levers-at-a-glance) table.
 
 For **eval** (1:1 sweeps), wall-clock is dominated by **image pull**, not task work.
 The levers — `pipelined` (overlap pull with execution), `epochs`/`keep_warm` +
@@ -1099,5 +1099,5 @@ Phases 1–8 implemented and live-verified on GKE (agent-sandbox `v0.5.0rc1`):
 config/sizing, multi-cluster, template/warm-pool CRUD, sources/placement/handles,
 fleet primitives, strategies + parallel execution, preflight, pre-pull, async,
 the SWE-bench adapter + example, and observability (RunReport + Prometheus +
-OpenTelemetry). See [`docs/architecture.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/docs/architecture.md)
-and [`CHANGELOG.md`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/examples/agent-sandbox-rl/CHANGELOG.md).
+OpenTelemetry). See [`docs/architecture.md`](docs/architecture.md)
+and [`CHANGELOG.md`](CHANGELOG.md).

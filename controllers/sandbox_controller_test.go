@@ -434,6 +434,62 @@ func TestRoutingConflictsAcrossReconciles(t *testing.T) {
 	}
 }
 
+// A conflict releasing a retained PVC must retry without writing status, the
+// same way a Pod or Service conflict does. Otherwise a Ready Sandbox flips to
+// Ready=False/ReconcilerError until the next pass.
+func TestPVCConflictDefersStatus(t *testing.T) {
+	sb, pod, service := routingConflictFixture()
+	sb.Spec.VolumeClaimTemplates = []sandboxv1beta1.PersistentVolumeClaimTemplate{{
+		EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "data"},
+	}}
+	sb.Spec.PersistentVolumeClaimRetentionPolicy = &sandboxv1beta1.PersistentVolumeClaimRetentionPolicy{
+		WhenDeleted: sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain,
+	}
+	pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+		Name:            "data-" + sb.Name,
+		Namespace:       sb.Namespace,
+		OwnerReferences: []metav1.OwnerReference{sandboxControllerRef(sb.Name)},
+	}}
+
+	injected := false
+	statusWrites := 0
+	cl := newFakeClientWithInterceptor(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && !injected {
+				injected = true
+				livePVC := &corev1.PersistentVolumeClaim{}
+				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(pvc), livePVC))
+				livePVC.Labels = map[string]string{"concurrent": "true"}
+				require.NoError(t, c.Update(ctx, livePVC))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+		SubResourcePatch: func(ctx context.Context, c client.Client, name string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			statusWrites++
+			return c.SubResource(name).Patch(ctx, obj, patch, opts...)
+		},
+	}, sb, pod, service, pvc)
+
+	r := newWbReconciler(t, cl, 0)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+	before := getWbSandbox(t, cl)
+
+	_, err := r.Reconcile(t.Context(), req)
+	require.True(t, k8serrors.IsConflict(err), "conflict must remain an error to trigger retry: %v", err)
+	assert.Zero(t, statusWrites, "conflict pass must not write status")
+	after := getWbSandbox(t, cl)
+	assert.Equal(t, before.Status, after.Status)
+	assert.True(t, meta.IsStatusConditionTrue(after.Status.Conditions, "Ready"))
+
+	_, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	recovered := getWbSandbox(t, cl)
+	assert.True(t, meta.IsStatusConditionTrue(recovered.Status.Conditions, "Ready"))
+	livePVC := &corev1.PersistentVolumeClaim{}
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pvc), livePVC))
+	assert.Empty(t, livePVC.OwnerReferences)
+}
+
 func TestRoutingConflictWithOtherErrors(t *testing.T) {
 	for _, kind := range []string{"pod", "service"} {
 		for _, permanent := range []bool{false, true} {

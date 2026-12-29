@@ -569,7 +569,8 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	}
 
 	// Reconcile PVCs from volumeClaimTemplates
-	recordChildErr(r.reconcilePVCs(ctx, sandbox, nameHash))
+	pvcErr := r.reconcilePVCs(ctx, sandbox, nameHash)
+	recordChildErr(pvcErr)
 
 	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, wd)
 	if isMultipleSandboxPodsError(podErr) {
@@ -590,7 +591,7 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		recordChildErr(svcErr)
 	}
 
-	if k8serrors.IsConflict(podErr) || k8serrors.IsConflict(svcErr) {
+	if k8serrors.IsConflict(pvcErr) || k8serrors.IsConflict(podErr) || k8serrors.IsConflict(svcErr) {
 		// Include any independent errors in the retry, but defer all status
 		// changes until the conflicting child writes can be reevaluated.
 		return recreateRequeue, &childResourceConflictError{err: conditionErrors}

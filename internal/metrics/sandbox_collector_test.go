@@ -330,6 +330,32 @@ func TestSandboxCollector(t *testing.T) {
 			},
 		},
 		{
+			name: "typescript client created sandbox",
+			sandboxes: []runtime.Object{
+				&sandboxv1beta1.Sandbox{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      "sandbox-typescript-client",
+						Namespace: "default",
+						Labels: map[string]string{
+							sandboxv1beta1.CreatedByLabel: "typescript-client",
+						},
+					},
+					Status: sandboxv1beta1.SandboxStatus{
+						Conditions: []metav1.Condition{
+							{
+								Type:   string(sandboxv1beta1.SandboxConditionReady),
+								Status: metav1.ConditionTrue,
+							},
+						},
+					},
+				},
+			},
+			expectedCount: 1,
+			expectedLabels: map[string]int{
+				"created_by:typescript-client expired:false launch_type:cold namespace:default operating_mode:Running owned_by:None ready_condition:true sandbox_template:unknown": 1,
+			},
+		},
+		{
 			name: "untrusted created_by label normalized to unknown",
 			sandboxes: []runtime.Object{
 				&sandboxv1beta1.Sandbox{

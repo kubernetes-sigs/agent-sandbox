@@ -131,7 +131,7 @@ EOF
 
 ### 5.1 Create a SandboxClaim
 
-With the WarmPool running, create a SandboxClaim and verify it is fulfilled immediately from the pool:
+With the WarmPool running, create a SandboxClaim and wait for it to be ready:
 
 ```bash
 kubectl apply -f - <<EOF
@@ -159,7 +159,7 @@ kubectl delete sandboxclaim quickstart-test
 The WarmPool creates pre-warmed **Sandbox** resources (each backed by a running pod) that are ready to be claimed:
 
 1. **WarmPool creates Sandbox resources** labeled `agents.x-k8s.io/warm-pool-sandbox=<pool-name-hash>` (the label is propagated to the backing pods)
-2. When you create a **SandboxClaim**, the controller adopts a ready Sandbox from the pool (the Sandbox keeps its pool-generated name and reports it at `.status.sandbox.name`)
+2. When you create a **SandboxClaim**, the controller adopts a Sandbox from the pool when it can. The Sandbox keeps its pool-generated name, and the claim reports it at `.status.sandbox.name`. A claim that can't adopt one gets a new Sandbox named after the claim.
 3. The claimed sandbox's backing pod name matches the sandbox name
 4. **WarmPool automatically creates a replacement Sandbox** to maintain replica count
 

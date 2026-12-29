@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import asyncio
+import shlex
+import subprocess
 
 import pytest
 
@@ -78,6 +80,34 @@ def test_execute_propagates_operational_failure(
             asyncio.run(result)
 
     assert caught.value is failure
+
+
+def test_execute_runs_whole_command_in_root_dir(
+    lifecycle_manager, mock_sandbox, tmp_path
+):
+    root_dir = tmp_path / "work"
+    backend = K8sAgentSandbox(lifecycle_manager, root_dir=str(root_dir))
+
+    def run_in_shell(cmd, **kwargs):
+        result = subprocess.run(
+            shlex.split(cmd), cwd=tmp_path, capture_output=True, text=True
+        )
+        return ExecutionResult(
+            exit_code=result.returncode, stdout=result.stdout, stderr=result.stderr
+        )
+
+    mock_sandbox.commands.run.side_effect = run_in_shell
+
+    result = backend.execute("true & pwd")
+
+    assert result.output.strip() == str(root_dir)
+
+    # A missing root_dir stops the whole command.
+    root_dir.rmdir()
+    result = backend.execute("true; touch marker")
+
+    assert result.exit_code != 0
+    assert not (tmp_path / "marker").exists()
 
 
 @pytest.mark.parametrize("state,expected_error", [

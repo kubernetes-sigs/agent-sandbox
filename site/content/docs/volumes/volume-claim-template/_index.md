@@ -19,7 +19,7 @@ The introduction of **`volumeClaimTemplates`** into the `SandboxTemplate` API so
 
 ## How It Works Under the Hood
 1. You define a `volumeClaimTemplates` list inside your `SandboxTemplate`.
-2. A `SandboxWarmPool` copies the volume claim templates into each `Sandbox` it creates. A `SandboxClaim` that finds the pool empty creates its own `Sandbox` the same way.
+2. A `SandboxWarmPool` copies the volume claim templates into each `Sandbox` it creates. A `SandboxClaim` that can't adopt one from the pool creates its own `Sandbox` the same way.
 3. The Sandbox controller then provisions the associated PVCs and merges these PVCs into the underlying Pod specifications, mounting them securely inside the container. 
 
 ---
@@ -77,7 +77,7 @@ kubectl apply -f sandbox-template-with-volume.yaml
 ```
 
 ### Create a SandboxWarmPool referencing the template
-`SandboxClaim` resources check out sandboxes from a `SandboxWarmPool`, which is in turn backed by a `SandboxTemplate`. Create a file named `sandbox-warmpool.yaml`:
+A `SandboxClaim` references a `SandboxWarmPool`, which in turn references a `SandboxTemplate`. Create a file named `sandbox-warmpool.yaml`:
 
 ```yaml
 apiVersion: extensions.agents.x-k8s.io/v1beta1
@@ -141,7 +141,7 @@ To validate the data persistence, destroy the underlying pod to simulate a crash
 **1. Write data to the persistent volume**
 Execute a command inside your running sandbox container to create a text file within the mounted `/data` directory:
 ```bash
-kubectl exec -it $POD_NAME -- sh -c "echo 'This data will survive a pod crash!' > /data/evidence.txt"
+kubectl exec -it $POD_NAME -- sh -c 'echo "This data will survive a pod crash!" > /data/evidence.txt'
 ```
 
 **2. Verify the data exists**

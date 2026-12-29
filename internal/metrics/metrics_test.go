@@ -22,7 +22,9 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -179,4 +181,37 @@ func TestStartSpanEndFuncEndsSpan(t *testing.T) {
 	spans := exp.GetSpans()
 	require.Len(t, spans, 1)
 	require.False(t, spans[0].EndTime.IsZero(), "end func must call span.End")
+}
+
+func histogramSum(t *testing.T, h *prometheus.HistogramVec, labels ...string) float64 {
+	t.Helper()
+	m := &dto.Metric{}
+	require.NoError(t, h.WithLabelValues(labels...).(prometheus.Metric).Write(m))
+	return m.GetHistogram().GetSampleSum()
+}
+
+func TestLatencyRecordsBothUnits(t *testing.T) {
+	ClaimStartupLatency.Reset()
+	ClaimStartupLatencySeconds.Reset()
+	RecordClaimStartupLatency(time.Now().Add(-2*time.Second), LaunchTypeCold, "tmpl")
+	require.InDelta(t, 2000, histogramSum(t, ClaimStartupLatency, LaunchTypeCold, "tmpl"), 100)
+	require.InDelta(t, 2, histogramSum(t, ClaimStartupLatencySeconds, LaunchTypeCold, "tmpl"), 0.1)
+
+	SandboxResumeLatency.Reset()
+	SandboxResumeLatencySeconds.Reset()
+	RecordSandboxResumeLatency(1500*time.Millisecond, "ns", "tmpl", OwnedByNone)
+	require.InDelta(t, 1500, histogramSum(t, SandboxResumeLatency, "ns", "tmpl", OwnedByNone), 1e-9)
+	require.InDelta(t, 1.5, histogramSum(t, SandboxResumeLatencySeconds, "ns", "tmpl", OwnedByNone), 1e-9)
+}
+
+func TestLatencyIgnoresNegativeDuration(t *testing.T) {
+	SandboxCreationLatency.Reset()
+	SandboxCreationLatencySeconds.Reset()
+	RecordSandboxCreationLatency(-time.Second, "ns", LaunchTypeWarm, "tmpl")
+	require.Zero(t, testutil.CollectAndCount(SandboxCreationLatency))
+	require.Zero(t, testutil.CollectAndCount(SandboxCreationLatencySeconds))
+}
+
+func TestSecondsBuckets(t *testing.T) {
+	require.Equal(t, []float64{0.01, 0.5, 240}, secondsBuckets([]float64{10, 500, 240000}))
 }

@@ -51,6 +51,11 @@ func TestExtractControllerMetrics(t *testing.T) {
 			Labels: []string{"launch_type", "sandbox_template"},
 		},
 		{
+			Name:   "agent_sandbox_claim_controller_startup_latency_seconds",
+			Type:   typeHistogram,
+			Labels: []string{"launch_type", "sandbox_template"},
+		},
+		{
 			Name:   "agent_sandbox_claim_creation_total",
 			Type:   typeCounter,
 			Labels: []string{"namespace", "sandbox_template", "launch_type", "warmpool_name", "pod_condition", "created_by"},
@@ -61,12 +66,27 @@ func TestExtractControllerMetrics(t *testing.T) {
 			Labels: []string{"launch_type", "sandbox_template"},
 		},
 		{
+			Name:   "agent_sandbox_claim_startup_latency_seconds",
+			Type:   typeHistogram,
+			Labels: []string{"launch_type", "sandbox_template"},
+		},
+		{
 			Name:   "agent_sandbox_client_claim_startup_latency_ms",
 			Type:   typeHistogram,
 			Labels: []string{"launch_type", "sandbox_template"},
 		},
 		{
+			Name:   "agent_sandbox_client_claim_startup_latency_seconds",
+			Type:   typeHistogram,
+			Labels: []string{"launch_type", "sandbox_template"},
+		},
+		{
 			Name:   "agent_sandbox_creation_latency_ms",
+			Type:   typeHistogram,
+			Labels: []string{"namespace", "launch_type", "sandbox_template"},
+		},
+		{
+			Name:   "agent_sandbox_creation_latency_seconds",
 			Type:   typeHistogram,
 			Labels: []string{"namespace", "launch_type", "sandbox_template"},
 		},
@@ -86,12 +106,22 @@ func TestExtractControllerMetrics(t *testing.T) {
 			Labels: []string{"namespace", "sandbox_template", "owned_by"},
 		},
 		{
+			Name:   "agent_sandbox_resume_latency_seconds",
+			Type:   typeHistogram,
+			Labels: []string{"namespace", "sandbox_template", "owned_by"},
+		},
+		{
 			Name:   "agent_sandbox_resume_total",
 			Type:   typeCounter,
 			Labels: []string{"namespace", "sandbox_template", "owned_by", "result"},
 		},
 		{
 			Name:   "agent_sandbox_suspend_latency_ms",
+			Type:   typeHistogram,
+			Labels: []string{"namespace", "sandbox_template", "owned_by"},
+		},
+		{
+			Name:   "agent_sandbox_suspend_latency_seconds",
 			Type:   typeHistogram,
 			Labels: []string{"namespace", "sandbox_template", "owned_by"},
 		},

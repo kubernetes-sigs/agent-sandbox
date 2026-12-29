@@ -82,9 +82,21 @@ const (
 // warm-pool claims from collapsing into the first bucket.
 var claimLatencyBuckets = []float64{10, 25, 50, 100, 250, 500, 750, 1000, 1250, 1500, 2000, 2500, 5000, 10000, 30000, 60000, 120000, 240000}
 
+// lifecycleLatencyBuckets covers 50ms to 10 minutes.
+var lifecycleLatencyBuckets = []float64{50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 240000, 300000, 600000}
+
+// secondsBuckets converts millisecond bucket bounds to seconds.
+func secondsBuckets(msBuckets []float64) []float64 {
+	buckets := make([]float64, len(msBuckets))
+	for i, b := range msBuckets {
+		buckets[i] = b / 1000
+	}
+	return buckets
+}
+
 // New latency metrics must use base-unit names (_seconds). The _ms families
-// below predate that convention and have shipped in releases, so they keep
-// their names until a breaking-change window allows the rename (#2340).
+// below predate that convention and have shipped in releases. The controller
+// records each one in both units until the _ms families are removed in v1.0.18 (#2340).
 var (
 	// ClaimStartupLatency measures the time from the webhook first observing the SandboxClaim to SandboxClaim Ready state.
 	// Labels:
@@ -92,11 +104,12 @@ var (
 	// - sandbox_template: the resolved SandboxTemplateRef used to create the Sandbox, or "__unknown__"
 	//   when the Sandbox carries no template annotation, or when no Sandbox was resolved at all.
 	ClaimStartupLatency = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{ //nolint:promlinter // _ms name has shipped; rename to _seconds tracked in #2340.
+		prometheus.HistogramOpts{ //nolint:promlinter // TODO(#2340): remove with the _ms families in v1.0.18.
 			Name: "agent_sandbox_claim_startup_latency_ms",
 			Help: "End-to-end latency from a mutating admission webhook first observing the SandboxClaim (the " +
 				"agents.x-k8s.io/webhook-first-observed-at annotation) to the claim reaching Ready in milliseconds. " +
-				"Note: Only recorded for claims carrying that annotation.",
+				"Note: Only recorded for claims carrying that annotation. " +
+				"Deprecated: use agent_sandbox_claim_startup_latency_seconds; this metric will be removed in v1.0.18.",
 			Buckets: claimLatencyBuckets,
 		},
 		[]string{"launch_type", "sandbox_template"},
@@ -108,9 +121,10 @@ var (
 	// - sandbox_template: the resolved SandboxTemplateRef used to create the Sandbox, or "__unknown__"
 	//   when the Sandbox carries no template annotation, or when no Sandbox was resolved at all.
 	ClaimControllerStartupLatency = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{ //nolint:promlinter // _ms name has shipped; rename to _seconds tracked in #2340.
-			Name:    "agent_sandbox_claim_controller_startup_latency_ms",
-			Help:    "Latency from the controller first observing the SandboxClaim to the claim reaching Ready in milliseconds.",
+		prometheus.HistogramOpts{ //nolint:promlinter // TODO(#2340): remove with the _ms families in v1.0.18.
+			Name: "agent_sandbox_claim_controller_startup_latency_ms",
+			Help: "Latency from the controller first observing the SandboxClaim to the claim reaching Ready in milliseconds. " +
+				"Deprecated: use agent_sandbox_claim_controller_startup_latency_seconds; this metric will be removed in v1.0.18.",
 			Buckets: claimLatencyBuckets,
 		},
 		[]string{"launch_type", "sandbox_template"},
@@ -122,12 +136,13 @@ var (
 	// - sandbox_template: the resolved SandboxTemplateRef used to create the Sandbox, or "__unknown__"
 	//   when the Sandbox carries no template annotation, or when no Sandbox was resolved at all.
 	ClientClaimStartupLatency = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{ //nolint:promlinter // _ms name has shipped; rename to _seconds tracked in #2340.
+		prometheus.HistogramOpts{ //nolint:promlinter // TODO(#2340): remove with the _ms families in v1.0.18.
 			Name: "agent_sandbox_client_claim_startup_latency_ms",
 			Help: "End-to-end latency from the client-recorded request time (the " +
 				"agents.x-k8s.io/client-first-requested-at annotation) to the claim reaching Ready in milliseconds. " +
 				"Note: Only recorded for claims carrying that annotation, and may be affected by clock skew " +
-				"between the client and controller.",
+				"between the client and controller. " +
+				"Deprecated: use agent_sandbox_client_claim_startup_latency_seconds; this metric will be removed in v1.0.18.",
 			Buckets: claimLatencyBuckets,
 		},
 		[]string{"launch_type", "sandbox_template"},
@@ -146,10 +161,10 @@ var (
 	// fires when the pool member becomes Ready (including sandboxes that are never
 	// claimed), not at claim adoption time.
 	SandboxCreationLatency = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{ //nolint:promlinter // _ms name has shipped; rename to _seconds tracked in #2340.
+		prometheus.HistogramOpts{ //nolint:promlinter // TODO(#2340): remove with the _ms families in v1.0.18.
 			Name:    "agent_sandbox_creation_latency_ms",
-			Help:    "Latency from Sandbox creation to its first transition to Ready in milliseconds; source timestamps have second-level Kubernetes precision. Sandboxes in the controller's initial inventory are excluded, so startups spanning restarts, upgrades, or leader failover may be omitted. Readiness flaps do not record another sample. For warm-pool sandboxes, observed at pool-member Ready (including unclaimed pool sandboxes), not at claim adoption.",
-			Buckets: []float64{50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 240000, 300000, 600000},
+			Help:    "Latency from Sandbox creation to its first transition to Ready in milliseconds; source timestamps have second-level Kubernetes precision. Sandboxes in the controller's initial inventory are excluded, so startups spanning restarts, upgrades, or leader failover may be omitted. Readiness flaps do not record another sample. For warm-pool sandboxes, observed at pool-member Ready (including unclaimed pool sandboxes), not at claim adoption. Deprecated: use agent_sandbox_creation_latency_seconds; this metric will be removed in v1.0.18.",
+			Buckets: lifecycleLatencyBuckets,
 		},
 		[]string{"namespace", "launch_type", "sandbox_template"},
 	)
@@ -177,13 +192,13 @@ var (
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
 	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
 	SandboxSuspendLatency = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{ //nolint:promlinter // _ms name has shipped; rename to _seconds tracked in #2340.
+		prometheus.HistogramOpts{ //nolint:promlinter // TODO(#2340): remove with the _ms families in v1.0.18.
 			Name: "agent_sandbox_suspend_latency_ms",
 			Help: "Latency from the controller first observing operatingMode=Suspended to the Sandbox reaching " +
 				"Suspended=True (PodTerminated), in milliseconds. Note: Not recorded across controller restarts or " +
-				"leader changes, or for transitions that complete in the pass that starts them.",
-			// Buckets for latency from 50ms to 10 minutes
-			Buckets: []float64{50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 240000, 300000, 600000},
+				"leader changes, or for transitions that complete in the pass that starts them. " +
+				"Deprecated: use agent_sandbox_suspend_latency_seconds; this metric will be removed in v1.0.18.",
+			Buckets: lifecycleLatencyBuckets,
 		},
 		[]string{"namespace", "sandbox_template", "owned_by"},
 	)
@@ -211,13 +226,13 @@ var (
 	// - sandbox_template: the SandboxTemplateRef annotation for claim/warm-pool Sandboxes, or "unknown" when absent or unowned.
 	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
 	SandboxResumeLatency = prometheus.NewHistogramVec(
-		prometheus.HistogramOpts{ //nolint:promlinter // _ms name has shipped; rename to _seconds tracked in #2340.
+		prometheus.HistogramOpts{ //nolint:promlinter // TODO(#2340): remove with the _ms families in v1.0.18.
 			Name: "agent_sandbox_resume_latency_ms",
 			Help: "Latency from the controller first observing operatingMode=Running (after a fully-suspended state) " +
 				"to Sandbox Ready, in milliseconds. Note: Not recorded across controller restarts or leader changes, " +
-				"or for transitions that complete in the pass that starts them.",
-			// Buckets for latency from 50ms to 10 minutes; resume recreates the Pod.
-			Buckets: []float64{50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000, 60000, 120000, 240000, 300000, 600000},
+				"or for transitions that complete in the pass that starts them. " +
+				"Deprecated: use agent_sandbox_resume_latency_seconds; this metric will be removed in v1.0.18.",
+			Buckets: lifecycleLatencyBuckets,
 		},
 		[]string{"namespace", "sandbox_template", "owned_by"},
 	)
@@ -323,11 +338,90 @@ var (
 	)
 )
 
+// Base-unit twins of the deprecated _ms histograms above. They share labels and
+// semantics and differ only in unit.
+var (
+	// ClaimStartupLatencySeconds is ClaimStartupLatency in seconds.
+	ClaimStartupLatencySeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name: "agent_sandbox_claim_startup_latency_seconds",
+			Help: "End-to-end latency from a mutating admission webhook first observing the SandboxClaim (the " +
+				"agents.x-k8s.io/webhook-first-observed-at annotation) to the claim reaching Ready in seconds. " +
+				"Note: Only recorded for claims carrying that annotation.",
+			Buckets: secondsBuckets(claimLatencyBuckets),
+		},
+		[]string{"launch_type", "sandbox_template"},
+	)
+
+	// ClaimControllerStartupLatencySeconds is ClaimControllerStartupLatency in seconds.
+	ClaimControllerStartupLatencySeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "agent_sandbox_claim_controller_startup_latency_seconds",
+			Help:    "Latency from the controller first observing the SandboxClaim to the claim reaching Ready in seconds.",
+			Buckets: secondsBuckets(claimLatencyBuckets),
+		},
+		[]string{"launch_type", "sandbox_template"},
+	)
+
+	// ClientClaimStartupLatencySeconds is ClientClaimStartupLatency in seconds.
+	ClientClaimStartupLatencySeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name: "agent_sandbox_client_claim_startup_latency_seconds",
+			Help: "End-to-end latency from the client-recorded request time (the " +
+				"agents.x-k8s.io/client-first-requested-at annotation) to the claim reaching Ready in seconds. " +
+				"Note: Only recorded for claims carrying that annotation, and may be affected by clock skew " +
+				"between the client and controller.",
+			Buckets: secondsBuckets(claimLatencyBuckets),
+		},
+		[]string{"launch_type", "sandbox_template"},
+	)
+
+	// SandboxCreationLatencySeconds is SandboxCreationLatency in seconds.
+	SandboxCreationLatencySeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name:    "agent_sandbox_creation_latency_seconds",
+			Help:    "Latency from Sandbox creation to its first transition to Ready in seconds; source timestamps have second-level Kubernetes precision. Sandboxes in the controller's initial inventory are excluded, so startups spanning restarts, upgrades, or leader failover may be omitted. Readiness flaps do not record another sample. For warm-pool sandboxes, observed at pool-member Ready (including unclaimed pool sandboxes), not at claim adoption.",
+			Buckets: secondsBuckets(lifecycleLatencyBuckets),
+		},
+		[]string{"namespace", "launch_type", "sandbox_template"},
+	)
+
+	// SandboxSuspendLatencySeconds is SandboxSuspendLatency in seconds.
+	SandboxSuspendLatencySeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name: "agent_sandbox_suspend_latency_seconds",
+			Help: "Latency from the controller first observing operatingMode=Suspended to the Sandbox reaching " +
+				"Suspended=True (PodTerminated), in seconds. Note: Not recorded across controller restarts or " +
+				"leader changes, or for transitions that complete in the pass that starts them.",
+			Buckets: secondsBuckets(lifecycleLatencyBuckets),
+		},
+		[]string{"namespace", "sandbox_template", "owned_by"},
+	)
+
+	// SandboxResumeLatencySeconds is SandboxResumeLatency in seconds.
+	SandboxResumeLatencySeconds = prometheus.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name: "agent_sandbox_resume_latency_seconds",
+			Help: "Latency from the controller first observing operatingMode=Running (after a fully-suspended state) " +
+				"to Sandbox Ready, in seconds. Note: Not recorded across controller restarts or leader changes, " +
+				"or for transitions that complete in the pass that starts them.",
+			Buckets: secondsBuckets(lifecycleLatencyBuckets),
+		},
+		[]string{"namespace", "sandbox_template", "owned_by"},
+	)
+)
+
 // init registers custom metrics with the global controller-runtime registry.
 func init() {
 	metrics.Registry.MustRegister(ClaimStartupLatency)
 	metrics.Registry.MustRegister(ClaimControllerStartupLatency)
 	metrics.Registry.MustRegister(ClientClaimStartupLatency)
+	metrics.Registry.MustRegister(ClaimStartupLatencySeconds)
+	metrics.Registry.MustRegister(ClaimControllerStartupLatencySeconds)
+	metrics.Registry.MustRegister(ClientClaimStartupLatencySeconds)
+	metrics.Registry.MustRegister(SandboxCreationLatencySeconds)
+	metrics.Registry.MustRegister(SandboxSuspendLatencySeconds)
+	metrics.Registry.MustRegister(SandboxResumeLatencySeconds)
 	metrics.Registry.MustRegister(SandboxCreationLatency)
 	metrics.Registry.MustRegister(SandboxSuspendTotal)
 	metrics.Registry.MustRegister(SandboxSuspendLatency)
@@ -341,35 +435,37 @@ func init() {
 
 // RecordClaimStartupLatency records the duration since the provided start time.
 func RecordClaimStartupLatency(startTime time.Time, launchType, templateName string) {
-	recordLatencyDuration(ClaimStartupLatency, time.Since(startTime), launchType, templateName)
+	recordLatencyDuration(ClaimStartupLatency, ClaimStartupLatencySeconds, time.Since(startTime), launchType, templateName)
 }
 
 // RecordClaimControllerStartupLatency records the duration since the provided controller start time.
 func RecordClaimControllerStartupLatency(startTime time.Time, launchType, templateName string) {
-	recordLatencyDuration(ClaimControllerStartupLatency, time.Since(startTime), launchType, templateName)
+	recordLatencyDuration(ClaimControllerStartupLatency, ClaimControllerStartupLatencySeconds, time.Since(startTime), launchType, templateName)
 }
 
 // RecordClientClaimStartupLatency records the duration since the client request time.
 func RecordClientClaimStartupLatency(ctx context.Context, startTime time.Time, launchType, templateName string) {
-	duration := float64(time.Since(startTime).Milliseconds())
+	duration := time.Since(startTime)
 	if duration < 0 {
 		logger := log.FromContext(ctx)
-		logger.V(1).Info("negative latency", "duration", duration, "launchType", launchType, "templateName", templateName)
+		logger.V(1).Info("negative latency", "duration", duration.Milliseconds(), "launchType", launchType, "templateName", templateName)
 		return
 	}
-	ClientClaimStartupLatency.WithLabelValues(launchType, templateName).Observe(duration)
+	recordLatencyDuration(ClientClaimStartupLatency, ClientClaimStartupLatencySeconds, duration, launchType, templateName)
 }
 
 // RecordSandboxCreationLatency records the measured latency duration for a sandbox creation.
 func RecordSandboxCreationLatency(duration time.Duration, namespace, launchType, templateName string) {
-	recordLatencyDuration(SandboxCreationLatency, duration, namespace, launchType, templateName)
+	recordLatencyDuration(SandboxCreationLatency, SandboxCreationLatencySeconds, duration, namespace, launchType, templateName)
 }
 
-func recordLatencyDuration(histogram *prometheus.HistogramVec, duration time.Duration, labelValues ...string) {
+// recordLatencyDuration observes duration in the deprecated millisecond histogram and its seconds twin.
+func recordLatencyDuration(ms, seconds *prometheus.HistogramVec, duration time.Duration, labelValues ...string) {
 	if duration < 0 {
 		return
 	}
-	histogram.WithLabelValues(labelValues...).Observe(float64(duration.Milliseconds()))
+	ms.WithLabelValues(labelValues...).Observe(float64(duration.Milliseconds()))
+	seconds.WithLabelValues(labelValues...).Observe(duration.Seconds())
 }
 
 // NormalizeCreatedBy returns the createdBy label normalized to a known allow-list
@@ -431,7 +527,7 @@ func RecordSandboxSuspend(namespace, templateName, ownedBy, result string) {
 
 // RecordSandboxSuspendLatency records the measured latency duration for a Sandbox suspend.
 func RecordSandboxSuspendLatency(duration time.Duration, namespace, templateName, ownedBy string) {
-	recordLatencyDuration(SandboxSuspendLatency, duration, namespace, templateName, ownedBy)
+	recordLatencyDuration(SandboxSuspendLatency, SandboxSuspendLatencySeconds, duration, namespace, templateName, ownedBy)
 }
 
 // RecordSandboxResume increments the total count of Sandbox resume lifecycle events.
@@ -441,7 +537,7 @@ func RecordSandboxResume(namespace, templateName, ownedBy, result string) {
 
 // RecordSandboxResumeLatency records the measured latency duration for a Sandbox resume.
 func RecordSandboxResumeLatency(duration time.Duration, namespace, templateName, ownedBy string) {
-	recordLatencyDuration(SandboxResumeLatency, duration, namespace, templateName, ownedBy)
+	recordLatencyDuration(SandboxResumeLatency, SandboxResumeLatencySeconds, duration, namespace, templateName, ownedBy)
 }
 
 // RecordSandboxFinished increments the total count of Sandboxes reaching Finished=True.

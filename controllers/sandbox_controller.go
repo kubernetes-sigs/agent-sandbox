@@ -1923,7 +1923,13 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 				if pod.DeletionTimestamp.IsZero() {
 					logger.Info("Deleting Pod because .Spec.OperatingMode is Suspended", "Pod.Namespace", pod.Namespace, "Pod.Name", pod.Name)
 					if err := r.Delete(ctx, pod); err != nil {
-						return pod, 0, fmt.Errorf("failed to delete pod: %w", err)
+						if !k8serrors.IsNotFound(err) {
+							return pod, 0, fmt.Errorf("failed to delete pod: %w", err)
+						}
+						// The Pod disappeared after our read. Finish suspension
+						// through the same path as an absent Pod.
+						pod = nil
+						break
 					}
 				} else {
 					logger.V(4).Info("Pod is already being deleted", "Pod.Namespace", pod.Namespace, "Pod.Name", pod.Name)

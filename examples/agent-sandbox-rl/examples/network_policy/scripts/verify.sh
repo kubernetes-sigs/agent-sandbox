@@ -107,9 +107,8 @@ import os,sys,json
 rl=set(os.environ.get("RL_TEMPLATES","").split())
 names=[]
 for np in json.load(sys.stdin)["items"]:
-    for o in np["metadata"].get("ownerReferences") or []:
-        if o.get("kind")=="SandboxTemplate" and o.get("name") in rl:
-            names.append(np["metadata"]["name"])
+    if (np["metadata"].get("annotations") or {}).get("agents.x-k8s.io/sandbox-template-ref") in rl:
+        names.append(np["metadata"]["name"])
 print(len(names), " ".join(names[:5]))')"
   count="${owned%% *}"
   if [[ "$count" == "0" ]]; then

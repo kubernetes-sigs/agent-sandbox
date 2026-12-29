@@ -21,6 +21,8 @@ To make discovery straightforward, the generated policy is predictably named `<t
 
 - Dynamic Updates: If an administrator updates the `NetworkPolicy` rules within a `SandboxTemplate`, the underlying Kubernetes `NetworkPolicy` is updated immediately. The cluster's CNI dynamically enforces these new rules across all existing and future sandboxes.
 
+- Lifecycle: The policy outlives its `SandboxTemplate`. After the template is deleted, the controller deletes the policy once no `SandboxWarmPool`, `Sandbox`, or Pod in the namespace uses the template.
+
 - Default-Deny Posture: Automatically enforces a strict "Default Deny" posture for any template under its management.
 
 - DNS Protection: When using the Secure-by-Default posture, the controller overrides the Pod's DNS configuration to use public external resolvers (Google/Cloudflare) to prevent internal cluster DNS enumeration only if the PodSpec leaves `dnsPolicy` unset (empty string). If you explicitly set `dnsPolicy: ClusterFirst`, the controller will not apply this override.

@@ -145,7 +145,7 @@ kubectl exec -it my-stateful-sandbox -- cat /data/evidence.txt
 ```
 
 **3. Simulate a failure by deleting the pod**
-Because sandboxes are managed by the Sandbox controller, deleting the pod directly simulates an unexpected failure (the Pod object is gone). Missing pods are recreated automatically when `operatingMode` is `Running`.
+Because sandboxes are managed by the Sandbox controller, deleting the pod directly simulates an unexpected failure (the Pod object is gone). Missing pods are recreated automatically when `operatingMode` is `Running`, unless `Finished` records `PodSucceeded`.
 ```bash
 kubectl delete pod my-stateful-sandbox
 ```

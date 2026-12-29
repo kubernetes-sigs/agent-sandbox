@@ -1,0 +1,50 @@
+// Copyright 2026 The Kubernetes Authors.
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+syntax = "proto3";
+
+package port.v1;
+
+option go_package = "sigs.k8s.io/agent-sandbox/packages/sandboxd/spec/port/v1;portv1";
+option java_multiple_files = true;
+option java_package = "io.sandboxd.packages.sandboxd.spec.port";
+
+// PortService tunnels TCP connections to ports inside the sandbox.
+service PortService {
+  // Connect opens a TCP connection to the given port on the sandbox's loopback
+  // interface (127.0.0.1, then ::1) and relays its bytes over the stream.
+  //
+  // The first request must set port. Later requests must set data. When the
+  // client closes its send side, the server half-closes the TCP connection and
+  // keeps relaying what the connection still sends. The call ends when the
+  // connection stops sending or either side fails.
+  //
+  // Errors: INVALID_ARGUMENT for a missing or out-of-range port or a malformed
+  // request, and UNAVAILABLE when nothing accepts connections on the port.
+  rpc Connect(stream ConnectRequest) returns (stream ConnectResponse);
+}
+
+// ConnectRequest is either the target port or a chunk of data to send.
+message ConnectRequest {
+  oneof message {
+    // TCP port to connect to, 1-65535. Valid only in the first message.
+    uint32 port = 1;
+    // Bytes to write to the connection. Valid only after the first message.
+    bytes data = 2;
+  }
+}
+
+// ConnectResponse carries bytes read from the connection.
+message ConnectResponse {
+  bytes data = 1;
+}

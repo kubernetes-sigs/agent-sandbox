@@ -30,6 +30,7 @@ import (
 	"google.golang.org/grpc"
 
 	"sigs.k8s.io/agent-sandbox/packages/sandboxd/pkg/processmanager"
+	portv1 "sigs.k8s.io/agent-sandbox/packages/sandboxd/spec/port/v1"
 	processv1 "sigs.k8s.io/agent-sandbox/packages/sandboxd/spec/process/v1"
 	watcherv1 "sigs.k8s.io/agent-sandbox/packages/sandboxd/spec/watcher/v1"
 )
@@ -72,7 +73,10 @@ type Options struct {
 	// every REST request except GET /v1/health. Nil leaves the API
 	// unauthenticated.
 	AuthTokenSHA256 []byte
-	Log             logr.Logger
+	// DisablePortForward leaves PortService unregistered, so clients cannot
+	// open TCP connections to ports in the sandbox.
+	DisablePortForward bool
+	Log                logr.Logger
 }
 
 // Server bundles the gRPC ProcessService and FileWatcherService and the REST
@@ -82,6 +86,7 @@ type Server struct {
 	registry      *processmanager.ProcessRegistry
 	processServer *ProcessServer
 	watcherServer *FileWatcherServer
+	portServer    *PortServer
 	restServer    *RESTServer
 	auth          *tokenChecker
 }
@@ -102,6 +107,9 @@ func New(opts Options) (*Server, error) {
 		restServer:    NewRESTServer(opts.RootDir, opts.MetadataEnvPrefix, opts.Log),
 	}
 	s.processServer.executionPolicy = opts.ExecutionPolicy
+	if !opts.DisablePortForward {
+		s.portServer = NewPortServer(opts.Log)
+	}
 	if opts.AuthTokenSHA256 != nil {
 		if len(opts.AuthTokenSHA256) != AuthTokenDigestSize {
 			return nil, fmt.Errorf("AuthTokenSHA256 must be %d bytes, got %d",
@@ -125,10 +133,14 @@ func (s *Server) GRPCServerOptions() []grpc.ServerOption {
 	}
 }
 
-// RegisterGRPC attaches the ProcessService and FileWatcherService to grpcServer.
+// RegisterGRPC attaches the ProcessService, FileWatcherService and, unless
+// disabled, PortService to grpcServer.
 func (s *Server) RegisterGRPC(grpcServer *grpc.Server) {
 	processv1.RegisterProcessServiceServer(grpcServer, s.processServer)
 	watcherv1.RegisterFileWatcherServiceServer(grpcServer, s.watcherServer)
+	if s.portServer != nil {
+		portv1.RegisterPortServiceServer(grpcServer, s.portServer)
+	}
 }
 
 // RESTHandler returns the handler serving the Filesystem & Runtime REST API.

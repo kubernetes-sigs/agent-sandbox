@@ -40,6 +40,7 @@ The specifications live in [`spec/`](spec/):
 |---|---|
 | `ProcessService` (gRPC) | [`spec/process/v1/process.proto`](spec/process/v1/process.proto) |
 | `FileWatcherService` (gRPC) | [`spec/watcher/v1/watcher.proto`](spec/watcher/v1/watcher.proto) |
+| `PortService` (gRPC) | [`spec/port/v1/port.proto`](spec/port/v1/port.proto) |
 | Filesystem & Runtime REST API | [`spec/filesystem/v1/filesystem.yaml`](spec/filesystem/v1/filesystem.yaml) |
 
 ## Implementing a compatible runtime
@@ -205,6 +206,20 @@ stream as a terminal `error` FileEvent (Go), a `RuntimeError` raised during
 iteration (Python), or a `SandboxdRpcError` with code `unimplemented` rejected
 during iteration (TypeScript).
 
+### PortService (gRPC, `:9090`)
+
+| RPC | Type | Purpose |
+|---|---|---|
+| `Connect` | Bidirectional stream | Tunnel one TCP connection to a port on the sandbox's loopback interface. |
+
+The first request names the port and later requests carry data. sandboxd dials
+only `127.0.0.1` and then `::1`, so it cannot reach other hosts. Closing the
+send side half-closes the connection. The call ends when the connection stops
+sending. A missing or out-of-range port returns `INVALID_ARGUMENT`, and a port
+with no listener returns `UNAVAILABLE`. The same token check as the other APIs
+applies. Pass `--disable-port-forward` to leave the service unregistered. The
+SDKs do not wrap this RPC yet.
+
 ### Filesystem & Runtime REST API (`:8080`)
 
 | Method | Endpoint | Purpose |
@@ -337,6 +352,7 @@ Complete, runnable manifests for both (plus an end-to-end SDK client) live in
 | `--execute-max-stderr-limit-bytes` | `0` | Maximum stderr capture limit per unary execution. |
 | `--auth-token-sha256` | (none) | Hex SHA-256 digest of the bearer token clients must send. See [Client authentication](#client-authentication). |
 | `--auth-token-file` | (none) | File holding the bearer token (e.g. a mounted Secret). Alternative to `--auth-token-sha256`; set at most one. Neither leaves the API unauthenticated. |
+| `--disable-port-forward` | `false` | Do not serve `PortService`. |
 | `--version` | | Print version info and exit. |
 
 For example, start a local daemon with optional execution policy:

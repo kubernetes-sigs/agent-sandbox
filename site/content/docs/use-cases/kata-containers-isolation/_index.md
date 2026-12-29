@@ -4,6 +4,11 @@ linkTitle: "Kata Containers Isolation"
 weight: 11
 description: >
   Harden Agent Sandbox workload isolation using Kata Containers, providing hardware virtualization with a dedicated kernel per sandbox.
+aliases:
+  - /docs/guides/kata_containers/
+  - /docs/guides/kata_containers
+  - /docs/use-cases/examples/kata-containers/
+  - /docs/use-cases/examples/kata-containers
 ---
 
 ## Overview

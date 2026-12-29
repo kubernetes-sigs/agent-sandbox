@@ -4,6 +4,11 @@ linkTitle: "gVisor Isolation"
 weight: 10
 description: >
   Harden Agent Sandbox workload isolation using gVisor, a userspace kernel that intercepts application system calls to protect the host.
+aliases:
+  - /docs/guides/gvisor/
+  - /docs/guides/gvisor
+  - /docs/use-cases/examples/gvisor/
+  - /docs/use-cases/examples/gvisor
 ---
 
 ## Overview

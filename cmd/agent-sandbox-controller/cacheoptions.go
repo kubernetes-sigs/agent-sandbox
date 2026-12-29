@@ -37,9 +37,8 @@ import (
 //     copies (managedFields can never appear in the diff) or an
 //     update/create, where an absent managedFields means "leave server-side
 //     field management unchanged". Pure decode-CPU/memory win.
-//   - The Pod cache additionally drops the pod spec except spec.nodeName —
-//     the only spec field any controller reads (see PodCacheTransform) —
-//     and metadata.finalizers, which no controller reads on Pods.
+//   - The Pod cache additionally drops the spec and metadata.finalizers from
+//     Pods the controllers don't act on (see PodCacheTransform).
 //
 // With scopeToTrackingLabel, the Pod and Service informers are additionally
 // restricted to objects carrying the sandbox tracking label; see the

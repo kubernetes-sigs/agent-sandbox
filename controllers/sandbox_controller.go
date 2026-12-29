@@ -81,35 +81,29 @@ const (
 )
 
 // PodCacheTransform is a client-go informer transform for the manager's Pod
-// cache. It strips fields the controllers never read, before the object is
-// stored, so cache memory and per-event JSON decode garbage stay O(what we
-// use) instead of O(pod spec):
+// cache. It drops metadata.managedFields, which no controller reads, and keeps
+// the rest of every Pod the controllers may act on: those controlled by a
+// Sandbox or carrying the sandbox tracking label or adoptable=true. Without
+// --cache-label-selectors the cache also holds every other Pod in the cluster,
+// and the transform drops their finalizers and spec to save memory.
 //
-//   - metadata.managedFields: written via server-side apply by the kubelet on
-//     every status update and never read by any controller here.
-//   - metadata.finalizers: never read on Pods by any controller in this repo
-//     (the sandboxes/finalizers RBAC is for the Sandbox CR itself, not Pods).
-//     Stripping is safe and saves a trivial amount of memory.
-//   - spec: the only spec field any controller reads is spec.nodeName
-//     (propagated to Sandbox status), so it is the only field preserved. The
-//     pod spec the controller WRITES is built from the Sandbox's PodTemplate
-//     (reconcilePod's create path), never from the cached pod, and every pod write in this
-//     repo is a metadata-only merge patch diffed against the same transformed
-//     cache object — stripped fields appear on neither side of the diff, so
-//     they can never leak into (or be deleted by) a patch. See
-//     TestPodCacheTransformMergePatchUnaffected.
-//
-// metadata (labels/annotations/ownerRefs) and status are kept in full.
-// Non-pod inputs (e.g. cache.DeletedFinalStateUnknown tombstones) pass
-// through unchanged.
+// Every Pod update here is a metadata-only merge patch diffed against the
+// same transformed object, so stripped fields can neither leak into nor be
+// deleted by a patch. Non-pod inputs (e.g. cache.DeletedFinalStateUnknown
+// tombstones) pass through unchanged.
 func PodCacheTransform(obj any) (any, error) {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
 		return obj, nil
 	}
 	pod.ManagedFields = nil
-	pod.Finalizers = nil
-	pod.Spec = corev1.PodSpec{NodeName: pod.Spec.NodeName}
+	_, tracked := pod.Labels[sandboxv1beta1.SandboxNameHashLabel]
+	adoptable := pod.Labels[sandboxv1beta1.SandboxAdoptableLabel] == "true"
+	controlled := utils.MatchesGroupKind(metav1.GetControllerOf(pod), sandboxv1beta1.GroupVersion.Group, sandboxv1beta1.SandboxKind)
+	if !tracked && !adoptable && !controlled {
+		pod.Finalizers = nil
+		pod.Spec = corev1.PodSpec{}
+	}
 	return pod, nil
 }
 

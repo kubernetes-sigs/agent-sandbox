@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Build context: the repository root, because the example module replaces
-# sigs.k8s.io/agent-sandbox with ../../.. :
+# Build context: the repository root, because the COPY paths below are
+# relative to it:
 #   docker build -f examples/managed-agents/openai-managed-agents/Dockerfile -t oma-runner:v1 .
 
 # The builder runs on the build host's native platform and cross-compiles
@@ -21,8 +21,6 @@
 FROM --platform=$BUILDPLATFORM golang:1.27.3 AS build
 ARG TARGETARCH
 WORKDIR /src
-# The replaced root module's go.mod must exist for the example module to load.
-COPY go.mod go.sum ./
 COPY examples/managed-agents/openai-managed-agents/ ./examples/managed-agents/openai-managed-agents/
 WORKDIR /src/examples/managed-agents/openai-managed-agents
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=$TARGETARCH go build -trimpath -o /runner ./cmd/runner

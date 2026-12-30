@@ -51,8 +51,9 @@ compatibility guarantee. Its reviewers keep the walkthrough working, as
   example belongs to the root Go module, and the runner already runs that
   module's tests. Add a `go.mod` only when the example needs a dependency
   that the root module must not carry, such as a vendor SDK. A nested module
-  needs `go mod tidy` after each root dependency bump, and the runner tests
-  it too. Register a Python test directory in
+  must require a released agent-sandbox version and must not `replace` the
+  root module, so that root dependency bumps do not break it; the runner
+  tests it too. Register a Python test directory in
   [`dev/tools/test-unit`](../dev/tools/test-unit). If the example ships a
   test script that CI does not run, say so in the README.
 

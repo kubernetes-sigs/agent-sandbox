@@ -419,7 +419,7 @@ class PublishedOnlySelectionTest(unittest.TestCase):
 class DockerfileOverridesTest(unittest.TestCase):
     """Per-Dockerfile overrides in main() must produce the documented image
     name and build context; otherwise discovery would build the example
-    from its own directory (where the COPY of go.mod fails) under a name
+    from its own directory (where its COPY paths fail) under a name
     the manifests do not use."""
 
     def _build_calls(self, discovered_dockerfiles):

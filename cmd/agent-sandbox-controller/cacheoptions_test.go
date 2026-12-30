@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
+	"sigs.k8s.io/agent-sandbox/controllers"
 )
 
 // assertStripsManagedFields runs the configured DefaultTransform against an
@@ -54,7 +55,7 @@ func assertStripsManagedFields(t *testing.T, opts cache.Options) {
 // entriesByType splits the ByObject map into the per-type entries, failing on
 // duplicates: ByObject is keyed by pointer, so an accidental second
 // &corev1.Pod{} key would silently produce two Pod configurations.
-func entriesByType(t *testing.T, opts cache.Options) (pod, svc *cache.ByObject) {
+func entriesByType(t *testing.T, opts cache.Options) (pod, svc, secret *cache.ByObject) {
 	t.Helper()
 	for obj, entry := range opts.ByObject {
 		e := entry
@@ -69,20 +70,25 @@ func entriesByType(t *testing.T, opts cache.Options) (pod, svc *cache.ByObject) 
 				t.Fatal("duplicate *corev1.Service entries in ByObject")
 			}
 			svc = &e
+		case *corev1.Secret:
+			if secret != nil {
+				t.Fatal("duplicate *corev1.Secret entries in ByObject")
+			}
+			secret = &e
 		default:
 			t.Fatalf("unexpected ByObject key type %T", obj)
 		}
 	}
-	return pod, svc
+	return pod, svc, secret
 }
 
 func TestBuildCacheOptionsUnscoped(t *testing.T) {
-	opts, err := buildCacheOptions(false)
+	opts, err := buildCacheOptions(false, false)
 	if err != nil {
-		t.Fatalf("buildCacheOptions(false): %v", err)
+		t.Fatalf("buildCacheOptions(false, false): %v", err)
 	}
 	assertStripsManagedFields(t, opts)
-	pod, svc := entriesByType(t, opts)
+	pod, svc, secret := entriesByType(t, opts)
 	if pod == nil {
 		t.Fatal("no Pod entry in ByObject")
 	}
@@ -95,15 +101,18 @@ func TestBuildCacheOptionsUnscoped(t *testing.T) {
 	if svc != nil {
 		t.Errorf("Service entry present without the flag: %+v", svc)
 	}
+	if secret != nil {
+		t.Errorf("Secret entry present without scoped-token issuer enabled: %+v", secret)
+	}
 }
 
 func TestBuildCacheOptionsScopedToTrackingLabel(t *testing.T) {
-	opts, err := buildCacheOptions(true)
+	opts, err := buildCacheOptions(true, false)
 	if err != nil {
-		t.Fatalf("buildCacheOptions(true): %v", err)
+		t.Fatalf("buildCacheOptions(true, false): %v", err)
 	}
 	assertStripsManagedFields(t, opts)
-	pod, svc := entriesByType(t, opts)
+	pod, svc, secret := entriesByType(t, opts)
 	if pod == nil {
 		t.Fatal("no Pod entry in ByObject")
 	}
@@ -112,6 +121,9 @@ func TestBuildCacheOptionsScopedToTrackingLabel(t *testing.T) {
 	}
 	if svc == nil {
 		t.Fatal("no Service entry in ByObject with the flag enabled")
+	}
+	if secret != nil {
+		t.Errorf("Secret entry present without scoped-token issuer enabled: %+v", secret)
 	}
 	want := sandboxv1beta1.SandboxNameHashLabel // selector: label exists
 	for name, entry := range map[string]*cache.ByObject{"Pod": pod, "Service": svc} {
@@ -122,5 +134,21 @@ func TestBuildCacheOptionsScopedToTrackingLabel(t *testing.T) {
 		if got := entry.Label.String(); got != want {
 			t.Errorf("%s cache selector = %q, want %q", name, got, want)
 		}
+	}
+}
+
+func TestBuildCacheOptionsScopedTokenSecrets(t *testing.T) {
+	opts, err := buildCacheOptions(false, true)
+	if err != nil {
+		t.Fatalf("buildCacheOptions(false, true): %v", err)
+	}
+	assertStripsManagedFields(t, opts)
+	_, _, secret := entriesByType(t, opts)
+	if secret == nil || secret.Label == nil {
+		t.Fatal("Secret entry must be label-scoped when scoped-token issuer is enabled")
+	}
+	want := controllers.ScopedTokenCredentialLabel + "=" + controllers.ScopedTokenCredentialValue
+	if got := secret.Label.String(); got != want {
+		t.Errorf("Secret cache selector = %q, want %q", got, want)
 	}
 }

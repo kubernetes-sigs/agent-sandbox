@@ -159,6 +159,31 @@ The `WATCH_NAMESPACE` environment variable follows the [Operator SDK convention]
   construct service FQDNs. Only change this if your cluster is configured with a non-default
   domain (e.g. `my-company.local`).
 
+## Scoped-Token Issuer
+
+The controller can optionally mint and rotate per-Sandbox scoped-token v2
+credentials for `sandbox-router` (`--authz-mode=scoped-token` with Ed25519
+verification keys). Issuance is disabled by default so the controller requires
+no Secret RBAC unless opted in; see
+[`examples/scoped-token-issuer/`](../examples/scoped-token-issuer/README.md) for the
+opt-in RBAC manifest, Kustomize overlay, and reader-first key rotation guide.
+
+* `--scoped-token-signing-key-file` (default: `""`, disabled): Path to a JSON
+  Ed25519 signing key file (`{"kid":"...","privateKey":"<base64url>"}`, accepting
+  a 32-byte seed or 64-byte private key). When set, the controller maintains an
+  owned `Secret` named `<sandbox-name>-router-token` (truncated with
+  `<name-hash>` if the name would exceed 253 characters) for each active
+  Sandbox, scopes its Secret informer cache to
+  `agents.x-k8s.io/credential-type=router-scoped-token`, skips unclaimed
+  warm-pool Sandboxes until adopted, and deletes owned token Secrets on suspend
+  or expiry.
+* `--scoped-token-ttl` (default: `1h`): Lifetime of each minted sandbox-scoped
+  v2 token (capped to `spec.shutdownTime` when shorter). Must be at least `2s`
+  when the issuer is enabled.
+* `--scoped-token-renew-before` (default: `10m`): How far ahead of expiry the
+  controller rotates a managed token Secret. Must be positive and less than
+  `--scoped-token-ttl`.
+
 ## Observability & Profiling
 
 Tracing and profiling are opt-in. The profile endpoints are served by the metrics server, so

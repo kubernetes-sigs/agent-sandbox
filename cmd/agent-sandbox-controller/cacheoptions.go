@@ -45,11 +45,15 @@ import (
 // restricted to objects carrying the sandbox tracking label; see the
 // --cache-label-selectors flag help for the trade-off.
 //
+// With scopeScopedTokenSecrets, the Secret informer is always restricted to
+// Secrets carrying the controller-managed scoped-token credential label so
+// unrelated cluster Secrets are never watched or cached.
+//
 // A single *corev1.Pod key is reused for every ByObject access: ByObject is
 // keyed by pointer identity for lookups within this function, so writing the
 // scoped entry through a second &corev1.Pod{} literal would ADD a duplicate
 // Pod entry instead of replacing the unscoped one.
-func buildCacheOptions(scopeToTrackingLabel bool) (cache.Options, error) {
+func buildCacheOptions(scopeToTrackingLabel, scopeScopedTokenSecrets bool) (cache.Options, error) {
 	pod := &corev1.Pod{}
 	opts := cache.Options{
 		DefaultTransform: cache.TransformStripManagedFields(),
@@ -67,6 +71,13 @@ func buildCacheOptions(scopeToTrackingLabel bool) (cache.Options, error) {
 		podEntry.Label = sel
 		opts.ByObject[pod] = podEntry
 		opts.ByObject[&corev1.Service{}] = cache.ByObject{Label: sel}
+	}
+	if scopeScopedTokenSecrets {
+		opts.ByObject[&corev1.Secret{}] = cache.ByObject{
+			Label: labels.SelectorFromSet(labels.Set{
+				controllers.ScopedTokenCredentialLabel: controllers.ScopedTokenCredentialValue,
+			}),
+		}
 	}
 	return opts, nil
 }

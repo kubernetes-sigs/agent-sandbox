@@ -98,6 +98,9 @@ func main() {
 	var tlsMinVersion string
 	var tlsCipherSuites string
 	var watchNamespace string
+	var scopedTokenSigningKeyFile string
+	var scopedTokenTTL time.Duration
+	var scopedTokenRenewBefore time.Duration
 
 	flag.BoolVar(&printVersion, "version", false, "Print version information and exit.")
 	flag.StringVar(&clusterDomain, "cluster-domain", "cluster.local", "Kubernetes cluster domain for service FQDN generation")
@@ -197,6 +200,15 @@ func main() {
 			"using Go cipher-suite names (e.g. TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256). "+
 			"If not set, the Go default applies. TLS 1.3 cipher suites are not configurable. "+
 			"A downstream operator can use this flag to inject the cluster TLS profile.")
+	flag.StringVar(&scopedTokenSigningKeyFile, "scoped-token-signing-key-file", "",
+		"Path to a JSON Ed25519 signing key file ({\"kid\":\"...\",\"privateKey\":\"<base64url>\"}) "+
+			"used to mint per-Sandbox scoped-token v2 Secrets for sandbox-router. "+
+			"Empty (default) disables scoped-token issuance and requires no Secret RBAC.")
+	flag.DurationVar(&scopedTokenTTL, "scoped-token-ttl", controllers.DefaultScopedTokenTTL,
+		"Lifetime of controller-minted scoped-token v2 credentials. Used when --scoped-token-signing-key-file is set.")
+	flag.DurationVar(&scopedTokenRenewBefore, "scoped-token-renew-before", controllers.DefaultScopedTokenRenewBefore,
+		"How far ahead of expiry the controller rotates a managed scoped-token Secret. "+
+			"Must be positive and less than --scoped-token-ttl. Used when --scoped-token-signing-key-file is set.")
 	opts := zap.Options{
 		Development: false,
 	}
@@ -252,6 +264,17 @@ func main() {
 	if err != nil {
 		setupLog.Error(err, "invalid namespace configuration")
 		os.Exit(1)
+	}
+	scopedTokenIssuer, err := buildScopedTokenIssuer(scopedTokenSigningKeyFile, scopedTokenTTL, scopedTokenRenewBefore)
+	if err != nil {
+		setupLog.Error(err, "invalid scoped-token issuer configuration")
+		os.Exit(1)
+	}
+	if scopedTokenIssuer != nil {
+		setupLog.Info("Scoped-token v2 issuer enabled (--scoped-token-signing-key-file)",
+			"kid", scopedTokenIssuer.KeyID(),
+			"ttl", scopedTokenTTL,
+			"renewBefore", scopedTokenRenewBefore)
 	}
 
 	setupLog.Info("Concurrency settings",
@@ -467,8 +490,8 @@ func main() {
 
 	mgrOpts := buildManagerOptions(scheme, metricsOpts, probeAddr, enableLeaderElection, leaderElectionNamespace)
 	// managedFields stripping, the Pod spec diet, and (optionally) the
-	// tracking-label scoping; see buildCacheOptions for the rationale.
-	cacheOpts, err := buildCacheOptions(cacheLabelSelectors)
+	// tracking-label / scoped-token Secret scoping; see buildCacheOptions for the rationale.
+	cacheOpts, err := buildCacheOptions(cacheLabelSelectors, scopedTokenIssuer != nil)
 	if err != nil {
 		setupLog.Error(err, "unable to build cache options")
 		os.Exit(1)
@@ -536,6 +559,7 @@ func main() {
 		Tracer:            instrumenter,
 		ClusterDomain:     clusterDomain,
 		WriteBehindWindow: sandboxWriteBehindWindow,
+		ScopedTokenIssuer: scopedTokenIssuer,
 	}).SetupWithManager(mgr, sandboxConcurrentWorkers); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "Sandbox")
 		os.Exit(1)
@@ -641,6 +665,19 @@ func main() {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
+}
+
+func buildScopedTokenIssuer(signingKeyFile string, ttl, renewBefore time.Duration) (*controllers.ScopedTokenIssuer, error) {
+	if signingKeyFile == "" {
+		if ttl <= 0 {
+			return nil, fmt.Errorf("--scoped-token-ttl must be positive, got %s", ttl)
+		}
+		if renewBefore <= 0 {
+			return nil, fmt.Errorf("--scoped-token-renew-before must be positive, got %s", renewBefore)
+		}
+		return nil, nil
+	}
+	return controllers.LoadScopedTokenIssuerFromFile(signingKeyFile, ttl, renewBefore)
 }
 
 // readConfigDir reads all regular files from dir into a map[string]string

@@ -362,6 +362,11 @@ type SandboxReconciler struct {
 	// deletes a Failed Pod (Deployment-style in-memory backoff).
 	recreateBackoff recreateBackoff
 
+	// ScopedTokenIssuer, when non-nil, mints and rotates a per-Sandbox
+	// scoped-token v2 Secret for each active Sandbox. Nil (the default) leaves
+	// Secret reconciliation disabled and requires no Secret RBAC.
+	ScopedTokenIssuer *ScopedTokenIssuer
+
 	// Only Sandbox watch events admit new UIDs, excluding the initial inventory.
 	// Removing a UID after Ready consumes its eligibility, so subsequent readiness
 	// flaps cannot record again. A restart excludes even previously suspended
@@ -590,10 +595,19 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		recordChildErr(svcErr)
 	}
 
-	if k8serrors.IsConflict(podErr) || k8serrors.IsConflict(svcErr) {
+	var tokenRequeue time.Duration
+	var tokenErr error
+	if r.ScopedTokenIssuer != nil {
+		tokenRequeue, tokenErr = r.reconcileScopedToken(ctx, sandbox, nameHash)
+		recordChildErr(tokenErr)
+	}
+
+	requeueAfter := earliestPositiveDuration(recreateRequeue, tokenRequeue)
+
+	if k8serrors.IsConflict(podErr) || k8serrors.IsConflict(svcErr) || k8serrors.IsConflict(tokenErr) {
 		// Include any independent errors in the retry, but defer all status
 		// changes until the conflicting child writes can be reevaluated.
-		return recreateRequeue, &childResourceConflictError{err: conditionErrors}
+		return requeueAfter, &childResourceConflictError{err: conditionErrors}
 	}
 
 	if svcErr == nil && podErr == nil && sandbox.UID != "" && (pod != nil || sandbox.Status.LabelSelector != "") {
@@ -612,7 +626,7 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		meta.SetStatusCondition(&sandbox.Status.Conditions, condition)
 	}
 
-	return recreateRequeue, allErrors
+	return requeueAfter, allErrors
 }
 
 func (r *SandboxReconciler) recordMultiplePodsEvent(sandbox *sandboxv1beta1.Sandbox, err error) {
@@ -2587,6 +2601,11 @@ func (r *SandboxReconciler) handleSandboxExpiry(ctx context.Context, sandbox *sa
 		}
 	}
 
+	// Delete controller-managed scoped token Secret if present and owned by this sandbox.
+	if err := r.deleteOwnedScopedTokenSecret(ctx, sandbox); err != nil {
+		allErrors = errors.Join(allErrors, err)
+	}
+
 	// Release retained PVCs before the sandbox can be deleted below, so the
 	// garbage collector never sees them as its dependents.
 	retainErr := r.retainExistingPVCs(ctx, sandbox)
@@ -2692,10 +2711,22 @@ func (r *SandboxReconciler) SetupWithManager(mgr ctrl.Manager, concurrentWorkers
 		return err
 	}
 
-	return ctrl.NewControllerManagedBy(mgr).
+	bldr := ctrl.NewControllerManagedBy(mgr).
 		For(&sandboxv1beta1.Sandbox{}, builder.WithPredicates(r.sandboxCreationMetricsPredicate())).
 		Owns(&corev1.Pod{}, builder.WithPredicates(labelSelectorPredicate)).
-		Owns(&corev1.Service{}, builder.WithPredicates(labelSelectorPredicate)).
+		Owns(&corev1.Service{}, builder.WithPredicates(labelSelectorPredicate))
+	if r.ScopedTokenIssuer != nil {
+		secretSelectorPredicate, err := predicate.LabelSelectorPredicate(metav1.LabelSelector{
+			MatchLabels: map[string]string{
+				ScopedTokenCredentialLabel: ScopedTokenCredentialValue,
+			},
+		})
+		if err != nil {
+			return err
+		}
+		bldr = bldr.Owns(&corev1.Secret{}, builder.WithPredicates(secretSelectorPredicate))
+	}
+	return bldr.
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrentWorkers}).
 		Complete(r)
 }

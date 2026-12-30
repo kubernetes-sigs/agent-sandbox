@@ -56,6 +56,51 @@ type scopedTokenVerificationKey struct {
 	PublicKey string `json:"publicKey"`
 }
 
+type scopedTokenSigningKeyFile struct {
+	KeyID      string `json:"kid"`
+	PrivateKey string `json:"privateKey"`
+}
+
+// ParseScopedTokenSigningKey parses a JSON Ed25519 signing key for a
+// controller-side scoped-token v2 issuer. The privateKey field must be an
+// unpadded base64url 32-byte Ed25519 seed or 64-byte Ed25519 private key.
+// For 64-byte keys, the embedded public half is verified against the seed.
+func ParseScopedTokenSigningKey(data []byte) (string, ed25519.PrivateKey, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var keyFile scopedTokenSigningKeyFile
+	if err := dec.Decode(&keyFile); err != nil {
+		return "", nil, fmt.Errorf("scopedtoken: decode signing key: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return "", nil, errors.New("scopedtoken: signing key file contains trailing data")
+		}
+		return "", nil, fmt.Errorf("scopedtoken: decode signing key trailer: %w", err)
+	}
+	if !validScopedTokenKeyID(keyFile.KeyID) {
+		return "", nil, fmt.Errorf("scopedtoken: invalid key ID %q", keyFile.KeyID)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(keyFile.PrivateKey)
+	if err != nil {
+		return "", nil, fmt.Errorf("scopedtoken: decode private key %q: %w", keyFile.KeyID, err)
+	}
+	switch len(raw) {
+	case ed25519.SeedSize:
+		return keyFile.KeyID, ed25519.NewKeyFromSeed(raw), nil
+	case ed25519.PrivateKeySize:
+		derived := ed25519.NewKeyFromSeed(raw[:ed25519.SeedSize])
+		if !bytes.Equal(raw[ed25519.SeedSize:], derived[ed25519.SeedSize:]) {
+			return "", nil, fmt.Errorf("scopedtoken: private key %q public half does not match seed", keyFile.KeyID)
+		}
+		return keyFile.KeyID, append(ed25519.PrivateKey(nil), raw...), nil
+	default:
+		return "", nil, fmt.Errorf("scopedtoken: private key %q must be %d-byte seed or %d-byte private key, got %d",
+			keyFile.KeyID, ed25519.SeedSize, ed25519.PrivateKeySize, len(raw))
+	}
+}
+
 // ParseScopedTokenVerificationKeys parses a JSON public-key set for the
 // router. Each publicKey is an unpadded base64url Ed25519 public key.
 func ParseScopedTokenVerificationKeys(data []byte) (map[string]ed25519.PublicKey, error) {
@@ -107,53 +152,64 @@ func MintScopedTokenV2(privateKey ed25519.PrivateKey, keyID string, target Autho
 	if err != nil {
 		return "", fmt.Errorf("scopedtoken: %w", err)
 	}
-	return mintScopedTokenV2(privateKey, keyID, scopedTokenV2Claims{
+	token, _, err := mintScopedTokenV2At(privateKey, keyID, scopedTokenV2Claims{
 		Namespace:   normalized.Namespace,
 		SandboxName: normalized.SandboxName,
 		SandboxUID:  normalized.SandboxUID,
 		Port:        normalized.Port,
 		Method:      normalized.Method,
 		Path:        normalized.Path,
-	}, ttl)
+	}, time.Now(), ttl)
+	return token, err
 }
 
 // MintScopedTokenV2Sandbox produces an Ed25519 token that authorizes every
 // port, method, and path of one Sandbox UID.
 func MintScopedTokenV2Sandbox(privateKey ed25519.PrivateKey, keyID, namespace, name, uid string, ttl time.Duration) (string, error) {
+	token, _, err := MintScopedTokenV2SandboxAt(privateKey, keyID, namespace, name, uid, time.Now(), ttl)
+	return token, err
+}
+
+// MintScopedTokenV2SandboxAt produces an Ed25519 token that authorizes every
+// port, method, and path of one Sandbox UID, computing expiry relative to now
+// and returning both the signed token and its exact UTC expiry timestamp.
+func MintScopedTokenV2SandboxAt(privateKey ed25519.PrivateKey, keyID, namespace, name, uid string, now time.Time, ttl time.Duration) (string, time.Time, error) {
 	if namespace == "" || name == "" || uid == "" {
-		return "", errors.New("scopedtoken: namespace, name, and Sandbox UID are required")
+		return "", time.Time{}, errors.New("scopedtoken: namespace, name, and Sandbox UID are required")
 	}
-	return mintScopedTokenV2(privateKey, keyID, scopedTokenV2Claims{
+	return mintScopedTokenV2At(privateKey, keyID, scopedTokenV2Claims{
 		Namespace:   namespace,
 		SandboxName: name,
 		SandboxUID:  uid,
 		Scope:       scopedTokenV2ScopeSandbox,
-	}, ttl)
+	}, now, ttl)
 }
 
-func mintScopedTokenV2(privateKey ed25519.PrivateKey, keyID string, claims scopedTokenV2Claims, ttl time.Duration) (string, error) {
+func mintScopedTokenV2At(privateKey ed25519.PrivateKey, keyID string, claims scopedTokenV2Claims, now time.Time, ttl time.Duration) (string, time.Time, error) {
 	if len(privateKey) != ed25519.PrivateKeySize {
-		return "", fmt.Errorf("scopedtoken: private key must be %d bytes, got %d", ed25519.PrivateKeySize, len(privateKey))
+		return "", time.Time{}, fmt.Errorf("scopedtoken: private key must be %d bytes, got %d", ed25519.PrivateKeySize, len(privateKey))
 	}
 	if !validScopedTokenKeyID(keyID) {
-		return "", fmt.Errorf("scopedtoken: invalid key ID %q", keyID)
+		return "", time.Time{}, fmt.Errorf("scopedtoken: invalid key ID %q", keyID)
 	}
 	if ttl < time.Second {
-		return "", fmt.Errorf("scopedtoken: ttl must be at least %s (exp has one-second resolution), got %s", time.Second, ttl)
+		return "", time.Time{}, fmt.Errorf("scopedtoken: ttl must be at least %s (exp has one-second resolution), got %s", time.Second, ttl)
 	}
-	claims.Exp = time.Now().Add(ttl).Unix()
+	expUnix := now.Add(ttl).Unix()
+	claims.Exp = expUnix
 	payload, err := json.Marshal(claims)
 	if err != nil {
-		return "", fmt.Errorf("scopedtoken: marshal v2 claims: %w", err)
+		return "", time.Time{}, fmt.Errorf("scopedtoken: marshal v2 claims: %w", err)
 	}
 	encPayload := base64.RawURLEncoding.EncodeToString(payload)
 	signature := ed25519.Sign(privateKey, scopedTokenV2SigningInput(keyID, encPayload))
-	return strings.Join([]string{
+	token := strings.Join([]string{
 		scopedTokenV2Version,
 		keyID,
 		encPayload,
 		base64.RawURLEncoding.EncodeToString(signature),
-	}, "."), nil
+	}, ".")
+	return token, time.Unix(expUnix, 0).UTC(), nil
 }
 
 func scopedTokenV2SigningInput(keyID, encPayload string) []byte {

@@ -1,0 +1,9 @@
+# Composes the controller-side scoped-token v2 issuer (opt-in Secret RBAC +
+# signing-key mount) onto the core+extensions controller install.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../../k8s
+- rbac.yaml
+patches:
+- path: controller-patch.yaml

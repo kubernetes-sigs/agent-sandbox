@@ -15,12 +15,20 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/rest"
+
+	"sigs.k8s.io/agent-sandbox/controllers"
 )
 
 func TestValidateLeaderElectionNamespace(t *testing.T) {
@@ -119,4 +127,33 @@ func TestParseWatchNamespaces(t *testing.T) {
 			assert.Equal(t, tt.expected, actual)
 		})
 	}
+}
+
+func TestBuildScopedTokenIssuer(t *testing.T) {
+	// Disabled when signing key file is empty.
+	issuer, err := buildScopedTokenIssuer("", controllers.DefaultScopedTokenTTL, controllers.DefaultScopedTokenRenewBefore)
+	require.NoError(t, err)
+	assert.Nil(t, issuer)
+
+	// Rejects non-positive durations even when disabled.
+	_, err = buildScopedTokenIssuer("", 0, controllers.DefaultScopedTokenRenewBefore)
+	require.ErrorContains(t, err, "--scoped-token-ttl must be positive")
+	_, err = buildScopedTokenIssuer("", controllers.DefaultScopedTokenTTL, 0)
+	require.ErrorContains(t, err, "--scoped-token-renew-before must be positive")
+
+	// Loads valid signing key JSON file.
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	keyPath := filepath.Join(t.TempDir(), "signing-key.json")
+	content := `{"kid":"2026-12","privateKey":"` + base64.RawURLEncoding.EncodeToString(priv.Seed()) + `"}`
+	require.NoError(t, os.WriteFile(keyPath, []byte(content), 0o600))
+
+	issuer, err = buildScopedTokenIssuer(keyPath, time.Hour, 10*time.Minute)
+	require.NoError(t, err)
+	require.NotNil(t, issuer)
+	assert.Equal(t, "2026-12", issuer.KeyID())
+
+	// Rejects renewBefore >= ttl when enabled.
+	_, err = buildScopedTokenIssuer(keyPath, 5*time.Minute, 5*time.Minute)
+	require.ErrorContains(t, err, "must be less than ttl")
 }

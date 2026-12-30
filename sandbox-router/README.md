@@ -386,7 +386,7 @@ An exact v2 token authorizes the bound Sandbox UID, method, port, and path until
 
 `authz.MintScopedTokenV2Sandbox` mints a sandbox-scoped token instead. It authorizes every port, method, and path of the bound Sandbox UID until expiry, including sidecar ports, so keep its TTL short. Use it for clients that send one token on every call, such as the Python SDK's router mode. Routers without sandbox-scope support reject these tokens with 403, so upgrade every router replica before issuers mint them.
 
-The router reloads keys on restart. `authz.MintScopedTokenV2` is available to controller-side issuers, but the router never mints tokens itself.
+The router reloads keys on restart. `authz.MintScopedTokenV2` and `authz.MintScopedTokenV2Sandbox` are used by the controller-side issuer (`--scoped-token-signing-key-file`, see [`examples/scoped-token-issuer/`](../examples/scoped-token-issuer/README.md)), while the router itself never mints tokens.
 
 ### Browser-session credentials
 

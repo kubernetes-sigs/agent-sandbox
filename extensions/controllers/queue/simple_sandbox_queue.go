@@ -16,19 +16,26 @@ package queue
 
 import (
 	"sync"
+	"time"
 )
 
 // SandboxKey uniquely identifies a sandbox in the queue.
 type SandboxKey struct {
-	Namespace string
-	Name      string
-	NodeName  string
+	Namespace       string
+	Name            string
+	ResourceVersion uint64
+	NodeName        string
+	TemplateRefHash string
+	TemplateHash    string
+	Ready           bool
+	ReadySince      time.Time
 }
 
 // SandboxQueue defines the interface for managing a thread-safe,
 // highly concurrent queue of adoptable warm pool sandboxes.
 type SandboxQueue interface {
 	Add(namespacedWarmPoolName string, item SandboxKey)
+	UpdateIfPresent(namespacedWarmPoolName string, item SandboxKey)
 	Get(namespacedWarmPoolName string) (SandboxKey, bool)
 	GetWithStrategy(namespacedWarmPoolName string, pick func([]SandboxKey) (SandboxKey, bool)) (SandboxKey, bool)
 	RemoveQueue(namespacedWarmPoolName string)
@@ -50,6 +57,14 @@ func NewSimpleSandboxQueue() *SimpleSandboxQueue {
 func (s *SimpleSandboxQueue) Add(namespacedWarmPoolName string, item SandboxKey) {
 	q, _ := s.queues.LoadOrStore(namespacedWarmPoolName, newSynchronizedQueue())
 	q.(*synchronizedQueue).Push(item)
+}
+
+// UpdateIfPresent updates metadata on an already-queued item without re-inserting
+// items that were popped for adoption.
+func (s *SimpleSandboxQueue) UpdateIfPresent(namespacedWarmPoolName string, item SandboxKey) {
+	if q, ok := s.queues.Load(namespacedWarmPoolName); ok {
+		q.(*synchronizedQueue).UpdateIfPresent(item)
+	}
 }
 
 // Get pops an item from the specific warm pool's queue.
@@ -127,12 +142,40 @@ func (q *synchronizedQueue) Push(key SandboxKey) {
 		q.set[uniqueID] = struct{}{}
 		q.items = append(q.items, key)
 	} else {
-		// Key already exists. Always update the NodeName to reflect latest placement state.
-		for i := range q.items {
-			if q.items[i].Namespace == key.Namespace && q.items[i].Name == key.Name {
-				q.items[i].NodeName = key.NodeName
+		// Key already exists. Update placement, readiness, and template hash
+		// metadata unless the incoming snapshot has a strictly older
+		// ResourceVersion than what is already queued.
+		q.updateLocked(key)
+	}
+}
+
+// UpdateIfPresent updates an existing queued item in place without inserting
+// absent items.
+func (q *synchronizedQueue) UpdateIfPresent(key SandboxKey) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	uniqueID := key.Namespace + "/" + key.Name
+	if _, exists := q.set[uniqueID]; !exists {
+		return
+	}
+	q.updateLocked(key)
+}
+
+func (q *synchronizedQueue) updateLocked(key SandboxKey) {
+	for i := range q.items {
+		if q.items[i].Namespace == key.Namespace && q.items[i].Name == key.Name {
+			if key.ResourceVersion != 0 && q.items[i].ResourceVersion != 0 && key.ResourceVersion < q.items[i].ResourceVersion {
 				break
 			}
+			if key.ResourceVersion != 0 {
+				q.items[i].ResourceVersion = key.ResourceVersion
+			}
+			q.items[i].NodeName = key.NodeName
+			q.items[i].TemplateRefHash = key.TemplateRefHash
+			q.items[i].TemplateHash = key.TemplateHash
+			q.items[i].Ready = key.Ready
+			q.items[i].ReadySince = key.ReadySince
+			break
 		}
 	}
 }

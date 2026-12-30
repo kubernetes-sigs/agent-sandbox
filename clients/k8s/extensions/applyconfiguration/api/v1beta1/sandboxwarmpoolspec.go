@@ -52,6 +52,12 @@ type SandboxWarmPoolSpecApplyConfiguration struct {
 	// The minimum is 30 seconds: a shorter period would delete members before
 	// they could start, and the pool would keep recreating them.
 	ReadinessGracePeriodSeconds *int32 `json:"readinessGracePeriodSeconds,omitempty"`
+	// minReadySeconds is the minimum number of seconds for which a newly Ready
+	// warm pool sandbox must remain Ready before it is considered available
+	// during a RollingUpdate (allowing stale sandboxes to be deleted and
+	// preferring fresh sandboxes over stabilized stale stock during claim adoption).
+	// Defaults to 0 (a sandbox is considered available as soon as it is Ready).
+	MinReadySeconds *int32 `json:"minReadySeconds,omitempty"`
 }
 
 // SandboxWarmPoolSpecApplyConfiguration constructs a declarative configuration of the SandboxWarmPoolSpec type for use with
@@ -89,5 +95,13 @@ func (b *SandboxWarmPoolSpecApplyConfiguration) WithUpdateStrategy(value *Sandbo
 // If called multiple times, the ReadinessGracePeriodSeconds field is set to the value of the last call.
 func (b *SandboxWarmPoolSpecApplyConfiguration) WithReadinessGracePeriodSeconds(value int32) *SandboxWarmPoolSpecApplyConfiguration {
 	b.ReadinessGracePeriodSeconds = &value
+	return b
+}
+
+// WithMinReadySeconds sets the MinReadySeconds field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the MinReadySeconds field is set to the value of the last call.
+func (b *SandboxWarmPoolSpecApplyConfiguration) WithMinReadySeconds(value int32) *SandboxWarmPoolSpecApplyConfiguration {
+	b.MinReadySeconds = &value
 	return b
 }

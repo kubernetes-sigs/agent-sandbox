@@ -13,7 +13,10 @@
 # limitations under the License.
 
 import logging
+import threading
 import unittest
+from types import SimpleNamespace
+from urllib3.exceptions import ReadTimeoutError
 import prometheus_client
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, call, patch
@@ -36,9 +39,17 @@ from k8s_agent_sandbox.exceptions import SnapshotNotFoundError
 from k8s_agent_sandbox.gke_extensions.snapshots.sandbox_with_snapshot_support import (
     ERROR_CODE,
     INTERNAL_ERROR_CODE,
+    LIFECYCLE_BUSY_CODE,
     SUCCESS_CODE,
     RestorationResponse,
     SandboxWithSnapshotSupport,
+)
+from k8s_agent_sandbox.gke_extensions.snapshots.utils import (
+    wait_for_pod_ready,
+    wait_for_pod_termination,
+    wait_for_sandbox_propagation,
+    wait_for_snapshot_ready,
+    wait_for_snapshot_to_be_completed,
 )
 from k8s_agent_sandbox.gke_extensions.snapshots.snapshot_engine import (
     DeleteSnapshotResult,
@@ -98,8 +109,392 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
         self.assertEqual(mock_wait.call_args.args[-1], 60)
         mock_restore.assert_called_once_with("snapshot", 60)
 
+    def _assert_rejects_while_locked(self, call):
+        """Runs call() on a worker while this thread holds the lifecycle lock.
+
+        A regression to blocking acquire fails the join assertion instead of
+        hanging pytest; the finally block always releases the fixture's lock.
+        """
+        self.sandbox._lifecycle_lock.acquire()
+        result = {}
+
+        def worker():
+            try:
+                result["resp"] = call()
+            except BaseException as e:
+                result["err"] = e
+
+        t = threading.Thread(target=worker)
+        try:
+            t.start()
+            t.join(timeout=5)
+            self.assertFalse(t.is_alive(), "lifecycle call blocked on the held lock")
+        finally:
+            self.sandbox._lifecycle_lock.release()
+            t.join(timeout=5)
+        self.assertNotIn("err", result)
+        resp = result["resp"]
+        self.assertFalse(resp.success)
+        self.assertIn("in progress", resp.error_reason)
+        self.assertEqual(resp.error_code, LIFECYCLE_BUSY_CODE)
+        self.assertNotEqual(resp.error_code, ERROR_CODE)
+
+    def test_suspend_rejects_concurrent_lifecycle(self):
+        with patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=True):
+            with patch.object(self.sandbox, "_set_operating_mode") as mock_mode:
+                self._assert_rejects_while_locked(lambda: self.sandbox.suspend())
+                mock_mode.assert_not_called()
+
+    def test_resume_rejects_concurrent_lifecycle(self):
+        with patch.object(self.sandbox, "_restore_internal") as mock_restore:
+            self._assert_rejects_while_locked(lambda: self.sandbox.resume())
+            mock_restore.assert_not_called()
+
+    def test_restore_rejects_concurrent_lifecycle(self):
+        self._assert_rejects_while_locked(lambda: self.sandbox.restore("snapshot-uid"))
+
+    def test_lifecycle_reads_carry_the_operation_budget(self):
+        self.mock_k8s_helper.custom_objects_api.get_namespaced_custom_object.return_value = {
+            "spec": {"operatingMode": "Suspended"}, "status": {},
+        }
+        resp = self.sandbox.suspend(snapshot_before_suspend=False, wait_timeout=30)
+        self.assertTrue(resp.success)
+        kwargs = (
+            self.mock_k8s_helper.custom_objects_api.get_namespaced_custom_object.call_args.kwargs
+        )
+        self.assertEqual(kwargs["_request_timeout"], 30)
+
+    def test_suspend_pod_path_reads_carry_the_operation_budget(self):
+        self.mock_k8s_helper.core_v1_api.read_namespaced_pod.return_value = (
+            SimpleNamespace(metadata=SimpleNamespace(uid="pod-uid"))
+        )
+        with patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=False), \
+             patch.object(self.sandbox, "get_sandbox_name_hash", return_value="test-hash") as mock_hash, \
+             patch.object(self.sandbox, "get_pod_name", return_value="test-pod") as mock_pod, \
+             patch.object(self.sandbox, "_set_operating_mode"), \
+             patch(
+                 "k8s_agent_sandbox.gke_extensions.snapshots.sandbox_with_snapshot_support.wait_for_pod_termination",
+                 return_value=True,
+             ):
+            resp = self.sandbox.suspend(snapshot_before_suspend=False, wait_timeout=30)
+        self.assertTrue(resp.success)
+        mock_hash.assert_called_once_with(request_timeout=30)
+        mock_pod.assert_called_once_with(request_timeout=30)
+        self.assertEqual(
+            self.mock_k8s_helper.core_v1_api.read_namespaced_pod.call_args.kwargs["_request_timeout"],
+            30,
+        )
+
+    def test_suspend_pod_uid_lookup_timeout_returns_response(self):
+        self.mock_k8s_helper.core_v1_api.read_namespaced_pod.side_effect = (
+            ReadTimeoutError(None, "/pods", "read timed out")
+        )
+        with patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=False), \
+             patch.object(self.sandbox, "get_sandbox_name_hash", return_value="test-hash"), \
+             patch.object(self.sandbox, "get_pod_name", return_value="test-pod"), \
+             patch.object(self.sandbox, "_set_operating_mode"):
+            resp = self.sandbox.suspend(snapshot_before_suspend=False, wait_timeout=30)
+        self.assertTrue(resp.success)
+        self.assertFalse(self.sandbox._lifecycle_lock.locked())
+
+    def test_suspend_pod_name_lookup_failure_returns_response(self):
+        errors = (
+            ReadTimeoutError(None, "/sandboxes", "read timed out"),
+            ApiException(status=503),
+        )
+        for err in errors:
+            with self.subTest(error=type(err).__name__):
+                with patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=False), \
+                     patch.object(self.sandbox, "get_sandbox_name_hash", return_value="test-hash"), \
+                     patch.object(self.engine, "create") as mock_create, \
+                     patch.object(self.sandbox, "get_pod_name", side_effect=err), \
+                     patch.object(self.sandbox, "_set_operating_mode") as mock_mode:
+                    resp = self.sandbox.suspend()
+                self.assertFalse(resp.success)
+                self.assertIsNone(resp.snapshot_response)
+                mock_create.assert_not_called()
+                mock_mode.assert_not_called()
+                self.assertFalse(self.sandbox._lifecycle_lock.locked())
+
+    def test_suspend_state_read_timeout_returns_failure(self):
+        self.mock_k8s_helper.custom_objects_api.get_namespaced_custom_object.side_effect = (
+            ReadTimeoutError(None, "/sandboxes", "read timed out")
+        )
+        with patch.object(self.sandbox, "get_sandbox_name_hash", return_value="test-hash"), \
+             patch.object(self.sandbox, "get_pod_name", return_value="test-pod"), \
+             patch.object(self.sandbox, "_set_operating_mode"), \
+             patch(
+                 "k8s_agent_sandbox.gke_extensions.snapshots.sandbox_with_snapshot_support.wait_for_pod_termination",
+                 return_value=True,
+             ):
+            resp = self.sandbox.suspend(snapshot_before_suspend=False)
+        self.assertFalse(resp.success)
+        self.assertIn("Failed to read sandbox state", resp.error_reason)
+        self.assertFalse(self.sandbox._lifecycle_lock.locked())
+
+    @patch(
+        "k8s_agent_sandbox.gke_extensions.snapshots.sandbox_with_snapshot_support.wait_for_pod_ready",
+        return_value=True,
+    )
+    def test_resume_state_read_timeout_with_ready_pod_returns_failure(self, mock_ready):
+        # The pod can stay ready while the Sandbox suspends; a state-read
+        # timeout must not let resume report success without patching Running.
+        self.mock_k8s_helper.custom_objects_api.get_namespaced_custom_object.side_effect = (
+            ReadTimeoutError(None, "/sandboxes", "read timed out")
+        )
+        result = self.sandbox.resume()
+        self.assertFalse(result.success)
+        self.assertIn("Failed to read sandbox state", result.error_reason)
+        self.assertFalse(self.sandbox._lifecycle_lock.locked())
+
+    def test_restore_state_read_timeout_returns_failure(self):
+        self.mock_k8s_helper.custom_objects_api.get_namespaced_custom_object.side_effect = (
+            ReadTimeoutError(None, "/sandboxes", "read timed out")
+        )
+        with patch.object(SandboxWithSnapshotSupport, "_verify_snapshot_exists"):
+            result = self.sandbox.restore("snap-uid")
+        self.assertFalse(result.success)
+        self.assertIn("Failed to read sandbox state", result.error_reason)
+        self.assertFalse(self.sandbox._lifecycle_lock.locked())
+
+    def test_request_timeout_params_are_int_typed(self):
+        # kubernetes 34.x ignores a float _request_timeout; keep these int | None.
+        from k8s_agent_sandbox.gke_extensions.snapshots import utils as snap_utils
+        from k8s_agent_sandbox.gke_extensions.snapshots.snapshot_engine import SnapshotEngine
+        targets = [
+            SandboxWithSnapshotSupport.is_suspended,
+            SandboxWithSnapshotSupport._is_restored_from_snapshot,
+            SandboxWithSnapshotSupport._set_operating_mode,
+            SandboxWithSnapshotSupport._get_latest_snapshot_uid,
+            SandboxWithSnapshotSupport._verify_snapshot_exists,
+            SnapshotEngine.list,
+            snap_utils.check_pod_restored_from_snapshot,
+        ]
+        for fn in targets:
+            self.assertEqual(fn.__annotations__["request_timeout"], int | None, fn.__qualname__)
+
+    def test_lifecycle_lock_released_after_request_failure(self):
+        ok_snapshot = SnapshotResponse(
+            success=True, trigger_name="t", snapshot_uid="s",
+            snapshot_timestamp="2026-01-01T00:00:00Z", error_reason="", error_code=0,
+        )
+        with patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=False), \
+             patch.object(self.sandbox, "get_sandbox_name_hash", return_value="test-hash"), \
+             patch.object(self.engine, "create", return_value=ok_snapshot), \
+             patch.object(self.sandbox, "get_pod_name", return_value=None), \
+             patch.object(self.sandbox, "_set_operating_mode", side_effect=RuntimeError("api down")):
+            resp = self.sandbox.suspend()
+        self.assertFalse(resp.success)
+        self.assertFalse(self.sandbox._lifecycle_lock.locked())
+
+    @patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=False)
+    @patch(
+        "k8s_agent_sandbox.gke_extensions.snapshots.sandbox_with_snapshot_support.wait_for_pod_ready",
+        return_value=True,
+    )
+    def test_resume_already_running_waits_for_readiness(self, mock_ready, mock_is_suspended):
+        result = self.sandbox.resume(wait_timeout=30)
+        self.assertTrue(result.success)
+        mock_ready.assert_called_once()
+        self.assertEqual(mock_ready.call_args.args[-1], 30)
+
+    @patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=False)
+    @patch(
+        "k8s_agent_sandbox.gke_extensions.snapshots.sandbox_with_snapshot_support.wait_for_pod_ready",
+        return_value=False,
+    )
+    def test_resume_already_running_readiness_timeout(self, mock_ready, mock_is_suspended):
+        result = self.sandbox.resume()
+        self.assertFalse(result.success)
+        self.assertIn("Timed out", result.error_reason)
+
+    @patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=False)
+    def test_resume_already_running_lookup_failure_returns_response(self, mock_is_suspended):
+        self.sandbox.get_pod_name = MagicMock(
+            side_effect=ApiException(status=503)
+        )
+        clock = {"now": 0.0}
+        with patch(
+            "k8s_agent_sandbox.gke_extensions.snapshots.utils.time.time",
+            side_effect=lambda: clock["now"],
+        ), patch(
+            "k8s_agent_sandbox.gke_extensions.snapshots.utils.time.sleep",
+            side_effect=lambda s: clock.__setitem__("now", clock["now"] + s),
+        ):
+            result = self.sandbox.resume(wait_timeout=10)
+        self.assertFalse(result.success)
+        self.assertIn("Timed out", result.error_reason)
+
+    def test_snapshots_create_transport_timeout_returns_failure(self):
+        self.mock_k8s_helper.custom_objects_api.create_namespaced_custom_object.side_effect = (
+            ReadTimeoutError(None, "/triggers", "read timed out")
+        )
+        result = self.engine.create("test-trigger")
+        self.assertFalse(result.success)
+        self.assertEqual(result.error_code, ERROR_CODE)
+        self.assertIn("Failed to create PodSnapshotManualTrigger", result.error_reason)
+
+    def test_snapshots_create_transport_timeout_retains_trigger_for_cleanup(self):
+        # The server may have created the trigger before the response timed out;
+        # keep its name so delete_manual_triggers can reconcile it.
+        self.mock_k8s_helper.custom_objects_api.create_namespaced_custom_object.side_effect = (
+            ReadTimeoutError(None, "/triggers", "read timed out")
+        )
+        result = self.engine.create("test-trigger")
+        self.assertFalse(result.success)
+        self.assertIn(result.trigger_name, self.engine.created_manual_triggers)
+
+    def test_snapshots_create_pod_name_lookup_failure_returns_failure(self):
+        self.engine.get_pod_name_func = MagicMock(
+            side_effect=ReadTimeoutError(None, "/sandboxes", "read timed out")
+        )
+        result = self.engine.create("test-trigger")
+        self.assertFalse(result.success)
+        self.mock_k8s_helper.custom_objects_api.create_namespaced_custom_object.assert_not_called()
+        self.assertEqual(self.engine.created_manual_triggers, [])
+
+    @patch(
+        "k8s_agent_sandbox.gke_extensions.snapshots.snapshot_engine.wait_for_snapshot_to_be_completed",
+        return_value=SimpleNamespace(snapshot_uid="s", snapshot_timestamp="ts"),
+    )
+    @patch(
+        "k8s_agent_sandbox.gke_extensions.snapshots.snapshot_engine.wait_for_snapshot_ready",
+        return_value=True,
+    )
+    def test_snapshots_create_pod_name_lookup_carries_timeout(self, mock_ready, mock_wait):
+        self.engine.get_pod_name_func = MagicMock(return_value="test-pod")
+        self.mock_k8s_helper.custom_objects_api.create_namespaced_custom_object.return_value = {
+            "metadata": {"resourceVersion": "1"}
+        }
+        result = self.engine.create("test-trigger", podsnapshot_timeout=45)
+        self.assertTrue(result.success)
+        self.engine.get_pod_name_func.assert_called_once_with(request_timeout=45)
+
+    def test_snapshots_list_lookups_carry_timeout(self):
+        self.engine.get_pod_name_func = MagicMock(return_value="test-pod")
+        self.engine.get_sandbox_name_hash_func = MagicMock(return_value="test-hash")
+        self.mock_k8s_helper.custom_objects_api.list_namespaced_custom_object.return_value = {
+            "items": []
+        }
+        result = self.engine.list(request_timeout=30)
+        self.assertTrue(result.success)
+        self.engine.get_pod_name_func.assert_called_once_with(request_timeout=30)
+        self.engine.get_sandbox_name_hash_func.assert_called_once_with(request_timeout=30)
+
     @patch("k8s_agent_sandbox.gke_extensions.snapshots.utils.watch.Watch")
-    def test_snapshots_create_success(self, mock_watch_cls):
+    def test_snapshot_watch_carries_client_request_timeout(self, mock_watch_cls):
+        # timeout_seconds is server-side; a network outage needs a client-side
+        # read timeout so the watch cannot stall under the lifecycle lock.
+        mock_watch = MagicMock()
+        mock_watch_cls.return_value = mock_watch
+        mock_watch.stream.return_value = iter([])
+        with self.assertRaises(TimeoutError):
+            wait_for_snapshot_to_be_completed(
+                k8s_helper=self.mock_k8s_helper,
+                namespace="test-ns",
+                trigger_name="t",
+                podsnapshot_timeout=30,
+            )
+        kwargs = mock_watch.stream.call_args.kwargs
+        self.assertEqual(kwargs["timeout_seconds"], 30)
+        self.assertEqual(kwargs["_request_timeout"], 40)
+
+    def test_suspend_stalled_watch_returns_failure_and_releases_lock(self):
+        with patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=False), \
+             patch.object(self.sandbox, "get_sandbox_name_hash", return_value="test-hash"), \
+             patch.object(self.sandbox, "get_pod_name", return_value="test-pod"), \
+             patch(
+                 "k8s_agent_sandbox.gke_extensions.snapshots.utils.watch.Watch"
+             ) as mock_watch_cls:
+            mock_watch_cls.return_value.stream.side_effect = (
+                ReadTimeoutError(None, "/watch", "read timed out")
+            )
+            resp = self.sandbox.suspend()
+        self.assertFalse(resp.success)
+        self.assertIsNotNone(resp.snapshot_response)
+        self.assertFalse(resp.snapshot_response.success)
+        self.assertFalse(self.sandbox._lifecycle_lock.locked())
+
+    def test_snapshots_create_api_rejection_not_retained_for_cleanup(self):
+        self.mock_k8s_helper.custom_objects_api.create_namespaced_custom_object.side_effect = (
+            ApiException(status=403)
+        )
+        result = self.engine.create("test-trigger")
+        self.assertFalse(result.success)
+        self.assertNotIn(result.trigger_name, self.engine.created_manual_triggers)
+
+    def test_lifecycle_lock_released_after_suspend(self):
+        with patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=True):
+            resp = self.sandbox.suspend()
+        self.assertTrue(resp.success)
+        self.assertFalse(self.sandbox._lifecycle_lock.locked())
+
+    def test_busy_rejection_does_not_suppress_inflight_latency(self):
+        entered = threading.Event()
+        release = threading.Event()
+        ok = RestorationResponse(
+            success=True, restored_from_snapshot=True, snapshot_uid="snapshot-uid",
+        )
+
+        worker_result = {}
+
+        def slow_restore_internal(target, timeout):
+            entered.set()
+            # Watchdog: fail the test rather than return success if the main
+            # thread never reaches the contention check.
+            if not release.wait(timeout=30):
+                raise AssertionError("watchdog expired before release")
+            return ok
+
+        def worker():
+            try:
+                worker_result["resp"] = self.sandbox.restore("snapshot-uid")
+            except BaseException as e:
+                worker_result["err"] = e
+
+        metric = "sandbox_client_restore_latency_ms_count"
+        with patch.object(SandboxWithSnapshotSupport, "_verify_snapshot_exists"), \
+             patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=True), \
+             patch(
+                 "k8s_agent_sandbox.gke_extensions.snapshots."
+                 "sandbox_with_snapshot_support.wait_for_sandbox_propagation",
+                 return_value=True,
+             ), \
+             patch.object(
+                 SandboxWithSnapshotSupport, "_restore_internal",
+                 side_effect=slow_restore_internal,
+             ):
+            before_ok = prometheus_client.REGISTRY.get_sample_value(
+                metric, labels={"status": "success"}) or 0.0
+            before_fail = prometheus_client.REGISTRY.get_sample_value(
+                metric, labels={"status": "failure"}) or 0.0
+            worker = threading.Thread(target=worker)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(timeout=5))
+                busy = self.sandbox.restore("snapshot-uid")
+                self.assertFalse(busy.success)
+                self.assertIn("in progress", busy.error_reason)
+            finally:
+                release.set()
+                worker.join(timeout=5)
+            self.assertFalse(worker.is_alive(), "worker must exit before reading the histogram")
+            self.assertNotIn("err", worker_result)
+            self.assertTrue(worker_result["resp"].success)
+            after_ok = prometheus_client.REGISTRY.get_sample_value(
+                metric, labels={"status": "success"}) or 0.0
+            after_fail = prometheus_client.REGISTRY.get_sample_value(
+                metric, labels={"status": "failure"}) or 0.0
+        # The in-flight restore records its sample; the busy rejection records none.
+        self.assertEqual(after_ok - before_ok, 1.0)
+        self.assertEqual(after_fail - before_fail, 0.0)
+
+    @patch("k8s_agent_sandbox.gke_extensions.snapshots.utils.watch.Watch")
+    @patch(
+        "k8s_agent_sandbox.gke_extensions.snapshots.snapshot_engine.wait_for_snapshot_ready",
+        return_value=True,
+    )
+    def test_snapshots_create_success(self, mock_ready, mock_watch_cls):
         mock_watch = MagicMock()
         mock_watch_cls.return_value = mock_watch
 
@@ -145,7 +540,11 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
         self.assertEqual(stream_kwargs.get("resource_version"), "123")
 
     @patch("k8s_agent_sandbox.gke_extensions.snapshots.utils.watch.Watch")
-    def test_snapshots_create_processed_retry(self, mock_watch_cls):
+    @patch(
+        "k8s_agent_sandbox.gke_extensions.snapshots.snapshot_engine.wait_for_snapshot_ready",
+        return_value=True,
+    )
+    def test_snapshots_create_processed_retry(self, mock_ready, mock_watch_cls):
         mock_watch = MagicMock()
         mock_watch_cls.return_value = mock_watch
 
@@ -188,6 +587,124 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
         result = self.engine.create("test-retry")
         self.assertTrue(result.success)
         self.assertEqual(result.snapshot_uid, "snapshot-uid-retry")
+
+    def _complete_trigger_event(self, uid):
+        return {
+            "type": "MODIFIED",
+            "object": {
+                "status": {
+                    "conditions": [
+                        {
+                            "type": "Triggered",
+                            "status": "True",
+                            "reason": "Complete",
+                            "lastTransitionTime": "2023-01-01T00:00:00Z",
+                        }
+                    ],
+                    "snapshotCreated": {"name": uid},
+                }
+            },
+        }
+
+    @patch("k8s_agent_sandbox.gke_extensions.snapshots.utils.watch.Watch")
+    def test_snapshots_create_waits_for_snapshot_ready(self, mock_watch_cls):
+        # Complete only names the PodSnapshot; create must wait for its Ready
+        # condition before reporting success (suspend terminates the pod next).
+        mock_watch_cls.return_value.stream.return_value = [
+            self._complete_trigger_event("snapshot-uid")
+        ]
+        self.mock_k8s_helper.custom_objects_api.create_namespaced_custom_object.return_value = {
+            "metadata": {"resourceVersion": "1"}
+        }
+        self.mock_k8s_helper.custom_objects_api.get_namespaced_custom_object.side_effect = [
+            {"status": {"conditions": [{"type": "Ready", "status": "False"}]}},
+            {"status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+        ]
+        clock = {"now": 0.0}
+        with patch(
+            "k8s_agent_sandbox.gke_extensions.snapshots.utils.time.time",
+            side_effect=lambda: clock["now"],
+        ), patch(
+            "k8s_agent_sandbox.gke_extensions.snapshots.utils.time.sleep",
+            side_effect=lambda s: clock.__setitem__("now", clock["now"] + s),
+        ):
+            result = self.engine.create("test-trigger", podsnapshot_timeout=30)
+        self.assertTrue(result.success)
+        self.assertEqual(result.snapshot_uid, "snapshot-uid")
+        get_mock = self.mock_k8s_helper.custom_objects_api.get_namespaced_custom_object
+        self.assertEqual(get_mock.call_count, 2)
+        kwargs = get_mock.call_args.kwargs
+        self.assertEqual(kwargs["name"], "snapshot-uid")
+        self.assertIsInstance(kwargs["_request_timeout"], int)
+        self.assertLessEqual(kwargs["_request_timeout"], 30)
+
+    @patch("k8s_agent_sandbox.gke_extensions.snapshots.utils.watch.Watch")
+    def test_snapshots_create_ready_timeout_returns_failure(self, mock_watch_cls):
+        mock_watch_cls.return_value.stream.return_value = [
+            self._complete_trigger_event("snapshot-uid")
+        ]
+        self.mock_k8s_helper.custom_objects_api.create_namespaced_custom_object.return_value = {
+            "metadata": {"resourceVersion": "1"}
+        }
+        self.mock_k8s_helper.custom_objects_api.get_namespaced_custom_object.return_value = {
+            "status": {"conditions": [{"type": "Ready", "status": "False"}]}
+        }
+        clock = {"now": 0.0}
+        with patch(
+            "k8s_agent_sandbox.gke_extensions.snapshots.utils.time.time",
+            side_effect=lambda: clock["now"],
+        ), patch(
+            "k8s_agent_sandbox.gke_extensions.snapshots.utils.time.sleep",
+            side_effect=lambda s: clock.__setitem__("now", clock["now"] + s),
+        ):
+            result = self.engine.create("test-trigger", podsnapshot_timeout=2)
+        self.assertFalse(result.success)
+        self.assertEqual(result.snapshot_uid, "snapshot-uid")
+        self.assertIn("did not become ready", result.error_reason)
+
+    def test_wait_for_snapshot_ready_retries_transient_errors(self):
+        clock = {"now": 0.0}
+        self.mock_k8s_helper.custom_objects_api.get_namespaced_custom_object.side_effect = [
+            ApiException(status=404),
+            ReadTimeoutError(None, "/snapshots", "read timed out"),
+            {"status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+        ]
+        with patch(
+            "k8s_agent_sandbox.gke_extensions.snapshots.utils.time.time",
+            side_effect=lambda: clock["now"],
+        ), patch(
+            "k8s_agent_sandbox.gke_extensions.snapshots.utils.time.sleep",
+            side_effect=lambda s: clock.__setitem__("now", clock["now"] + s),
+        ):
+            ok = wait_for_snapshot_ready(self.mock_k8s_helper, "test-ns", "snap-uid", 10)
+        self.assertTrue(ok)
+        kwargs = (
+            self.mock_k8s_helper.custom_objects_api.get_namespaced_custom_object.call_args.kwargs
+        )
+        self.assertIsInstance(kwargs["_request_timeout"], int)
+        self.assertLessEqual(kwargs["_request_timeout"], 10)
+
+    def test_wait_for_snapshot_ready_permanent_error_raises(self):
+        self.mock_k8s_helper.custom_objects_api.get_namespaced_custom_object.side_effect = (
+            ApiException(status=403)
+        )
+        with self.assertRaises(ApiException):
+            wait_for_snapshot_ready(self.mock_k8s_helper, "test-ns", "snap-uid", 10)
+
+    def test_wait_for_snapshot_ready_expiry_returns_false(self):
+        self.mock_k8s_helper.custom_objects_api.get_namespaced_custom_object.return_value = {
+            "status": {"conditions": [{"type": "Ready", "status": "False"}]}
+        }
+        clock = {"now": 0.0}
+        with patch(
+            "k8s_agent_sandbox.gke_extensions.snapshots.utils.time.time",
+            side_effect=lambda: clock["now"],
+        ), patch(
+            "k8s_agent_sandbox.gke_extensions.snapshots.utils.time.sleep",
+            side_effect=lambda s: clock.__setitem__("now", clock["now"] + s),
+        ):
+            ok = wait_for_snapshot_ready(self.mock_k8s_helper, "test-ns", "snap-uid", 2)
+        self.assertFalse(ok)
 
     def test_snapshots_create_api_exception(self):
         self.mock_k8s_helper.custom_objects_api.create_namespaced_custom_object.side_effect = ApiException(
@@ -354,7 +871,7 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
         self.assertTrue(result.success, result.error_reason)
         self.assertEqual(result.error_code, SUCCESS_CODE)
         self.mock_k8s_helper.core_v1_api.read_namespaced_pod.assert_called_once_with(
-            "test-pod", "test-ns"
+            "test-pod", "test-ns", _request_timeout=None
         )
 
     def test_is_restored_from_snapshot_empty_uid(self):
@@ -525,6 +1042,7 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
             namespace="test-ns",
             plural=PODSNAPSHOT_PLURAL,
             label_selector=f"{SANDBOX_NAME_HASH_LABEL}=test-hash",
+            _request_timeout=None,
         )
 
     def test_snapshots_list_filter_empty(self):
@@ -785,7 +1303,32 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
             namespace="test-ns",
             plural=PODSNAPSHOT_PLURAL,
             label_selector=f"{SANDBOX_NAME_HASH_LABEL}=test-hash",
+            _request_timeout=None,
         )
+
+    def test_snapshots_list_with_combined_selector_while_suspended(self):
+        self.mock_k8s_helper.get_sandbox.return_value = {
+            "metadata": {"name": "test-id"},
+            "spec": {"operatingMode": "Suspended"},
+            "status": {"selector": "agents.x-k8s.io/sandbox-name-hash=44efc045,agents.x-k8s.io/sandbox-uid=sandbox-uid"},
+        }
+        self.engine.get_sandbox_name_hash_func = self.sandbox.get_sandbox_name_hash
+        self.mock_k8s_helper.custom_objects_api.list_namespaced_custom_object.return_value = {
+            "items": []
+        }
+
+        result = self.engine.list()
+
+        self.assertTrue(result.success)
+        self.mock_k8s_helper.custom_objects_api.list_namespaced_custom_object.assert_called_once_with(
+            group=PODSNAPSHOT_API_GROUP,
+            version=PODSNAPSHOT_API_VERSION,
+            namespace="test-ns",
+            plural=PODSNAPSHOT_PLURAL,
+            label_selector=f"{SANDBOX_NAME_HASH_LABEL}=44efc045",
+            _request_timeout=None,
+        )
+        self.mock_k8s_helper.core_v1_api.read_namespaced_pod.assert_not_called()
 
     def test_snapshots_list_no_pod_name(self):
         """Test list snapshots fails when pod name is missing."""
@@ -1161,6 +1704,7 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
                 plural=SANDBOX_PLURAL_NAME,
                 name=self.sandbox.sandbox_id,
                 body={"spec": {"operatingMode": "Suspended"}},
+                _request_timeout=180,
             )
             self.sandbox.connector.close.assert_called_once()
             self.assertIsNone(self.sandbox._pod_name)
@@ -1269,6 +1813,7 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
                 plural=SANDBOX_PLURAL_NAME,
                 name=self.sandbox.sandbox_id,
                 body={"spec": {"operatingMode": "Running"}},
+                _request_timeout=180,
             )
 
     @patch(
@@ -1484,6 +2029,38 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
             self.sandbox.connector.close.assert_called_once()
             self.assertIsNone(self.sandbox._pod_name)
 
+    @patch(
+        "k8s_agent_sandbox.gke_extensions.snapshots.sandbox_with_snapshot_support.wait_for_pod_termination",
+        return_value=True,
+    )
+    @patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=False)
+    def test_suspend_with_combined_selector(self, mock_is_suspended, mock_wait):
+        self.mock_k8s_helper.get_sandbox.return_value = {
+            "metadata": {"name": "test-id"},
+            "status": {"selector": "agents.x-k8s.io/sandbox-name-hash=44efc045,agents.x-k8s.io/sandbox-uid=sandbox-uid"},
+        }
+        with patch.object(self.engine, "create") as mock_create:
+            mock_create.return_value = SnapshotResponse(
+                success=True, trigger_name="suspend-test-id", snapshot_uid="snapshot-uid",
+                snapshot_timestamp="2023-01-01T00:00:00Z", error_reason="", error_code=0,
+            )
+            for snapshot_before_suspend in (False, True):
+                with self.subTest(snapshot_before_suspend=snapshot_before_suspend):
+                    self.sandbox._sandbox_name_hash = None
+                    result = self.sandbox.suspend(snapshot_before_suspend=snapshot_before_suspend)
+                    self.assertTrue(result.success, result.error_reason)
+                    self.assertEqual(self.sandbox._sandbox_name_hash, "44efc045")
+                    self.mock_k8s_helper.custom_objects_api.patch_namespaced_custom_object.assert_called_with(
+                        group=SANDBOX_API_GROUP,
+                        version=SANDBOX_API_VERSION,
+                        namespace="test-ns",
+                        plural=SANDBOX_PLURAL_NAME,
+                        name="test-id",
+                        body={"spec": {"operatingMode": "Suspended"}},
+                        _request_timeout=180,
+                    )
+            mock_create.assert_called_once_with("suspend-test-id")
+
     @patch.object(SandboxWithSnapshotSupport, "is_suspended", return_value=False)
     def test_suspend_missing_name_hash(self, mock_is_suspended):
         """Test suspend fails gracefully when sandbox name hash is missing/not found."""
@@ -1523,7 +2100,9 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
         # First call should fetch from K8s
         res1 = self.sandbox.get_sandbox_name_hash()
         self.assertEqual(res1, "test-hash-value")
-        self.mock_k8s_helper.get_sandbox.assert_called_once_with("test-id", "test-ns")
+        self.mock_k8s_helper.get_sandbox.assert_called_once_with(
+            "test-id", "test-ns", _request_timeout=None
+        )
 
         # Second call should use cache
         self.mock_k8s_helper.get_sandbox.reset_mock()
@@ -1609,6 +2188,7 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
                     }
                 }
             },
+            _request_timeout=180,
         )
         mock_restore_internal.assert_called_once_with("snap-uid-123", 180)
 
@@ -1690,6 +2270,7 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
                         }
                     }
                 },
+                _request_timeout=180,
             )
             mock_propagate.assert_called_once_with(
                 self.mock_k8s_helper, "test-ns", "test-id", None
@@ -1764,3 +2345,119 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWaitLoopTimeouts(unittest.TestCase):
+    """Transport timeouts are retried within the loop budget, then expire."""
+
+    def _clock(self):
+        clock = {"now": 0.0}
+        return (
+            patch(
+                "k8s_agent_sandbox.gke_extensions.snapshots.utils.time.time",
+                side_effect=lambda: clock["now"],
+            ),
+            patch(
+                "k8s_agent_sandbox.gke_extensions.snapshots.utils.time.sleep",
+                side_effect=lambda s: clock.__setitem__("now", clock["now"] + s),
+            ),
+        )
+
+    def test_pod_termination_retries_transport_timeout_within_budget(self):
+        timeouts = []
+        pod = SimpleNamespace(metadata=SimpleNamespace(uid="new"))
+
+        def read(name, ns, _request_timeout=None):
+            timeouts.append(_request_timeout)
+            if len(timeouts) == 1:
+                raise ReadTimeoutError(None, "/pods", "read timed out")
+            return pod
+
+        helper = MagicMock()
+        helper.core_v1_api.read_namespaced_pod.side_effect = read
+        t, sl = self._clock()
+        with t, sl:
+            ok = wait_for_pod_termination(helper, "ns", "pod", "old", timeout=10)
+        self.assertTrue(ok)
+        self.assertEqual(len(timeouts), 2)
+        # kubernetes 34.x ignores float timeouts; the value must be an int.
+        self.assertTrue(all(isinstance(v, int) and 0 < v <= 10 for v in timeouts))
+        self.assertLess(timeouts[1], timeouts[0])
+
+    def test_pod_termination_expires_after_transport_timeouts(self):
+        helper = MagicMock()
+        helper.core_v1_api.read_namespaced_pod.side_effect = ReadTimeoutError(
+            None, "/pods", "read timed out"
+        )
+        t, sl = self._clock()
+        with t, sl:
+            ok = wait_for_pod_termination(helper, "ns", "pod", "old", timeout=10)
+        self.assertFalse(ok)
+
+    def test_pod_ready_retries_transport_timeout_within_budget(self):
+        timeouts = []
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(deletion_timestamp=None),
+            status=SimpleNamespace(conditions=[SimpleNamespace(type="Ready", status="True")]),
+        )
+
+        def read(name, ns, _request_timeout=None):
+            timeouts.append(_request_timeout)
+            if len(timeouts) == 1:
+                raise ReadTimeoutError(None, "/pods", "read timed out")
+            return pod
+
+        helper = MagicMock()
+        helper.core_v1_api.read_namespaced_pod.side_effect = read
+        t, sl = self._clock()
+        with t, sl:
+            ok = wait_for_pod_ready(helper, "ns", lambda rt: "pod", timeout=10)
+        self.assertTrue(ok)
+        self.assertEqual(len(timeouts), 2)
+        self.assertLess(timeouts[1], timeouts[0])
+
+    def test_pod_ready_retries_pod_name_lookup_failure(self):
+        calls = []
+        pod = SimpleNamespace(
+            metadata=SimpleNamespace(deletion_timestamp=None),
+            status=SimpleNamespace(conditions=[SimpleNamespace(type="Ready", status="True")]),
+        )
+
+        def get_name(rt):
+            calls.append(rt)
+            if len(calls) == 1:
+                raise ApiException(status=503)
+            return "pod"
+
+        helper = MagicMock()
+        helper.core_v1_api.read_namespaced_pod.return_value = pod
+        t, sl = self._clock()
+        with t, sl:
+            ok = wait_for_pod_ready(helper, "ns", get_name, timeout=10)
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 2)
+        # The lookup receives the remaining budget as a supported int.
+        self.assertTrue(all(isinstance(v, int) and 0 < v <= 10 for v in calls))
+        self.assertLess(calls[1], calls[0])
+
+    def test_propagation_retries_transport_timeout_within_budget(self):
+        timeouts = []
+
+        def get_sandbox(name, ns, _request_timeout=None):
+            timeouts.append(_request_timeout)
+            if len(timeouts) == 1:
+                raise ReadTimeoutError(None, "/sandboxes", "read timed out")
+            return {
+                "spec": {"podTemplate": {"metadata": {"annotations": {
+                    PODSNAPSHOT_NAME_ANNOTATION: "snap-1",
+                }}}}
+            }
+
+        helper = MagicMock()
+        helper.get_sandbox.side_effect = get_sandbox
+        t, sl = self._clock()
+        with t, sl:
+            ok = wait_for_sandbox_propagation(helper, "ns", "sb", "snap-1", timeout=10)
+        self.assertTrue(ok)
+        self.assertEqual(len(timeouts), 2)
+        self.assertLess(timeouts[1], timeouts[0])

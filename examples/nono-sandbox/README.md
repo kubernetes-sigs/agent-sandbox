@@ -87,7 +87,7 @@ The smoke-test script does not create or delete the cluster. Install the
 agent-sandbox controller and CRDs into it:
 
 ```bash
-AGENT_SANDBOX_VERSION=v0.5.4
+AGENT_SANDBOX_VERSION=v1.0.14
 kubectl apply -f \
   "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}/sandbox-with-extensions.yaml"
 kubectl rollout status deployment/agent-sandbox-controller \

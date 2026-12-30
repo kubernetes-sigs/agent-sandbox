@@ -21,12 +21,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	sandboxv1beta1 "sigs.k8s.io/agent-sandbox/api/v1beta1"
 	"sigs.k8s.io/agent-sandbox/test/e2e/framework"
 	"sigs.k8s.io/agent-sandbox/test/e2e/framework/predicates"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // NameHash generates an FNV-1a hash from a string and returns
@@ -90,7 +95,7 @@ func TestSimpleSandbox(t *testing.T) {
 		predicates.SandboxHasStatus(sandboxv1beta1.SandboxStatus{
 			Service:       "my-sandbox",
 			ServiceFQDN:   fmt.Sprintf("my-sandbox.%s.svc.cluster.local", ns.Name),
-			LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash,
+			LabelSelector: sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash + "," + sandboxv1beta1.SandboxUIDLabel + "=" + string(sandboxObj.UID),
 			Conditions: []metav1.Condition{
 				{
 					Type:               string(sandboxv1beta1.SandboxConditionSuspended),
@@ -120,6 +125,7 @@ func TestSimpleSandbox(t *testing.T) {
 	p = []predicates.ObjectPredicate{
 		predicates.HasAnnotation("test-anno-key", "val-1"),
 		predicates.HasLabel("test-label-key", "val-2"),
+		predicates.HasLabel(sandboxv1beta1.SandboxUIDLabel, string(sandboxObj.UID)),
 		predicates.HasOwnerReferences([]metav1.OwnerReference{
 			{
 				APIVersion:         "agents.x-k8s.io/v1beta1",
@@ -152,6 +158,129 @@ func TestSimpleSandbox(t *testing.T) {
 	service.Name = "my-sandbox"
 	service.Namespace = ns.Name
 	tc.MustMatchPredicates(service, p...)
+	require.NoError(t, tc.Get(t.Context(), client.ObjectKeyFromObject(service), service))
+	require.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sandboxObj.UID)}, service.Spec.Selector)
+	require.NoError(t, tc.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+
+	// Discovery labels alone must not add another Pod to the Service.
+	other := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "other-pod", Namespace: ns.Name,
+			Labels: map[string]string{sandboxv1beta1.SandboxNameHashLabel: nameHash},
+		},
+		Spec: *sandboxObj.Spec.PodTemplate.Spec.DeepCopy(),
+	}
+	require.NoError(t, tc.CreateWithCleanup(t.Context(), other))
+	require.NoError(t, tc.WaitForObject(t.Context(), other, predicates.ReadyConditionIsTrue))
+	waitForServiceEndpoints(t, tc, service, pod)
+}
+
+func waitForServiceEndpoints(t *testing.T, tc *framework.TestContext, service *corev1.Service, pods ...*corev1.Pod) {
+	t.Helper()
+	wantUIDs := make(map[types.UID]bool, len(pods))
+	for _, pod := range pods {
+		wantUIDs[pod.UID] = true
+	}
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		slices := &discoveryv1.EndpointSliceList{}
+		require.NoError(collect, tc.List(t.Context(), slices, client.InNamespace(service.Namespace),
+			client.MatchingLabels{discoveryv1.LabelServiceName: service.Name}))
+		gotUIDs := make(map[types.UID]bool)
+		for _, slice := range slices.Items {
+			for _, endpoint := range slice.Endpoints {
+				require.NotNil(collect, endpoint.TargetRef)
+				gotUIDs[endpoint.TargetRef.UID] = true
+				require.NotNil(collect, endpoint.Conditions.Ready)
+				assert.True(collect, *endpoint.Conditions.Ready)
+			}
+		}
+		assert.Equal(collect, wantUIDs, gotUIDs)
+	}, time.Minute, time.Second)
+}
+
+func TestSandboxServiceRoutingMigration(t *testing.T) {
+	tc := framework.NewTestContext(t)
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("sandbox-routing-migration-%d", time.Now().UnixNano())}}
+	require.NoError(t, tc.CreateWithCleanup(t.Context(), ns))
+	sandbox := simpleSandbox(ns.Name)
+	require.NoError(t, tc.CreateWithCleanup(t.Context(), sandbox))
+	require.NoError(t, tc.WaitForObject(t.Context(), sandbox, predicates.ReadyConditionIsTrue))
+
+	pod := &corev1.Pod{}
+	service := &corev1.Service{}
+	key := client.ObjectKeyFromObject(sandbox)
+	require.NoError(t, tc.Get(t.Context(), key, sandbox))
+	require.NoError(t, tc.Get(t.Context(), key, pod))
+	require.NoError(t, tc.Get(t.Context(), key, service))
+	podUID, serviceUID := pod.UID, service.UID
+	clusterIP, serviceFQDN := service.Spec.ClusterIP, sandbox.Status.ServiceFQDN
+	nameHash := NameHash(sandbox.Name)
+	legacySelector := sandboxv1beta1.SandboxNameHashLabel + "=" + nameHash
+
+	// The MultiplePods guard holds migration while we install legacy metadata,
+	// without stopping the controller shared by other e2e tests.
+	other := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "other-pod", Namespace: ns.Name,
+			Labels:          map[string]string{sandboxv1beta1.SandboxNameHashLabel: nameHash},
+			OwnerReferences: pod.OwnerReferences,
+		},
+		Spec: *sandbox.Spec.PodTemplate.Spec.DeepCopy(),
+	}
+	require.NoError(t, tc.CreateWithCleanup(t.Context(), other))
+	require.NoError(t, tc.WaitForObject(t.Context(), other, predicates.ReadyConditionIsTrue))
+	require.NoError(t, tc.WaitForObject(t.Context(), sandbox,
+		predicates.ConditionReasonEquals("Ready", sandboxv1beta1.SandboxReasonMultiplePods)))
+
+	framework.MustUpdateObject(tc.ClusterClient, pod, func(pod *corev1.Pod) {
+		delete(pod.Labels, sandboxv1beta1.SandboxUIDLabel)
+	})
+	framework.MustUpdateObject(tc.ClusterClient, service, func(service *corev1.Service) {
+		service.Spec.Selector = map[string]string{sandboxv1beta1.SandboxNameHashLabel: nameHash}
+	})
+	_, err := tc.DynamicClient().Resource(sandboxv1beta1.SchemeGroupVersion.WithResource("sandboxes")).
+		Namespace(ns.Name).Patch(t.Context(), sandbox.Name, types.MergePatchType,
+		[]byte(fmt.Sprintf(`{"status":{"selector":%q}}`, legacySelector)), metav1.PatchOptions{}, "status")
+	require.NoError(t, err)
+
+	require.NoError(t, tc.Get(t.Context(), key, pod))
+	require.NoError(t, tc.Get(t.Context(), key, service))
+	require.NoError(t, tc.Get(t.Context(), key, sandbox))
+	require.Empty(t, pod.Labels[sandboxv1beta1.SandboxUIDLabel])
+	require.Equal(t, map[string]string{sandboxv1beta1.SandboxNameHashLabel: nameHash}, service.Spec.Selector)
+	require.Equal(t, legacySelector, sandbox.Status.LabelSelector)
+	waitForServiceEndpoints(t, tc, service, pod, other)
+
+	// Resolve the duplicate ownership, but retain the hash-matching Pod to
+	// verify that migrating the Service removes it from the endpoints.
+	framework.MustUpdateObject(tc.ClusterClient, other, func(pod *corev1.Pod) {
+		pod.OwnerReferences = nil
+	})
+	require.NoError(t, tc.WaitForObject(t.Context(), sandbox, predicates.ReadyConditionIsTrue))
+	require.NoError(t, tc.Get(t.Context(), key, sandbox))
+	require.NoError(t, tc.Get(t.Context(), key, pod))
+	require.NoError(t, tc.Get(t.Context(), key, service))
+	assert.Equal(t, podUID, pod.UID, "migration must not recreate the workload")
+	assert.Equal(t, serviceUID, service.UID, "migration must preserve the Service")
+	assert.Equal(t, clusterIP, service.Spec.ClusterIP)
+	assert.Equal(t, service.Name, sandbox.Status.Service)
+	assert.Equal(t, serviceFQDN, sandbox.Status.ServiceFQDN)
+	assert.Equal(t, nameHash, pod.Labels[sandboxv1beta1.SandboxNameHashLabel])
+	assert.Equal(t, string(sandbox.UID), pod.Labels[sandboxv1beta1.SandboxUIDLabel])
+	assert.Equal(t, map[string]string{sandboxv1beta1.SandboxUIDLabel: string(sandbox.UID)}, service.Spec.Selector)
+	assert.Equal(t, legacySelector+","+sandboxv1beta1.SandboxUIDLabel+"="+string(sandbox.UID), sandbox.Status.LabelSelector)
+
+	selector, err := labels.Parse(sandbox.Status.LabelSelector)
+	require.NoError(t, err)
+	selected := &corev1.PodList{}
+	require.NoError(t, tc.List(t.Context(), selected, client.InNamespace(ns.Name),
+		client.MatchingLabelsSelector{Selector: selector}))
+	require.Len(t, selected.Items, 1)
+	assert.Equal(t, podUID, selected.Items[0].UID)
+	require.NoError(t, tc.Get(t.Context(), client.ObjectKeyFromObject(other), other))
+	assert.Empty(t, other.OwnerReferences)
+	assert.Empty(t, other.Labels[sandboxv1beta1.SandboxUIDLabel])
+	waitForServiceEndpoints(t, tc, service, pod)
 }
 
 func TestSandboxServiceNameValidation(t *testing.T) {

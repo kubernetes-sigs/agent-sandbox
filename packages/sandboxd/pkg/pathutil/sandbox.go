@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // ErrPathEscapes is returned when a user-supplied path resolves outside the
@@ -67,6 +68,10 @@ func SanitizePath(rootDir, userPath string) (string, error) {
 				}
 			}
 		} else {
+			// EvalSymlinks reports a symlink loop without an errno.
+			if _, statErr := os.Stat(joined); errors.Is(statErr, syscall.ELOOP) {
+				err = statErr
+			}
 			return "", fmt.Errorf("failed to evaluate symlinks: %w", err)
 		}
 	}

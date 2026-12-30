@@ -31,7 +31,7 @@ Assign each open issue a tier using, in order:
 
 1. **Honor existing `priority/*` labels** — do not downgrade/overwrite an existing priority label unless the issue clearly changed; note any you keep.
 2. **Roadmap references** — if the issue number is cited in `roadmap.md`, inherit that item's status: `⏳ In Progress` → **P1**, `📅 Planned` → **P2**, `✅ Completed` follow-ups → P2/P3.
-3. **Bug severity** — data-integrity / duplicate-resource / resource-leak bugs in the core controller → **P0/P1**. Self-labeled "Critical" → P0.
+3. **Bug severity** — data-integrity / duplicate-resource / resource-leak bugs in the core controller → **P0/P1**. Do not auto-assign P0 solely because a reporter self-labeled an issue "Critical"; verify technical impact and flag ambiguous cases under "second look".
 4. **Value props** — latency / performance / scale bottlenecks skew **P1** (called out as a primary value proposition).
 5. **Security** — critical security vulnerabilities / CVEs → **P0** (`priority/critical-urgent`); routine dependency/patch updates → **P1** (tied to "Security Fixes" roadmap item).
 6. **Low-signal** — empty bodies, one-line questions, "collecting use cases", pinned/frozen community threads, items marked `triage/not-reproducible`/`triage/needs-information` → **P4**. Nice-to-have features, refactors, cleanups, test scaffolding → **P3**.
@@ -40,13 +40,13 @@ Assign each open issue a tier using, in order:
 
 1. **Verify access**: `gh auth status`; confirm repo `kubernetes-sigs/agent-sandbox`.
 2. **Read the roadmap**: read `roadmap.md`; extract themes, item statuses, and any cited issue numbers.
-3. **Fetch open issues**:
-   `gh issue list --repo kubernetes-sigs/agent-sandbox --state open --limit 500 --json number,title,labels,assignees,createdAt,updatedAt,body,url > open_issues.json`
+3. **Fetch open issues** into a temporary directory outside the checkout (`mktemp -d`, referenced as `<work-dir>` below; reuse the literal printed path across shell calls) unless the caller specifies another path:
+   `gh issue list --repo kubernetes-sigs/agent-sandbox --state open --limit 500 --json number,title,labels,assignees,createdAt,updatedAt,body,url > <work-dir>/open_issues.json`
 4. **Discover board metadata** (IDs change per board, always re-fetch):
    - Project + Priority field/options: `gh project field-list 120 --owner kubernetes-sigs --format json` → grab the `Priority` field id and the P0–P4 option ids; project id via `gh project view 120 --owner kubernetes-sigs --format json`.
    - Item ids: `gh project item-list 120 --owner kubernetes-sigs --limit 1000 --query "is:open" --format json` → map issue number → project item id. Add any open issue not yet on the board with `gh project item-add 120 --owner kubernetes-sigs --url <issue-url> --format json`.
 5. **Triage**: assign every open issue exactly one tier using the heuristics. Sanity-check that the assigned set equals the open-issue set (no missing, no extras).
-6. **Report first**: write a markdown report (`issue-triage-report.md`) grouping issues by priority with roadmap mapping + one-line rationale, and a "second look" section for judgment calls (e.g., heuristic conflicts, boundary cases, insufficient info, or ambiguous roadmap items). **In an interactive run, stop and wait for the user to review before changing anything on GitHub.** In an automated/scheduled run, see below.
+6. **Report first**: write a markdown report (`<work-dir>/issue-triage-report.md`, or the caller-specified path) grouping issues by priority with roadmap mapping + one-line rationale, and a "second look" section for judgment calls (e.g., heuristic conflicts, boundary cases, insufficient info, or ambiguous roadmap items). **In an interactive run, stop and wait for the user to review before changing anything on GitHub.** In an automated/scheduled run, see below.
 7. **Apply** (after approval in interactive mode, or filtered by untriaged issues in scheduled mode):
    - Label: `gh issue edit <#> --repo kubernetes-sigs/agent-sandbox --add-label "<priority/...>" --remove-label "<priority/...>"` (if the tier changed).
    - Board field: `gh project item-edit --id <itemId> --project-id <projectId> --field-id <fieldId> --single-select-option-id <optionId>`.
@@ -57,7 +57,7 @@ Assign each open issue a tier using, in order:
 
 When invoked non-interactively (e.g. via cron), there is no human to approve the report.
 In that mode:
-- Still write `issue-triage-report.md` as an audit artifact.
+- Still write `<work-dir>/issue-triage-report.md` (outside the checkout, or the caller-specified path) as an audit artifact.
 - **Only apply changes to issues that currently have NO `priority/*` label** (new/untriaged issues), so a daily run is incremental and never silently overrides a human's manual prioritization.
 - For issues that already have a priority label, leave them as-is but list them in the report under "already triaged".
 - Post the run summary (counts applied, counts skipped, errors) as the final message.

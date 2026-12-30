@@ -93,6 +93,7 @@ func postAdoptionFixture() (*sandboxv1beta1.Sandbox, *corev1.Pod) {
 			Namespace: wbNamespace,
 			Labels: map[string]string{
 				sandboxv1beta1.SandboxNameHashLabel: hash,
+				sandboxv1beta1.SandboxUIDLabel:      string(sb.UID),
 				sandboxv1beta1.SandboxWarmPoolLabel: NameHash("wb-pool"),
 			},
 			Annotations: map[string]string{

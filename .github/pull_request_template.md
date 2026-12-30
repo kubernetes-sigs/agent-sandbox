@@ -11,6 +11,9 @@ Fixes #<issue number>
 Ref <issue link> (issue in a different repository)
 -->
 
+#### AI usage disclosure (optional):
+- [ ] This PR was prepared with the assistance of AI tools (see [AI guidance](https://github.com/kubernetes/community/blob/main/contributors/guide/contributing.md#ai-guidance)). <!-- Briefly describe how, if checked. -->
+
 #### Release Note
 <!--
 If this PR requires a release note (for features, fixes, or breaking changes), please add it below.

@@ -99,14 +99,18 @@ class SandboxClient(Generic[T]):
         self.k8s_helper = K8sHelper(api_client=api_client)
         
         # Tracks all the active client side connections to the created sandbox claims
-        # The exit hook holds these two containers, so the client changes them in place and never rebinds them.
+        # The exit hook holds these containers, so the client changes them in place and never rebinds them.
         self._active_connection_sandboxes: Dict[Tuple[str, str], T] = {}
         self._explicit_claims: set[tuple[str, str]] = set()
+        # Generated claims that create_sandbox() has no tracked handle for yet, mapped to their UIDs and
+        # the helper that deletes them, so the exit hook keeps a helper alive only while its claim is pending.
+        self._pending_claims: dict[tuple[str, str], tuple[str | None, K8sHelper]] = {}
         
         # Bind a static method to the cleanup data with functools.partial, so the hook never keeps
         # the client alive. A bound method of the client would keep it alive until exit.
         self._exit_cleanup = functools.partial(
-            SandboxClient._delete_automatic_sandboxes, self._active_connection_sandboxes, self._explicit_claims
+            SandboxClient._delete_automatic_sandboxes, self._active_connection_sandboxes, self._explicit_claims,
+            self._pending_claims,
         )
         # Optional automatic cleanup of sandboxes on program termination
         if cleanup:
@@ -133,7 +137,7 @@ class SandboxClient(Generic[T]):
         exc_tb: TracebackType | None,
     ) -> None:
         # Same cleanup as the atexit hook and AsyncSandboxClient.__aexit__.
-        SandboxClient._delete_automatic_sandboxes(self._active_connection_sandboxes, self._explicit_claims)
+        self._exit_cleanup()
 
     def create_sandbox(
         self,
@@ -194,7 +198,9 @@ class SandboxClient(Generic[T]):
             env: Optional environment variables to inject into the SandboxClaim.
                 Setting this populates ``spec.env`` and forces a cold start
                 from the warm pool template instead of adopting a pre-warmed
-                pod, which may increase startup latency.
+                pod, which may increase startup latency. SandboxTemplate
+                must set ``envVarsInjectionPolicy: Allowed``, or ``Overrides``
+                to also replace variables the template sets.
 
         Example:
 
@@ -226,6 +232,8 @@ class SandboxClient(Generic[T]):
 
         cleanup_generated = generated_name
         claim_uid = None
+        if generated_name:
+            self._pending_claims[(namespace, claim_name)] = (None, self.k8s_helper)
 
         try:
             try:
@@ -242,6 +250,7 @@ class SandboxClient(Generic[T]):
             except ApiException as error:
                 if error.status == 409:
                     cleanup_generated = False
+                    self._pending_claims.pop((namespace, claim_name), None)
                 if not (adopt_existing and is_already_exists(error)):
                     raise
                 created_claim = self.k8s_helper.get_sandbox_claim(claim_name, namespace)
@@ -259,6 +268,8 @@ class SandboxClient(Generic[T]):
                 metadata = created_claim.get("metadata") or {}
                 claim_rv = metadata.get("resourceVersion")
                 claim_uid = metadata.get("uid")
+            if generated_name:
+                self._pending_claims[(namespace, claim_name)] = (claim_uid, self.k8s_helper)
             wait_kwargs = {} if generated_name else {
                 "expected_uid": claim_uid, "initial_claim": created_claim,
             }
@@ -289,11 +300,14 @@ class SandboxClient(Generic[T]):
                     self._delete_claim(claim_name, namespace, **delete_kwargs)
                 except Exception as cleanup_error:
                     logger.error(f"Failed to roll back SandboxClaim '{claim_name}': {cleanup_error}")
+                else:
+                    self._pending_claims.pop((namespace, claim_name), None)
             raise
 
         previous = self._active_connection_sandboxes.get((namespace, claim_name))
         sandbox._on_terminated = functools.partial(self._untrack, self._active_connection_sandboxes)
         self._active_connection_sandboxes[(namespace, claim_name)] = sandbox
+        self._pending_claims.pop((namespace, claim_name), None)
         if previous is not None:
             previous.close_connection()
         return sandbox
@@ -378,8 +392,8 @@ class SandboxClient(Generic[T]):
             return False
 
     def list_active_sandboxes(self) -> List[Tuple[str, str]]:
-        """Returns a list of tuples containing (namespace, claim_name) currently managed by this client.
-        
+        """Returns a list of (namespace, claim_name) tuples for the open handles this client tracks.
+
         Example:
         
             >>> client = SandboxClient()
@@ -387,11 +401,7 @@ class SandboxClient(Generic[T]):
             >>> print(client.list_active_sandboxes())
             [('default', 'sandbox-claim-1234abcd')]
         """
-        # We only return IDs that are still active/initialized, and clean up inactive ones.
-        for key, obj in list(self._active_connection_sandboxes.items()):
-            if not obj.is_active:
-                self._active_connection_sandboxes.pop(key, None)
-        return list(self._active_connection_sandboxes.keys())
+        return [key for key, obj in self._active_connection_sandboxes.items() if obj.is_active]
       
     @staticmethod
     def _untrack(registry: Dict[Tuple[str, str], T], sandbox: Sandbox) -> None:
@@ -427,7 +437,11 @@ class SandboxClient(Generic[T]):
 
     def delete_sandbox(self, claim_name: str, namespace: str = "default") -> None:
         """Stops the client side connection and deletes the Kubernetes resources.
-        
+
+        Raises the Kubernetes API error if the delete fails, unless the claim is
+        already gone. A tracked sandbox stays tracked, so a later call or
+        ``delete_all()`` can retry it, and automatic cleanup retries a generated claim.
+
         Example:
         
             >>> client = SandboxClient()
@@ -439,15 +453,16 @@ class SandboxClient(Generic[T]):
         if sandbox:
             self._delete_tracked_sandbox(self._active_connection_sandboxes, key, sandbox)
             return
-        try:
-            self._delete_claim(claim_name, namespace)
-        except Exception as e:
-            logger.error(f"Failed to delete sandbox '{claim_name}' in namespace '{namespace}': {e}")
+        self._delete_claim(claim_name, namespace)
             
     def delete_all(self) -> None:
         """
         Cleanup all tracked sandboxes managed by this client.
-        
+
+        A failed delete is logged, and that sandbox stays tracked for a later retry.
+        It also deletes a generated claim that ``create_sandbox()`` is still waiting
+        for or failed to roll back. A ``create_sandbox()`` call still waiting then fails.
+
         Example:
         
             >>> client = SandboxClient()
@@ -462,20 +477,27 @@ class SandboxClient(Generic[T]):
                 logger.error(
                     f"Cleanup failed for {claim_name} in namespace {ns}: {e}"
                 )
+        SandboxClient._delete_pending_claims(self._pending_claims)
+
+    @staticmethod
+    def _delete_pending_claims(pending_claims: dict[tuple[str, str], tuple[str | None, K8sHelper]]) -> None:
+        for (namespace, claim_name), (uid, k8s_helper) in list(pending_claims.items()):
+            try:
+                k8s_helper.delete_sandbox_claim(claim_name, namespace, expected_uid=uid)
+                pending_claims.pop((namespace, claim_name), None)
+            except Exception as e:
+                logger.error(f"Cleanup failed for {claim_name} in namespace {namespace}: {e}")
 
     @staticmethod
     def _delete_tracked_sandbox(registry: Dict[Tuple[str, str], T], key: Tuple[str, str], sandbox: Sandbox) -> None:
         # delete_sandbox and exit cleanup both call this, so they delete a tracked sandbox the same way.
-        namespace, claim_name = key
-        try:
-            sandbox.terminate()
-            registry.pop(key, None)
-        except Exception as e:
-            logger.error(f"Failed to delete sandbox '{claim_name}' in namespace '{namespace}': {e}")
+        sandbox.terminate()
+        registry.pop(key, None)
 
     @staticmethod
     def _delete_automatic_sandboxes(
-        registry: Dict[Tuple[str, str], T], explicit_claims: set[tuple[str, str]]
+        registry: Dict[Tuple[str, str], T], explicit_claims: set[tuple[str, str]],
+        pending_claims: dict[tuple[str, str], tuple[str | None, K8sHelper]],
     ) -> None:
         for key, sandbox in list(registry.items()):
             namespace, claim_name = key
@@ -488,6 +510,7 @@ class SandboxClient(Generic[T]):
                     SandboxClient._delete_tracked_sandbox(registry, key, sandbox)
             except Exception as e:
                 logger.error(f"Cleanup failed for {claim_name} in namespace {namespace}: {e}")
+        SandboxClient._delete_pending_claims(pending_claims)
 
     @trace_span("create_claim")
     def _create_claim(

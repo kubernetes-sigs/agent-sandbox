@@ -70,12 +70,42 @@ pod := data.inventory.namespace[sa_namespace]["v1"]["Pod"][_]
 - `data.inventory` Comes from a Cache: Gatekeeper doesn't query the Kubernetes API server live for every admission request when data.inventory is used. This would be too slow and overload the API server. Instead, it maintains an in-memory cache of certain Kubernetes resources.
 - The `Config` Resource Populates the Cache: The `Config` object in the `gatekeeper-system` namespace, specifically the `spec.sync.syncOnly` section, tells Gatekeeper which resources to watch and put into its cache.
 
-Apply the config:
+Apply the config. If the cluster already has a `Config`, do not apply this file, because it replaces the `syncOnly` list of the existing `Config`. Add the `Pod` and `Namespace` entries from the file to that list instead.
+
 ```bash
 kubectl apply -f config-sandbox-binding.yaml
 ```
 
-Apply the `Config` before the `ConstraintTemplate` and the `Constraint`. A `Constraint` that is active before Gatekeeper syncs the Pods admits a binding that it should deny, and admission does not check that binding again later. On a cluster that already runs `Sandbox` Pods, give Gatekeeper time to sync them before you apply the `Constraint` in Step 5.
+Apply the `Config` before the `ConstraintTemplate` and the `Constraint`. A `Constraint` that is active before Gatekeeper syncs the Pods admits a binding that it should deny, and admission does not check that binding again later.
+
+Check that Gatekeeper has synced the Pods before you continue. Each Gatekeeper Pod keeps its own cache and reports the number of Pods in it as the `gatekeeper_sync` metric. Print the number of Pods in the cluster, and then the metric of each Pod that serves the admission webhook:
+
+```bash
+kubectl get pods --all-namespaces --no-headers | wc -l
+
+for pod in $(kubectl get pods -n gatekeeper-system -l control-plane=controller-manager \
+    -o jsonpath='{.items[*].metadata.name}'); do
+  echo "${pod}:"
+  kubectl get --raw "/api/v1/namespaces/gatekeeper-system/pods/${pod}:8888/proxy/metrics" \
+    | grep '^gatekeeper_sync{kind="Pod"'
+done
+```
+
+The loop prints the name of each Gatekeeper Pod and two metric lines:
+
+```
+gatekeeper-controller-manager-74956dcd44-2bs8t:
+gatekeeper_sync{kind="Pod",status="active"} 42
+gatekeeper_sync{kind="Pod",status="error"} 0
+```
+
+Continue when every `active` value equals the number of Pods in the cluster and every `error` value is `0`. The numbers differ while Pods start or stop, so run the commands again until they match. Do not continue on a near match, because the Pod that is missing from the cache can be a `Sandbox` Pod.
+
+A Gatekeeper Pod with no metric line after its name, or an `active` value of `0`, has not synced the Pods yet. An error from `kubectl get --raw` is not a sync result. It means that the API server could not read the metrics port of that Pod, or that your user cannot access `pods/proxy` in the `gatekeeper-system` namespace.
+
+These numbers match for the `Config` in `config-sandbox-binding.yaml`, which syncs the Pods of every namespace. If you use your own `Config` instead, it must sync Pods in every namespace where a `Sandbox` can run. A `Sandbox` Pod in a namespace that the `Config` excludes from sync never reaches the cache, so Gatekeeper admits a binding to its ServiceAccount. With such a `Config`, compare the `active` values with the number of Pods outside the excluded namespaces.
+
+The check covers the Pods that exist when you run it. Gatekeeper adds a new Pod to the cache shortly after the Pod is created, so do not create a `Sandbox` between this check and Step 5. The same delay applies after setup. Gatekeeper can admit a binding that someone creates in the moment after a new `Sandbox` Pod appears.
 
 ### Step 4: Define the ConstraintTemplate
 
@@ -87,14 +117,23 @@ Apply the template:
 kubectl apply -f template-sandbox-binding.yaml
 ```
 
-This creates a new CRD called `K8sPreventActiveServiceAccountBinding` that Gatekeeper will recognize. You can verify it by running the following:
+This creates a new CRD called `K8sPreventActiveServiceAccountBinding` that Gatekeeper will recognize. Wait until Gatekeeper has created the CRD and the API server serves it:
 
 ```bash
-kubectl get crd k8spreventactiveserviceaccountbinding
-
-# You should see a crd like the following:
-k8spreventactiveserviceaccountbinding.constraints.gatekeeper.sh   
+kubectl wait --for=jsonpath='{.status.created}'=true \
+  constrainttemplate/k8spreventactiveserviceaccountbinding --timeout=60s
+kubectl wait --for=condition=Established \
+  crd/k8spreventactiveserviceaccountbinding.constraints.gatekeeper.sh --timeout=60s
 ```
+
+Then check that every Gatekeeper Pod compiled the template without errors. Also run this command if one of the `kubectl wait` commands fails, because Gatekeeper does not create the CRD for a template that does not compile.:
+
+```bash
+kubectl get constrainttemplate k8spreventactiveserviceaccountbinding \
+  -o jsonpath='{range .status.byPod[*]}{.id}{" errors="}{.errors}{"\n"}{end}'
+```
+
+The command prints one line for each Gatekeeper Pod, including the `gatekeeper-audit` Pod. Continue when the list includes every `gatekeeper-controller-manager` Pod and each line ends with `errors=`, with nothing after the equals sign. Do not continue to Step 5 until both `kubectl wait` commands succeed as well.
 
 ### Step 5: Define the Constraint
 
@@ -104,7 +143,14 @@ The `Constraint` instantiates the template and specifies which resources it shou
 kubectl apply -f constraint-sandbox-binding.yaml
 ```
 
-Gatekeeper will now start enforcing this policy on any new or updated `RoleBinding` or `ClusterRoleBinding` resources.
+Each Gatekeeper Pod starts to enforce the `Constraint` on its own. Check that every Pod enforces it:
+
+```bash
+kubectl get k8spreventactiveserviceaccountbinding prevent-active-sa-binding \
+  -o jsonpath='{range .status.byPod[*]}{.id}{" enforced="}{.enforced}{"\n"}{end}'
+```
+
+Gatekeeper fills in this list over a few seconds, so run the command again until it lists every `gatekeeper-controller-manager` Pod with `enforced=true`. From then on, Gatekeeper enforces this policy on any new or updated `RoleBinding` or `ClusterRoleBinding`.
 
 ## 4. Testing and Verification
 
@@ -237,20 +283,20 @@ kubectl delete crd -l gatekeeper.sh/system=yes
 ```
 ## 6. Troubleshooting
 
-The order in which you apply the manifests matters. Apply the `Config` first, then the `ConstraintTemplate`, and then the `Constraint`. If the status of the `ConstraintTemplate` shows an error, or Gatekeeper rejects the `Constraint`, delete the `Config` and the `ConstraintTemplate`, then restart the controller:
+The order in which you apply the manifests matters. Apply the `Config` first, then the `ConstraintTemplate`, and then the `Constraint`. If the status of the `ConstraintTemplate` shows an error, or Gatekeeper rejects the `Constraint`, delete the `Config` and the `ConstraintTemplate`, then restart the controller. If the cluster uses its own `Config` instead of `config-sandbox-binding.yaml`, make sure that you have its manifest before you delete it. Apply that manifest in Step 3 after the reset, so that your other constraints get their data back.
 
 ```bash
 kubectl delete config config -n gatekeeper-system
 kubectl delete constrainttemplate k8spreventactiveserviceaccountbinding
-kubectl get pods -n gatekeeper-system
-kubectl delete pod gatekeeper-controller-manager-xxxx-xxxx -n gatekeeper-system
+kubectl rollout restart deployment/gatekeeper-controller-manager -n gatekeeper-system
+kubectl rollout status deployment/gatekeeper-controller-manager -n gatekeeper-system
 ```
 
-Replace `gatekeeper-controller-manager-xxxx-xxxx` with the name that `kubectl get pods` prints.
+The rollout starts each new `gatekeeper-controller-manager` Pod before it stops an old one, so the admission webhook keeps serving your other constraints during the restart. Deleting the `Config` stops the sync for every constraint, so another constraint that reads `data.inventory` can admit a request that it should deny until you apply the `Config` again.
 
 Deleting the `ConstraintTemplate` also deletes every `Constraint` of its kind. Until you apply the `Constraint` again, nothing denies these bindings, so avoid changing bindings for Sandbox ServiceAccounts during the reset. If you created other constraints of this kind, apply them again as well.
 
-Wait for the `gatekeeper-controller-manager` Pod to run again. Then apply the `Config` and the `ConstraintTemplate`. Describe the `ConstraintTemplate` and verify again that its status shows no errors. Then apply the `Constraint`.
+After `kubectl rollout status` reports that the rollout finished, follow Steps 3 through 5 again, and run the check in each step before you apply the next manifest. The restarted Pods start with an empty cache, so the Pod sync check in Step 3 matters here as well.
 
 ## 7. Using GKE Policy Controller
 
@@ -321,15 +367,9 @@ gcloud container fleet policycontroller describe \
   --project=${PROJECT_ID}
 ```
 
-Then follow Step 2 to verify the CRDs, and apply the manifests in this order:
+Then follow Step 2 to verify the CRDs, and follow Steps 3 through 5. Those steps apply the `Config`, the `ConstraintTemplate`, and the `Constraint` in that order, and each step has a check to run before you apply the next manifest. If the cluster already has a `Config`, do not apply `config-sandbox-binding.yaml` in Step 3, as the start of this section explains. Add the `Pod` and `Namespace` entries from that file to the `syncOnly` list of the existing `Config` instead, and then run the Step 3 check.
 
-```bash
-kubectl apply -f config-sandbox-binding.yaml
-kubectl apply -f template-sandbox-binding.yaml
-kubectl apply -f constraint-sandbox-binding.yaml
-```
-
-Apply the `Config` first. It tells Policy Controller to sync Pods into `data.inventory`, and the `ConstraintTemplate` finds a `Sandbox`-owned Pod only there. A `Constraint` that is active before the Pods are synced admits a binding that it should deny, and admission does not check that binding again later. Steps 3 through 5 explain what each manifest does. The testing section applies unchanged.
+Apply the `Config` first. It tells Policy Controller to sync Pods into `data.inventory`, and the `ConstraintTemplate` finds a `Sandbox`-owned Pod only there. A `Constraint` that is active before Policy Controller syncs the Pods admits a binding that it should deny, and admission does not check that binding again later. The checks in Steps 3 through 5 run unchanged against Policy Controller on GKE Standard and GKE Autopilot clusters. The testing section applies unchanged.
 
 To uninstall, delete the `Constraint`, the `ConstraintTemplate`, and the `Config`. Then disable Policy Controller and unregister the cluster from the fleet, instead of running `helm delete`:
 

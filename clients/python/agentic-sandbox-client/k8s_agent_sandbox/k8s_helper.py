@@ -435,7 +435,10 @@ class K8sHelper:
             body={"metadata": {"uid": uid}, "spec": {"operatingMode": mode}},
         ))
 
-    def get_sandbox(self, name: str, namespace: str) -> dict[str, Any] | None:
+    def get_sandbox(
+        self, name: str, namespace: str,
+        _request_timeout: float | tuple[float, float] | None = None,
+    ) -> dict[str, Any] | None:
         """Gets a Sandbox custom resource."""
         try:
             # The generated client types custom-object responses as ``object``
@@ -446,13 +449,17 @@ class K8sHelper:
                 namespace=namespace,
                 plural=SANDBOX_PLURAL_NAME,
                 name=name,
+                _request_timeout=_request_timeout,
             ))
         except client.ApiException as e:
             if e.status == 404:
                 return None
             raise
 
-    def patch_sandbox_claim(self, name: str, namespace: str, body: dict[str, Any]) -> dict[str, Any]:
+    def patch_sandbox_claim(
+        self, name: str, namespace: str, body: dict[str, Any],
+        _request_timeout: float | tuple[float, float] | None = None,
+    ) -> dict[str, Any]:
         """Patches a SandboxClaim custom resource."""
         return cast(dict[str, Any], self.custom_objects_api.patch_namespaced_custom_object(
             group=CLAIM_API_GROUP,
@@ -460,7 +467,8 @@ class K8sHelper:
             namespace=namespace,
             plural=CLAIM_PLURAL_NAME,
             name=name,
-            body=body
+            body=body,
+            _request_timeout=_request_timeout,
         ))
 
     def get_sandbox_claim(self, name: str, namespace: str) -> dict[str, Any] | None:

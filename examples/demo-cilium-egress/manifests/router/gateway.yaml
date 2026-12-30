@@ -1,17 +1,21 @@
 # Gateway API ingress in front of the sandbox-router (the agent-sandbox
-# "gateway routing" path). Adapted from the repo's sandbox-router/gateway.yaml,
-# pinned to the demo namespace.
+# "gateway routing" path). Adapted from the repo's
+# sandbox-router/deploy/examples/gateway-gke.yaml. The Gateway lives in
+# agent-sandbox-system because the Go router's Service does.
 #
 # The gatewayClassName below is GKE-specific because this demo runs on GKE
 # Standard with self-managed Cilium. On other clusters, swap it:
 #   Istio:   istio
 #   KinD:    cloud-provider-kind
 #   Envoy:   eg
+# The NetworkPolicy patch in kustomization.yaml admits only the Google front end
+# ranges on the router's proxy port. With another gateway class, also change
+# that rule's "from" to the gateway's Pods or proxy subnet.
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
   name: external-http-gateway
-  namespace: sandbox-demo
+  namespace: agent-sandbox-system
 spec:
   gatewayClassName: gke-l7-global-external-managed # GKE-specific; see comment above
   listeners:
@@ -27,7 +31,7 @@ apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
   name: sandbox-router-route
-  namespace: sandbox-demo
+  namespace: agent-sandbox-system
 spec:
   parentRefs:
     - name: external-http-gateway
@@ -46,7 +50,7 @@ apiVersion: networking.gke.io/v1
 kind: HealthCheckPolicy
 metadata:
   name: router-health-check-policy
-  namespace: sandbox-demo
+  namespace: agent-sandbox-system
 spec:
   targetRef:
     group: ""

@@ -192,7 +192,7 @@ export FLEET_MEMBER_IMAGE=$(REGION=$REGION REPO=fleet-images ./deploy/build-push
 *name* inside it, default `fleet-member`) and prints the pushed ref as its only
 stdout — capture it, don't hand it a full `ref:tag`.
 
-The build context is the **repo root**, not `fleet/` — the Dockerfile copies
+The build context is the **repo root**, not `examples/multi-cluster-fleet/` — the Dockerfile copies
 both `clients/python/agentic-sandbox-client` (the SDK) and `examples/multi-cluster-fleet/python`.
 
 ### 3e. Deploy one member per cluster

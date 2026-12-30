@@ -112,7 +112,7 @@ spec:
           # belongs to the legacy Python router).
           # Pinned: registry.k8s.io publishes versioned tags only (no
           # :latest). Bump alongside agent-sandbox releases.
-          image: registry.k8s.io/agent-sandbox/sandbox-router-go:v1.0.1
+          image: registry.k8s.io/agent-sandbox/sandbox-router-go:v1.0.14
           imagePullPolicy: IfNotPresent
           args:
             - --http-bind-address=:8080

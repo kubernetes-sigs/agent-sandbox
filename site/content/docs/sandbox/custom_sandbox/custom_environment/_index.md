@@ -14,7 +14,7 @@ By extending the sandbox's FastAPI runtime, you can accept a dynamic `env` dicti
 ## Prerequisites
 
 - A running Kubernetes cluster with the [Agent Sandbox Controller]({{< ref "/docs/getting_started/overview" >}}) installed.
-- The [Sandbox Router](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/python/agentic-sandbox-client/sandbox-router/README.md) deployed in your cluster.
+- The [Sandbox Router]({{< ref "/docs/getting_started/install_prerequisites" >}}) deployed in your cluster.
 - A `SandboxWarmPool` named `simple-sandbox-pool` (backed by a `SandboxTemplate` named `simple-sandbox-template`) applied to your cluster, configured to use your custom FastAPI server as its entrypoint. The matching `SandboxTemplate` lives in this page's [source folder](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/site/content/docs/sandbox/custom_sandbox/custom_environment/source); pair it with a `SandboxWarmPool` whose `spec.sandboxTemplateRef.name` is `simple-sandbox-template`.
 - The [Python SDK]({{< ref "/docs/python-client" >}}) installed: `pip install k8s-agent-sandbox`.
 

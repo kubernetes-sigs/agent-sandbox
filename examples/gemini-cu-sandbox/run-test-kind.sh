@@ -18,7 +18,11 @@ set -e
 export KIND_CLUSTER_NAME="agent-sandbox"
 NO_BUILD=false
 INTERACTIVE_FLAG=""
-SANDBOX_ROUTER_IMG="sandbox-router:latest"
+# push-images tags the Go router image with this prefix and tag when it loads
+# the image into the kind cluster.
+SANDBOX_ROUTER_IMG="kind.local/sandbox-router-go:gemini-cu"
+# The router manifests carry this placeholder image.
+ROUTER_PLACEHOLDER_IMG="registry.k8s.io/agent-sandbox/sandbox-router-go:latest"
 
 while [[ "$#" -gt 0 ]]; do
     case $1 in
@@ -48,10 +52,10 @@ if [ "$NO_BUILD" = false ]; then
     
     echo "Building sandbox-gemini-runtime image..."
     docker build -t sandbox-gemini-runtime:latest --load "$SCRIPT_DIR" # Build from the script's directory and load it
-    (cd "$PROJECT_ROOT/clients/python/agentic-sandbox-client/sandbox-router" && docker buildx build --load -t "${SANDBOX_ROUTER_IMG}" .)
 
-    echo "Loading sandbox-router image into kind cluster..."
-    kind load docker-image "${SANDBOX_ROUTER_IMG}" --name "${KIND_CLUSTER_NAME}"
+    echo "Building the sandbox-router image and loading it into kind cluster..."
+    (cd "$PROJECT_ROOT" && ./dev/tools/push-images --image-prefix=kind.local/ \
+        --kind-cluster-name="${KIND_CLUSTER_NAME}" --images sandbox-router-go --image-tag=gemini-cu)
     echo "Loading sandbox-runtime image into kind cluster..."
     kind load docker-image sandbox-gemini-runtime:latest --name "${KIND_CLUSTER_NAME}"
 fi
@@ -69,7 +73,7 @@ export KUBECONFIG="$KUBECFG_FILE"
 # Cleanup function
 cleanup() {
     echo "Cleaning up..."
-    kubectl delete --ignore-not-found -n agent-sandbox-system -f "$PROJECT_ROOT/clients/python/agentic-sandbox-client/sandbox-router/sandbox_router.yaml"
+    kubectl kustomize "$PROJECT_ROOT/sandbox-router/deploy" | kubectl delete --ignore-not-found -f -
     kubectl delete --ignore-not-found sandboxclaim -l agents.x-k8s.io/created-by=python-client
     kubectl delete --ignore-not-found secret gemini-api-key
     kubectl delete --ignore-not-found -f "$SCRIPT_DIR/sandbox-gemini-computer-use.yaml"
@@ -78,7 +82,15 @@ cleanup() {
 trap cleanup EXIT
 
 echo "Applying CRD and deployment..."
-(cd "$PROJECT_ROOT/clients/python/agentic-sandbox-client/sandbox-router" && ROUTER_IMAGE="${SANDBOX_ROUTER_IMG}" envsubst '$ROUTER_IMAGE' < sandbox_router.yaml | kubectl apply -n agent-sandbox-system -f -)
+ROUTER_MANIFESTS=$(kubectl kustomize "$PROJECT_ROOT/sandbox-router/deploy")
+# Without the placeholder, sed changes nothing and the test would run the
+# released router image instead of the one built above.
+if ! grep -qF "$ROUTER_PLACEHOLDER_IMG" <<<"$ROUTER_MANIFESTS"; then
+    echo "ERROR: $ROUTER_PLACEHOLDER_IMG not found in the router manifests." >&2
+    exit 1
+fi
+sed "s|${ROUTER_PLACEHOLDER_IMG}|${SANDBOX_ROUTER_IMG}|" <<<"$ROUTER_MANIFESTS" | kubectl apply -f -
+kubectl -n agent-sandbox-system rollout status deployment/sandbox-router --timeout=180s
 kubectl apply -f "$SCRIPT_DIR/sandbox-gemini-computer-use.yaml"
 
 # Ensure the local client is up-to-date for running tests

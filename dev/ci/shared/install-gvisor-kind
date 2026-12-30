@@ -50,7 +50,18 @@ if [[ -z "${CLUSTER_NAME}" ]]; then
   usage
 fi
 
-ARCH="$(uname -m)"
+# Discover KIND node containers
+NODE_CONTAINERS=$("${CONTAINER_ENGINE}" ps \
+  --filter "label=io.x-k8s.kind.cluster=${CLUSTER_NAME}" \
+  --format '{{.Names}}')
+
+if [[ -z "${NODE_CONTAINERS}" ]]; then
+  echo "ERROR: no KIND containers found for cluster '${CLUSTER_NAME}'" >&2
+  exit 1
+fi
+
+read -r first_node <<< "${NODE_CONTAINERS}"
+ARCH="$("${CONTAINER_ENGINE}" exec "${first_node}" uname -m)"
 GVISOR_URL="https://storage.googleapis.com/gvisor/releases/release/${GVISOR_VERSION}/${ARCH}"
 
 TMPDIR="$(mktemp -d)"
@@ -74,19 +85,13 @@ else
 fi
 curl -fsSL --retry 3 --retry-connrefused "${GVISOR_URL}/${TARBALL}" -o "${TMPDIR}/${TARBALL}"
 curl -fsSL --retry 3 --retry-connrefused "${GVISOR_URL}/${TARBALL}.sha512" -o "${TMPDIR}/${TARBALL}.sha512"
-(cd "${TMPDIR}" && sha512sum -c "${TARBALL}.sha512")
+if command -v sha512sum >/dev/null 2>&1; then
+  (cd "${TMPDIR}" && sha512sum -c "${TARBALL}.sha512")
+else
+  (cd "${TMPDIR}" && shasum -a 512 -c "${TARBALL}.sha512")
+fi
 tar "${TAR_FLAG}" -xf "${TMPDIR}/${TARBALL}" -C "${TMPDIR}"
 chmod +x "${TMPDIR}/runsc" "${TMPDIR}/containerd-shim-runsc-v1"
-
-# Discover KIND node containers
-NODE_CONTAINERS=$("${CONTAINER_ENGINE}" ps \
-  --filter "label=io.x-k8s.kind.cluster=${CLUSTER_NAME}" \
-  --format '{{.Names}}')
-
-if [[ -z "${NODE_CONTAINERS}" ]]; then
-  echo "ERROR: no KIND containers found for cluster '${CLUSTER_NAME}'" >&2
-  exit 1
-fi
 
 echo "Found KIND nodes:"
 echo "${NODE_CONTAINERS}" | sed 's/^/  /'

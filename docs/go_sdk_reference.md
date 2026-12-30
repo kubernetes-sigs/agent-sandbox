@@ -324,7 +324,7 @@ NewClient creates a Client with shared configuration.
 func (c *Client) CreateSandbox(ctx context.Context, warmPoolName, namespace string, opts ...CreateOption) (*Sandbox, error)
 ```
 
-CreateSandbox provisions a new sandbox and returns a managed handle. Optional CreateOption values override or merge onto the Client's base Options for this call. On failure, a claim with a generated name is cleaned up; a claim named with WithClaimName is left in place.
+CreateSandbox provisions a new sandbox and returns a managed handle. Optional CreateOption values override or merge onto the Client's base Options for this call. On failure, a claim with a generated name is cleaned up, and the Client keeps tracking it if that delete fails. A claim named with WithClaimName is left in place, and the Client tracks it only once CreateSandbox succeeds. DeleteAll and auto\-cleanup also delete a claim with a generated name while CreateSandbox waits for its sandbox, and CreateSandbox then returns an error.
 
 <a name="Client.DeleteAll"></a>
 #### func \(\*Client\) [DeleteAll](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)
@@ -333,7 +333,7 @@ CreateSandbox provisions a new sandbox and returns a managed handle. Optional Cr
 func (c *Client) DeleteAll(ctx context.Context)
 ```
 
-DeleteAll closes and deletes all tracked sandboxes. Best\-effort.
+DeleteAll closes every tracked handle, which deletes its claim. Best\-effort: the Client keeps tracking a handle whose Close fails, so a later DeleteAll retries it.
 
 <a name="Client.DeleteSandbox"></a>
 #### func \(\*Client\) [DeleteSandbox](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)
@@ -342,7 +342,7 @@ DeleteAll closes and deletes all tracked sandboxes. Best\-effort.
 func (c *Client) DeleteSandbox(ctx context.Context, claimName, namespace string) error
 ```
 
-DeleteSandbox closes the handle \(if tracked\) and deletes the claim.
+DeleteSandbox closes the handle tracked for the claim, which deletes the claim. If Close fails, the Client keeps tracking the handle, so calling DeleteSandbox again retries it. A claim the Client does not track is deleted by name. If the tracked handle holds another claim by the time DeleteSandbox gets to it, DeleteSandbox leaves the handle alone.
 
 <a name="Client.EnableAutoCleanup"></a>
 #### func \(\*Client\) [EnableAutoCleanup](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)
@@ -360,7 +360,7 @@ EnableAutoCleanup deletes tracked sandboxes on SIGINT/SIGTERM. Claims created wi
 func (c *Client) GetSandbox(ctx context.Context, claimName, namespace string) (*Sandbox, error)
 ```
 
-GetSandbox retrieves an existing sandbox by claim name. Returns the cached handle if connected, otherwise re\-attaches. Re\-attaching returns ErrSandboxDeleted if the claim is being deleted or was replaced.
+GetSandbox retrieves an existing sandbox by claim name. Returns the cached handle if connected, otherwise re\-attaches. Re\-attaching returns ErrSandboxDeleted if the claim is being deleted or was replaced. A suspended sandbox returns a handle that is not ready; call Resume on it. If re\-attaching fails, the Client keeps tracking the previous handle so that DeleteAll still deletes its claim. It stops tracking that handle if the claim is gone or was replaced.
 
 <a name="Client.ListActiveSandboxes"></a>
 #### func \(\*Client\) [ListActiveSandboxes](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)
@@ -369,7 +369,7 @@ GetSandbox retrieves an existing sandbox by claim name. Returns the cached handl
 func (c *Client) ListActiveSandboxes() []Key
 ```
 
-ListActiveSandboxes returns tracked sandboxes, pruning inactive handles.
+ListActiveSandboxes returns the connected and suspended handles, and stops tracking the other handles the caller disconnected.
 
 <a name="Client.ListAllSandboxes"></a>
 #### func \(\*Client\) [ListAllSandboxes](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/client.go>)
@@ -1089,6 +1089,18 @@ type Options struct {
     // wire. Default: none.
     SandboxdAuthToken string
 
+    // RouterAuthToken is the token for a sandbox-router started with
+    // --authz-mode=tokenreview, or scoped-token with a v1 or sandbox-scoped v2
+    // token. The SDK sends it as "Authorization: Bearer <token>" on every REST
+    // request and gRPC call. A scoped token binds one Sandbox, so mint it after
+    // the SandboxClaim binds, attach with GetSandbox on a Client of its own,
+    // and set DisablePodIPRouting because the router rejects X-Sandbox-Pod-IP.
+    // The token can't change after New or NewClient, so calls fail as
+    // unauthenticated once it expires. Requires ConnectivityRouterPortForward.
+    // Must be printable ASCII with no spaces. The SDK never logs it.
+    // Default: none.
+    RouterAuthToken string
+
     // Namespace where the SandboxClaim will be created. Default: "default".
     // Must be a valid Kubernetes DNS label (lowercase, [a-z0-9-]).
     Namespace string
@@ -1119,6 +1131,8 @@ type Options struct {
 
     // Env is the list of environment variables to inject into the SandboxClaim.
     // Setting Env forces a cold start from the warm pool template.
+    // SandboxTemplate must set envVarsInjectionPolicy to Allowed, or Overrides
+    // to also replace variables the template sets.
     Env []extv1beta1.EnvVar
 
     // Labels are added to every SandboxClaim this client creates, so they can
@@ -1239,13 +1253,15 @@ type Options struct {
     // service meshes, or secure overlays where direct pod-to-pod IP routing is
     // restricted but service-based DNS routing works correctly.
     //
-    // ConnectivityRouterPortForward sends X-Sandbox-Pod-IP by default, which
-    // makes the router dial the stored pod IP directly and skip its cache and
-    // DNS lookup. If the sandbox pod was rescheduled, that stale IP may now
-    // belong to another pod. Set DisablePodIPRouting: true when the router runs
-    // with --cache-enabled or the Sandbox has a headless Service
-    // (spec.service: true), so the router resolves the live pod by cache or
-    // DNS instead.
+    // ConnectivityRouterPortForward sends X-Sandbox-Pod-IP by default. Current
+    // routers dial it only when it is a loopback address and otherwise route
+    // by the Sandbox name. Older routers dial the stored pod IP directly and
+    // skip their cache and DNS lookup. If the sandbox pod was rescheduled,
+    // that stale IP may now belong to another pod. Set DisablePodIPRouting:
+    // true when an older router runs with --cache-enabled or the Sandbox has a
+    // headless Service (spec.service: true), so the router resolves the live
+    // pod by cache or DNS instead. Also set it with --authz-mode=scoped-token,
+    // which rejects requests that carry the header.
     // Note: this only affects router-based transports that send X-Sandbox-* headers.
     // Default: false (header is sent when router headers are enabled and a pod IP is present).
     DisablePodIPRouting bool
@@ -1585,7 +1601,7 @@ Move renames a file or directory \(sandboxd runtime only\). See Files.Move.
 func (s *Sandbox) Open(ctx context.Context) (retErr error)
 ```
 
-Open creates a SandboxClaim and waits for the sandbox to become ready, then discovers the API URL based on the configured connection mode. On failure after claim creation, a claim with a generated name is automatically deleted; if deletion also fails, call Close\(\) to retry. A claim named by ClaimName is caller\-owned and is left in place.
+Open creates a SandboxClaim and waits for the sandbox to become ready, then discovers the API URL based on the configured connection mode. On failure after claim creation, a claim with a generated name is automatically deleted; if deletion also fails, call Close\(\) to retry. A claim named by ClaimName is caller\-owned and is left in place. Re\-opening a handle whose sandbox is suspended returns ErrNotReady and keeps the handle, so Resume can bring the sandbox back.
 
 <a name="Sandbox.PodIP"></a>
 #### func \(\*Sandbox\) [PodIP](<https://github.com/kubernetes-sigs/agent-sandbox/blob/main/clients/go/sandbox/sandbox.go>)

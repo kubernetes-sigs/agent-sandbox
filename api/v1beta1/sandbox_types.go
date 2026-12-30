@@ -184,9 +184,16 @@ const (
 	// SandboxTemplateRefHashLabel identifies which SandboxTemplate a Sandbox originated from.
 	SandboxTemplateRefHashLabel = "agents.x-k8s.io/sandbox-template-ref-hash"
 	// SandboxNameHashLabel is the tracking label the controller stamps on every
-	// Pod, Service and PVC it creates or adopts for a Sandbox. Its value is the
-	// hash of the Sandbox name.
+	// Pod, Service and PVC it creates or adopts for a Sandbox, except retained
+	// PVCs. Its value is the hash of the Sandbox name.
 	SandboxNameHashLabel = "agents.x-k8s.io/sandbox-name-hash"
+	// SandboxRetainedNameHashAnnotation replaces SandboxNameHashLabel on retained
+	// PVCs, so that controllers without PVC retention support do not adopt them.
+	// Its value is the hash of the Sandbox name.
+	SandboxRetainedNameHashAnnotation = "agents.x-k8s.io/retained-sandbox-name-hash"
+	// SandboxUIDLabel identifies the Sandbox incarnation backing a Pod.
+	// Controller-managed Services select Pods using this label.
+	SandboxUIDLabel = "agents.x-k8s.io/sandbox-uid"
 )
 
 type PodMetadata struct {
@@ -248,6 +255,62 @@ type PersistentVolumeClaimTemplate struct {
 	Spec corev1.PersistentVolumeClaimSpec `json:"spec"`
 }
 
+// PersistentVolumeClaimRetentionPolicyType describes how PVCs created from
+// volumeClaimTemplates are handled when the owning Sandbox is deleted.
+type PersistentVolumeClaimRetentionPolicyType string
+
+const (
+	// PersistentVolumeClaimRetentionPolicyDelete deletes PVCs when the Sandbox is deleted.
+	PersistentVolumeClaimRetentionPolicyDelete PersistentVolumeClaimRetentionPolicyType = "Delete"
+	// PersistentVolumeClaimRetentionPolicyRetain keeps PVCs when the Sandbox is deleted.
+	PersistentVolumeClaimRetentionPolicyRetain PersistentVolumeClaimRetentionPolicyType = "Retain"
+)
+
+// PersistentVolumeClaimRetentionPolicy controls lifecycle of PVCs created from volumeClaimTemplates.
+// Set whenDeleted to Retain to preserve PVC data after Sandbox deletion; users are
+// responsible for deleting retained PVCs when they are no longer needed. When an
+// existing Sandbox switches from Delete to Retain, the switch takes effect when the
+// controller next reconciles it; deleting the Sandbox before that, or while the
+// controller is unavailable, can leave the owner reference in place and allow
+// garbage collection to delete the PVC. A SandboxClaim that takes a Sandbox from
+// a warm pool whose SandboxTemplate sets Retain is such a switch.
+//
+// A retained PVC keeps its name. A new Sandbox with the same name in the same
+// namespace, and a volumeClaimTemplates entry of the same name, mounts the
+// retained PVC instead of creating one. If that Sandbox sets whenDeleted to
+// Delete, it takes ownership of the PVC, and the PVC is deleted with it. If the
+// Sandbox does not set this policy, the PVC stays unowned, because a downgrade
+// to a controller without PVC retention support drops the policy from
+// Sandboxes. To let such a Sandbox take ownership, label the PVC
+// agents.x-k8s.io/adoptable=true. The Sandbox then takes ownership the next
+// time the controller reconciles it. Delete a retained PVC before reusing its
+// Sandbox's name if the new Sandbox must not see the old data.
+//
+// Retained PVCs carry the agents.x-k8s.io/retained-sandbox-name-hash
+// annotation instead of the agents.x-k8s.io/sandbox-name-hash label, so that
+// controllers without PVC retention support do not take ownership of them.
+// PVCs retained by earlier versions keep the label until a Sandbox under
+// Retain reconciles them. Until then, a Sandbox that does not use Retain takes
+// ownership of them, as it does for any unowned PVC that carries its label.
+type PersistentVolumeClaimRetentionPolicy struct {
+	// whenDeleted controls whether PVCs created from volumeClaimTemplates are
+	// deleted when the owning Sandbox is deleted. When set to Retain, PVCs are
+	// orphaned and survive Sandbox deletion. Defaults to Delete for backward compatibility.
+	// +kubebuilder:validation:Enum=Delete;Retain
+	// +kubebuilder:default=Delete
+	// +optional
+	WhenDeleted PersistentVolumeClaimRetentionPolicyType `json:"whenDeleted,omitempty"`
+}
+
+// EffectiveWhenDeleted returns the configured PVC retention behavior, defaulting
+// to Delete when the policy or its field is unset.
+func (p *PersistentVolumeClaimRetentionPolicy) EffectiveWhenDeleted() PersistentVolumeClaimRetentionPolicyType {
+	if p == nil || p.WhenDeleted == "" {
+		return PersistentVolumeClaimRetentionPolicyDelete
+	}
+	return p.WhenDeleted
+}
+
 // SandboxOperatingMode defines the desired operational state of the Sandbox.
 // +kubebuilder:validation:Enum=Running;Suspended
 //
@@ -302,18 +365,21 @@ type SandboxBlueprint struct {
 	//     Sandbox is resumed.
 	//   - On a SandboxTemplate, pod spec changes do not update existing Sandboxes directly.
 	//     A SandboxWarmPool using Recreate deletes stale, unclaimed Sandboxes and creates
-	//     replacements from the updated template. OnReplenish leaves stale, unclaimed
-	//     Sandboxes in place. Claimed Sandboxes are never replaced.
+	//     replacements from the updated template. The pool also applies label and annotation
+	//     changes in podTemplate.metadata to its unclaimed Sandboxes in place, and the Sandbox
+	//     controller propagates them to the existing Pods. OnReplenish leaves unclaimed
+	//     Sandboxes unchanged, even when they are stale. Claimed Sandboxes are never replaced.
 	// +required
 	PodTemplate PodTemplate `json:"podTemplate"`
 
 	// volumeClaimTemplates is a list of claims that the sandbox pod is allowed to reference.
 	// When creating a sandbox, PVCs will be created from these templates.
 	// Every claim in this list must have at least one matching access mode with a provisioner volume.
-	// Each PVC is named after the template and the Sandbox, joined by a hyphen, and is owned
-	// by the Sandbox. It is kept while the Sandbox is suspended or retained after expiry, so a
-	// resumed Pod reattaches it with its data. It is garbage collected when the Sandbox
-	// object is deleted.
+	// Each PVC is named after the template and the Sandbox, joined by a hyphen. It is kept
+	// while the Sandbox is suspended or retained after expiry, so a resumed Pod reattaches it
+	// with its data. Under the default whenDeleted: Delete, the Sandbox owns each PVC and it is
+	// garbage collected when the Sandbox object is deleted; under whenDeleted: Retain it is not
+	// owned and outlives the Sandbox (see persistentVolumeClaimRetentionPolicy).
 	// On a Sandbox this list is immutable after creation.
 	// NOTE: This list is atomic. Updates to this field will replace the entire list rather than merging with existing entries.
 	// Each entry must have a unique, non-empty metadata.name.
@@ -323,6 +389,17 @@ type SandboxBlueprint struct {
 	// +optional
 	// +listType=atomic
 	VolumeClaimTemplates []PersistentVolumeClaimTemplate `json:"volumeClaimTemplates,omitempty"`
+
+	// persistentVolumeClaimRetentionPolicy controls lifecycle of PVCs created
+	// from volumeClaimTemplates.
+	// Defaults to Delete for backward compatibility.
+	// A SandboxWarmPool creates its Sandboxes without this policy, so the PVCs of a
+	// Sandbox that the pool removes before any SandboxClaim takes it are deleted.
+	// A Sandbox that a SandboxClaim takes from a warm pool gets its SandboxTemplate's
+	// policy at handover, or Retain if the template cannot be read then (with a
+	// warning event on the claim); later template edits don't change a claimed Sandbox.
+	// +optional
+	PersistentVolumeClaimRetentionPolicy *PersistentVolumeClaimRetentionPolicy `json:"persistentVolumeClaimRetentionPolicy,omitempty"`
 
 	// service controls whether the controller should automatically create a
 	// headless Service for the Sandbox workload.
@@ -459,6 +536,9 @@ type SandboxStatus struct {
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status"
 // +kubebuilder:printcolumn:name="Reason",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].reason"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
+// +kubebuilder:printcolumn:name="IP",type="string",JSONPath=".status.podIPs[0]",priority=1
+// +kubebuilder:printcolumn:name="Node",type="string",JSONPath=".status.nodeName",priority=1
+// +kubebuilder:printcolumn:name="Controller",type="string",JSONPath=".metadata.ownerReferences[?(@.controller==true)].kind",priority=1
 // +kubebuilder:storageversion
 // +kubebuilder:validation:XValidation:rule="!has(self.spec.service) || !self.spec.service || size(self.metadata.name) <= 63",message="metadata.name must not exceed 63 characters when spec.service is true"
 // Sandbox is the Schema for the sandboxes API.

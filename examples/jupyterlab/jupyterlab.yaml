@@ -4,9 +4,8 @@
 #     --from-file=files/download_models.py \
 #     --from-file=files/requirements.txt \
 #     --from-file=files/welcome.ipynb \
+#     --from-file=files/experiment.ipynb \
 #     --namespace=default
-#
-# For the all-in-one deployment with ConfigMap included, use jupyterlab-full.yaml instead.
 apiVersion: agents.x-k8s.io/v1beta1
 kind: Sandbox
 metadata:
@@ -46,10 +45,22 @@ spec:
                 --target=/home/jovyan/.local/lib/python${PYTHON_VERSION}/site-packages \
                 -r /config/requirements.txt
 
-              python /config/download_models.py "$HF_HOME"
+              # Without a cache directory argument, the script downloads to
+              # $HF_HOME/hub, which is where transformers looks for models.
+              python /config/download_models.py
 
               echo "Copying notebook files..."
-              cp /config/welcome.ipynb /home/jovyan/work/welcome.ipynb
+              # Keep a notebook that already exists in the workspace, so that
+              # a forced re-init does not overwrite the user's edits. Copy to
+              # a temporary name first, so that a failed copy does not leave
+              # a truncated notebook that the next attempt would keep.
+              for notebook in /config/*.ipynb; do
+                target="/home/jovyan/work/$(basename "$notebook")"
+                if [ -e "$notebook" ] && [ ! -e "$target" ]; then
+                  cp "$notebook" "$target.tmp"
+                  mv "$target.tmp" "$target"
+                fi
+              done
 
               touch /home/jovyan/.initialized
 

@@ -26,6 +26,18 @@ spec:
     - jsonPath: .metadata.creationTimestamp
       name: Age
       type: date
+    - jsonPath: .status.podIPs[0]
+      name: IP
+      priority: 1
+      type: string
+    - jsonPath: .status.nodeName
+      name: Node
+      priority: 1
+      type: string
+    - jsonPath: .metadata.ownerReferences[?(@.controller==true)].kind
+      name: Controller
+      priority: 1
+      type: string
     name: v1beta1
     schema:
       openAPIV3Schema:
@@ -50,6 +62,15 @@ spec:
                 - Running
                 - Suspended
                 type: string
+              persistentVolumeClaimRetentionPolicy:
+                properties:
+                  whenDeleted:
+                    default: Delete
+                    enum:
+                    - Delete
+                    - Retain
+                    type: string
+                type: object
               podTemplate:
                 properties:
                   metadata:

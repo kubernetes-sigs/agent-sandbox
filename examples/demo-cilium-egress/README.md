@@ -21,8 +21,10 @@ flowchart TB
       CIL["Cilium agent<br/>+ L7 DNS proxy"]
       KD["kube-dns"]
     end
-    subgraph ND["namespace: sandbox-demo"]
+    subgraph AS["namespace: agent-sandbox-system"]
       GWY["GKE Gateway + sandbox-router<br/>(optional ingress add-on)"]
+    end
+    subgraph ND["namespace: sandbox-demo"]
       SA["Sandbox A (pod)<br/>SA: sa-team-a<br/>label: demo.identity=team-a"]
       SB["Sandbox B (pod)<br/>SA: sa-team-b<br/>label: demo.identity=team-b"]
       NP["CiliumNetworkPolicies<br/>• allow-dns (both identities)<br/>• team-a-allow-github<br/>• team-b-allow-github (phase 2)"]
@@ -137,9 +139,10 @@ They're kept on purpose, for realism rather than function:
 - `hubble` CLI — only for the optional flow-log inspection in Observability
   (`hubble observe`). It's a **separate** binary from `cilium-cli`:
   https://github.com/cilium/hubble/releases (or `brew install hubble`)
-- For the optional gateway-routing add-on: the Cloud Build API enabled (images are
-  built remotely — no local `docker` needed), plus a local `python3` (used by
-  `scripts/test-ingress.sh` to parse gateway responses)
+- The optional gateway-routing add-on needs the Cloud Build API enabled. Cloud
+  Build builds the exec-server image remotely, so you need no local `docker`.
+  The add-on also needs a local `python3`, which `scripts/test-ingress.sh` uses
+  to parse gateway responses.
 
 ## Quick start
 
@@ -166,7 +169,7 @@ Override defaults via env vars (see `env.sh`), e.g. `ZONE=us-west1-a ./scripts/s
 | `scripts/setup-all.sh` | Runs 01→04 (idempotent). |
 | `scripts/test.sh` | E2E verification; exits non-zero on any failed assertion. |
 | `scripts/teardown.sh` | Removes demo resources; `--all` also deletes the cluster. |
-| `scripts/optional-gateway-routing.sh` | **Optional**: builds the sandbox-router + exec-server images (Cloud Build) and deploys router + GKE Gateway (ingress). |
+| `scripts/optional-gateway-routing.sh` | **Optional**: builds the exec-server image (Cloud Build) and deploys the Go sandbox-router + GKE Gateway (ingress). |
 | `scripts/05-observability.sh` | **Optional**: enables Managed Prometheus + Hubble metrics and ships egress-violation metrics to Cloud Monitoring. |
 
 ## Manifests
@@ -178,7 +181,7 @@ Override defaults via env vars (see `env.sh`), e.g. `ZONE=us-west1-a ./scripts/s
 | `manifests/20-cilium-team-a-allow-github.yaml` | Allow `github.com` for team-a. |
 | `manifests/30-sandboxes.yaml` | Two Sandboxes with distinct identities. |
 | `manifests/40-cilium-team-b-allow-github.yaml` | Phase 2: allow `github.com` for team-b. |
-| `manifests/router/` | Optional sandbox-router + GKE Gateway (used by the ingress script). |
+| `manifests/router/` | Optional Go sandbox-router overlay, TokenReview binding, and GKE Gateway (used by the ingress script). |
 | `manifests/observability/` | Optional GMP `ClusterPodMonitoring` (scrape Hubble) + `ClusterRules` (alert). |
 
 ## Manual verification
@@ -207,29 +210,88 @@ hubble observe -n sandbox-demo --from-label demo.identity=team-b --verdict DROPP
 
 The core demo proves egress via `kubectl exec`. To also exercise agent-sandbox's
 **ingress "gateway routing"** — an external client → **Gateway** → **sandbox-router**
-→ **sandbox** `/execute` → `git clone` — run the add-on. It builds two images with
-**Cloud Build** (no local docker needed), enables the GKE Gateway API, swaps the
-sandboxes to an HTTP exec-server image (same identities/policies), and deploys the
-router + Gateway. (This script uses GKE's built-in Gateway API controller; on other
-clusters, you would use Istio or another Gateway API implementation — see the
-comments in `manifests/router/gateway.yaml`.)
+→ **sandbox** `/execute` → `git clone` — run the add-on. It builds the exec-server
+image with **Cloud Build** (no local docker needed), enables the GKE Gateway API,
+swaps the sandboxes to an HTTP exec-server image (same identities/policies), and
+deploys the router + Gateway. (This script uses GKE's built-in Gateway API
+controller; on other clusters, you would use Istio or another Gateway API
+implementation — see the comments in `manifests/router/gateway.yaml`.) Another
+gateway class also needs a NetworkPolicy change. The overlay admits only the
+Google front end ranges on the router's proxy port, so change that rule's `from`
+in `manifests/router/kustomization.yaml` to the gateway's Pods or proxy subnet.
+
+The router is the Go
+[`sandbox-router`](https://github.com/kubernetes-sigs/agent-sandbox/blob/main/sandbox-router/README.md).
+The script applies the `manifests/router/` overlay on top of
+[`sandbox-router/deploy/`](https://github.com/kubernetes-sigs/agent-sandbox/tree/main/sandbox-router/deploy),
+so the router and the Gateway run in the `agent-sandbox-system` namespace. The
+script uses the router image from the same release as the installed controller.
+Set `ROUTER_IMAGE` to use another image.
+
+The manifests come from your checkout and the image comes from the installed
+release. Run the add-on from a checkout that has the
+`manifests/router/kustomization.yaml` file. The `v1.0.13` tag and earlier tags
+do not have it. They have an earlier version of the add-on, which builds the
+Python router. The `v1.0.13` router image accepts every flag that the overlay
+passes.
+
+A later checkout can pass a flag that the installed router image rejects. The
+router Pods then fail to start, and the script prints the last lines of their
+logs. Set `ROUTER_IMAGE` to a newer image, or check out the tag of the installed
+release when that tag has the `kustomization.yaml` file.
+
+Run the add-on on a cluster that has no other sandbox-router. The router's
+namespace and cluster-scoped RBAC are shared, so the script stops when it finds a
+sandbox-router that this demo did not install. The overlay labels everything it
+installs with `app.kubernetes.io/part-of: demo-cilium-egress`, and
+`teardown.sh` deletes only router and Gateway objects that carry the label.
+After the new router is running and the new Gateway has an address,
+`optional-gateway-routing.sh` deletes the
+Python router, its `sandbox-router-auth` Secret, and its Gateway that an earlier
+version of this add-on left in `sandbox-demo`.
 
 > ⚠️ **DEMO ONLY — do not run on a long-lived or shared cluster.** This add-on
 > fronts the sandbox-router with a **public** external L7 Gateway, so the sandbox
-> `/execute` endpoint is reachable from the internet. By default the script mints
-> a random Bearer token into a `sandbox-router-auth` Secret and the router
-> **requires** it (`test-ingress.sh` reads the Secret and sends the token), so the
-> public endpoint is authenticated out of the box. You can still expose an
-> **unauthenticated** `/execute` — i.e. remote code execution for anyone who finds
-> the Gateway IP — only by deliberately opting in with
-> `ALLOW_UNAUTHENTICATED_ROUTER=true ./scripts/optional-gateway-routing.sh`. Even
-> with auth on, use a throwaway demo cluster and tear it down when finished
-> (`./scripts/teardown.sh --all`); for real use also restrict the Gateway to an
-> internal/allowlisted front end.
+> `/execute` endpoint is reachable from the internet. The router runs with
+> `--authz-mode=tokenreview` and `--authz-tokenreview-require-token=true`, so it
+> rejects every sandbox request that has no valid Bearer token with `401`. Only
+> `/healthz` answers without a token. It accepts
+> only tokens that the Kubernetes API server validates for the `sandbox-router`
+> audience. `test-ingress.sh` mints a short-lived token for the
+> `sandbox-router-client` ServiceAccount and sends it. The script also sends a
+> token for another audience and expects `401`.
+>
+> TokenReview only authenticates the caller. The router does not check which
+> ServiceAccount the token belongs to or which sandbox the caller names. A token
+> with the `sandbox-router` audience from any ServiceAccount in any namespace
+> therefore reaches any sandbox Pod that the router can reach, on any port. Anyone
+> who can create ServiceAccount tokens, or Pods that mount a projected token, can
+> mint such a token. The remaining limits are the router's header validation and
+> its NetworkPolicy. The router refuses loopback, link-local, and multicast
+> addresses in `X-Sandbox-Pod-IP`. The NetworkPolicy lets the router connect to
+> Pods that carry the `agents.x-k8s.io/sandbox-name-hash` label in any namespace
+> on any TCP port. It also lets the router connect to any destination on port 53
+> and on TCP ports 443 and 6443, and to any Pod on TCP port 4317.
+>
+> The Gateway listener is plain HTTP, so the token crosses the internet
+> unencrypted. Use a throwaway demo cluster and tear it down when finished
+> (`./scripts/teardown.sh --all`). For real use, also terminate TLS and restrict
+> the Gateway to an internal/allowlisted front end.
 
 ```bash
-./scripts/optional-gateway-routing.sh   # build images, enable Gateway API, deploy router+Gateway
-./scripts/test-ingress.sh               # drive git clone THROUGH the gateway; asserts allow/deny/allowlist
+./scripts/optional-gateway-routing.sh   # build the exec-server image, enable Gateway API, deploy router+Gateway
+./scripts/test-ingress.sh               # drive git clone THROUGH the gateway; asserts auth + allow/deny/allowlist
+```
+
+To call the router yourself, mint a token and send it as a Bearer token.
+
+```bash
+TOKEN="$(kubectl -n sandbox-demo create token sandbox-router-client --audience=sandbox-router --duration=10m)"
+GW="$(kubectl -n agent-sandbox-system get gateway external-http-gateway -o jsonpath='{.status.addresses[0].value}')"
+curl -s -X POST "http://$GW/execute" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "X-Sandbox-ID: sandbox-team-a" -H "X-Sandbox-Namespace: sandbox-demo" \
+  -H 'Content-Type: application/json' -d '{"command":"echo hello"}'
 ```
 
 ```mermaid
@@ -247,7 +309,12 @@ flowchart LR
 The same per-identity Cilium policy still decides the outcome — now the request
 arrives through the gateway instead of `kubectl exec`. Ingress to the sandbox is
 unaffected because the policies are egress-only (Cilium default-deny is
-per-direction).
+per-direction). The router has its own Kubernetes `NetworkPolicy`, which Cilium
+also enforces. The overlay limits the router's proxy port to the Google front end
+ranges that the GKE Gateway sends traffic from (`35.191.0.0/16` and
+`130.211.0.0/22`), so Pods on the Pod network cannot call the router's proxy
+port directly. The rule does not stop the nodes themselves or Pods that use
+`hostNetwork`.
 
 ## Optional: observability — catching egress violations
 

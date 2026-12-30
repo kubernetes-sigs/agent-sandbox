@@ -209,7 +209,7 @@ The client covers the core ACP flows:
 - **Tool call approval (`session/request_permission`)**: shows the permission options and lets you choose. `-yolo` approves everything.
 - **File system proxy (`fs/read_text_file`, `fs/write_text_file`)**: serves the agent's file reads and writes from the client side, as an editor would.
 
-Run it from this example's directory, which is its own Go module:
+Run it from this example's directory:
 
 ```bash
 cd examples/sandboxed-tools
@@ -279,7 +279,7 @@ Make sure your Kubernetes cluster is running and accessible via your active `kub
 export GEMINI_API_KEY="your-api-key-here"
 
 # Run the chat interface, specifying a session name (from this example's
-# directory: it is its own Go module)
+# directory)
 cd examples/sandboxed-tools
 go run ./cmd/sandboxed-tools-cli -session myfirstsession
 ```

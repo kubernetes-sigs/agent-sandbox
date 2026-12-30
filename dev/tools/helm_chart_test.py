@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for resources rendered by the controller Helm chart."""
+"""Tests for resources rendered by the controller and router Helm charts."""
 
 import subprocess
 import tempfile
@@ -69,14 +69,16 @@ class HelmChartTest(unittest.TestCase):
 
     def test_source_chart_requires_image_tag(self):
         helm_binary = self._helm_binary()
-        result = subprocess.run(
-            [helm_binary, "template", "agent-sandbox", str(REPO_ROOT / "helm")],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("image.tag is required", result.stderr)
+        for chart, source in utils.CHARTS_TO_PROMOTE.items():
+            with self.subTest(chart=chart):
+                result = subprocess.run(
+                    [helm_binary, "template", "test", str(REPO_ROOT / source)],
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("image.tag is required", result.stderr)
 
     def test_packaged_chart_defaults_image_tag_to_app_version(self):
         helm_binary = self._helm_binary()

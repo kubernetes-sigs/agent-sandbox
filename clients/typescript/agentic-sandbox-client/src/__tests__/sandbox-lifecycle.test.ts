@@ -38,6 +38,7 @@ vi.mock("../connection.js", async (importOriginal) => ({
 }));
 
 import {
+  SandboxClaimFailedError,
   SandboxClosedError,
   SandboxError,
   SandboxNotFoundError,
@@ -58,6 +59,8 @@ interface FakeSandbox {
     type: string;
     status: string;
     observedGeneration?: number;
+    reason?: string;
+    message?: string;
   }>;
 }
 
@@ -459,6 +462,45 @@ describe("Sandbox suspend/resume", () => {
       mockPatch.mockResolvedValue(suspending);
     });
 
+    const notReady = (reason: string) =>
+      sandboxObj({
+        mode: "Suspended",
+        generation: 2,
+        conditions: [{ ...cond("Ready", 2, "False"), reason, message: "msg" }],
+      });
+
+    it("suspend() completes while Ready reports InvalidConfiguration", async () => {
+      mockGet
+        .mockResolvedValueOnce(sandboxObj())
+        .mockResolvedValueOnce(notReady("InvalidConfiguration"));
+      const watch = openWatch();
+      const done = new Sandbox(createInit()).suspend();
+      const { event } = await watch.started;
+      event("MODIFIED", notReady("InvalidConfiguration"));
+      event("MODIFIED", suspended);
+
+      await done;
+    });
+
+    it("suspend() rejects once the Sandbox has expired", async () => {
+      vi.useFakeTimers();
+      mockGet
+        .mockResolvedValueOnce(sandboxObj())
+        .mockResolvedValueOnce(notReady("SandboxSuspended"))
+        .mockResolvedValueOnce(notReady("SandboxExpired"));
+      const watch = openWatch();
+      const done = new Sandbox(createInit()).suspend().catch((e) => e);
+      const { event } = await watch.started;
+      event("MODIFIED", notReady("SandboxExpired"));
+      await vi.advanceTimersByTimeAsync(2_000);
+
+      const err = await done;
+      expect(err).toBeInstanceOf(SandboxClaimFailedError);
+      expect(err.message).toBe(
+        "Sandbox 'test-sandbox' failed with terminal reason SandboxExpired: msg",
+      );
+    });
+
     it("returns on the watch event that reports Suspended, without another GET", async () => {
       mockGet.mockResolvedValueOnce(sandboxObj({ mode: "Running" }));
       mockGet.mockResolvedValueOnce({
@@ -562,7 +604,13 @@ describe("Sandbox suspend/resume", () => {
     it("resume() adopts the pod IP from the watch event that reports Ready", async () => {
       mockGet
         .mockResolvedValueOnce(sandboxObj({ mode: "Suspended" }))
-        .mockResolvedValueOnce(sandboxObj({ mode: "Running", generation: 2 }));
+        .mockResolvedValueOnce(
+          sandboxObj({
+            mode: "Running",
+            generation: 2,
+            conditions: [{ ...cond("Ready", 1, "False"), reason: "PodFailed" }],
+          }),
+        );
       mockPatch.mockResolvedValue(
         sandboxObj({ mode: "Running", generation: 2 }),
       );
@@ -636,6 +684,42 @@ describe("Sandbox suspend/resume", () => {
   describe("resume()", () => {
     beforeEach(() => {
       vi.useFakeTimers();
+    });
+
+    const podFailed = sandboxObj({
+      mode: "Running",
+      conditions: [{ ...cond("Ready", 1, "False"), reason: "PodFailed" }],
+    });
+
+    it("rejects PodFailed once a GET 2s later still finds it", async () => {
+      mockGet.mockResolvedValue(podFailed);
+      let settled = false;
+      const done = new Sandbox(createInit())
+        .resume({ timeoutMs: 5000 })
+        .catch((e) => e)
+        .finally(() => {
+          settled = true;
+        });
+      await vi.advanceTimersByTimeAsync(1900);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(settled).toBe(true);
+      expect(await done).toBeInstanceOf(SandboxClaimFailedError);
+    });
+
+    it("waits for a Pod that replaces a failed one", async () => {
+      mockGet.mockResolvedValue(podFailed);
+      const watch = openWatch();
+      const done = new Sandbox(createInit()).resume();
+      const { event } = await watch.started;
+      await vi.advanceTimersByTimeAsync(1000);
+      mockGet.mockResolvedValue(sandboxObj({ mode: "Running" }));
+      await vi.advanceTimersByTimeAsync(3000);
+      event(
+        "MODIFIED",
+        sandboxObj({ mode: "Running", conditions: [cond("Ready", 1)] }),
+      );
+      await done;
     });
 
     it("patches operatingMode, waits for Ready at the new generation, and adopts the new pod IP", async () => {

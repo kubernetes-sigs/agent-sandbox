@@ -41,12 +41,13 @@ import { resolveLogger } from "./logger.js";
 import { MetricsManager } from "./metrics.js";
 import type { ResolvedSandboxdOptions, SandboxInit } from "./sandbox.js";
 import {
+  currentNotReady,
   findReadyCondition,
   isWatchCleanClose,
   normalizeSandboxdOptions,
   raceWithTimeout,
-  readConditions,
   Sandbox,
+  TerminalFailureCheck,
   watchSandboxOnce,
 } from "./sandbox.js";
 import type { Tracer } from "./trace-manager.js";
@@ -276,33 +277,28 @@ function buildClaimSpecExtras(
 }
 
 /**
- * Inspects SandboxClaim status conditions and throws a typed error when the
- * controller has signalled a failure it will not recover from on its own
+ * Throws a typed error when the SandboxClaim reports, for its current
+ * generation, a failure the controller will not recover from on its own
  * (TemplateNotFound, WarmPoolNotFound, or any TERMINAL_CLAIM_READY_REASONS
  * reason). Waiting out the timeout on any of these cannot succeed.
  */
-function inspectClaimConditions(
-  conditions: Array<Record<string, string>>,
-): void {
-  for (const cond of conditions) {
-    if (cond.type !== "Ready" || cond.status !== "False") {
-      continue;
-    }
-    if (cond.reason === "TemplateNotFound") {
-      throw new SandboxTemplateNotFoundError(
-        `SandboxTemplate requested does not exist: ${cond.message ?? "Template not found"}`,
-      );
-    }
-    if (cond.reason === "WarmPoolNotFound") {
-      throw new SandboxWarmPoolNotFoundError(
-        `SandboxWarmPool requested does not exist: ${cond.message ?? "WarmPool not found"}`,
-      );
-    }
-    if (cond.reason && TERMINAL_CLAIM_READY_REASONS.has(cond.reason)) {
-      throw new SandboxClaimFailedError(
-        `SandboxClaim failed with terminal reason ${cond.reason}: ${cond.message ?? ""}`,
-      );
-    }
+function inspectClaimConditions(claim: Record<string, unknown>): void {
+  const cond = currentNotReady(claim);
+  if (!cond) return;
+  if (cond.reason === "TemplateNotFound") {
+    throw new SandboxTemplateNotFoundError(
+      `SandboxTemplate requested does not exist: ${cond.message ?? "Template not found"}`,
+    );
+  }
+  if (cond.reason === "WarmPoolNotFound") {
+    throw new SandboxWarmPoolNotFoundError(
+      `SandboxWarmPool requested does not exist: ${cond.message ?? "WarmPool not found"}`,
+    );
+  }
+  if (cond.reason && TERMINAL_CLAIM_READY_REASONS.has(cond.reason)) {
+    throw new SandboxClaimFailedError(
+      `SandboxClaim failed with terminal reason ${cond.reason}: ${cond.message ?? ""}`,
+    );
   }
 }
 
@@ -1626,7 +1622,7 @@ export class SandboxClient {
               const status = (obj.status as Record<string, unknown>) ?? {};
               try {
                 assertClaimUid(obj, claimName, expectedUid);
-                inspectClaimConditions(readConditions(obj));
+                inspectClaimConditions(obj);
               } catch (err) {
                 settle({
                   type: "error",
@@ -1729,7 +1725,7 @@ export class SandboxClient {
         const metadata = (claimObj?.metadata as Record<string, unknown>) ?? {};
         resourceVersion = metadata.resourceVersion as string | undefined;
         const status = (claimObj?.status as Record<string, unknown>) ?? {};
-        inspectClaimConditions(readConditions(claimObj)); // throws SandboxTemplateNotFoundError / SandboxWarmPoolNotFoundError / SandboxClaimFailedError
+        inspectClaimConditions(claimObj); // throws SandboxTemplateNotFoundError / SandboxWarmPoolNotFoundError / SandboxClaimFailedError
         const sandboxStatus = (status.sandbox as Record<string, unknown>) ?? {};
         const name = sandboxStatus.name as string | undefined;
         if (name) {
@@ -1794,6 +1790,7 @@ export class SandboxClient {
     sandboxName: string,
     namespace: string,
     remainingMs: number,
+    check: TerminalFailureCheck,
     resourceVersion?: string,
   ): Promise<WatchPassResult<ReadySandbox>> {
     return watchSandboxOnce<WatchPassResult<ReadySandbox>>({
@@ -1833,7 +1830,23 @@ export class SandboxClient {
         }
         return undefined;
       },
+      check,
+      read: () => this.readSandbox(sandboxName, namespace),
+      terminal: (failure) => ({ type: "error", error: failure }),
     });
+  }
+
+  private async readSandbox(
+    sandboxName: string,
+    namespace: string,
+  ): Promise<Record<string, unknown>> {
+    return (await this.customObjectsApi.getNamespacedCustomObject({
+      group: SANDBOX_API_GROUP,
+      version: SANDBOX_API_VERSION,
+      namespace,
+      plural: SANDBOX_PLURAL_NAME,
+      name: sandboxName,
+    })) as Record<string, unknown>;
   }
 
   /** False when an in-cluster mode has no address to dial for this handle. */
@@ -1907,18 +1920,14 @@ export class SandboxClient {
     let backoffMs = 100;
     const MAX_BACKOFF_MS = 5_000;
 
+    const check = new TerminalFailureCheck(sandboxName, "Ready");
     let resourceVersion: string | undefined;
     while (true) {
       // Re-list: check if sandbox is already Ready (initial GET or re-list after clean close).
+      // Thrown after the try so the catch below does not swallow it.
+      let failure: SandboxClaimFailedError | undefined;
       try {
-        const existing = await this.customObjectsApi.getNamespacedCustomObject({
-          group: SANDBOX_API_GROUP,
-          version: SANDBOX_API_VERSION,
-          namespace,
-          plural: SANDBOX_PLURAL_NAME,
-          name: sandboxName,
-        });
-        const obj = existing as Record<string, unknown>;
+        const obj = await this.readSandbox(sandboxName, namespace);
         const objMetadata = (obj?.metadata as Record<string, unknown>) ?? {};
         resourceVersion = objMetadata.resourceVersion as string | undefined;
         const ready = readReadySandbox(obj);
@@ -1929,9 +1938,11 @@ export class SandboxClient {
           this.logPodNameSource(ready);
           return ready;
         }
+        failure = check.confirm(obj);
       } catch {
         // Sandbox may not exist yet or transient error — fall through to watch.
       }
+      if (failure) throw failure;
 
       const remaining = deadline - Date.now();
       if (remaining <= 0) {
@@ -1945,6 +1956,7 @@ export class SandboxClient {
         sandboxName,
         namespace,
         remaining,
+        check,
         resourceVersion,
       );
       if (result.type === "resolved") {

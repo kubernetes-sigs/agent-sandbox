@@ -32,6 +32,8 @@ from .constants import (
     SANDBOX_API_GROUP,
     SANDBOX_API_VERSION,
     SANDBOX_PLURAL_NAME,
+    SANDBOX_RECHECK_REQUEST_TIMEOUT,
+    SANDBOX_RECHECK_SECONDS,
     CREATED_BY_LABEL,
     TERMINAL_CLAIM_READY_REASONS,
 )
@@ -43,6 +45,9 @@ from .utils import (
     current_not_ready,
     is_valid_gateway_hostname,
     is_valid_ip,
+    sandbox_condition_met,
+    sandbox_terminal_failure,
+    sandbox_terminal_reason,
     select_pod_ip,
 )
 
@@ -349,6 +354,33 @@ class AsyncK8sHelper:
                 initial_claim = None
                 await w.close()
 
+    async def _sandbox_failure(
+        self, sandbox: dict[str, Any], name: str, namespace: str,
+        condition: str, min_generation: int, deadline: float,
+    ) -> SandboxClaimFailedError | None:
+        """Returns the error that ends a wait for condition early, or None.
+
+        Reads a Sandbox with a terminal reason again after
+        SANDBOX_RECHECK_SECONDS. The caller's watch stays open meanwhile, so it
+        still delivers a recovery.
+        """
+        if (
+            sandbox_terminal_reason(sandbox, condition) is None
+            or deadline - time.monotonic() <= SANDBOX_RECHECK_SECONDS
+        ):
+            return None
+        await asyncio.sleep(SANDBOX_RECHECK_SECONDS)
+        try:
+            latest = await self.get_sandbox(
+                name, namespace, _request_timeout=SANDBOX_RECHECK_REQUEST_TIMEOUT
+            ) or {}
+        except Exception as e:
+            logger.warning(f"Failed to read Sandbox '{name}' again: {e}")
+            return None
+        if sandbox_condition_met(latest, condition, min_generation):
+            return None
+        return sandbox_terminal_failure(sandbox, latest, name, condition)
+
     async def wait_for_sandbox_ready(
         self, name: str, namespace: str, timeout: int,
         *, condition: str = "Ready", min_generation: int = 0,
@@ -388,16 +420,15 @@ class AsyncK8sHelper:
                     if event["type"] in ["ADDED", "MODIFIED"]:
                         sandbox_object = event["object"]
                         status = sandbox_object.get("status") or {}
-                        conditions = status.get("conditions", [])
-                        for cond in conditions:
-                            if (
-                                cond.get("type") == condition
-                                and cond.get("status") == "True"
-                                and (cond.get("observedGeneration") or 0) >= min_generation
-                            ):
-                                logger.info(f"Sandbox {name} is {description}.")
-                                pod_ips = status.get("podIPs", [])
-                                return select_pod_ip(pod_ips)
+                        if sandbox_condition_met(sandbox_object, condition, min_generation):
+                            logger.info(f"Sandbox {name} is {description}.")
+                            pod_ips = status.get("podIPs", [])
+                            return select_pod_ip(pod_ips)
+                        failure = await self._sandbox_failure(
+                            sandbox_object, name, namespace, condition, min_generation, deadline
+                        )
+                        if failure is not None:
+                            raise failure
                     elif event["type"] == "DELETED":
                         logger.error(
                             f"Sandbox {name} was deleted before becoming {description}."

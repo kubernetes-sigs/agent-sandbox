@@ -35,7 +35,7 @@ from k8s_agent_sandbox.constants import (
     SANDBOX_NAME_HASH_LABEL,
     SANDBOX_PLURAL_NAME,
 )
-from k8s_agent_sandbox.exceptions import SnapshotNotFoundError
+from k8s_agent_sandbox.exceptions import SandboxClaimFailedError, SnapshotNotFoundError
 from k8s_agent_sandbox.gke_extensions.snapshots.sandbox_with_snapshot_support import (
     ERROR_CODE,
     INTERNAL_ERROR_CODE,
@@ -324,6 +324,200 @@ class TestSandboxWithSnapshotSupport(unittest.TestCase):
             result = self.sandbox.resume(wait_timeout=10)
         self.assertFalse(result.success)
         self.assertIn("Timed out", result.error_reason)
+
+    @staticmethod
+    def _pod(phase):
+        """A Pod in phase, whose Ready condition is True only when it is Running."""
+        return SimpleNamespace(
+            metadata=SimpleNamespace(deletion_timestamp=None),
+            status=SimpleNamespace(phase=phase, conditions=[
+                SimpleNamespace(type="Ready", status=str(phase == "Running")),
+                SimpleNamespace(type="PodRestored", status="True", message="snap-1"),
+            ]),
+        )
+
+    @staticmethod
+    def _not_ready(reason, observed_generation=2, mode="Suspended"):
+        """A generation 2 Sandbox that is not ready for reason."""
+        return {
+            "metadata": {"generation": 2},
+            "spec": {"operatingMode": mode},
+            "status": {"conditions": [{
+                "type": "Ready", "status": "False", "reason": reason,
+                "message": "details", "observedGeneration": observed_generation,
+            }]},
+        }
+
+    def _patch_clock(self):
+        """Replaces the clock of the snapshot waits. The returned advance() moves
+        it forward, as sleeping does, and returns the time."""
+        now = 0.0
+
+        def advance(seconds=0):
+            nonlocal now
+            now += seconds
+            return now
+
+        for name in ("time", "sleep"):
+            patcher = patch(f"k8s_agent_sandbox.gke_extensions.snapshots.utils.time.{name}", new=advance)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return advance
+
+    def _wait_for_pod(self, method, sandbox, phases, timeout=4):
+        """Calls resume() or restore() on sandbox while its Pod goes through phases,
+        one for each poll. Returns the result and how long it waited."""
+        self.mock_k8s_helper.get_sandbox.return_value = sandbox
+        self.mock_k8s_helper.custom_objects_api.get_namespaced_custom_object.return_value = sandbox
+        self.mock_k8s_helper.core_v1_api.read_namespaced_pod.side_effect = map(self._pod, phases)
+        args = ("snap-1", timeout) if method == "restore" else (timeout,)
+        clock = self._patch_clock()
+        start = clock()
+        with patch(
+            "k8s_agent_sandbox.gke_extensions.snapshots.sandbox_with_snapshot_support"
+            ".wait_for_sandbox_propagation",
+            return_value=True,
+        ), patch.object(self.sandbox, "_get_latest_snapshot_uid", return_value="snap-1"), \
+             patch.object(self.sandbox, "_verify_snapshot_exists"):
+            return getattr(self.sandbox, method)(*args), clock() - start
+
+    POD_WAITS = (("resume", "Running"), ("resume", "Suspended"), ("restore", "Suspended"))
+
+    def test_pod_wait_fails_on_current_terminal_reason(self):
+        for method, mode in self.POD_WAITS:
+            with self.subTest(method=method, mode=mode):
+                result, waited = self._wait_for_pod(
+                    method, self._not_ready("PodFailed", mode=mode), ["Failed"] * 2,
+                )
+                self.assertFalse(result.success)
+                self.assertIn("PodFailed: details", result.error_reason)
+                self.assertEqual(waited, 2)
+
+    def test_pod_wait_continues_past_a_replaced_pod(self):
+        for method, mode in self.POD_WAITS:
+            with self.subTest(method=method, mode=mode):
+                # The Sandbox still reports the old Pod.
+                result, waited = self._wait_for_pod(
+                    method, self._not_ready("PodFailed", mode=mode),
+                    ["Failed", "Pending", "Failed", "Running", "Running"], timeout=10,
+                )
+                self.assertTrue(result.success, result.error_reason)
+                self.assertEqual(waited, 6)
+
+    def test_pod_wait_continues_past_other_failures(self):
+        for method, mode in self.POD_WAITS:
+            for observed, reason in ((1, "PodFailed"), (2, "InvalidConfiguration")):
+                with self.subTest(method=method, mode=mode, reason=reason):
+                    result, waited = self._wait_for_pod(
+                        method, self._not_ready(reason, observed, mode),
+                        ["Failed", "Failed", "Running", "Running"],
+                    )
+                    self.assertTrue(result.success, result.error_reason)
+                    self.assertEqual(waited, 4)
+
+    def _wait_with_sandbox_reads(self, poll, read_sandbox, timeout):
+        """Runs wait_for_pod_ready(). poll(now) returns the Pod phase, or None while
+        the Pod is missing. Returns the outcome, when it came, and the poll times."""
+        clock = self._patch_clock()
+        polls = []
+
+        def read_pod(*args, **kwargs):
+            polls.append(clock())
+            phase = poll(clock())
+            if phase is None:
+                raise ApiException(status=404)
+            return self._pod(phase)
+
+        self.mock_k8s_helper.core_v1_api.read_namespaced_pod.side_effect = read_pod
+        self.mock_k8s_helper.get_sandbox.side_effect = lambda *args, **kwargs: read_sandbox(clock)
+        try:
+            outcome = wait_for_pod_ready(
+                self.mock_k8s_helper, "test-ns", lambda _: "test-pod", timeout, sandbox_id="test-sandbox",
+            )
+        except SandboxClaimFailedError as e:
+            outcome = e
+        return outcome, clock(), polls
+
+    def test_sandbox_reads_do_not_delay_pod_polls(self):
+        def slow_read(clock):
+            clock(1.5)
+            raise ReadTimeoutError(None, "/sandboxes", "read timed out")
+
+        ready, waited, polls = self._wait_with_sandbox_reads(
+            lambda now: "Running" if now >= 4 else "Failed", slow_read, 10,
+        )
+        self.assertIs(ready, True)
+        self.assertEqual(polls, [0, 2, 4])
+
+    def test_pod_wait_checks_the_pod_at_the_deadline(self):
+        def stalled_read(clock):
+            clock(4)
+            raise ReadTimeoutError(None, "/sandboxes", "read timed out")
+
+        for ready_at, read_sandbox in ((4.5, lambda _: {}), (4.5, stalled_read)):
+            with self.subTest(read_sandbox=read_sandbox):
+                ready, waited, polls = self._wait_with_sandbox_reads(
+                    lambda now: "Running" if now >= ready_at else "Failed", read_sandbox, 5,
+                )
+                self.assertIs(ready, True, polls)
+
+    def test_pod_wait_reads_the_sandbox_only_when_the_pod_cannot_become_ready(self):
+        not_ready = self._not_ready("DependenciesNotReady")
+        for phase, sandbox_reads in (("Pending", 0), (None, 5), ("Failed", 5)):
+            with self.subTest(phase=phase):
+                self.mock_k8s_helper.get_sandbox.reset_mock()
+                ready, waited, polls = self._wait_with_sandbox_reads(
+                    lambda now: phase, lambda _: not_ready, 31,
+                )
+                self.assertIs(ready, False)
+                self.assertEqual(waited, 31)
+                self.assertEqual(len(polls), 17)
+                self.assertEqual(self.mock_k8s_helper.get_sandbox.call_count, sandbox_reads)
+
+    def test_pod_wait_spaces_out_slow_sandbox_reads(self):
+        reads = []
+
+        def slow_read(clock):
+            started = clock()
+            reads.append((started, clock(1.5)))
+            return self._not_ready("PodFailed")
+
+        error, _, polls = self._wait_with_sandbox_reads(lambda now: "Failed", slow_read, 10)
+        self.assertIsInstance(error, SandboxClaimFailedError)
+        self.assertEqual(polls, [0, 2])
+        self.assertEqual(reads, [(0, 1.5), (3.5, 5)])
+
+    def test_pod_wait_keeps_a_failure_across_a_failed_read(self):
+        reads = [self._not_ready("SandboxExpired"), ApiException(status=503), self._not_ready("SandboxExpired")]
+
+        def read_sandbox(clock):
+            read = reads.pop(0)
+            if isinstance(read, Exception):
+                raise read
+            return read
+
+        error, waited, _ = self._wait_with_sandbox_reads(lambda now: None, read_sandbox, 31)
+        self.assertIn("SandboxExpired: details", str(error))
+        self.assertEqual(waited, 4)
+
+    def test_resume_running_and_ready_reads_sandbox_once(self):
+        self.sandbox._pod_name = "test-pod"
+        result, waited = self._wait_for_pod(
+            "resume", self._not_ready("InvalidConfiguration", mode="Running"), ["Running"],
+        )
+        self.assertTrue(result.success, result.error_reason)
+        self.assertEqual(waited, 0)
+        self.mock_k8s_helper.get_sandbox.assert_not_called()
+
+    def test_resume_accepts_an_is_suspended_override(self):
+        def is_suspended(request_timeout=None):
+            return False
+
+        with patch.object(self.sandbox, "is_suspended", new=is_suspended):
+            result, _ = self._wait_for_pod(
+                "resume", self._not_ready("DependenciesNotReady", mode="Running"), ["Running"],
+            )
+        self.assertTrue(result.success, result.error_reason)
 
     def test_snapshots_create_transport_timeout_returns_failure(self):
         self.mock_k8s_helper.custom_objects_api.create_namespaced_custom_object.side_effect = (

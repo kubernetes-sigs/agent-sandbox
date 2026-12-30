@@ -854,16 +854,94 @@ class TestK8sHelperWatchResourceVersion(unittest.TestCase):
     from the watch cache — an unset resourceVersion forces a quorum etcd read
     to establish initial state on every wait."""
 
+    @staticmethod
+    def _sandbox(reason=None, observed=2, message=""):
+        """A Sandbox that is Ready, or not ready for reason."""
+        return {"metadata": {"generation": 2}, "status": {"conditions": [{
+            "type": "Ready", "status": "False" if reason else "True", "reason": reason,
+            "observedGeneration": observed, "message": message,
+        }], "podIPs": ["10.0.0.5"]}}
+
+    def _wait(self, mock_watch_class, sandboxes, second_read, timeout=5, **kwargs):
+        """Waits while the watch reports sandboxes. The later GET returns or raises
+        second_read. Returns the IP and the mocks for sleep and that GET."""
+        def events():
+            for sandbox in sandboxes:
+                yield {"type": "MODIFIED", "object": sandbox}
+            self.fail("Kept watching after the last event")
+
+        mock_watch_class.return_value.stream.return_value = events()
+        helper = K8sHelper()
+        with patch("k8s_agent_sandbox.k8s_helper.time.sleep") as sleep, \
+             patch.object(helper, "get_sandbox", side_effect=[second_read]) as get_sandbox:
+            ip = helper.wait_for_sandbox_ready(
+                "test-sandbox", "default", timeout=timeout, min_generation=2, **kwargs,
+            )
+        return ip, sleep, get_sandbox
+
+    @patch("k8s_agent_sandbox.k8s_helper.watch.Watch")
+    def test_sandbox_wait_fails_on_current_pod_failure(
+        self, mock_watch_class, mock_config, mock_api_cls, mock_core_cls
+    ):
+        with self.assertRaisesRegex(SandboxClaimFailedError, "PodFailed: second read"):
+            self._wait(
+                mock_watch_class,
+                [self._sandbox("PodFailed", observed=1), self._sandbox("PodFailed")],
+                self._sandbox("PodFailed", message="second read"),
+            )
+
+    @patch("k8s_agent_sandbox.k8s_helper.watch.Watch")
+    def test_sandbox_wait_continues_past_a_replaced_pod(
+        self, mock_watch_class, mock_config, mock_api_cls, mock_core_cls
+    ):
+        ready = self._sandbox()
+        for second_read in (
+            self._sandbox("DependenciesNotReady"), self._sandbox("PodSucceeded"),
+            ready, None, client.ApiException(status=503),
+        ):
+            with self.subTest(second_read=second_read):
+                ip, sleep, get_sandbox = self._wait(
+                    mock_watch_class, [self._sandbox("PodFailed"), ready], second_read,
+                )
+                self.assertEqual(ip, "10.0.0.5")
+                sleep.assert_called_once_with(2)
+                get_sandbox.assert_called_once_with("test-sandbox", "default", _request_timeout=1)
+
+    @patch("k8s_agent_sandbox.k8s_helper.watch.Watch")
+    def test_sandbox_wait_does_not_pause_past_its_deadline(
+        self, mock_watch_class, mock_config, mock_api_cls, mock_core_cls
+    ):
+        ip, sleep, _ = self._wait(
+            mock_watch_class, [self._sandbox("PodFailed"), self._sandbox()], None, timeout=2,
+        )
+        self.assertEqual(ip, "10.0.0.5")
+        sleep.assert_not_called()
+
+    @patch("k8s_agent_sandbox.k8s_helper.watch.Watch")
+    def test_suspended_wait_fails_only_once_suspension_is_impossible(
+        self, mock_watch_class, mock_config, mock_api_cls, mock_core_cls
+    ):
+        with self.assertRaisesRegex(SandboxClaimFailedError, "SandboxExpired"):
+            self._wait(
+                mock_watch_class,
+                [self._sandbox("InvalidConfiguration"), self._sandbox("SandboxExpired")],
+                self._sandbox("SandboxExpired"),
+                condition="Suspended",
+            )
+
     @patch("k8s_agent_sandbox.k8s_helper.watch.Watch")
     def test_suspended_wait_skips_stale_generation(
         self, mock_watch_class, mock_config, mock_api_cls, mock_core_cls
     ):
         mock_watch_class.return_value.stream.return_value = [
-            {"type": "MODIFIED", "object": {"status": {
-                "conditions": [{"type": "Suspended", "status": "True", "observedGeneration": generation}],
+            {"type": "MODIFIED", "object": {"metadata": {"generation": 2}, "status": {
+                "conditions": [
+                    {"type": "Ready", "status": "False", "reason": reason, "observedGeneration": 2},
+                    {"type": "Suspended", "status": "True", "observedGeneration": generation},
+                ],
                 "podIPs": [f"10.0.0.{generation}"],
             }}}
-            for generation in (1, 2)
+            for generation, reason in [(1, "InvalidConfiguration"), (2, "SandboxExpired")]
         ]
         helper = K8sHelper()
 
@@ -1044,6 +1122,33 @@ class TestK8sHelperWatchResourceVersion(unittest.TestCase):
         ip = helper.wait_for_sandbox_ready("test-sandbox", "default", timeout=5)
         self.assertEqual(ip, "10.244.0.5")
         self.assertEqual(mock_watch.stream.call_count, 2)
+
+    @patch("k8s_agent_sandbox.k8s_helper.watch.Watch")
+    def test_wait_for_sandbox_ready_accepts_other_conditions(
+        self, mock_watch_class, mock_config, mock_api_cls, mock_core_cls
+    ):
+        """A condition without terminal reasons is waited for, whatever Ready says."""
+        failed = {"type": "Ready", "status": "False", "reason": "PodFailed"}
+
+        def event(*conditions):
+            return {
+                "type": "MODIFIED",
+                "object": {
+                    "metadata": {"name": "test-sandbox"},
+                    "status": {"conditions": list(conditions), "podIPs": ["10.244.0.5"]},
+                },
+            }
+
+        mock_watch = MagicMock()
+        mock_watch.stream.return_value = [
+            event(failed), event(failed, {"type": "Finished", "status": "True"}),
+        ]
+        mock_watch_class.return_value = mock_watch
+
+        ip = K8sHelper().wait_for_sandbox_ready(
+            "test-sandbox", "default", timeout=5, condition="Finished",
+        )
+        self.assertEqual(ip, "10.244.0.5")
 
 
 @patch("k8s_agent_sandbox.k8s_helper.client.CoreV1Api")

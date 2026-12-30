@@ -80,10 +80,4 @@ class SandboxRequestError(SandboxError):
 
 
 class SandboxClaimFailedError(SandboxError):
-    """The SandboxClaim reported a terminal Ready=False reason.
-
-    The claim controller will not retry these (e.g. InvalidMetadata,
-    VolumeClaimTemplatesError, ClaimExpired); the claim will not become
-    ready without user action, so ready-waits raise instead of waiting
-    out the timeout.
-    """
+    """The SandboxClaim or Sandbox reported a terminal Ready=False reason."""

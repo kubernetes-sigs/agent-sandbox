@@ -25,7 +25,7 @@ from k8s_agent_sandbox.constants import (
     SANDBOX_API_VERSION,
     SANDBOX_PLURAL_NAME,
 )
-from k8s_agent_sandbox.exceptions import SnapshotNotFoundError
+from k8s_agent_sandbox.exceptions import SandboxClaimFailedError, SnapshotNotFoundError
 from k8s_agent_sandbox.metrics import (
     sandbox_client_resume_latency_ms,
     sandbox_client_restore_latency_ms,
@@ -369,6 +369,19 @@ class SandboxWithSnapshotSupport(Sandbox):
         finally:
             self._lifecycle_lock.release()
 
+    def _wait_for_pod_ready(self, wait_timeout: int) -> str:
+        """Waits for the pod to become ready. Returns why it did not, or ""."""
+        try:
+            if wait_for_pod_ready(
+                self.k8s_helper, self.namespace,
+                lambda rt: self.get_pod_name(request_timeout=rt), wait_timeout,
+                sandbox_id=self.sandbox_id,
+            ):
+                return ""
+        except SandboxClaimFailedError as e:
+            return str(e)
+        return "Timed out waiting for pod to become ready."
+
     def _restore_internal(
         self, target_snapshot_uid: str | None, wait_timeout: int
     ) -> RestorationResponse:
@@ -401,10 +414,8 @@ class SandboxWithSnapshotSupport(Sandbox):
                 error_code=ERROR_CODE,
             )
 
-        if wait_for_pod_ready(
-            self.k8s_helper, self.namespace,
-            lambda rt: self.get_pod_name(request_timeout=rt), wait_timeout
-        ):
+        not_ready_reason = self._wait_for_pod_ready(wait_timeout)
+        if not not_ready_reason:
             if not target_snapshot_uid:
                 logger.info(
                     f"No previous snapshots found for Sandbox '{self.sandbox_id}'. Skipping restore verification."
@@ -442,13 +453,13 @@ class SandboxWithSnapshotSupport(Sandbox):
                 )
 
         logger.warning(
-            f"Timed out waiting for Sandbox '{self.sandbox_id}' pod to become ready."
+            f"Sandbox '{self.sandbox_id}' pod did not become ready: {not_ready_reason}"
         )
         return RestorationResponse(
             success=False,
             restored_from_snapshot=False,
             snapshot_uid=target_snapshot_uid,
-            error_reason="Timed out waiting for pod to become ready.",
+            error_reason=not_ready_reason,
             error_code=ERROR_CODE,
         )
 
@@ -495,15 +506,13 @@ class SandboxWithSnapshotSupport(Sandbox):
                 logger.info(f"Sandbox '{self.sandbox_id}' is already running (not suspended).")
                 # A previous resume may have committed Running without its
                 # response; complete the readiness wait before reporting success.
-                if not wait_for_pod_ready(
-                    self.k8s_helper, self.namespace,
-                    lambda rt: self.get_pod_name(request_timeout=rt), wait_timeout
-                ):
+                not_ready_reason = self._wait_for_pod_ready(wait_timeout)
+                if not_ready_reason:
                     return ResumeResponse(
                         success=False,
                         restored_from_snapshot=False,
                         snapshot_uid=None,
-                        error_reason="Timed out waiting for pod to become ready.",
+                        error_reason=not_ready_reason,
                         error_code=ERROR_CODE,
                     )
                 skip_latency_metric()

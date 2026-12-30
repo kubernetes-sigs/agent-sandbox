@@ -45,9 +45,12 @@ import {
   SANDBOX_API_GROUP,
   SANDBOX_API_VERSION,
   SANDBOX_PLURAL_NAME,
+  SANDBOX_RECHECK_INTERVAL_MS,
+  SANDBOX_TERMINAL_REASONS,
 } from "./constants.js";
 import {
   isK8s404,
+  SandboxClaimFailedError,
   SandboxClosedError,
   SandboxConnectionError,
   SandboxdApiError,
@@ -139,6 +142,9 @@ export function isWatchCleanClose(err: unknown): boolean {
 /**
  * Runs one watch on the Sandbox named `sandboxName` and resolves with the
  * first result `onEvent` returns. Never rejects.
+ *
+ * While `check` holds a terminal reason, reads the Sandbox again once the reason
+ * is old enough to confirm. The watch stays open, so a recovery still ends it.
  * @internal Not part of the public API.
  */
 export function watchSandboxOnce<R>(args: {
@@ -159,15 +165,23 @@ export function watchSandboxOnce<R>(args: {
   closed: R;
   /** The result when the watch fails. */
   failed: (err: Error) => R;
+  check: TerminalFailureCheck;
+  /** Reads the Sandbox, or returns undefined when it does not exist. */
+  read: () => Promise<Record<string, unknown> | undefined>;
+  /** The result when a read confirms a terminal reason. */
+  terminal: (failure: SandboxClaimFailedError) => R;
 }): Promise<R> {
-  const { signal } = args;
+  const { signal, check } = args;
   return new Promise((resolve) => {
     let abortController: AbortController | undefined;
     let settled = false;
+    let recheckTimer: ReturnType<typeof setTimeout> | undefined;
+    let reading = false;
     const settle = (result: R) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(recheckTimer);
       signal?.removeEventListener("abort", onAbort);
       abortController?.abort();
       resolve(result);
@@ -177,6 +191,35 @@ export function watchSandboxOnce<R>(args: {
     signal?.addEventListener("abort", onAbort, { once: true });
     const fail = (err: unknown) =>
       settle(args.failed(err instanceof Error ? err : new Error(String(err))));
+    const scheduleRecheck = (delayMs = check.dueInMs()) => {
+      clearTimeout(recheckTimer);
+      if (settled || reading || delayMs === undefined) return;
+      recheckTimer = setTimeout(recheck, delayMs);
+    };
+    const recheck = async () => {
+      // A timer can fire slightly early.
+      if (check.dueInMs() !== 0) {
+        scheduleRecheck();
+        return;
+      }
+      reading = true;
+      const obj = await args.read().catch(() => undefined);
+      reading = false;
+      if (settled) return;
+      if (!obj) {
+        scheduleRecheck(SANDBOX_RECHECK_INTERVAL_MS);
+        return;
+      }
+      const result = args.onEvent("MODIFIED", obj);
+      if (result !== undefined) {
+        settle(result);
+        return;
+      }
+      const failure = check.confirm(obj);
+      if (failure) settle(args.terminal(failure));
+      else scheduleRecheck();
+    };
+    scheduleRecheck();
 
     new Watch(args.kubeConfig)
       .watch(
@@ -192,7 +235,12 @@ export function watchSandboxOnce<R>(args: {
             return;
           }
           const result = args.onEvent(type, obj);
-          if (result !== undefined) settle(result);
+          if (result !== undefined) {
+            settle(result);
+            return;
+          }
+          check.record(obj);
+          scheduleRecheck();
         },
         (err: unknown) => {
           if (isWatchCleanClose(err)) settle(args.closed);
@@ -215,6 +263,66 @@ export function findReadyCondition(
   obj: Record<string, unknown> | undefined,
 ): Record<string, string> | undefined {
   return readConditions(obj).find((c) => c.type === "Ready");
+}
+
+// A newer spec may already fix a failure from an older generation.
+export function currentNotReady(
+  obj: Record<string, unknown> | undefined,
+): Record<string, string> | undefined {
+  const ready = findReadyCondition(obj);
+  if (ready?.status !== "False") return undefined;
+  const generation = (obj?.metadata as Record<string, unknown>)?.generation;
+  const observed = Number(ready.observedGeneration ?? 0);
+  if (observed && typeof generation === "number" && observed < generation) {
+    return undefined;
+  }
+  return ready;
+}
+
+/**
+ * Finds the terminal reason that ends one wait early. The Sandbox can fail after
+ * its claim has already resolved to a name.
+ *
+ * A reason counts only if a read SANDBOX_RECHECK_INTERVAL_MS after its first
+ * sighting still finds it, with no other status seen in between.
+ * @internal Not part of the public API.
+ */
+export class TerminalFailureCheck {
+  private first: { reason: string; at: number } | undefined;
+
+  constructor(
+    private readonly sandboxName: string,
+    private readonly awaited: "Ready" | "Suspended",
+  ) {}
+
+  /** Time until confirm() can report the recorded reason, if there is one. */
+  dueInMs(): number | undefined {
+    if (!this.first) return undefined;
+    const age = Date.now() - this.first.at;
+    return Math.max(0, SANDBOX_RECHECK_INTERVAL_MS - age);
+  }
+
+  /** Records what the Sandbox reports now. */
+  record(obj: Record<string, unknown>): void {
+    const reason = currentNotReady(obj)?.reason;
+    if (!reason || !SANDBOX_TERMINAL_REASONS[this.awaited].has(reason)) {
+      this.first = undefined;
+    } else if (this.first?.reason !== reason) {
+      this.first = { reason, at: Date.now() };
+    }
+  }
+
+  /** Records a Sandbox just read, and returns its failure once confirmed. */
+  confirm(obj: Record<string, unknown>): SandboxClaimFailedError | undefined {
+    const before = this.first;
+    this.record(obj);
+    if (!before || this.first !== before || this.dueInMs() !== 0) {
+      return undefined;
+    }
+    return new SandboxClaimFailedError(
+      `Sandbox '${this.sandboxName}' failed with terminal reason ${before.reason}: ${currentNotReady(obj)?.message ?? ""}`,
+    );
+  }
 }
 
 /**
@@ -883,6 +991,7 @@ export class Sandbox {
         );
         await this.waitForSandbox(
           "suspend",
+          "Suspended",
           uid,
           budget,
           signal,
@@ -936,6 +1045,7 @@ export class Sandbox {
         }
         const obj = await this.waitForSandbox(
           "become ready",
+          "Ready",
           uid,
           budget,
           signal,
@@ -1104,16 +1214,20 @@ export class Sandbox {
    */
   private async waitForSandbox(
     description: string,
+    awaited: "Ready" | "Suspended",
     uid: string,
     budget: { timeoutMs: number; deadline: number },
     signal: AbortSignal,
     done: (obj: Record<string, unknown>) => boolean,
   ): Promise<Record<string, unknown>> {
+    const check = new TerminalFailureCheck(this.sandboxName, awaited);
     while (true) {
       if (signal.aborted) throw signal.reason;
       const obj = await this.abortable(signal, this.readLiveSandbox(uid));
       if (signal.aborted) throw signal.reason;
       if (done(obj)) return obj;
+      const failure = check.confirm(obj);
+      if (failure) throw failure;
       const remaining = budget.deadline - Date.now();
       if (remaining <= 0) {
         throw new SandboxTimeoutError(
@@ -1124,6 +1238,7 @@ export class Sandbox {
       const result = await watchSandboxOnce<
         | { obj: Record<string, unknown> }
         | { error: Error }
+        | { failure: SandboxClaimFailedError }
         | "recheck"
         | "closed"
       >({
@@ -1151,10 +1266,14 @@ export class Sandbox {
           }
           return done(event) ? { obj: event } : undefined;
         },
+        check,
+        read: () => this.readSandboxObject(),
+        terminal: (failure) => ({ failure }),
       });
       if (result === "recheck") continue;
       if (result !== "closed") {
         if ("obj" in result) return result.obj;
+        if ("failure" in result) throw result.failure;
         throw new SandboxError(
           `Failed to watch Sandbox '${this.sandboxName}' in namespace '${this.namespace}'.`,
           { cause: result.error },

@@ -32,6 +32,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -585,4 +586,249 @@ func TestReconcileScopedToken_RefusesUnownedAndForeignSecrets(t *testing.T) {
 			assert.Equal(t, []byte("keep-me"), got.Data["user-key"])
 		})
 	}
+}
+
+func TestReconcileScopedToken_RefreshesWhenShutdownTimeShortened(t *testing.T) {
+	_, priv := newTestScopedTokenKey(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	issuer, err := NewScopedTokenIssuer(ScopedTokenIssuerOptions{
+		KeyID:       "k1",
+		PrivateKey:  priv,
+		TTL:         time.Hour,
+		RenewBefore: 10 * time.Minute,
+		Clock:       func() time.Time { return now },
+	})
+	require.NoError(t, err)
+
+	sb := newTestSandboxForToken("box-shorten", "uid-shorten")
+	secretWrites := 0
+	c := newFakeClientWithInterceptor(interceptor.Funcs{
+		Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if _, ok := obj.(*corev1.Secret); ok {
+				secretWrites++
+			}
+			return cl.Create(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, cl client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*corev1.Secret); ok {
+				secretWrites++
+			}
+			return cl.Patch(ctx, obj, patch, opts...)
+		},
+	}, sb)
+
+	r := newTokenTestReconciler(c, issuer)
+	_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+	require.NoError(t, err)
+	assert.Equal(t, 1, secretWrites)
+
+	secretKey := types.NamespacedName{Name: "box-shorten-router-token", Namespace: "team-a"}
+	secret := &corev1.Secret{}
+	require.NoError(t, c.Get(t.Context(), secretKey, secret))
+	assert.Equal(t, now.Add(time.Hour).Format(time.RFC3339), string(secret.Data[ScopedTokenSecretDataExpiresAtKey]))
+
+	// Shorten shutdownTime to 5m from now: controller must refresh the Secret to the tighter cap.
+	shortened := metav1.NewTime(now.Add(5 * time.Minute))
+	require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(sb), sb))
+	sb.Spec.ShutdownTime = &shortened
+	require.NoError(t, c.Update(t.Context(), sb))
+
+	_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)})
+	require.NoError(t, err)
+	assert.Equal(t, 2, secretWrites, "shortening shutdownTime must refresh the managed Secret")
+
+	require.NoError(t, c.Get(t.Context(), secretKey, secret))
+	assert.Equal(t, shortened.Time.Format(time.RFC3339), string(secret.Data[ScopedTokenSecretDataExpiresAtKey]))
+
+	// Next reconcile at the same shortened shutdownTime must not hot-loop.
+	requeue, err := r.reconcileScopedToken(t.Context(), sb, NameHash(sb.Name))
+	require.NoError(t, err)
+	assert.Zero(t, requeue)
+	assert.Equal(t, 2, secretWrites)
+}
+
+func TestReconcileScopedToken_SkipsWhenShutdownPassesMidReconcile(t *testing.T) {
+	_, priv := newTestScopedTokenKey(t)
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	issuer, err := NewScopedTokenIssuer(ScopedTokenIssuerOptions{
+		KeyID:       "k1",
+		PrivateKey:  priv,
+		TTL:         time.Hour,
+		RenewBefore: 10 * time.Minute,
+		Clock:       func() time.Time { return now },
+	})
+	require.NoError(t, err)
+
+	t.Run("shutdown already passed deletes owned secret and does not mint", func(t *testing.T) {
+		sb := newTestSandboxForToken("box-past", "uid-past")
+		past := metav1.NewTime(now)
+		sb.Spec.ShutdownTime = &past
+		ownedSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "box-past-router-token",
+				Namespace: "team-a",
+				UID:       "sec-uid-1",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: sandboxv1beta1.GroupVersion.String(),
+					Kind:       "Sandbox",
+					Name:       sb.Name,
+					UID:        sb.UID,
+					Controller: new(true),
+				}},
+			},
+		}
+		c := newFakeClient(sb, ownedSecret)
+		r := newTokenTestReconciler(c, issuer)
+
+		requeue, err := r.reconcileScopedToken(t.Context(), sb, NameHash(sb.Name))
+		require.NoError(t, err)
+		assert.Zero(t, requeue)
+		err = c.Get(t.Context(), client.ObjectKeyFromObject(ownedSecret), &corev1.Secret{})
+		assert.True(t, k8serrors.IsNotFound(err))
+	})
+
+	t.Run("less than 1s remaining skips minting", func(t *testing.T) {
+		sb := newTestSandboxForToken("box-subsec", "uid-subsec")
+		almost := metav1.NewTime(now.Add(500 * time.Millisecond))
+		sb.Spec.ShutdownTime = &almost
+		c := newFakeClient(sb)
+		r := newTokenTestReconciler(c, issuer)
+
+		requeue, err := r.reconcileScopedToken(t.Context(), sb, NameHash(sb.Name))
+		require.NoError(t, err)
+		assert.Zero(t, requeue)
+		err = c.Get(t.Context(), types.NamespacedName{Name: "box-subsec-router-token", Namespace: "team-a"}, &corev1.Secret{})
+		assert.True(t, k8serrors.IsNotFound(err))
+	})
+}
+
+func TestReconcileScopedToken_RecoversOwnedSecretMissingFromFilteredCache(t *testing.T) {
+	_, priv := newTestScopedTokenKey(t)
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	issuer, err := NewScopedTokenIssuer(ScopedTokenIssuerOptions{
+		KeyID:       "k1",
+		PrivateKey:  priv,
+		TTL:         time.Hour,
+		RenewBefore: 10 * time.Minute,
+		Clock:       func() time.Time { return now },
+	})
+	require.NoError(t, err)
+
+	sb := newTestSandboxForToken("box-unlabeled", "uid-unlabeled")
+	unlabeledOwned := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "box-unlabeled-router-token",
+			Namespace: "team-a",
+			UID:       "sec-uid-unlabeled",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: sandboxv1beta1.GroupVersion.String(),
+				Kind:       "Sandbox",
+				Name:       sb.Name,
+				UID:        sb.UID,
+				Controller: new(true),
+			}},
+		},
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{ScopedTokenSecretDataTokenKey: []byte("stale")},
+	}
+
+	// Simulate a label-filtered Secret cache backed by an unfiltered APIReader.
+	liveClient := newFakeClient(sb, unlabeledOwned)
+	filteredClient := newFakeClientWithInterceptor(interceptor.Funcs{
+		Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := liveClient.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if sec, ok := obj.(*corev1.Secret); ok && sec.Labels[ScopedTokenCredentialLabel] != ScopedTokenCredentialValue {
+				return k8serrors.NewNotFound(schema.GroupResource{Resource: "secrets"}, key.Name)
+			}
+			return nil
+		},
+		Patch: func(ctx context.Context, _ client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			return liveClient.Patch(ctx, obj, patch, opts...)
+		},
+		Delete: func(ctx context.Context, _ client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			return liveClient.Delete(ctx, obj, opts...)
+		},
+	})
+
+	r := &SandboxReconciler{
+		Client:            filteredClient,
+		APIReader:         liveClient,
+		Scheme:            Scheme,
+		Tracer:            asmetrics.NewNoOp(),
+		ClusterDomain:     "cluster.local",
+		ScopedTokenIssuer: issuer,
+	}
+
+	// Active reconcile must recover via APIReader and restore the credential label + fresh token.
+	_, err = r.reconcileScopedToken(t.Context(), sb, NameHash(sb.Name))
+	require.NoError(t, err)
+	repaired := &corev1.Secret{}
+	require.NoError(t, liveClient.Get(t.Context(), client.ObjectKeyFromObject(unlabeledOwned), repaired))
+	assert.Equal(t, ScopedTokenCredentialValue, repaired.Labels[ScopedTokenCredentialLabel])
+	assert.NotEqual(t, "stale", string(repaired.Data[ScopedTokenSecretDataTokenKey]))
+
+	// Strip the label again and verify suspend cleanup still deletes the owned Secret via APIReader.
+	delete(repaired.Labels, ScopedTokenCredentialLabel)
+	require.NoError(t, liveClient.Update(t.Context(), repaired))
+
+	sb.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+	_, err = r.reconcileScopedToken(t.Context(), sb, NameHash(sb.Name))
+	require.NoError(t, err)
+	err = liveClient.Get(t.Context(), client.ObjectKeyFromObject(unlabeledOwned), &corev1.Secret{})
+	assert.True(t, k8serrors.IsNotFound(err))
+}
+
+func TestDeleteOwnedScopedTokenSecret_UsesUIDAndResourceVersionPreconditions(t *testing.T) {
+	_, priv := newTestScopedTokenKey(t)
+	issuer, err := NewScopedTokenIssuer(ScopedTokenIssuerOptions{
+		KeyID:       "k1",
+		PrivateKey:  priv,
+		TTL:         time.Hour,
+		RenewBefore: 10 * time.Minute,
+	})
+	require.NoError(t, err)
+
+	sb := newTestSandboxForToken("box-precond", "uid-precond")
+	ownedSecret := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:            "box-precond-router-token",
+			Namespace:       "team-a",
+			UID:             "sec-uid-precond",
+			ResourceVersion: "42",
+			Labels: map[string]string{
+				ScopedTokenCredentialLabel: ScopedTokenCredentialValue,
+			},
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: sandboxv1beta1.GroupVersion.String(),
+				Kind:       "Sandbox",
+				Name:       sb.Name,
+				UID:        sb.UID,
+				Controller: new(true),
+			}},
+		},
+	}
+
+	var capturedPrecond *metav1.Preconditions
+	c := newFakeClientWithInterceptor(interceptor.Funcs{
+		Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*corev1.Secret); ok {
+				delOpts := &client.DeleteOptions{}
+				for _, opt := range opts {
+					opt.ApplyToDelete(delOpts)
+				}
+				capturedPrecond = delOpts.Preconditions
+			}
+			return cl.Delete(ctx, obj, opts...)
+		},
+	}, sb, ownedSecret)
+
+	r := newTokenTestReconciler(c, issuer)
+	require.NoError(t, r.deleteOwnedScopedTokenSecret(t.Context(), sb))
+	require.NotNil(t, capturedPrecond, "Secret delete must pass preconditions")
+	require.NotNil(t, capturedPrecond.UID)
+	require.NotNil(t, capturedPrecond.ResourceVersion)
+	assert.Equal(t, types.UID("sec-uid-precond"), *capturedPrecond.UID)
+	assert.Equal(t, "42", *capturedPrecond.ResourceVersion)
 }

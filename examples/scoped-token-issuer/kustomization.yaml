@@ -7,3 +7,10 @@ resources:
 - rbac.yaml
 patches:
 - path: controller-patch.yaml
+# k8s/controller.yaml uses a ko:// placeholder that kubectl cannot resolve directly.
+# Update newName/newTag to a published controller release (or your locally built
+# controller image) that includes --scoped-token-signing-key-file before applying.
+images:
+- name: ko://sigs.k8s.io/agent-sandbox/cmd/agent-sandbox-controller
+  newName: registry.k8s.io/agent-sandbox/agent-sandbox-controller
+  newTag: latest

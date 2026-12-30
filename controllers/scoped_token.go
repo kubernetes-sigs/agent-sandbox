@@ -195,26 +195,33 @@ func earliestPositiveDuration(a, b time.Duration) time.Duration {
 	}
 }
 
+// shutdownDeadline returns the Sandbox's shutdownTime truncated to the
+// one-second resolution of scoped-token exp claims.
+func shutdownDeadline(sandbox *sandboxv1beta1.Sandbox) (time.Time, bool) {
+	if sandbox.Spec.ShutdownTime == nil {
+		return time.Time{}, false
+	}
+	return sandbox.Spec.ShutdownTime.Time.UTC().Truncate(time.Second), true
+}
+
 // effectiveTTL bounds the minted token lifetime by the Sandbox's shutdownTime
 // when set, so credentials do not outlive the Sandbox's configured expiry.
+// Callers must verify that at least one second remains before shutdownTime.
 func (i *ScopedTokenIssuer) effectiveTTL(sandbox *sandboxv1beta1.Sandbox, now time.Time) time.Duration {
 	if sandbox.Spec.ShutdownTime == nil {
 		return i.ttl
 	}
 	remaining := sandbox.Spec.ShutdownTime.Time.Sub(now)
-	if remaining <= 0 || remaining >= i.ttl {
-		return i.ttl
+	if remaining < i.ttl {
+		return remaining
 	}
-	if remaining < time.Second {
-		return time.Second
-	}
-	return remaining
+	return i.ttl
 }
 
 func (i *ScopedTokenIssuer) renewDelay(sandbox *sandboxv1beta1.Sandbox, expiresAt, now time.Time) time.Duration {
-	if sandbox.Spec.ShutdownTime != nil && !expiresAt.Before(sandbox.Spec.ShutdownTime.Time.Truncate(time.Second)) {
-		// Token already covers the Sandbox's shutdownTime; checkSandboxExpiry
-		// schedules teardown, so no further renewal is required.
+	if shutdownSec, ok := shutdownDeadline(sandbox); ok && expiresAt.Equal(shutdownSec) {
+		// Token expiry already matches the Sandbox's shutdownTime;
+		// checkSandboxExpiry schedules teardown, so no further renewal is required.
 		return 0
 	}
 	remaining := expiresAt.Sub(now)
@@ -254,13 +261,39 @@ func (i *ScopedTokenIssuer) secretNeedsRefresh(secret *corev1.Secret, sandbox *s
 			return true, time.Time{}
 		}
 	}
-	if sandbox.Spec.ShutdownTime != nil && !expiresAt.Before(sandbox.Spec.ShutdownTime.Time.Truncate(time.Second)) {
-		return false, expiresAt
+	if shutdownSec, ok := shutdownDeadline(sandbox); ok {
+		if expiresAt.After(shutdownSec) {
+			// shutdownTime was shortened below the stored token's expiry;
+			// refresh so the managed Secret carries the tighter deadline.
+			return true, expiresAt
+		}
+		if expiresAt.Equal(shutdownSec) {
+			return false, expiresAt
+		}
 	}
 	if expiresAt.Sub(now) <= i.renewBefore {
 		return true, expiresAt
 	}
 	return false, expiresAt
+}
+
+// getScopedTokenSecret reads the Sandbox's token Secret from the cached client
+// and falls back to APIReader on NotFound. Because the Secret informer cache
+// filters on ScopedTokenCredentialLabel, a managed Secret whose label was
+// stripped (or a colliding unowned Secret without that label) is absent from
+// the cache; the fallback lets active reconciliation repair or reject it and
+// ensures suspend/expiry cleanup never misses an owned Secret.
+func (r *SandboxReconciler) getScopedTokenSecret(ctx context.Context, key types.NamespacedName) (*corev1.Secret, error) {
+	secret := &corev1.Secret{}
+	err := r.Get(ctx, key, secret)
+	if err == nil || !k8serrors.IsNotFound(err) || r.APIReader == nil {
+		return secret, err
+	}
+	live := &corev1.Secret{}
+	if liveErr := r.APIReader.Get(ctx, key, live); liveErr != nil {
+		return nil, liveErr
+	}
+	return live, nil
 }
 
 // reconcileScopedToken ensures a controller-owned Secret carrying a fresh
@@ -282,11 +315,24 @@ func (r *SandboxReconciler) reconcileScopedToken(ctx context.Context, sandbox *s
 		return 0, nil
 	}
 
-	secretName := ScopedTokenSecretName(sandbox.Name)
 	now := r.ScopedTokenIssuer.Now()
+	if sandbox.Spec.ShutdownTime != nil {
+		if !sandbox.Spec.ShutdownTime.Time.After(now) {
+			logger.V(4).Info("Skipping scoped token issuance because shutdownTime has passed",
+				"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name)
+			return 0, r.deleteOwnedScopedTokenSecret(ctx, sandbox)
+		}
+		if now.Add(time.Second).After(sandbox.Spec.ShutdownTime.Time) {
+			// Less than one second remains before shutdownTime; any minted
+			// token would outlive shutdownTime because exp has 1s resolution.
+			logger.V(4).Info("Skipping scoped token issuance with less than 1s remaining before shutdownTime",
+				"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name)
+			return 0, nil
+		}
+	}
 
-	secret := &corev1.Secret{}
-	err := r.Get(ctx, types.NamespacedName{Name: secretName, Namespace: sandbox.Namespace}, secret)
+	secretName := ScopedTokenSecretName(sandbox.Name)
+	secret, err := r.getScopedTokenSecret(ctx, types.NamespacedName{Name: secretName, Namespace: sandbox.Namespace})
 	if err != nil {
 		if !k8serrors.IsNotFound(err) {
 			logger.Error(err, "Failed to get scoped token Secret",
@@ -403,8 +449,8 @@ func (r *SandboxReconciler) deleteOwnedScopedTokenSecret(ctx context.Context, sa
 	}
 	logger := log.FromContext(ctx)
 	secretName := ScopedTokenSecretName(sandbox.Name)
-	secret := &corev1.Secret{}
-	if err := r.Get(ctx, types.NamespacedName{Name: secretName, Namespace: sandbox.Namespace}, secret); err != nil {
+	secret, err := r.getScopedTokenSecret(ctx, types.NamespacedName{Name: secretName, Namespace: sandbox.Namespace})
+	if err != nil {
 		if k8serrors.IsNotFound(err) {
 			return nil
 		}
@@ -415,14 +461,25 @@ func (r *SandboxReconciler) deleteOwnedScopedTokenSecret(ctx context.Context, sa
 	case resourceOwnedBySandbox:
 		logger.Info("Deleting owned scoped token Secret",
 			"Secret.Namespace", secret.Namespace, "Secret.Name", secret.Name, "Sandbox.Name", sandbox.Name)
-		if err := r.Delete(ctx, secret); err != nil && !k8serrors.IsNotFound(err) {
+		var deleteOpts []client.DeleteOption
+		if secret.UID != "" || secret.ResourceVersion != "" {
+			precond := client.Preconditions{}
+			if secret.UID != "" {
+				precond.UID = &secret.UID
+			}
+			if secret.ResourceVersion != "" {
+				precond.ResourceVersion = &secret.ResourceVersion
+			}
+			deleteOpts = append(deleteOpts, precond)
+		}
+		if err := r.Delete(ctx, secret, deleteOpts...); err != nil && !k8serrors.IsNotFound(err) {
 			return fmt.Errorf("failed to delete scoped token Secret: %w", err)
 		}
 	case resourceUnowned:
-		logger.Info("Skipping scoped token Secret deletion: Secret has no controllerRef pointing to this sandbox",
+		logger.V(4).Info("Skipping scoped token Secret deletion: Secret has no controllerRef pointing to this sandbox",
 			"Secret.Name", secret.Name, "Sandbox.Name", sandbox.Name)
 	case resourceOwnedByOther:
-		logger.Info("Skipping scoped token Secret deletion: Secret is owned by a different controller",
+		logger.V(4).Info("Skipping scoped token Secret deletion: Secret is owned by a different controller",
 			"Secret.Name", secret.Name, "Sandbox.Name", sandbox.Name,
 			"Owner.Kind", controllerRef.Kind, "Owner.Name", controllerRef.Name, "Owner.UID", controllerRef.UID)
 	}

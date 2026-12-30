@@ -60,7 +60,19 @@ ConfigMap; see [`sandbox-router/examples/scoped-token-v2/`](../../sandbox-router
      --dry-run=client -o yaml | kubectl apply -f -
    ```
 
-3. Apply this overlay:
+3. Set a deployable controller image in `kustomization.yaml`. Because
+   `k8s/controller.yaml` carries a `ko://` placeholder that `kubectl apply -k`
+   cannot resolve, `kustomization.yaml` overrides it via `images:` to
+   `registry.k8s.io/agent-sandbox/agent-sandbox-controller:latest`. Pin
+   `newName` / `newTag` to a published release or your own built controller
+   image that includes `--scoped-token-signing-key-file` before applying:
+
+   ```sh
+   (cd examples/scoped-token-issuer && kustomize edit set image \
+     ko://sigs.k8s.io/agent-sandbox/cmd/agent-sandbox-controller=registry.k8s.io/agent-sandbox/agent-sandbox-controller:<tag>)
+   ```
+
+4. Apply this overlay:
 
    ```sh
    kubectl apply -k examples/scoped-token-issuer/

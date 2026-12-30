@@ -17,7 +17,7 @@ steps:
       # published. Building them would add about 30 two-architecture builds to
       # every merge, and one broken example would fail the lane.
       - "--published-only"
-  # Packages and pushes the Helm chart as an OCI artifact to the staging
+  # Packages and pushes the Helm charts as OCI artifacts to the staging
   # Artifact Registry on stable vX.Y.Z release tags only; other refs skip
   # immediately inside push-helm-chart without downloading Helm.
   - name: "gcr.io/k8s-staging-test-infra/gcb-docker-gcloud"

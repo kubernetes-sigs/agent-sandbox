@@ -32,6 +32,15 @@ IMAGES_TO_PROMOTE = [
     "sandboxd"
 ]
 
+# Helm charts that dev/tools/push-helm-chart pushes to staging, and
+# dev/tools/tag-promote-images promotes to registry.k8s.io.
+# Each entry maps the chart's registry path to its source directory.
+# The part after "charts/" must match `name` in the chart's Chart.yaml,
+# because `helm push` uses that name to build the registry path.
+CHARTS_TO_PROMOTE = {
+    "charts/agent-sandbox": "helm",
+    "charts/sandbox-router": "sandbox-router/helm",
+}
 
 # Version strings derived from git refs are interpolated unquoted into the
 # Dockerfile's `RUN go build -ldflags="...${GIT_VERSION}..."` instruction. A

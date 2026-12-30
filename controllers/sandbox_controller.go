@@ -1105,9 +1105,9 @@ func (r *SandboxReconciler) recordSandboxCreationMetrics(ctx context.Context, sa
 		launchType = asmetrics.LaunchTypeWarm
 	}
 
-	templateName := "__unknown__"
-	if tmpl, ok := sandbox.Annotations[sandboxv1beta1.SandboxTemplateRefAnnotation]; ok && tmpl != "" {
-		templateName = tmpl
+	templateName := asmetrics.SandboxTemplateLabel(sandbox)
+	if templateName == asmetrics.UnknownTemplateSentinel {
+		templateName = "__unknown__"
 	}
 
 	logger.V(1).Info("Sandbox reached Ready state", "sandbox", sandbox.Name, "launchType", launchType)
@@ -1151,11 +1151,7 @@ func (r *SandboxReconciler) recordLifecycleMetrics(ctx context.Context, oldStatu
 	logger := log.FromContext(ctx).WithName("lifecycle-metrics").WithValues("uid", string(sandbox.UID))
 
 	ownedBy := asmetrics.SandboxOwnedByLabel(sandbox)
-	templateName := asmetrics.UnknownTemplateSentinel
-	// On direct Sandboxes this annotation is user input, not a template name.
-	if ownedBy != asmetrics.OwnedByNone {
-		templateName = asmetrics.SandboxTemplateLabel(sandbox)
-	}
+	templateName := asmetrics.SandboxTemplateLabel(sandbox)
 
 	oldReady := meta.FindStatusCondition(oldStatus.Conditions, string(sandboxv1beta1.SandboxConditionReady))
 	newReady := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))

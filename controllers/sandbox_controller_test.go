@@ -8700,11 +8700,14 @@ func TestRecordSandboxCreationMetrics(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		launchType string
+		ownerKind  string
+		annotation string
 		template   string
 	}{
 		{name: "direct", launchType: "cold", template: "__unknown__"},
-		{name: "claim", launchType: "cold", template: "test-template"},
-		{name: "warm pool", launchType: "warm", template: "test-template"},
+		{name: "direct with a user-set annotation", launchType: "cold", annotation: "user-input", template: "__unknown__"},
+		{name: "claim", launchType: "cold", ownerKind: extensionsv1beta1.SandboxClaimKind, annotation: "test-template", template: "test-template"},
+		{name: "warm pool", launchType: "warm", ownerKind: extensionsv1beta1.SandboxWarmPoolKind, annotation: "test-template", template: "test-template"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			asmetrics.SandboxCreationLatency.Reset()
@@ -8717,8 +8720,14 @@ func TestRecordSandboxCreationMetrics(t *testing.T) {
 					Labels:            map[string]string{sandboxv1beta1.SandboxLaunchTypeLabel: tc.launchType},
 				},
 			}
-			if tc.template != "__unknown__" {
-				sandbox.Annotations = map[string]string{sandboxv1beta1.SandboxTemplateRefAnnotation: tc.template}
+			if tc.annotation != "" {
+				sandbox.Annotations = map[string]string{sandboxv1beta1.SandboxTemplateRefAnnotation: tc.annotation}
+			}
+			if tc.ownerKind != "" {
+				sandbox.OwnerReferences = []metav1.OwnerReference{{
+					APIVersion: extensionsv1beta1.GroupVersion.String(), Kind: tc.ownerKind,
+					Name: "owner", UID: "owner-uid", Controller: new(true),
+				}}
 			}
 			r := &SandboxReconciler{Client: newFakeClient(sandbox)}
 			watch := r.sandboxCreationMetricsPredicate()

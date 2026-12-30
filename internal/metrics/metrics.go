@@ -49,7 +49,8 @@ const (
 	OwnedByNone = "None"
 
 	// UnknownTemplateSentinel is the fallback sandbox_template label value on
-	// Sandbox-scoped metrics when no template annotation is present.
+	// Sandbox-scoped metrics when no template annotation is present or the
+	// Sandbox has no SandboxClaim or SandboxWarmPool owner.
 	UnknownTemplateSentinel = "unknown"
 
 	// ClientAnnotation is the annotation key for the client request time.
@@ -137,7 +138,8 @@ var (
 	// Labels:
 	// - namespace: the namespace of the sandbox
 	// - launch_type: "warm" | "cold" (defaults to cold when the launch-type label is absent)
-	// - sandbox_template: the SandboxTemplateRef, or "__unknown__" when the Sandbox carries no template annotation.
+	// - sandbox_template: the SandboxTemplateRef, or "__unknown__" when the Sandbox carries no template annotation
+	//   or has no SandboxClaim or SandboxWarmPool owner.
 	//
 	// Recorded once by the core Sandbox reconciler for newly observed Sandboxes
 	// outside its initial inventory. In-memory UID eligibility prevents readiness
@@ -278,7 +280,8 @@ var (
 	// - expired: "true" | "false"
 	// - operating_mode: "Running" | "Suspended", from spec.operatingMode.
 	// - launch_type: "warm" | "cold"
-	// - sandbox_template: sandboxTemplateRef, or "unknown" when the Sandbox carries no template annotation.
+	// - sandbox_template: sandboxTemplateRef, or "unknown" when the Sandbox carries no template annotation
+	//   or has no SandboxClaim or SandboxWarmPool owner.
 	//   Note this sentinel differs from the "__unknown__" the SandboxClaim metrics use, so the two
 	//   families do not join on sandbox_template for templateless Sandboxes.
 	// - owned_by: "SandboxClaim" | "SandboxWarmPool" | "None".
@@ -384,8 +387,12 @@ func NormalizeCreatedBy(createdBy string) string {
 }
 
 // SandboxTemplateLabel extracts the sandbox_template label value from a Sandbox's annotations,
-// defaulting to "unknown" when absent.
+// defaulting to "unknown" when absent or when no SandboxClaim or SandboxWarmPool owns the Sandbox.
 func SandboxTemplateLabel(sandbox *sandboxv1beta1.Sandbox) string {
+	// On direct Sandboxes this annotation is user input, not a template name.
+	if SandboxOwnedByLabel(sandbox) == OwnedByNone {
+		return UnknownTemplateSentinel
+	}
 	if template, ok := sandbox.Annotations[sandboxv1beta1.SandboxTemplateRefAnnotation]; ok && template != "" {
 		return template
 	}

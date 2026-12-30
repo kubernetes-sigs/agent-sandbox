@@ -687,18 +687,75 @@ func TestReconcileScopedToken_SkipsWhenShutdownPassesMidReconcile(t *testing.T) 
 		assert.True(t, k8serrors.IsNotFound(err))
 	})
 
-	t.Run("less than 1s remaining skips minting", func(t *testing.T) {
+	t.Run("less than 1s remaining deletes owned secret and skips minting", func(t *testing.T) {
 		sb := newTestSandboxForToken("box-subsec", "uid-subsec")
 		almost := metav1.NewTime(now.Add(500 * time.Millisecond))
 		sb.Spec.ShutdownTime = &almost
-		c := newFakeClient(sb)
+		ownedSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "box-subsec-router-token",
+				Namespace: "team-a",
+				UID:       "sec-uid-subsec",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: sandboxv1beta1.GroupVersion.String(),
+					Kind:       "Sandbox",
+					Name:       sb.Name,
+					UID:        sb.UID,
+					Controller: new(true),
+				}},
+			},
+		}
+		c := newFakeClient(sb, ownedSecret)
 		r := newTokenTestReconciler(c, issuer)
 
 		requeue, err := r.reconcileScopedToken(t.Context(), sb, NameHash(sb.Name))
 		require.NoError(t, err)
 		assert.Zero(t, requeue)
-		err = c.Get(t.Context(), types.NamespacedName{Name: "box-subsec-router-token", Namespace: "team-a"}, &corev1.Secret{})
+		err = c.Get(t.Context(), client.ObjectKeyFromObject(ownedSecret), &corev1.Secret{})
 		assert.True(t, k8serrors.IsNotFound(err))
+	})
+
+	t.Run("less than 1s remaining leaves unowned and foreign secrets untouched", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			ownerRefs []metav1.OwnerReference
+		}{
+			{name: "unowned"},
+			{
+				name: "foreign",
+				ownerRefs: []metav1.OwnerReference{{
+					APIVersion: "v1",
+					Kind:       "ConfigMap",
+					Name:       "other",
+					UID:        "other-uid",
+					Controller: new(true),
+				}},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sb := newTestSandboxForToken("box-subsec-"+tc.name, types.UID("uid-subsec-"+tc.name))
+				almost := metav1.NewTime(now.Add(500 * time.Millisecond))
+				sb.Spec.ShutdownTime = &almost
+				existing := &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:            ScopedTokenSecretName(sb.Name),
+						Namespace:       "team-a",
+						OwnerReferences: tc.ownerRefs,
+					},
+					Data: map[string][]byte{"keep": []byte("yes")},
+				}
+				c := newFakeClient(sb, existing)
+				r := newTokenTestReconciler(c, issuer)
+
+				requeue, err := r.reconcileScopedToken(t.Context(), sb, NameHash(sb.Name))
+				require.NoError(t, err)
+				assert.Zero(t, requeue)
+
+				got := &corev1.Secret{}
+				require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(existing), got))
+				assert.Equal(t, []byte("yes"), got.Data["keep"])
+			})
+		}
 	})
 }
 

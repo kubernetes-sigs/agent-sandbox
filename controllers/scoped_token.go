@@ -325,9 +325,11 @@ func (r *SandboxReconciler) reconcileScopedToken(ctx context.Context, sandbox *s
 		if now.Add(time.Second).After(sandbox.Spec.ShutdownTime.Time) {
 			// Less than one second remains before shutdownTime; any minted
 			// token would outlive shutdownTime because exp has 1s resolution.
+			// Remove any existing owned Secret immediately rather than waiting
+			// for checkSandboxExpiry's minimum requeue window.
 			logger.V(4).Info("Skipping scoped token issuance with less than 1s remaining before shutdownTime",
 				"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name)
-			return 0, nil
+			return 0, r.deleteOwnedScopedTokenSecret(ctx, sandbox)
 		}
 	}
 

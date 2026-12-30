@@ -662,6 +662,66 @@ func TestWarmPoolReconcilePreservesCachedObjects(t *testing.T) {
 		require.Contains(t, c.deletePreconditions, client.ObjectKeyFromObject(stale))
 		require.Contains(t, c.deletePreconditions, client.ObjectKeyFromObject(stuck))
 	})
+
+	t.Run("concurrent excess deletions preserve uncopied cache entries", func(t *testing.T) {
+		scheme := newTestScheme()
+		template := createTemplate(namespace)
+		warmPool := newWarmPool(1, extensionsv1beta1.OnReplenishSandboxWarmPoolUpdateStrategyType)
+
+		// Give the unready sandbox (index 4) an older CreationTimestamp than
+		// the oldest ready sandbox (index 0) while staying within the 5m
+		// readiness grace period, so sorting must prefer unready-before-ready
+		// rather than newest-first alone.
+		ages := []time.Duration{
+			3 * time.Minute,  // index 0: oldest ready -> kept
+			2 * time.Minute,  // index 1: ready -> deleted
+			1 * time.Minute,  // index 2: ready -> deleted
+			30 * time.Second, // index 3: newest ready -> deleted
+			4 * time.Minute,  // index 4: older than index 0, unready -> deleted
+		}
+		objs := []client.Object{warmPool, template}
+		sandboxes := make([]*sandboxv1beta1.Sandbox, 0, len(ages))
+		for i, age := range ages {
+			sb := createPoolSandbox(poolName, namespace, poolNameHash, template, fmt.Sprintf("-excess-%d", i))
+			sb.UID = types.UID(fmt.Sprintf("sb-excess-%d", i))
+			sb.ResourceVersion = fmt.Sprintf("%d", 10+i)
+			sb.Labels[sandboxv1beta1.SandboxLaunchTypeLabel] = sandboxv1beta1.SandboxLaunchTypeWarm
+			if i < 4 {
+				markReady(sb)
+			}
+			// Set CreationTimestamp after markReady, which overwrites it.
+			sb.CreationTimestamp = metav1.NewTime(now.Add(-age))
+			require.NoError(t, controllerutil.SetControllerReference(warmPool, sb, scheme))
+			sandboxes = append(sandboxes, sb)
+			objs = append(objs, sb)
+		}
+
+		c := newSharedCacheClient(t, scheme, objs...)
+		r := &SandboxWarmPoolReconciler{
+			Client:       c,
+			Scheme:       scheme,
+			MaxBatchSize: sandboxCreateDeleteMaxBatchSize,
+			now:          func() time.Time { return now },
+		}
+
+		_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: poolKey})
+		require.NoError(t, err)
+		c.assertUnchanged(t)
+		require.Positive(t, c.unsafeLists[sandboxListGVK])
+
+		// The oldest ready sandbox (index 0) must be kept; the unready sandbox
+		// (index 4) and the three newest ready sandboxes (indices 1-3) must be
+		// deleted with their original UID and ResourceVersion preconditions.
+		require.NotContains(t, c.deletePreconditions, client.ObjectKeyFromObject(sandboxes[0]))
+		for _, sb := range sandboxes[1:] {
+			precond, ok := c.deletePreconditions[client.ObjectKeyFromObject(sb)]
+			require.True(t, ok, "expected delete precondition for %s", sb.Name)
+			require.NotNil(t, precond.UID)
+			require.Equal(t, sb.UID, *precond.UID)
+			require.NotNil(t, precond.ResourceVersion)
+			require.Equal(t, sb.ResourceVersion, *precond.ResourceVersion)
+		}
+	})
 }
 
 func TestWatchMappersPreserveCachedObjects(t *testing.T) {

@@ -544,7 +544,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	activeSandboxes, inactiveReplicas, allErrors := r.filterActiveSandboxes(ctx, poolKey, warmPool, sandboxList.Items, template, currentPodTemplateHash, currentSandboxBlueprintHash, tmplErr)
 
 	now := r.clockNow()
-	var healthySandboxes []sandboxv1beta1.Sandbox
+	healthySandboxes := activeSandboxes[:0]
 	unschedulableReplicas := int32(0)
 	gatedReplicas := int32(0)
 	// nextGraceDeadline is the time remaining until the earliest readiness
@@ -552,8 +552,8 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 	var nextGraceDeadline time.Duration
 	graceWindow := r.readinessGracePeriod(warmPool)
 	for _, sb := range activeSandboxes {
-		if !isSandboxReady(&sb) && !sb.CreationTimestamp.IsZero() {
-			age := now.Sub(readinessGraceStart(&sb))
+		if !isSandboxReady(sb) && !sb.CreationTimestamp.IsZero() {
+			age := now.Sub(readinessGraceStart(sb))
 			if age <= graceWindow {
 				// Not Ready but still within the grace period. In a quiet
 				// cluster nothing else touches the Sandbox objects of a pool
@@ -576,7 +576,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 			// loop (#1215). Hold the sandbox and retry on a rate-limited
 			// requeue instead; the scheduler will place it when capacity
 			// frees up.
-			if isSandboxPodUnschedulable(&sb) {
+			if isSandboxPodUnschedulable(sb) {
 				unschedulableReplicas++
 				healthySandboxes = append(healthySandboxes, sb)
 				continue
@@ -584,7 +584,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 			// Likewise a gated Pod waits for the controller that owns its
 			// scheduling gates (e.g. Kueue admission) to remove them; a
 			// replacement would be gated again at the back of its queue.
-			if isSandboxPodSchedulingGated(&sb) {
+			if isSandboxPodSchedulingGated(sb) {
 				gatedReplicas++
 				healthySandboxes = append(healthySandboxes, sb)
 				continue
@@ -593,7 +593,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 				"sandbox", sb.Name,
 				"age", age.Round(time.Second))
 			r.exp().ExpectDeletion(poolKey, sb.UID)
-			if err := r.deletePoolSandbox(ctx, &sb); err != nil {
+			if err := r.deletePoolSandbox(ctx, sb); err != nil {
 				r.exp().DeletionObserved(poolKey, sb.UID)
 				if k8serrors.IsConflict(err) {
 					logger.V(4).Info("Skipping delete of sandbox changed since it was listed", "sandbox", sb.Name)
@@ -615,6 +615,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 		}
 		healthySandboxes = append(healthySandboxes, sb)
 	}
+	clear(activeSandboxes[len(healthySandboxes):])
 	activeSandboxes = healthySandboxes
 
 	desiredReplicas := int32(1)
@@ -641,8 +642,8 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 
 	// Calculate ready replicas by checking Sandbox Ready condition
 	readyReplicas := int32(0)
-	for i := range activeSandboxes {
-		if isSandboxReady(&activeSandboxes[i]) {
+	for _, sb := range activeSandboxes {
+		if isSandboxReady(sb) {
 			readyReplicas++
 		}
 	}
@@ -772,9 +773,9 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 
 			// Prioritize deleting unready sandboxes before ready ones,
 			// then newest first within each group.
-			slices.SortFunc(activeSandboxes, func(a, b sandboxv1beta1.Sandbox) int {
-				aReady := isSandboxReady(&a)
-				bReady := isSandboxReady(&b)
+			slices.SortFunc(activeSandboxes, func(a, b *sandboxv1beta1.Sandbox) int {
+				aReady := isSandboxReady(a)
+				bReady := isSandboxReady(b)
 				if aReady != bReady {
 					if aReady {
 						return 1 // a ready, b not ready -> b first (delete unready first)
@@ -787,7 +788,7 @@ func (r *SandboxWarmPoolReconciler) reconcilePool(ctx context.Context, warmPool 
 			toDeleteCount := min(sandboxesToDelete, int32(len(activeSandboxes)))
 			// Parallel sandbox deletion with adaptive slow-start batching (starts with 1 and doubles on success)
 			_, deleteErr := slowStartBatch(ctx, int(toDeleteCount), 1, func(idx int) error {
-				sb := &activeSandboxes[idx]
+				sb := activeSandboxes[idx]
 				r.exp().ExpectDeletion(poolKey, sb.UID)
 				err := r.deletePoolSandbox(ctx, sb)
 				if err == nil {
@@ -1058,9 +1059,13 @@ func setWarmLaunchTypeLabelIfNeeded(sb *sandboxv1beta1.Sandbox) {
 // could not be deleted, and orphans that could not be adopted. Non-active
 // members are excluded from status and delete paths, but the create path must
 // count them against spec.replicas (#1215).
-func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, poolKey types.NamespacedName, warmPool *extensionsv1beta1.SandboxWarmPool, sandboxes []sandboxv1beta1.Sandbox, template *extensionsv1beta1.SandboxTemplate, currentPodTemplateHash, currentSandboxBlueprintHash string, tmplErr error) ([]sandboxv1beta1.Sandbox, int32, error) {
+//
+// Returned pointers alias elements of sandboxes (and uncopied cache entries
+// when sandboxes came from UnsafeDisableDeepCopy); callers must DeepCopy an
+// entry before mutating it or passing it to Update or Patch.
+func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, poolKey types.NamespacedName, warmPool *extensionsv1beta1.SandboxWarmPool, sandboxes []sandboxv1beta1.Sandbox, template *extensionsv1beta1.SandboxTemplate, currentPodTemplateHash, currentSandboxBlueprintHash string, tmplErr error) ([]*sandboxv1beta1.Sandbox, int32, error) {
 	logger := log.FromContext(ctx)
-	var activeSandboxes []sandboxv1beta1.Sandbox
+	activeSandboxes := make([]*sandboxv1beta1.Sandbox, 0, len(sandboxes))
 	inactiveReplicas := int32(0)
 	var allErrors error
 
@@ -1087,8 +1092,9 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 		r.applyPoolPodMetadata(desiredPodMetadata, warmPool, sandboxcontrollers.NameHash(warmPool.Name), currentPodTemplateHash, currentSandboxBlueprintHash)
 	}
 
-	for _, sb := range sandboxes {
-		controllerRef := metav1.GetControllerOf(&sb)
+	for i := range sandboxes {
+		sb := &sandboxes[i]
+		controllerRef := metav1.GetControllerOfNoCopy(sb)
 		isOrphan := controllerRef == nil
 		isControlledByPool := controllerRef != nil && controllerRef.UID == warmPool.UID
 
@@ -1137,7 +1143,7 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 		}
 
 		if tmplErr == nil && (updateStrategy == extensionsv1beta1.RecreateSandboxWarmPoolUpdateStrategyType || isOrphan) {
-			if r.isSandboxStale(ctx, &sb, template, currentSandboxBlueprintHash, vettedHashes) {
+			if r.isSandboxStale(ctx, sb, template, currentSandboxBlueprintHash, vettedHashes) {
 				logger.Info("Deleting stale sandbox", "sandbox", sb.Name, "isOrphan", isOrphan)
 				// Only pool-owned sandboxes get deletion expectations: the
 				// watch handler can only map owned delete events back to the
@@ -1147,9 +1153,9 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 				var err error
 				if isControlledByPool {
 					r.exp().ExpectDeletion(poolKey, sb.UID)
-					err = r.deletePoolSandbox(ctx, &sb)
+					err = r.deletePoolSandbox(ctx, sb)
 				} else {
-					err = r.Delete(ctx, &sb)
+					err = r.Delete(ctx, sb)
 				}
 				if err != nil {
 					if isControlledByPool {
@@ -1180,14 +1186,14 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 			}
 		}
 
-		if isControlledByPool && needsWarmLaunchTypeLabel(&sb) {
+		if isControlledByPool && needsWarmLaunchTypeLabel(sb) {
 			updated := sb.DeepCopy()
 			setWarmLaunchTypeLabelIfNeeded(updated)
 			if err := r.Update(ctx, updated); err != nil {
 				logger.Error(err, "Failed to update sandbox launch type label", "sandbox", sb.Name)
 				allErrors = errors.Join(allErrors, err)
 			} else {
-				sb = *updated
+				sb = updated
 			}
 		}
 
@@ -1195,12 +1201,12 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 		// differs from the template at most in labels and annotations.
 		if desiredPodMetadata != nil && isControlledByPool &&
 			sb.Labels[sandboxv1beta1.SandboxTemplateHashLabel] != currentSandboxBlueprintHash {
-			updated, err := r.syncPoolPodMetadata(ctx, &sb, desiredPodMetadata)
+			updated, err := r.syncPoolPodMetadata(ctx, sb, desiredPodMetadata)
 			if err != nil {
 				logger.Error(err, "Failed to update pool sandbox pod metadata", "sandbox", sb.Name)
 				allErrors = errors.Join(allErrors, err)
 			} else {
-				sb = *updated
+				sb = updated
 			}
 		}
 
@@ -1215,7 +1221,7 @@ func (r *SandboxWarmPoolReconciler) filterActiveSandboxes(ctx context.Context, p
 				inactiveReplicas++
 				continue
 			}
-			sb = *adopted
+			sb = adopted
 		}
 
 		// A failed metadata update on a pool-owned Sandbox leaves it running
@@ -1471,7 +1477,7 @@ func (r *SandboxWarmPoolReconciler) isSandboxStale(
 	}
 
 	// Check if the sandbox is unowned (orphaned).
-	controllerRef := metav1.GetControllerOf(sandbox)
+	controllerRef := metav1.GetControllerOfNoCopy(sandbox)
 	isOrphan := controllerRef == nil
 	if isOrphan {
 		// Always perform full semantic comparison for orphans.
@@ -1586,7 +1592,7 @@ func sandboxTemplateRefNameIndexer(obj client.Object) []string {
 
 // warmPoolControllerKey resolves the SandboxWarmPool that controls obj, if any.
 func warmPoolControllerKey(obj client.Object) (types.NamespacedName, bool) {
-	controllerRef := metav1.GetControllerOf(obj)
+	controllerRef := metav1.GetControllerOfNoCopy(obj)
 	if controllerRef == nil {
 		return types.NamespacedName{}, false
 	}

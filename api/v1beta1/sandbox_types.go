@@ -429,8 +429,6 @@ type SandboxBlueprint struct {
 // volumeClaimTemplates is immutable after creation.
 // +kubebuilder:validation:XValidation:rule="has(self.volumeClaimTemplates) == has(oldSelf.volumeClaimTemplates) && (!has(self.volumeClaimTemplates) || self.volumeClaimTemplates == oldSelf.volumeClaimTemplates)",message="volumeClaimTemplates is immutable"
 type SandboxSpec struct {
-	// The following markers will use OpenAPI v3 schema to validate the value
-	// More info: https://book.kubebuilder.io/reference/markers/crd-validation.html
 
 	// SandboxBlueprint defines the workload configuration shared with SandboxTemplate.
 	// NOTE: Once a field is added here, it is promoted to both Sandbox and SandboxTemplate.

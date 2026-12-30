@@ -398,6 +398,87 @@ func TestParseScopedTokenVerificationKeys_AcceptsOverlapKeySet(t *testing.T) {
 	}
 }
 
+func TestParseScopedTokenSigningKey_AcceptsSeedAndFullPrivateKey(t *testing.T) {
+	publicKey, privateKey := newScopedTokenV2Key(t)
+
+	for name, rawKey := range map[string][]byte{
+		"32-byte seed":        privateKey.Seed(),
+		"64-byte private key": privateKey,
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := []byte(`{"kid":"2026-12","privateKey":"` + base64.RawURLEncoding.EncodeToString(rawKey) + `"}`)
+			kid, parsed, err := ParseScopedTokenSigningKey(data)
+			if err != nil {
+				t.Fatalf("parse signing key: %v", err)
+			}
+			if kid != "2026-12" {
+				t.Fatalf("kid = %q, want %q", kid, "2026-12")
+			}
+			if !privateKey.Equal(parsed) {
+				t.Fatal("parsed private key does not match original")
+			}
+
+			// Round-trip verify with the matching public key.
+			now := time.Date(2026, 12, 30, 12, 0, 0, 500_000_000, time.UTC)
+			token, expiresAt, err := MintScopedTokenV2SandboxAt(parsed, kid, "team-a", "box-a", "uid-1", now, 10*time.Minute)
+			if err != nil {
+				t.Fatalf("mint: %v", err)
+			}
+			wantExp := time.Date(2026, 12, 30, 12, 10, 0, 0, time.UTC)
+			if !expiresAt.Equal(wantExp) {
+				t.Fatalf("expiresAt = %v, want %v", expiresAt, wantExp)
+			}
+			authorizer, err := NewScopedTokenAuthorizer(ScopedTokenOptions{
+				VerificationKeys: map[string]ed25519.PublicKey{kid: publicKey},
+				Clock:            func() time.Time { return now },
+			})
+			if err != nil {
+				t.Fatalf("new authorizer: %v", err)
+			}
+			target := AuthorizationTarget{
+				Namespace:   "team-a",
+				SandboxName: "box-a",
+				SandboxUID:  "uid-1",
+				Port:        9090,
+				Method:      "POST",
+				Path:        "/process.v1.ProcessService/Execute",
+			}
+			req := reqWithBearer(token)
+			req.Method = target.Method
+			if err := authorizer.Authorize(context.Background(), req, target); err != nil {
+				t.Fatalf("expected minted token to authorize, got %v", err)
+			}
+		})
+	}
+}
+
+func TestParseScopedTokenSigningKey_RejectsInvalidInput(t *testing.T) {
+	_, privateKey := newScopedTokenV2Key(t)
+	corruptFull := append(ed25519.PrivateKey(nil), privateKey...)
+	corruptFull[len(corruptFull)-1] ^= 0xff
+
+	tests := []struct {
+		name string
+		data string
+	}{
+		{"invalid JSON", `{not json`},
+		{"unknown field", `{"kid":"k1","privateKey":"` + base64.RawURLEncoding.EncodeToString(privateKey.Seed()) + `","extra":true}`},
+		{"trailing data", `{"kid":"k1","privateKey":"` + base64.RawURLEncoding.EncodeToString(privateKey.Seed()) + `"} {}`},
+		{"empty kid", `{"kid":"","privateKey":"` + base64.RawURLEncoding.EncodeToString(privateKey.Seed()) + `"}`},
+		{"dot in kid", `{"kid":"2026.12","privateKey":"` + base64.RawURLEncoding.EncodeToString(privateKey.Seed()) + `"}`},
+		{"invalid base64", `{"kid":"k1","privateKey":"not!base64"}`},
+		{"wrong key length", `{"kid":"k1","privateKey":"` + base64.RawURLEncoding.EncodeToString([]byte("too-short")) + `"}`},
+		{"mismatched public half", `{"kid":"k1","privateKey":"` + base64.RawURLEncoding.EncodeToString(corruptFull) + `"}`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if _, _, err := ParseScopedTokenSigningKey([]byte(test.data)); err == nil {
+				t.Fatal("expected parse to fail")
+			}
+		})
+	}
+}
+
 func signScopedTokenV2Claims(t *testing.T, privateKey ed25519.PrivateKey, keyID string, claims scopedTokenV2Claims) string {
 	t.Helper()
 	payload, err := json.Marshal(claims)

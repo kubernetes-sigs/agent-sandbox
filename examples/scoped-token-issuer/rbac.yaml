@@ -1,0 +1,41 @@
+# Extra RBAC for --scoped-token-signing-key-file.
+#
+# Apply this file alongside the core controller manifests ONLY when enabling
+# controller-side scoped-token v2 issuance. The default controller does not
+# touch Secrets, and shipping Secret permissions in k8s/rbac.generated.yaml
+# would unnecessarily grant cluster-wide Secret access to deployments that do
+# not use the issuer.
+#
+# When running in namespaced mode (--namespace), replace this ClusterRole /
+# ClusterRoleBinding with namespace-scoped Role / RoleBinding objects in each
+# watched namespace.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: agent-sandbox-controller-scoped-token-issuer
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - update
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: agent-sandbox-controller-scoped-token-issuer
+subjects:
+- kind: ServiceAccount
+  name: agent-sandbox-controller
+  namespace: agent-sandbox-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: agent-sandbox-controller-scoped-token-issuer

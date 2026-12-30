@@ -1,0 +1,29 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: agent-sandbox-controller
+  namespace: agent-sandbox-system
+spec:
+  template:
+    spec:
+      containers:
+      - name: agent-sandbox-controller
+        args:
+        - --leader-elect=true
+        - --extensions
+        - --scoped-token-signing-key-file=/var/run/secrets/agent-sandbox/scoped-token/signing-key.json
+        volumeMounts:
+        - name: scoped-token-signing-key
+          mountPath: /var/run/secrets/agent-sandbox/scoped-token
+          readOnly: true
+      volumes:
+      # Use a new immutable Secret name for every key rotation after all
+      # sandbox-router replicas have rolled to accept the new public key.
+      # The Pod-template change triggers the restart that loads the new key
+      # and re-mints active Sandbox token Secrets with the new kid.
+      - name: scoped-token-signing-key
+        secret:
+          secretName: agent-sandbox-scoped-token-signing-key-v1
+          items:
+          - key: signing-key.json
+            path: signing-key.json

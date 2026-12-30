@@ -31,7 +31,8 @@ import threading
 import time
 from typing import Any, Callable, Literal, ParamSpec, TypeVar, cast
 
-from .constants import SANDBOX_NAME_HASH_LABEL
+from .constants import SANDBOX_NAME_HASH_LABEL, SANDBOX_TERMINAL_REASONS
+from .exceptions import SandboxClaimFailedError
 from .models import (
     SandboxClaimEnvVar,
     SandboxConnectionConfig,
@@ -289,6 +290,39 @@ def current_not_ready(obj: Mapping[str, Any]) -> Mapping[str, Any] | None:
             return None
         return cast(Mapping[str, Any], cond)
     return None
+
+
+def sandbox_condition_met(sandbox: Mapping[str, Any], condition: str, min_generation: int) -> bool:
+    """Return whether condition is True and observed at min_generation or later."""
+    return any(
+        cond.get("type") == condition and cond.get("status") == "True"
+        and (cond.get("observedGeneration") or 0) >= min_generation
+        for cond in (sandbox.get("status") or {}).get("conditions") or []
+    )
+
+
+def sandbox_terminal_reason(sandbox: Mapping[str, Any], awaited: str) -> str | None:
+    """Return the Ready=False reason that rules out the awaited state for the
+    Sandbox's current generation. States that are not in SANDBOX_TERMINAL_REASONS
+    have no such reason.
+    """
+    reason = (current_not_ready(sandbox) or {}).get("reason")
+    return reason if reason in SANDBOX_TERMINAL_REASONS.get(awaited, ()) else None
+
+
+def sandbox_terminal_failure(
+    earlier: Mapping[str, Any], latest: Mapping[str, Any], name: str, awaited: str,
+) -> SandboxClaimFailedError | None:
+    """Return the error for a Sandbox that reports the same terminal reason in two
+    reads at least SANDBOX_RECHECK_SECONDS apart.
+    """
+    reason = sandbox_terminal_reason(latest, awaited)
+    if reason is None or reason != sandbox_terminal_reason(earlier, awaited):
+        return None
+    message = (current_not_ready(latest) or {}).get("message", "")
+    return SandboxClaimFailedError(
+        f"Sandbox '{name}' failed with terminal reason {reason}: {message}"
+    )
 
 
 def construct_sandbox_claim_env_spec(env: Mapping[str, str] | None) -> list[SandboxClaimEnvVar]:

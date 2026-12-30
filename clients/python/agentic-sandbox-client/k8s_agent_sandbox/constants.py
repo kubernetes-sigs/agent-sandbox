@@ -58,3 +58,22 @@ TERMINAL_CLAIM_READY_REASONS = frozenset({
     "PodFailed",             # core SandboxReasonPodFailed, forwarded to the claim
     "PodSucceeded",          # core SandboxReasonPodSucceeded, forwarded to the claim
 })
+
+# Sandbox Ready=False reasons that end a wait early, keyed by what the wait needs.
+# A reason is listed only if the controller cannot reach that state in the same
+# generation (see Reconcile in controllers/sandbox_controller.go). It stops
+# updating Suspended once the Sandbox expires. InvalidConfiguration rules out
+# only Ready: the controller still deletes the Pod to suspend, and it can start a
+# Pod whose Service is invalid.
+SANDBOX_TERMINAL_REASONS = {
+    "Ready": TERMINAL_CLAIM_READY_REASONS,
+    "Suspended": frozenset({"SandboxExpired"}),
+    "PodReady": frozenset({"SandboxExpired", "PodFailed", "PodSucceeded"}),
+}
+
+# A Pod replaced in the same generation leaves the old Pod's reason on the
+# Sandbox until the controller reconciles, so waits act on a terminal reason only
+# if the Sandbox still reports it this many seconds later.
+SANDBOX_RECHECK_SECONDS = 2
+# Timeout of that later read. An int because kubernetes 34.x ignores a float.
+SANDBOX_RECHECK_REQUEST_TIMEOUT = 1

@@ -439,23 +439,60 @@ class TestAsyncK8sHelperWaitForSandboxReady(unittest.IsolatedAsyncioTestCase):
         self.helper._initialized = True
         self.helper.custom_objects_api = MagicMock()
 
-    @patch("k8s_agent_sandbox.async_k8s_helper.watch.Watch")
-    async def test_suspended_wait_fails_on_terminal_ready_reason(self, mock_watch_class):
-        async def events(*args, **kwargs):
-            for reason in ("SandboxSuspended", "InvalidConfiguration"):
-                yield {"type": "MODIFIED", "object": {
-                    "metadata": {"generation": 2},
-                    "status": {"conditions": [{
-                        "type": "Ready", "status": "False", "reason": reason, "observedGeneration": 2,
-                    }]},
-                }}
-            self.fail("Kept watching after InvalidConfiguration")
+    @staticmethod
+    def _sandbox(reason=None):
+        """A Sandbox that is Ready, or not ready for reason."""
+        ready = {"type": "Ready", "status": "False" if reason else "True", "observedGeneration": 2}
+        return {
+            "metadata": {"generation": 2},
+            "status": {"conditions": [{**ready, "reason": reason}], "podIPs": ["10.0.0.5"]},
+        }
 
-        mock_watch_class.return_value.stream = events
-        mock_watch_class.return_value.close = AsyncMock()
-        with self.assertRaisesRegex(SandboxClaimFailedError, "InvalidConfiguration"):
-            await self.helper.wait_for_sandbox_ready(
-                "test-sandbox", "default", timeout=5, condition="Suspended", min_generation=2,
+    async def _wait(self, sandboxes, second_read, timeout=5, **kwargs):
+        """Waits while the watch reports sandboxes. The later GET returns or raises
+        second_read. Returns the IP and the mocks for sleep and that GET."""
+        async def events(*args, **kwargs):
+            for sandbox in sandboxes:
+                yield {"type": "MODIFIED", "object": sandbox}
+            self.fail("Kept watching after the last event")
+
+        with patch("k8s_agent_sandbox.async_k8s_helper.watch.Watch") as mock_watch_class, \
+             patch("k8s_agent_sandbox.async_k8s_helper.asyncio.sleep", new=AsyncMock()) as sleep, \
+             patch.object(self.helper, "get_sandbox", new=AsyncMock(side_effect=[second_read])) as get_sandbox:
+            mock_watch_class.return_value.stream = events
+            mock_watch_class.return_value.close = AsyncMock()
+            ip = await self.helper.wait_for_sandbox_ready(
+                "test-sandbox", "default", timeout=timeout, min_generation=2, **kwargs,
+            )
+        return ip, sleep, get_sandbox
+
+    async def test_sandbox_wait_fails_once_a_second_read_finds_the_pod_failure(self):
+        failed = self._sandbox("PodFailed")
+        with self.assertRaisesRegex(SandboxClaimFailedError, "PodFailed"):
+            await self._wait([failed], failed)
+
+    async def test_sandbox_wait_continues_past_a_replaced_pod(self):
+        ready = self._sandbox()
+        for second_read in (
+            self._sandbox("DependenciesNotReady"), self._sandbox("PodSucceeded"),
+            ready, None, client.ApiException(status=503),
+        ):
+            with self.subTest(second_read=second_read):
+                ip, sleep, get_sandbox = await self._wait([self._sandbox("PodFailed"), ready], second_read)
+                self.assertEqual(ip, "10.0.0.5")
+                sleep.assert_awaited_once_with(2)
+                get_sandbox.assert_awaited_once_with("test-sandbox", "default", _request_timeout=1)
+
+    async def test_sandbox_wait_does_not_pause_past_its_deadline(self):
+        ip, sleep, _ = await self._wait([self._sandbox("PodFailed"), self._sandbox()], None, timeout=2)
+        self.assertEqual(ip, "10.0.0.5")
+        sleep.assert_not_awaited()
+
+    async def test_suspended_wait_fails_only_once_suspension_is_impossible(self):
+        expired = self._sandbox("SandboxExpired")
+        with self.assertRaisesRegex(SandboxClaimFailedError, "SandboxExpired"):
+            await self._wait(
+                [self._sandbox("InvalidConfiguration"), expired], expired, condition="Suspended",
             )
 
     async def test_suspended_wait_skips_stale_generation(self):

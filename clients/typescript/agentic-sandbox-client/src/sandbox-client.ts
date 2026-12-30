@@ -47,7 +47,7 @@ import {
   normalizeSandboxdOptions,
   raceWithTimeout,
   Sandbox,
-  sandboxTerminalFailure,
+  TerminalFailureCheck,
   watchSandboxOnce,
 } from "./sandbox.js";
 import type { Tracer } from "./trace-manager.js";
@@ -1790,6 +1790,7 @@ export class SandboxClient {
     sandboxName: string,
     namespace: string,
     remainingMs: number,
+    check: TerminalFailureCheck,
     resourceVersion?: string,
   ): Promise<WatchPassResult<ReadySandbox>> {
     return watchSandboxOnce<WatchPassResult<ReadySandbox>>({
@@ -1819,8 +1820,6 @@ export class SandboxClient {
             this.logPodNameSource(ready);
             return { type: "resolved", value: ready };
           }
-          const failure = sandboxTerminalFailure(obj, sandboxName);
-          if (failure) return { type: "error", error: failure };
         } else if (type === "DELETED") {
           return {
             type: "error",
@@ -1831,7 +1830,23 @@ export class SandboxClient {
         }
         return undefined;
       },
+      check,
+      read: () => this.readSandbox(sandboxName, namespace),
+      terminal: (failure) => ({ type: "error", error: failure }),
     });
+  }
+
+  private async readSandbox(
+    sandboxName: string,
+    namespace: string,
+  ): Promise<Record<string, unknown>> {
+    return (await this.customObjectsApi.getNamespacedCustomObject({
+      group: SANDBOX_API_GROUP,
+      version: SANDBOX_API_VERSION,
+      namespace,
+      plural: SANDBOX_PLURAL_NAME,
+      name: sandboxName,
+    })) as Record<string, unknown>;
   }
 
   /** False when an in-cluster mode has no address to dial for this handle. */
@@ -1905,20 +1920,14 @@ export class SandboxClient {
     let backoffMs = 100;
     const MAX_BACKOFF_MS = 5_000;
 
+    const check = new TerminalFailureCheck(sandboxName, "Ready");
     let resourceVersion: string | undefined;
     while (true) {
       // Re-list: check if sandbox is already Ready (initial GET or re-list after clean close).
       // Thrown after the try so the catch below does not swallow it.
       let failure: SandboxClaimFailedError | undefined;
       try {
-        const existing = await this.customObjectsApi.getNamespacedCustomObject({
-          group: SANDBOX_API_GROUP,
-          version: SANDBOX_API_VERSION,
-          namespace,
-          plural: SANDBOX_PLURAL_NAME,
-          name: sandboxName,
-        });
-        const obj = existing as Record<string, unknown>;
+        const obj = await this.readSandbox(sandboxName, namespace);
         const objMetadata = (obj?.metadata as Record<string, unknown>) ?? {};
         resourceVersion = objMetadata.resourceVersion as string | undefined;
         const ready = readReadySandbox(obj);
@@ -1929,7 +1938,7 @@ export class SandboxClient {
           this.logPodNameSource(ready);
           return ready;
         }
-        failure = sandboxTerminalFailure(obj, sandboxName);
+        failure = check.confirm(obj);
       } catch {
         // Sandbox may not exist yet or transient error — fall through to watch.
       }
@@ -1947,6 +1956,7 @@ export class SandboxClient {
         sandboxName,
         namespace,
         remaining,
+        check,
         resourceVersion,
       );
       if (result.type === "resolved") {

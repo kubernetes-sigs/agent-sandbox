@@ -29,7 +29,10 @@ from k8s_agent_sandbox.constants import (
     PODSNAPSHOT_NAME_ANNOTATION,
     PODSNAPSHOT_PLURAL,
     PODSNAPSHOTMANUALTRIGGER_PLURAL,
+    SANDBOX_RECHECK_REQUEST_TIMEOUT,
+    SANDBOX_RECHECK_SECONDS,
 )
+from k8s_agent_sandbox.utils import sandbox_terminal_failure, sandbox_terminal_reason
 
 logger = logging.getLogger(__name__)
 
@@ -364,43 +367,77 @@ def wait_for_pod_ready(
     namespace: str,
     get_pod_name_func: Callable[[int], str | None],
     timeout: int = 180,
+    sandbox_id: str | None = None,
 ) -> bool:
     """Waits until a newly created pod is ready.
 
     The lookup callback receives the remaining budget in seconds so a stalled
-    pod-name read cannot outlive the wait.
+    pod-name read cannot outlive the wait. Checks the pod one last time at the
+    deadline.
+
+    Given a ``sandbox_id``, raises SandboxClaimFailedError once two polls in a
+    row find that the Sandbox reports that its pod cannot become ready. Reads the
+    Sandbox only when the pod has finished or is missing.
     """
     logger.info(f"Waiting up to {timeout}s for pod to become ready...")
-    start_time = time.time()
-    while time.time() - start_time < timeout:
-        remaining = max(1, int(timeout - (time.time() - start_time)))
+    deadline = time.time() + timeout
+    failed_sandbox: dict[str, Any] = {}
+    recheck_at = 0.0
+    lost_polls = 0
+    last_poll = timeout <= 0
+    while not last_poll:
+        now = time.time()
+        last_poll = now >= deadline
         try:
-            pod_name = get_pod_name_func(remaining)
+            pod_name = get_pod_name_func(max(1, int(deadline - now)))
         except Exception as e:
             # A failed lookup is retried within the budget, not raised past
             # the lifecycle response handlers.
             logger.error(f"Error resolving pod name: {e}")
             pod_name = None
-        if time.time() - start_time >= timeout:
-            return False
+        lost = False
         if pod_name:
             try:
                 pod = k8s_helper.core_v1_api.read_namespaced_pod(
                     pod_name, namespace,
-                    _request_timeout=max(1, int(timeout - (time.time() - start_time))),
+                    _request_timeout=max(1, int(deadline - time.time())),
                 )
-                if pod.metadata and not pod.metadata.deletion_timestamp:
-                    if pod.status and pod.status.conditions:
-                        for condition in pod.status.conditions:
-                            if condition.type == "Ready" and condition.status == "True":
-                                return True
+                if pod.metadata and not pod.metadata.deletion_timestamp and pod.status:
+                    for condition in pod.status.conditions or []:
+                        if condition.type == "Ready" and condition.status == "True":
+                            return True
+                    lost = pod.status.phase in ("Failed", "Succeeded")
             except ApiException as e:
-                if e.status != 404:
+                lost = e.status == 404
+                if not lost:
                     logger.error(f"Error checking pod status: {e}")
             except urllib3.exceptions.HTTPError as e:
                 # Transport timeouts are retried while the budget remains.
                 logger.error(f"Transport error checking pod status: {e}")
-        time.sleep(2)
+        next_poll = time.time() + SANDBOX_RECHECK_SECONDS
+        lost_polls = lost_polls + 1 if lost else 0
+        if not lost:
+            failed_sandbox = {}
+        # A pod can stay lost for the whole wait, so read the Sandbox on the 1st,
+        # 2nd, 4th, 8th... such poll, and on each poll after a failure.
+        elif sandbox_id and not last_poll and recheck_at < deadline and (
+            failed_sandbox or lost_polls.bit_count() == 1
+        ):
+            # A slow earlier read can end after this poll was due.
+            time.sleep(max(0, recheck_at - time.time()))
+            try:
+                sandbox = k8s_helper.get_sandbox(
+                    sandbox_id, namespace, _request_timeout=SANDBOX_RECHECK_REQUEST_TIMEOUT
+                ) or {}
+            except Exception as e:
+                logger.error(f"Error checking sandbox status: {e}")
+            else:
+                failure = sandbox_terminal_failure(failed_sandbox, sandbox, sandbox_id, "PodReady")
+                if failure is not None:
+                    raise failure
+                failed_sandbox = sandbox if sandbox_terminal_reason(sandbox, "PodReady") else {}
+                recheck_at = time.time() + SANDBOX_RECHECK_SECONDS
+        time.sleep(max(0, min(next_poll, deadline) - time.time()))
     return False
 
 

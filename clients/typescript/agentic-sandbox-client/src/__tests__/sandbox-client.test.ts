@@ -3536,43 +3536,121 @@ describe("SandboxClient (registry)", () => {
       mockWatchFn.mockResolvedValue(new AbortController());
     };
 
-    // One Sandbox watch pass that delivers `events` as MODIFIED.
+    // One Sandbox watch pass that delivers `events` as MODIFIED, and later any
+    // event passed to `send`.
     const sandboxWatch = (...events: Array<Record<string, unknown>>) => {
       const ac = new AbortController();
+      let deliver: WatchCb = () => {};
       mockWatchFn.mockImplementationOnce(
         (_p: string, _q: unknown, cb: WatchCb) => {
+          deliver = cb;
           for (const obj of events) cb("MODIFIED", obj);
           return Promise.resolve(ac);
         },
       );
-      return ac;
+      return Object.assign(ac, {
+        send: (obj: Record<string, unknown>) => deliver("MODIFIED", obj),
+      });
     };
 
-    // A short budget, so a wait that misses the terminal reason ends in
-    // SandboxTimeoutError instead of running into vitest's test timeout.
-    const client = () => new SandboxClient({ sandboxReadyTimeout: 1 });
+    const client = () => new SandboxClient({ sandboxReadyTimeout: 10 });
+
+    // Tracks when a promise settles, for tests on fake timers.
+    const track = <T>(promise: Promise<T>) => {
+      const state = { settled: false, result: undefined as unknown };
+      promise
+        .catch((e) => e)
+        .then((result) => Object.assign(state, { settled: true, result }));
+      return state;
+    };
 
     beforeEach(() => {
+      vi.useFakeTimers();
       mockCreateNamespacedCustomObject.mockResolvedValueOnce({});
     });
 
-    it("createSandbox() rejects on PodFailed from the GET without watching", async () => {
-      mockSandboxGet(sb("PodFailed"));
-      const err = await client()
-        .createSandbox("tpl")
-        .catch((e) => e);
-      expect(err).toBeInstanceOf(SandboxClaimFailedError);
-      expect(err.message).toContain("PodFailed: PodFailed msg");
-      expect(mockWatchFn).not.toHaveBeenCalled();
+    afterEach(() => {
+      vi.useRealTimers();
     });
 
-    it("getSandboxByName() rejects on a PodSucceeded watch event and closes the watch", async () => {
-      mockSandboxGet(sb("DependenciesNotReady"));
-      const watch = sandboxWatch(sb("PodSucceeded"));
-      await expect(client().getSandboxByName("sb-run")).rejects.toBeInstanceOf(
-        SandboxClaimFailedError,
+    it("createSandbox() rejects once a second read still finds PodFailed", async () => {
+      mockSandboxGet(sb("PodFailed"));
+      const watch = sandboxWatch();
+      const create = track(client().createSandbox("tpl"));
+
+      await vi.advanceTimersByTimeAsync(1_900);
+      expect(create.settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(create.result).toBeInstanceOf(SandboxClaimFailedError);
+      expect((create.result as Error).message).toContain(
+        "PodFailed: PodFailed msg",
       );
       expect(watch.signal.aborted).toBe(true);
+    });
+
+    it("getSandboxByName() rejects on a PodSucceeded watch event that a read confirms", async () => {
+      mockSandboxGet(sb("DependenciesNotReady"));
+      const watch = sandboxWatch();
+      const get = track(client().getSandboxByName("sb-run"));
+      await vi.advanceTimersByTimeAsync(0);
+
+      mockSandboxGet(sb("PodSucceeded"));
+      watch.send(sb("PodSucceeded"));
+      // A repeated event does not count as the second read.
+      await vi.advanceTimersByTimeAsync(1_900);
+      watch.send(sb("PodSucceeded"));
+      expect(get.settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(get.result).toBeInstanceOf(SandboxClaimFailedError);
+      expect(watch.signal.aborted).toBe(true);
+    });
+
+    it.each([
+      ["createSandbox", (c: SandboxClient) => c.createSandbox("tpl")],
+      ["getSandbox", (c: SandboxClient) => c.getSandbox("claim-1")],
+      ["getSandboxByName", (c: SandboxClient) => c.getSandboxByName("sb-run")],
+    ])("%s() waits for a Pod that replaces a failed one, and keeps the claim", async (_name, start) => {
+      mockSandboxGet(sb("PodFailed"));
+      const watch = sandboxWatch();
+      const wait = track(start(client()));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(wait.settled).toBe(false);
+
+      mockSandboxGet(sb("DependenciesNotReady"));
+      watch.send(sb("DependenciesNotReady"));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(wait.settled).toBe(false);
+      watch.send(sb());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(wait.result).toMatchObject({ sandboxName: "sb-run" });
+      expect(mockDeleteNamespacedCustomObject).not.toHaveBeenCalled();
+    });
+
+    it("counts a failure of the replacement Pod from its own first sighting", async () => {
+      mockSandboxGet(sb("PodFailed"));
+      const watch = sandboxWatch();
+      const create = track(client().createSandbox("tpl"));
+      await vi.advanceTimersByTimeAsync(1_500);
+      watch.send(sb("DependenciesNotReady"));
+      watch.send(sb("PodFailed"));
+
+      await vi.advanceTimersByTimeAsync(1_900);
+      expect(create.settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(create.result).toBeInstanceOf(SandboxClaimFailedError);
+    });
+
+    it("keeps waiting when the second read fails, and tries it again later", async () => {
+      mockSandboxGet(sb("PodFailed"));
+      sandboxWatch();
+      const create = track(client().createSandbox("tpl"));
+      await vi.advanceTimersByTimeAsync(1_000);
+      mockGetNamespacedCustomObject.mockRejectedValueOnce(new Error("503"));
+
+      await vi.advanceTimersByTimeAsync(2_900);
+      expect(create.settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(create.result).toBeInstanceOf(SandboxClaimFailedError);
     });
 
     it("keeps waiting on DependenciesNotReady until Ready=True", async () => {

@@ -66,6 +66,11 @@ export const DEFAULT_LIFECYCLE_TIMEOUT_MS = 180_000;
 // a watch closes.
 export const LIFECYCLE_POLL_INTERVAL_MS = 500;
 
+// A Pod replaced in the same generation leaves the old Pod's reason on the
+// Sandbox until the controller reconciles, so waits act on a terminal reason
+// only if a read this much later still finds it.
+export const SANDBOX_RECHECK_INTERVAL_MS = 2_000;
+
 // A single WriteStdin RPC carries at most this many bytes; larger writes are
 // split into sequential chunks. sandboxd's gRPC server rejects messages over
 // grpc-go's 4 MiB default, so this stays well below it.
@@ -127,3 +132,15 @@ export const TERMINAL_CLAIM_READY_REASONS: ReadonlySet<string> = new Set([
   "PodFailed", // core SandboxReasonPodFailed, forwarded to the claim
   "PodSucceeded", // core SandboxReasonPodSucceeded, forwarded to the claim
 ]);
+
+// Sandbox Ready=False reasons that end a wait early, keyed by the condition the
+// wait needs. A reason is listed only if the controller cannot set that condition
+// in the same generation (see Reconcile in controllers/sandbox_controller.go). It
+// stops updating Suspended once the Sandbox expires, but still deletes the Pod
+// when it reports InvalidConfiguration.
+export const SANDBOX_TERMINAL_REASONS: Readonly<
+  Record<"Ready" | "Suspended", ReadonlySet<string>>
+> = {
+  Ready: TERMINAL_CLAIM_READY_REASONS,
+  Suspended: new Set(["SandboxExpired"]),
+};

@@ -462,26 +462,42 @@ describe("Sandbox suspend/resume", () => {
       mockPatch.mockResolvedValue(suspending);
     });
 
-    it("suspend() rejects a terminal watch event after a transient GET", async () => {
-      const waiting = (reason: string, message = "") =>
-        sandboxObj({
-          mode: "Suspended",
-          generation: 2,
-          conditions: [{ ...cond("Ready", 2, "False"), reason, message }],
-        });
+    const notReady = (reason: string) =>
+      sandboxObj({
+        mode: "Suspended",
+        generation: 2,
+        conditions: [{ ...cond("Ready", 2, "False"), reason, message: "msg" }],
+      });
+
+    it("suspend() completes while Ready reports InvalidConfiguration", async () => {
       mockGet
         .mockResolvedValueOnce(sandboxObj())
-        .mockResolvedValueOnce(waiting("SandboxSuspended"));
+        .mockResolvedValueOnce(notReady("InvalidConfiguration"));
+      const watch = openWatch();
+      const done = new Sandbox(createInit()).suspend();
+      const { event } = await watch.started;
+      event("MODIFIED", notReady("InvalidConfiguration"));
+      event("MODIFIED", suspended);
+
+      await done;
+    });
+
+    it("suspend() rejects once the Sandbox has expired", async () => {
+      vi.useFakeTimers();
+      mockGet
+        .mockResolvedValueOnce(sandboxObj())
+        .mockResolvedValueOnce(notReady("SandboxSuspended"))
+        .mockResolvedValueOnce(notReady("SandboxExpired"));
       const watch = openWatch();
       const done = new Sandbox(createInit()).suspend().catch((e) => e);
       const { event } = await watch.started;
-      event("MODIFIED", waiting("InvalidConfiguration", "invalid spec"));
-      event("MODIFIED", suspended);
+      event("MODIFIED", notReady("SandboxExpired"));
+      await vi.advanceTimersByTimeAsync(2_000);
 
       const err = await done;
       expect(err).toBeInstanceOf(SandboxClaimFailedError);
       expect(err.message).toBe(
-        "Sandbox 'test-sandbox' failed with terminal reason InvalidConfiguration: invalid spec",
+        "Sandbox 'test-sandbox' failed with terminal reason SandboxExpired: msg",
       );
     });
 
@@ -670,19 +686,40 @@ describe("Sandbox suspend/resume", () => {
       vi.useFakeTimers();
     });
 
-    it("rejects PodFailed on the resume GET without watching", async () => {
-      mockGet.mockResolvedValue(
-        sandboxObj({
-          mode: "Running",
-          conditions: [{ ...cond("Ready", 1, "False"), reason: "PodFailed" }],
-        }),
-      );
+    const podFailed = sandboxObj({
+      mode: "Running",
+      conditions: [{ ...cond("Ready", 1, "False"), reason: "PodFailed" }],
+    });
+
+    it("rejects PodFailed once a GET 2s later still finds it", async () => {
+      mockGet.mockResolvedValue(podFailed);
+      let settled = false;
       const done = new Sandbox(createInit())
-        .resume({ timeoutMs: 1000 })
-        .catch((e) => e);
-      await vi.advanceTimersByTimeAsync(1000);
+        .resume({ timeoutMs: 5000 })
+        .catch((e) => e)
+        .finally(() => {
+          settled = true;
+        });
+      await vi.advanceTimersByTimeAsync(1900);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(settled).toBe(true);
       expect(await done).toBeInstanceOf(SandboxClaimFailedError);
-      expect(mockWatch).not.toHaveBeenCalled();
+    });
+
+    it("waits for a Pod that replaces a failed one", async () => {
+      mockGet.mockResolvedValue(podFailed);
+      const watch = openWatch();
+      const done = new Sandbox(createInit()).resume();
+      const { event } = await watch.started;
+      await vi.advanceTimersByTimeAsync(1000);
+      mockGet.mockResolvedValue(sandboxObj({ mode: "Running" }));
+      await vi.advanceTimersByTimeAsync(3000);
+      event(
+        "MODIFIED",
+        sandboxObj({ mode: "Running", conditions: [cond("Ready", 1)] }),
+      );
+      await done;
     });
 
     it("patches operatingMode, waits for Ready at the new generation, and adopts the new pod IP", async () => {

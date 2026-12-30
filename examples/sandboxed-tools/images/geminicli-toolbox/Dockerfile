@@ -26,11 +26,7 @@
 FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS build
 ARG TARGETARCH
 WORKDIR /src
-# examples/sandboxed-tools is its own module that replaces the root module
-# with a local path, so both go.mod files must be present for go mod
-# download to resolve the graph.
 COPY go.mod go.sum ./
-COPY examples/sandboxed-tools/go.mod examples/sandboxed-tools/go.sum examples/sandboxed-tools/
 WORKDIR /src/examples/sandboxed-tools
 RUN go mod download
 COPY examples/sandboxed-tools /src/examples/sandboxed-tools

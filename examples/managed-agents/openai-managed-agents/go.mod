@@ -2,16 +2,15 @@ module sigs.k8s.io/agent-sandbox/examples/managed-agents/openai-managed-agents
 
 go 1.26.0
 
-// Own module so the OpenAI SDK stays out of the root module; builds against
-// the in-repo Go SDK via the replace.
-replace sigs.k8s.io/agent-sandbox => ../../..
+// Own module so the OpenAI SDK stays out of the root module. It requires a
+// released agent-sandbox, so root dependency bumps do not affect it.
 
 require (
 	github.com/go-logr/logr v1.4.4
 	github.com/openai/openai-go/v3 v3.105.0
 	k8s.io/apimachinery v0.37.2
 	k8s.io/client-go v0.37.2
-	sigs.k8s.io/agent-sandbox v0.0.0-00010101000000-000000000000
+	sigs.k8s.io/agent-sandbox v1.0.15
 )
 
 require (

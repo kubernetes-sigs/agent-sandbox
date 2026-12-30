@@ -102,8 +102,7 @@ const (
 // ErrorCode returns the JSON-RPC error code carried by err (looking through
 // wrapped errors), or 0 if err does not carry an *RPCError.
 func ErrorCode(err error) int {
-	var rpcErr *RPCError
-	if errors.As(err, &rpcErr) {
+	if rpcErr, ok := errors.AsType[*RPCError](err); ok {
 		return rpcErr.Code
 	}
 	return 0

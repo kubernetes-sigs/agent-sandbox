@@ -2634,7 +2634,7 @@ func TestReconcile(t *testing.T) {
 				},
 			}}, Lifecycle: sandboxv1beta1.Lifecycle{
 				ShutdownTime:   new(metav1.NewTime(time.Now().Add(-1 * time.Hour))),
-				ShutdownPolicy: ptr.To(sandboxv1beta1.ShutdownPolicyRetain),
+				ShutdownPolicy: new(sandboxv1beta1.ShutdownPolicyRetain),
 			},
 			},
 			wantStatus: sandboxv1beta1.SandboxStatus{
@@ -2692,7 +2692,7 @@ func TestReconcile(t *testing.T) {
 				},
 			}}, Lifecycle: sandboxv1beta1.Lifecycle{
 				ShutdownTime:   new(metav1.NewTime(time.Now().Add(-1 * time.Hour))),
-				ShutdownPolicy: ptr.To(sandboxv1beta1.ShutdownPolicyRetain),
+				ShutdownPolicy: new(sandboxv1beta1.ShutdownPolicyRetain),
 			},
 			},
 			wantStatus: sandboxv1beta1.SandboxStatus{
@@ -2747,7 +2747,7 @@ func TestReconcile(t *testing.T) {
 				},
 			}}, Lifecycle: sandboxv1beta1.Lifecycle{
 				ShutdownTime:   new(metav1.NewTime(time.Now().Add(-30 * time.Minute))),
-				ShutdownPolicy: ptr.To(sandboxv1beta1.ShutdownPolicyDelete),
+				ShutdownPolicy: new(sandboxv1beta1.ShutdownPolicyDelete),
 			},
 			},
 			wantDeletedObjs: []client.Object{
@@ -2791,7 +2791,7 @@ func TestReconcile(t *testing.T) {
 				},
 			}}, Lifecycle: sandboxv1beta1.Lifecycle{
 				ShutdownTime:   new(metav1.NewTime(time.Now().Add(-1 * time.Hour))),
-				ShutdownPolicy: ptr.To(sandboxv1beta1.ShutdownPolicyRetain),
+				ShutdownPolicy: new(sandboxv1beta1.ShutdownPolicyRetain),
 			},
 			},
 			wantStatus: sandboxv1beta1.SandboxStatus{
@@ -2845,7 +2845,7 @@ func TestReconcile(t *testing.T) {
 				},
 			}}, Lifecycle: sandboxv1beta1.Lifecycle{
 				ShutdownTime:   new(metav1.NewTime(time.Now().Add(-1 * time.Hour))),
-				ShutdownPolicy: ptr.To(sandboxv1beta1.ShutdownPolicyRetain),
+				ShutdownPolicy: new(sandboxv1beta1.ShutdownPolicyRetain),
 			},
 			},
 			wantStatus: sandboxv1beta1.SandboxStatus{
@@ -2881,7 +2881,7 @@ func TestReconcile(t *testing.T) {
 				},
 			}}, Lifecycle: sandboxv1beta1.Lifecycle{
 				ShutdownTime:   new(metav1.NewTime(time.Now().Add(-1 * time.Hour))),
-				ShutdownPolicy: ptr.To(sandboxv1beta1.ShutdownPolicyRetain),
+				ShutdownPolicy: new(sandboxv1beta1.ShutdownPolicyRetain),
 			},
 			},
 			wantStatus: sandboxv1beta1.SandboxStatus{
@@ -5948,7 +5948,7 @@ func TestReconcileClearsRecreateBackoffWhenInactive(t *testing.T) {
 				sandbox := newSandbox("expired-retained")
 				shutdownTime := metav1.NewTime(time.Now().Add(-time.Minute))
 				sandbox.Spec.ShutdownTime = &shutdownTime
-				sandbox.Spec.ShutdownPolicy = ptr.To(sandboxv1beta1.ShutdownPolicyRetain)
+				sandbox.Spec.ShutdownPolicy = new(sandboxv1beta1.ShutdownPolicyRetain)
 				return sandbox
 			}(),
 		},
@@ -8326,7 +8326,7 @@ func TestSandboxShutdownExpiryUsesTwoPassAndPreservesFinishedCondition(t *testin
 						},
 					}}, Lifecycle: sandboxv1beta1.Lifecycle{
 					ShutdownTime:   &shutdownTime,
-					ShutdownPolicy: ptr.To(sandboxv1beta1.ShutdownPolicyRetain),
+					ShutdownPolicy: new(sandboxv1beta1.ShutdownPolicyRetain),
 				},
 				},
 			}
@@ -8495,7 +8495,7 @@ func TestReconcileRetainedExpiredSandboxGainsPodScheduled(t *testing.T) {
 			},
 			Lifecycle: sandboxv1beta1.Lifecycle{
 				ShutdownTime:   &shutdownTime,
-				ShutdownPolicy: ptr.To(sandboxv1beta1.ShutdownPolicyRetain),
+				ShutdownPolicy: new(sandboxv1beta1.ShutdownPolicyRetain),
 			},
 		},
 		Status: sandboxv1beta1.SandboxStatus{Conditions: []metav1.Condition{{
@@ -9458,7 +9458,7 @@ func TestReconcileEvents_ReadyTransitions(t *testing.T) {
 				SandboxBlueprint: podTemplateSpec.SandboxBlueprint,
 				Lifecycle: sandboxv1beta1.Lifecycle{
 					ShutdownTime:   &shutdownTime,
-					ShutdownPolicy: ptr.To(sandboxv1beta1.ShutdownPolicyRetain),
+					ShutdownPolicy: new(sandboxv1beta1.ShutdownPolicyRetain),
 				},
 			},
 			wantEvent: "Normal SandboxExpired Sandbox has expired",
@@ -9469,7 +9469,7 @@ func TestReconcileEvents_ReadyTransitions(t *testing.T) {
 				SandboxBlueprint: podTemplateSpec.SandboxBlueprint,
 				Lifecycle: sandboxv1beta1.Lifecycle{
 					ShutdownTime:   &shutdownTime,
-					ShutdownPolicy: ptr.To(sandboxv1beta1.ShutdownPolicyDelete),
+					ShutdownPolicy: new(sandboxv1beta1.ShutdownPolicyDelete),
 				},
 			},
 			wantEvent: "",

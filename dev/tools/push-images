@@ -378,17 +378,18 @@ def discover_images(args, excluded_dirs):
             if service_name == "geminicli-toolbox":
                 context_dir = "."
 
-            # The sandboxed-tools ACP server builds from the repo root (its
-            # module replaces the root module), and takes a qualified name: "acp-server" alone says
-            # nothing about which example it belongs to, and the manifest
-            # and README refer to it as sandboxed-tools-acp-server.
+            # The sandboxed-tools ACP server builds from the repo root (it
+            # imports the root module's packages), and takes a qualified name:
+            # "acp-server" alone says nothing about which example it belongs
+            # to, and the manifest and README refer to it as
+            # sandboxed-tools-acp-server.
             acp_server_dir = os.path.join(".", "examples", "sandboxed-tools", "cmd", "acp-server")
             if root == acp_server_dir:
                 context_dir = "."
                 service_name = "sandboxed-tools-acp-server"
 
             # The Claude Managed Agents runner builds from the repo root (its
-            # module replaces the root module) and takes a qualified name:
+            # COPY paths are relative to it) and takes a qualified name:
             # "claude-managed-agents" alone says nothing about the binary, and
             # the manifests and README refer to it as cma-runner.
             cma_runner_dir = os.path.join(".", "examples", "managed-agents", "claude-managed-agents")
@@ -397,7 +398,7 @@ def discover_images(args, excluded_dirs):
                 service_name = "cma-runner"
 
             # The OpenAI Managed Agents runner builds from the repo root for
-            # the same replace-directive reason; its manifests and README
+            # the same reason; its manifests and README
             # refer to the image as oma-runner.
             oma_runner_dir = os.path.join(".", "examples", "managed-agents", "openai-managed-agents")
             if root == oma_runner_dir:

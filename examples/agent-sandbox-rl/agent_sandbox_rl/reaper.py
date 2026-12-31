@@ -34,8 +34,8 @@ pods created before that key existed carry no run id at all. So besides the labe
 passes, the sweep reaches Sandboxes and pods the way the controller links them:
 each pool's ``status.selector`` (``agents.x-k8s.io/warm-pool-sandbox=<hash>``)
 selects that pool's Sandboxes and pods, and each claim's ``status.sandbox.name``
-names its Sandbox, whose ``status.labelSelector``
-(``agents.x-k8s.io/sandbox-name-hash=<hash>``) selects its pod. Those selectors
+names its Sandbox. The Sandbox's ``status.selector`` selects its pod using the
+name hash and, on current controllers, the Sandbox UID. Those selectors
 are collected **before** the claims and pools are deleted, then applied after, so
 a cascade that stalls (a finalizer, a slow controller) still ends with the pods
 gone.
@@ -178,7 +178,7 @@ def _reap_with_cluster(cluster: Cluster, run_id: str | None, *,
 
 
 def _sandbox_selector_index(cluster: Cluster) -> dict[str, str | None]:
-  """Sandbox name -> ``status.labelSelector`` for every Sandbox in the namespace:
+  """Sandbox name -> ``status.selector`` for every Sandbox in the namespace:
   one LIST, shared by the helpers below, so a sweep over many runs does not list
   tens of thousands of Sandboxes once per run."""
   out: dict[str, str | None] = {}
@@ -187,7 +187,7 @@ def _sandbox_selector_index(cluster: Cluster) -> dict[str, str | None]:
       group=constants.SANDBOX_GROUP, version=constants.SANDBOX_VERSION):
     name = (sb.get("metadata") or {}).get("name")
     if name:
-      out[name] = (sb.get("status") or {}).get("labelSelector")
+      out[name] = (sb.get("status") or {}).get("selector")
   return out
 
 
@@ -198,7 +198,7 @@ def _sandbox_links(cluster: Cluster, selector: str, *,
   """Pod label selectors and Sandbox names that belong to the objects matching
   ``selector``: every pool's ``status.selector`` (its Sandboxes and pods carry
   that label), every claim's ``status.sandbox.name``, and for those claimed
-  Sandboxes their ``status.labelSelector`` (their pod carries it). Best-effort:
+  Sandboxes their ``status.selector`` (their pod carries it). Best-effort:
   a list that fails contributes nothing and the label-based sweep still runs."""
   r = cluster.resources
   pod_selectors: set[str] = set()
@@ -259,7 +259,7 @@ def _in_use_elsewhere(cluster: Cluster, protect_claims_of, *,
   """What the claims for which ``protect_claims_of(claim_run_id)`` is true still
   use: the pools they point at, those pools' templates, and the pod label
   selectors of their pods (each such pool's ``status.selector`` and each such
-  claim's Sandbox ``status.labelSelector``). Any claim in the namespace counts,
+  claim's Sandbox ``status.selector``). Any claim in the namespace counts,
   managed or not. When one of these lists fails the protection cannot be
   established, so this raises `FleetError` and the caller deletes nothing: an
   unknown claim set must not read as an empty one."""

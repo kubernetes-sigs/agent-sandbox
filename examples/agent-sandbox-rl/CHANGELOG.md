@@ -202,7 +202,7 @@ All notable changes to `agent-sandbox-rl`. Format loosely follows
   ([#1807](https://github.com/kubernetes-sigs/agent-sandbox/issues/1807)) carry no
   run id at all, so the label-based sweeps alone left them to the owner cascade.
   The sweep now records, before deleting anything, each pool's `status.selector`
-  and each claim's `status.sandbox.name` (and that Sandbox's `status.labelSelector`),
+  and each claim's `status.sandbox.name` (and that Sandbox's `status.selector`),
   deletes those Sandboxes by name and force-deletes pods by every selector, so a
   stalled owner cascade still ends with the pods gone.
 

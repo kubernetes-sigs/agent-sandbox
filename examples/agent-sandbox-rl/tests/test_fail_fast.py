@@ -504,12 +504,12 @@ def _linked_cluster():
                          "status": {"sandbox": {"name": "sb-1"}}},
                         {"metadata": {"name": "claim-2"}, "status": {}}],
       "sandboxes": [{"metadata": {"name": "sb-1"},
-                     "status": {"labelSelector": "agents.x-k8s.io/sandbox-name-hash=1111"}},
+                     "status": {"selector": "agents.x-k8s.io/sandbox-name-hash=1111"}},
                     {"metadata": {"name": "sb-pool-a",
                                   "labels": {"agents.x-k8s.io/warm-pool-sandbox": "aaaa"}},
-                     "status": {"labelSelector": "agents.x-k8s.io/sandbox-name-hash=2222"}},
+                     "status": {"selector": "agents.x-k8s.io/sandbox-name-hash=2222"}},
                     {"metadata": {"name": "other"},
-                     "status": {"labelSelector": "agents.x-k8s.io/sandbox-name-hash=9999"}}],
+                     "status": {"selector": "agents.x-k8s.io/sandbox-name-hash=9999"}}],
   }
 
   def _list(plural, sel=None, **kw):
@@ -718,6 +718,8 @@ def test_reap_rejects_an_empty_run_id(monkeypatch):
 
 
 def test_run_scoped_reap_keeps_pools_another_runs_claims_use():
+  claimed_selector = ("agents.x-k8s.io/sandbox-name-hash=7777,"
+                      "agents.x-k8s.io/sandbox-uid=claimed-uid")
   c = _linked_cluster()
   base = c.resources._list_objects.side_effect
   def _list(plural, sel=None, **kw):
@@ -733,13 +735,13 @@ def test_run_scoped_reap_keeps_pools_another_runs_claims_use():
     if plural == "sandboxes" and sel is None:
       return base(plural, sel, **kw) + [
           {"metadata": {"name": "sb-theirs"},
-           "status": {"labelSelector": "agents.x-k8s.io/sandbox-name-hash=7777"}}]
+           "status": {"selector": claimed_selector}}]
     return base(plural, sel, **kw)
   c.resources._list_objects.side_effect = _list
   pods_by_selector = {
       f"{constants.POD_RUN_ID_LABEL}=r": ["p-pool-a", "p-theirs", "p-own"],
       "agents.x-k8s.io/warm-pool-sandbox=aaaa": ["p-pool-a"],
-      "agents.x-k8s.io/sandbox-name-hash=7777": ["p-theirs"],
+      claimed_selector: ["p-theirs"],
   }
   c.core_api.list_namespaced_pod.side_effect = lambda ns, label_selector: types.SimpleNamespace(
       items=[types.SimpleNamespace(metadata=types.SimpleNamespace(name=n))

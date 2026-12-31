@@ -685,6 +685,67 @@ func TestReconcilePool_RoutingConflictDoesNotEvictReadyMember(t *testing.T) {
 	}
 }
 
+// TestReconcilePool_HoldsSandboxOverPVCQuota runs the Sandbox controller and the
+// warm pool controller together. A pool member whose PVC exceeds a quota must be
+// held, because its replacement would exceed the same quota. The Sandbox has no
+// Pod, so the pool learns this only from the reason in the Sandbox status.
+func TestReconcilePool_HoldsSandboxOverPVCQuota(t *testing.T) {
+	const poolName, namespace = "test-pool", "default"
+	template := createTemplate(namespace)
+	template.Spec.VolumeClaimTemplates = []sandboxv1beta1.PersistentVolumeClaimTemplate{{
+		EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "data"},
+	}}
+	pool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: poolName, Namespace: namespace, UID: "warmpool-uid"},
+		Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+			Replicas:    new(int32(1)),
+			TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: template.Name},
+		},
+	}
+	sb := createPoolSandbox(poolName, namespace, sandboxcontrollers.NameHash(poolName), template, "-over-quota")
+	sb.UID = "sandbox-uid"
+	sb.Spec.VolumeClaimTemplates = template.Spec.VolumeClaimTemplates
+	sb.CreationTimestamp = metav1.Time{Time: time.Now().Add(-10 * time.Minute)}
+	sb.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: extensionsv1beta1.GroupVersion.String(), Kind: "SandboxWarmPool",
+		Name: poolName, UID: pool.UID, Controller: new(true),
+	}}
+
+	scheme := newTestScheme()
+	cl := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&sandboxv1beta1.Sandbox{}, &extensionsv1beta1.SandboxWarmPool{}).
+		WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
+		WithIndex(&corev1.Pod{}, ".metadata.labels["+sandboxv1beta1.SandboxNameHashLabel+"]", func(obj client.Object) []string {
+			return []string{obj.GetLabels()[sandboxv1beta1.SandboxNameHashLabel]}
+		}).
+		WithObjects(template, pool, sb).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+					return k8serrors.NewForbidden(corev1.Resource("persistentvolumeclaims"), obj.GetName(), errors.New("exceeded quota: disks"))
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).Build()
+	core := sandboxcontrollers.SandboxReconciler{
+		Client: cl, Scheme: scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local",
+	}
+	recorder := events.NewFakeRecorder(20)
+	warm := SandboxWarmPoolReconciler{Client: cl, Scheme: scheme, MaxBatchSize: 1, Recorder: recorder}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+
+	_, err := core.Reconcile(t.Context(), req)
+	require.ErrorContains(t, err, "exceeded quota")
+
+	err = cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{})
+	require.True(t, k8serrors.IsNotFound(err), "the Sandbox must have no Pod, got: %v", err)
+
+	_, err = warm.reconcilePool(t.Context(), pool)
+	require.NoError(t, err)
+	require.NoError(t, cl.Get(t.Context(), req.NamespacedName, &sandboxv1beta1.Sandbox{}), "the pool must hold a Sandbox over quota")
+	require.Contains(t, <-recorder.Events, reasonWarmPoolNotProgressing)
+}
+
 // TestReconcilePool_UnschedulableStuckGC: a non-Ready sandbox past the
 // readiness grace period whose backing pod is unschedulable must be HELD, not
 // deleted — deleting it would just create an equally unschedulable
@@ -966,7 +1027,7 @@ func TestReconcilePool_UnschedulableStuckGC(t *testing.T) {
 
 // TestSandboxPodHoldPredicates pins the decision table of the mirrored-condition
 // reads directly, independent of reconcilePool. PodScheduled=False with reason
-// Unschedulable or SchedulingGated is a hold signal, and each reason belongs to
+// Unschedulable, PVCCreateFailed or SchedulingGated is a hold signal, and each reason belongs to
 // exactly one predicate so a held member is counted once. False with reason
 // PodAbsent and an Unknown status are the shapes the mirror uses for "Pod absent"
 // and "Pod state unknown", so both fall through to the stuck-sandbox path, as do
@@ -1017,6 +1078,11 @@ func TestSandboxPodHoldPredicates(t *testing.T) {
 		{
 			name:              "False/Unschedulable (waiting on capacity)",
 			conditions:        cond(metav1.ConditionFalse, corev1.PodReasonUnschedulable),
+			wantUnschedulable: true,
+		},
+		{
+			name:              "False/PVCCreateFailed (no Pod until its PVC can be created)",
+			conditions:        cond(metav1.ConditionFalse, sandboxv1beta1.SandboxReasonPVCCreateFailed),
 			wantUnschedulable: true,
 		},
 		{

@@ -15,6 +15,7 @@
 package controllers
 
 import (
+	"errors"
 	"slices"
 
 	corev1 "k8s.io/api/core/v1"
@@ -43,4 +44,32 @@ func isNamespaceTerminatingError(err error) bool {
 	}
 
 	return false
+}
+
+// pvcCreateError reports that a new PVC could not be created, for example
+// because of a quota.
+type pvcCreateError struct {
+	err error
+}
+
+func (e *pvcCreateError) Error() string { return e.err.Error() }
+func (e *pvcCreateError) Unwrap() error { return e.err }
+
+// pvcGoingAwayError reports that the Sandbox refused a PVC that will soon be
+// gone, so the controller can create a new one shortly.
+type pvcGoingAwayError struct {
+	err error
+}
+
+func (e *pvcGoingAwayError) Error() string { return e.err.Error() }
+func (e *pvcGoingAwayError) Unwrap() error { return e.err }
+
+// isOnlyPVCGoingAwayError reports whether err contains nothing but
+// pvcGoingAwayErrors.
+func isOnlyPVCGoingAwayError(err error) bool {
+	if joined, ok := err.(joinedError); ok {
+		return !slices.ContainsFunc(joined.Unwrap(), func(e error) bool { return !isOnlyPVCGoingAwayError(e) })
+	}
+	_, ok := errors.AsType[*pvcGoingAwayError](err)
+	return ok
 }

@@ -63,7 +63,7 @@ Reports whether the backing Pod reached a terminal phase. It is absent until a P
 
 ### PodScheduled
 
-Mirrors the backing Pod's `PodScheduled` condition, so you can see why a Sandbox is not scheduled without reading the Pod. It is never removed: while the Sandbox has no Pod of its own, it is `False` with reason `PodAbsent`.
+Mirrors the backing Pod's `PodScheduled` condition, so you can see why a Sandbox is not scheduled without reading the Pod. It is never removed: while the Sandbox has no Pod of its own, it is `False` with reason `PodAbsent` or `PVCCreateFailed`.
 
 The status, reason and message are copied from the Pod unless an unscheduled Pod is terminating, so reasons set by the scheduler (such as `Unschedulable` or `SchedulingGated`) pass through unchanged. The controller adds reasons of its own:
 
@@ -73,4 +73,5 @@ The status, reason and message are copied from the Pod unless an unscheduled Pod
 | `False` | `PodTerminating` | An unscheduled Pod is terminating (`deletionTimestamp` is set). Scheduled Pods keep `True`. |
 | `False` or `Unknown` | `PodSchedulingUnknown` | The Pod has not reported a `PodScheduled` condition yet, the Pod condition is not `True` and has no reason, or the Pod state could not be read. |
 | `False` | `PodAbsent` | The Sandbox has no Pod, for example before the Pod is created, while a failed Pod is replaced, or while the Sandbox is suspended. While the Sandbox is suspended, a Pod with its name that it does not own counts as absent. |
+| `False` | `PVCCreateFailed` | The Sandbox has no Pod because one of its PVCs could not be created, for example because of a quota. `Ready` has the error. The controller creates the Pod once all PVCs exist. A SandboxWarmPool holds such a Sandbox instead of replacing it. |
 | `False` | `SandboxExpired` | `spec.shutdownTime` was reached. The controller deletes the Pod and stops updating this condition. |

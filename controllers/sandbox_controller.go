@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -526,6 +527,16 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{RequeueAfter: namespaceTerminatingRequeue}, nil
 	}
 
+	// The controller does not watch PVCs, so nothing wakes this Sandbox when the
+	// PVC in its way is gone. The error backoff can be over a minute by then,
+	// because every event of the old Pod adds a failed attempt.
+	if isOnlyPVCGoingAwayError(err) {
+		if result.RequeueAfter == 0 || pvcGoingAwayRequeue < result.RequeueAfter {
+			result.RequeueAfter = pvcGoingAwayRequeue
+		}
+		return result, nil
+	}
+
 	// return errors seen
 	return result, err
 }
@@ -533,6 +544,15 @@ func (r *SandboxReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 // namespaceTerminatingRequeue is how long to wait before re-checking a
 // Sandbox whose namespace is terminating; normally it is gone by then.
 const namespaceTerminatingRequeue = 30 * time.Second
+
+// pvcGoingAwayRequeue is how long to wait before checking again whether a PVC
+// that is being deleted is gone.
+const pvcGoingAwayRequeue = 2 * time.Second
+
+// pvcInvalidRequeue is how long to wait before trying again after the API server
+// rejected a new PVC as Invalid. Only somebody else can repair that, for example
+// by creating the PVC or changing an admission policy.
+const pvcInvalidRequeue = 30 * time.Second
 
 type childResourceConflictError struct {
 	err error
@@ -569,9 +589,10 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	}
 
 	// Reconcile PVCs from volumeClaimTemplates
-	recordChildErr(r.reconcilePVCs(ctx, sandbox, nameHash))
+	pvcErr := r.reconcilePVCs(ctx, sandbox, nameHash)
+	recordChildErr(pvcErr)
 
-	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, wd)
+	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, pvcErr == nil, wd)
 	if isMultipleSandboxPodsError(podErr) {
 		conditionErrors = errors.Join(conditionErrors, podErr)
 		r.recordMultiplePodsEvent(sandbox, podErr)
@@ -612,6 +633,15 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		meta.SetStatusCondition(&sandbox.Status.Conditions, condition)
 	}
 
+	// An Invalid error is not in allErrors, so it causes no retry, and the
+	// controller does not watch PVCs. Without a Pod, nothing else would notice
+	// that the PVC can be created or exists now.
+	scheduled := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodScheduled))
+	if allErrors == nil && scheduled != nil && scheduled.Reason == sandboxv1beta1.SandboxReasonPVCCreateFailed &&
+		(recreateRequeue == 0 || pvcInvalidRequeue < recreateRequeue) {
+		recreateRequeue = pvcInvalidRequeue
+	}
+
 	return recreateRequeue, allErrors
 }
 
@@ -635,7 +665,7 @@ func (r *SandboxReconciler) computeConditions(sandbox *sandboxv1beta1.Sandbox, e
 		conditions = append(conditions, *finished)
 	}
 
-	conditions = append(conditions, r.computePodScheduledCondition(sandbox, pod, podErr))
+	conditions = append(conditions, r.computePodScheduledCondition(sandbox, err, pod, podErr))
 
 	conditions = append(conditions, r.computeReadyCondition(sandbox, err, svc, pod))
 
@@ -655,7 +685,10 @@ func (r *SandboxReconciler) computeConditions(sandbox *sandboxv1beta1.Sandbox, e
 // When the Pod is confirmed absent, the condition reports False with reason
 // PodAbsent. A Pod this Sandbox does not own counts as absent, so a foreign Pod
 // holding the name cannot leak its scheduling state into this Sandbox's status.
-func (r *SandboxReconciler) computePodScheduledCondition(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod, podErr error) metav1.Condition {
+// If the Pod is absent because err contains a failed PVC creation, the reason is
+// PVCCreateFailed instead, which tells a SandboxWarmPool that a replacement would
+// fail the same way.
+func (r *SandboxReconciler) computePodScheduledCondition(sandbox *sandboxv1beta1.Sandbox, err error, pod *corev1.Pod, podErr error) metav1.Condition {
 	condition := metav1.Condition{
 		Type:               string(sandboxv1beta1.SandboxConditionPodScheduled),
 		ObservedGeneration: sandbox.Generation,
@@ -675,6 +708,11 @@ func (r *SandboxReconciler) computePodScheduledCondition(sandbox *sandboxv1beta1
 		condition.Status = metav1.ConditionFalse
 		condition.Reason = sandboxv1beta1.SandboxReasonPodAbsent
 		condition.Message = "Sandbox has no backing Pod"
+		suspended := sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended
+		if _, ok := errors.AsType[*pvcCreateError](err); ok && pod == nil && !suspended {
+			condition.Reason = sandboxv1beta1.SandboxReasonPVCCreateFailed
+			condition.Message = "Pod is not created until its PVCs can be created"
+		}
 		return condition
 	}
 
@@ -1841,7 +1879,9 @@ func (r *SandboxReconciler) recordRecreateBackoffEvent(sandbox *sandboxv1beta1.S
 		"Backing Pod %q failed; delaying replacement creation by %s", pod.Name, delay)
 }
 
-func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, wd *writeDeferral) (*corev1.Pod, time.Duration, error) {
+// reconcilePod reconciles the Sandbox's Pod. It creates a missing Pod only if
+// pvcsReconciled is true. An existing Pod is reconciled either way.
+func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, pvcsReconciled bool, wd *writeDeferral) (*corev1.Pod, time.Duration, error) {
 	logger := log.FromContext(ctx)
 
 	// Start a child span of ReconcileSandbox
@@ -2125,6 +2165,16 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 		return reconcileExistingPod(pod)
 	}
 
+	// The Pod mounts its PVCs by name, so after any PVC error it could mount one
+	// that belongs to another Sandbox. Even a PVC that could not be created may
+	// exist by the time the Pod starts. The caller already reports the PVC error,
+	// so return no second error here.
+	if !pvcsReconciled {
+		logger.V(4).Info("Not creating Pod: PVCs are not reconciled",
+			"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name)
+		return nil, 0, nil
+	}
+
 	// Deployment-style recreate backoff: Owns(Pod) watches are not workqueue
 	// rate-limited, so gate Create after a Failed recreate delete.
 	if sandboxRecreatesFailedPods(sandbox) {
@@ -2389,6 +2439,20 @@ func (r *SandboxReconciler) updatePodMetadata(ctx context.Context, pod *corev1.P
 	return updated
 }
 
+// refusedPVCError returns the error for a PVC that the Sandbox may not use. It
+// is a pvcGoingAwayError if the PVC will soon be gone: it is being deleted, or
+// its owner is an earlier Sandbox with the same name, so that the garbage
+// collector deletes it.
+func refusedPVCError(pvc *corev1.PersistentVolumeClaim, sandbox *sandboxv1beta1.Sandbox, err error) error {
+	owner := metav1.GetControllerOf(pvc)
+	ownerDeleted := owner != nil && owner.UID != sandbox.UID && owner.Name == sandbox.Name &&
+		schema.FromAPIVersionAndKind(owner.APIVersion, owner.Kind).GroupKind() == sandboxv1beta1.GroupVersion.WithKind(sandboxv1beta1.SandboxKind).GroupKind()
+	if ownerDeleted || !pvc.DeletionTimestamp.IsZero() {
+		return &pvcGoingAwayError{err: err}
+	}
+	return err
+}
+
 func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) error {
 	logger := log.FromContext(ctx)
 
@@ -2409,8 +2473,8 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 				logger.V(4).Info("Refusing to use PVC: PVC is owned by a different controller",
 					"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name,
 					"Owner.Kind", controllerRef.Kind, "Owner.Name", controllerRef.Name, "Owner.UID", controllerRef.UID)
-				return fmt.Errorf("PVC %q is owned by %s/%s (UID: %s), not by sandbox %q",
-					pvcName, controllerRef.Kind, controllerRef.Name, controllerRef.UID, sandbox.Name)
+				return refusedPVCError(pvc, sandbox, fmt.Errorf("PVC %q is owned by %s/%s (UID: %s), not by sandbox %q",
+					pvcName, controllerRef.Kind, controllerRef.Name, controllerRef.UID, sandbox.Name))
 
 			case resourceUnowned:
 				isAdoptablePool := pvc.Labels != nil && pvc.Labels[sandboxv1beta1.SandboxAdoptableLabel] == "true"
@@ -2423,16 +2487,16 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 					// retained.
 					logger.V(4).Info("Refusing to use PVC retained for a different Sandbox",
 						"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name, "RetainedAnnotation", sandboxv1beta1.SandboxRetainedNameHashAnnotation)
-					return fmt.Errorf("cannot use PVC %q: its retained annotation (%q) names a different sandbox than %q",
-						pvcName, sandboxv1beta1.SandboxRetainedNameHashAnnotation, sandbox.Name)
+					return refusedPVCError(pvc, sandbox, fmt.Errorf("cannot use PVC %q: its retained annotation (%q) names a different sandbox than %q",
+						pvcName, sandboxv1beta1.SandboxRetainedNameHashAnnotation, sandbox.Name))
 				}
 				if !isAdoptablePool && !hasTrackingLabel && !retainedForSandbox {
 					logger.V(4).Info("Refusing to use unowned PVC: missing pool authorization label, sandbox tracking label, or retained annotation",
 						"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name,
 						"RequiredLabel", sandboxv1beta1.SandboxAdoptableLabel, "TrackingLabel", sandboxv1beta1.SandboxNameHashLabel,
 						"RetainedAnnotation", sandboxv1beta1.SandboxRetainedNameHashAnnotation)
-					return fmt.Errorf("cannot adopt unowned PVC %q: missing required pool authorization label (%q), sandbox tracking label (%q), or retained annotation (%q)",
-						pvcName, sandboxv1beta1.SandboxAdoptableLabel, sandboxv1beta1.SandboxNameHashLabel, sandboxv1beta1.SandboxRetainedNameHashAnnotation)
+					return refusedPVCError(pvc, sandbox, fmt.Errorf("cannot adopt unowned PVC %q: missing required pool authorization label (%q), sandbox tracking label (%q), or retained annotation (%q)",
+						pvcName, sandboxv1beta1.SandboxAdoptableLabel, sandboxv1beta1.SandboxNameHashLabel, sandboxv1beta1.SandboxRetainedNameHashAnnotation))
 				}
 
 				if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
@@ -2529,7 +2593,7 @@ func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv
 		}
 		if err := r.Create(ctx, pvc, client.FieldOwner(sandboxControllerFieldOwner)); err != nil {
 			logger.Error(err, "Failed to create PVC", "PVC.Namespace", sandbox.Namespace, "PVC.Name", pvcName)
-			return err
+			return &pvcCreateError{err: err}
 		}
 	}
 	return nil

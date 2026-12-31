@@ -112,8 +112,9 @@ const (
 	// condition's status, reason and message are copied through verbatim,
 	// except when an unscheduled Pod is terminating (Status is False with
 	// reason PodTerminating). The condition is never removed: while the
-	// Sandbox has no backing Pod it reports False with reason PodAbsent, and
-	// once the Sandbox has expired, False with reason SandboxExpired.
+	// Sandbox has no backing Pod it reports False with reason PodAbsent or
+	// PVCCreateFailed, and once the Sandbox has expired, False with reason
+	// SandboxExpired.
 	SandboxConditionPodScheduled ConditionType = "PodScheduled"
 	// SandboxReasonPodScheduled indicates the backing Pod has been scheduled
 	// to a node. Used when the Pod's PodScheduled condition carries no reason
@@ -135,6 +136,11 @@ const (
 	// a failed Pod is replaced, or while the Sandbox is suspended. While the Sandbox
 	// is suspended, a Pod with its name that it does not own counts as absent.
 	SandboxReasonPodAbsent = "PodAbsent"
+	// SandboxReasonPVCCreateFailed indicates the PodScheduled condition is False
+	// because the Sandbox has no backing Pod and gets none until its PVCs can be
+	// created, for example because of a quota. The Ready condition has the error.
+	// A SandboxWarmPool holds such a Sandbox instead of replacing it.
+	SandboxReasonPVCCreateFailed = "PVCCreateFailed"
 
 	// SandboxConditionFinished reports whether the backing Pod reached a terminal phase.
 	// It is absent until the Pod first has Succeeded or Failed, and then set (Status

@@ -956,14 +956,18 @@ func readinessGraceStart(sb *sandboxv1beta1.Sandbox) time.Time {
 // instead of replaced (#1215).
 //
 // Reads the PodScheduled condition mirrored onto Sandbox.status instead of
-// fetching the Pod. Anything but False/Unschedulable or False/SchedulingGated
-// (see isSandboxPodSchedulingGated) takes the stuck-sandbox path.
+// fetching the Pod. Anything but False/Unschedulable, False/PVCCreateFailed or
+// False/SchedulingGated (see isSandboxPodSchedulingGated) takes the
+// stuck-sandbox path. PVCCreateFailed means that the Sandbox has no Pod because
+// its PVC could not be created, for example because of a quota. A replacement
+// would need the same PVC.
 //
 // A sandbox controller predating the mirror writes no condition, making every
 // member look stuck. Unreachable in-tree (both controllers ship in one binary),
 // but possible if extensions ever runs as its own process.
 func isSandboxPodUnschedulable(sb *sandboxv1beta1.Sandbox) bool {
-	return podNotScheduledReason(sb) == corev1.PodReasonUnschedulable
+	reason := podNotScheduledReason(sb)
+	return reason == corev1.PodReasonUnschedulable || reason == sandboxv1beta1.SandboxReasonPVCCreateFailed
 }
 
 // isSandboxPodSchedulingGated reports whether a pool member past its readiness

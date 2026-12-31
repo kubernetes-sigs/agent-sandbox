@@ -1854,6 +1854,10 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 		return nil, 0, fmt.Errorf("cannot reconcile Pod for Sandbox %q without a UID", sandbox.Name)
 	}
 
+	if sandboxRecreatesFailedPods(sandbox) {
+		r.recreateBackoff.forgetPreviousSandbox(sandboxKey, sandbox.UID)
+	}
+
 	// List all pods carrying this sandbox's tracking label (sandboxv1beta1.SandboxNameHashLabel),
 	// via the cache field index registered in SetupWithManager. The label only
 	// identifies candidates; controller owner UID establishes the mapping.
@@ -2086,7 +2090,7 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 					// terminating Pod or NotFound no-op does not double-count.
 					// A pod continuously observed Running for
 					// recreateBackoffResetAfter is treated as a new incident.
-					recreateRequeue = r.recreateBackoff.recordFailure(sandboxKey, pod.UID)
+					recreateRequeue = r.recreateBackoff.recordFailure(sandboxKey, sandbox.UID, pod.UID)
 					r.recordRecreateBackoffEvent(sandbox, pod, recreateRequeue)
 				}
 			} else {
@@ -2712,6 +2716,7 @@ func (r *SandboxReconciler) SetupWithManager(mgr ctrl.Manager, concurrentWorkers
 // a possible follow-up.
 
 type recreateBackoffEntry struct {
+	sandboxUID    types.UID
 	failures      int
 	nextCreate    time.Time
 	runningPodUID types.UID
@@ -2731,6 +2736,16 @@ func (b *recreateBackoff) clock() time.Time {
 		return b.now()
 	}
 	return time.Now()
+}
+
+// A delete and create under the same key can be observed as one update.
+// Keep only the retry history belonging to the current Sandbox incarnation.
+func (b *recreateBackoff) forgetPreviousSandbox(key types.NamespacedName, sandboxUID types.UID) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if e, ok := b.entries[key]; ok && e.sandboxUID != sandboxUID {
+		delete(b.entries, key)
+	}
 }
 
 // delay returns how long to wait before creating a replacement Pod, or 0 if
@@ -2807,7 +2822,7 @@ func (b *recreateBackoff) resetRunningObservation(key types.NamespacedName) {
 // create after 5s * 2^(failures-1), capped at 5m. If this Pod UID was
 // continuously observed Running for the reset window, it starts a new incident
 // at the base delay.
-func (b *recreateBackoff) recordFailure(key types.NamespacedName, podUID types.UID) time.Duration {
+func (b *recreateBackoff) recordFailure(key types.NamespacedName, sandboxUID, podUID types.UID) time.Duration {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.entries == nil {
@@ -2815,6 +2830,9 @@ func (b *recreateBackoff) recordFailure(key types.NamespacedName, podUID types.U
 	}
 	now := b.clock()
 	e := b.entries[key]
+	if e.sandboxUID != sandboxUID {
+		e = recreateBackoffEntry{sandboxUID: sandboxUID}
+	}
 	if e.runningPodUID == podUID && !e.runningSince.IsZero() && now.Sub(e.runningSince) >= recreateBackoffResetAfter {
 		e.failures = 0
 	}

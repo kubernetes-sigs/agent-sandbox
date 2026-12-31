@@ -5535,19 +5535,19 @@ func TestRecreateBackoffDelayDoublesAndCaps(t *testing.T) {
 
 	require.Zero(t, b.delay(key))
 
-	b.recordFailure(key, "pod-1")
+	b.recordFailure(key, sandboxUID, "pod-1")
 	require.Equal(t, recreateBackoffBase, b.delay(key))
 
 	now = now.Add(recreateBackoffBase)
 	require.Zero(t, b.delay(key))
 
-	b.recordFailure(key, "pod-2")
+	b.recordFailure(key, sandboxUID, "pod-2")
 	require.Equal(t, 2*recreateBackoffBase, b.delay(key))
 
 	// Advance through several failures until the cap is hit.
 	for range 10 {
 		now = now.Add(b.delay(key))
-		b.recordFailure(key, "another-pod")
+		b.recordFailure(key, sandboxUID, "another-pod")
 	}
 	require.Equal(t, recreateBackoffMax, b.delay(key))
 }
@@ -5557,13 +5557,13 @@ func TestRecreateBackoffClearRestartsDelay(t *testing.T) {
 	now := time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC)
 	b := recreateBackoff{now: func() time.Time { return now }}
 
-	b.recordFailure(key, "pod-1")
+	b.recordFailure(key, sandboxUID, "pod-1")
 	require.Equal(t, recreateBackoffBase, b.delay(key))
 
 	b.clear(key)
 	require.Zero(t, b.delay(key))
 
-	b.recordFailure(key, "pod-2")
+	b.recordFailure(key, sandboxUID, "pod-2")
 	require.Equal(t, recreateBackoffBase, b.delay(key), "clear should restart at the base delay")
 }
 
@@ -5571,7 +5571,7 @@ func TestRecreateBackoffRunningObservationUsesControllerTime(t *testing.T) {
 	key := types.NamespacedName{Namespace: "ns", Name: "sb"}
 	now := time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC)
 	b := recreateBackoff{now: func() time.Time { return now }}
-	b.recordFailure(key, "failed-pod")
+	b.recordFailure(key, sandboxUID, "failed-pod")
 
 	require.Equal(t, recreateBackoffResetAfter, b.observeRunning(key, "replacement-pod"))
 	now = now.Add(4 * time.Minute)
@@ -5587,7 +5587,7 @@ func TestRecreateBackoffRunningObservationRestartsForNewPodUID(t *testing.T) {
 	key := types.NamespacedName{Namespace: "ns", Name: "sb"}
 	now := time.Date(2026, 8, 16, 12, 0, 0, 0, time.UTC)
 	b := recreateBackoff{now: func() time.Time { return now }}
-	b.recordFailure(key, "failed-pod")
+	b.recordFailure(key, sandboxUID, "failed-pod")
 	b.observeRunning(key, "replacement-1")
 	now = now.Add(4 * time.Minute)
 
@@ -5736,7 +5736,7 @@ func TestReconcileFailedPodPolicyRecreateDoesNotBumpOnDeleteNotFound(t *testing.
 		ClusterDomain: "cluster.local",
 	}
 	r.recreateBackoff.now = func() time.Time { return now }
-	r.recreateBackoff.recordFailure(key, "previous-pod")
+	r.recreateBackoff.recordFailure(key, sandboxUID, "previous-pod")
 	require.Equal(t, recreateBackoffBase, r.recreateBackoff.delay(key))
 
 	pod, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, nameHash, nil)
@@ -5858,9 +5858,9 @@ func TestReconcileFailedPodPolicyRecreateDecaysOnLongLivedFailedPod(t *testing.T
 		ClusterDomain: "cluster.local",
 	}
 	r.recreateBackoff.now = func() time.Time { return now }
-	r.recreateBackoff.recordFailure(key, "first-failed-pod")
+	r.recreateBackoff.recordFailure(key, sandboxUID, "first-failed-pod")
 	now = now.Add(recreateBackoffBase)
-	r.recreateBackoff.recordFailure(key, "second-failed-pod")
+	r.recreateBackoff.recordFailure(key, sandboxUID, "second-failed-pod")
 	require.Equal(t, 2*recreateBackoffBase, r.recreateBackoff.delay(key))
 	r.recreateBackoff.observeRunning(key, failedPod.UID)
 	now = now.Add(recreateBackoffResetAfter)
@@ -5881,7 +5881,7 @@ func TestReconcileFailedPodPolicyRecreateClearsBackoffOnSucceeded(t *testing.T) 
 		Tracer:        asmetrics.NewNoOp(),
 		ClusterDomain: "cluster.local",
 	}
-	r.recreateBackoff.recordFailure(key, "previous-pod")
+	r.recreateBackoff.recordFailure(key, sandboxUID, "previous-pod")
 
 	observed, requeueAfter, err := r.reconcilePod(t.Context(), sandbox, NameHash(sandbox.Name), nil)
 	require.NoError(t, err)
@@ -5968,7 +5968,7 @@ func TestReconcileClearsRecreateBackoffWhenInactive(t *testing.T) {
 				Tracer:        asmetrics.NewNoOp(),
 				ClusterDomain: "cluster.local",
 			}
-			r.recreateBackoff.recordFailure(key, "failed-pod")
+			r.recreateBackoff.recordFailure(key, sandboxUID, "failed-pod")
 			require.True(t, r.recreateBackoff.has(key))
 
 			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
@@ -10310,4 +10310,38 @@ func TestExpiredSandboxLeavesAnotherSandboxPVC(t *testing.T) {
 			require.Equal(t, tc.meta.OwnerReferences, livePVC.OwnerReferences)
 		})
 	}
+}
+
+// Reconcile may never observe the gap between delete and recreate under
+// the same name. The new Sandbox must not inherit the prior retry history.
+func TestRecreateBackoffRespectsSandboxUID(t *testing.T) {
+	ctx := t.Context()
+	sb, pod := recreatePolicySandboxAndFailedPod()
+	sb.Spec.Service = new(false)
+	pod.Labels[sandboxv1beta1.SandboxNameHashLabel] = NameHash(sb.Name)
+	r := SandboxReconciler{Client: newFakeClient(sb, pod), Scheme: Scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local"}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	r.recreateBackoff.now = func() time.Time { return now }
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+	reconcile := func() time.Duration {
+		result, err := r.Reconcile(ctx, req)
+		require.NoError(t, err)
+		return result.RequeueAfter
+	}
+	require.Equal(t, recreateBackoffBase, reconcile())
+	now = now.Add(time.Second)
+	require.Equal(t, recreateBackoffBase-time.Second, reconcile())
+	require.NoError(t, r.Delete(ctx, sb))
+	replacement := &sandboxv1beta1.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: sb.Name, Namespace: sb.Namespace, UID: "replacement"},
+		Spec:       sb.Spec,
+	}
+	require.NoError(t, r.Create(ctx, replacement))
+	require.Zero(t, reconcile())
+	child := &corev1.Pod{}
+	require.NoError(t, r.Get(ctx, req.NamespacedName, child))
+	require.True(t, isOwnedBySandbox(child, replacement))
+	child.Status.Phase = corev1.PodFailed
+	require.NoError(t, r.Status().Update(ctx, child))
+	require.Equal(t, recreateBackoffBase, reconcile())
 }

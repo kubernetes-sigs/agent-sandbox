@@ -107,15 +107,18 @@ class TestRunner:
     def copy_artifacts(self):
         pass
 
+    def export_cluster_logs(self):
+        """Saves the kind cluster's logs to $ARTIFACTS so a failed job shows why."""
+        artifact_dir = os.getenv("ARTIFACTS") or os.path.join(self.repo_root, "bin")
+        subprocess.run(["kind", "export", "logs", os.path.join(artifact_dir, "kind-logs"), "--name", self.name])
+
     def main(self):
         args = self.parser.parse_args()
         result = self.setup_cluster(args)
-        if result.returncode != 0:
-            sys.exit(result.returncode)
-        
-        result = self.run_tests(args)
-        self.copy_artifacts()
-        if result:
-            sys.exit(result.returncode)
-        else:
-            sys.exit(0)
+        if result.returncode == 0:
+            result = self.run_tests(args)
+            self.copy_artifacts()
+        returncode = result.returncode if result else 0
+        if returncode != 0:
+            self.export_cluster_logs()
+        sys.exit(returncode)

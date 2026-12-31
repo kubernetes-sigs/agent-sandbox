@@ -7866,9 +7866,20 @@ func refusedPVCSandbox() (*sandboxv1beta1.Sandbox, *corev1.PersistentVolumeClaim
 	return sandbox, pvc
 }
 
-// TestPVCErrorBlocksPodCreation verifies that no Pod is created while
-// reconcilePVCs fails, because the Pod mounts its PVCs by name and would get
-// the refused one. The Pod is created once the PVC can be used.
+// quotaError is the API server's rejection of a PVC that exceeds a quota.
+func quotaError(name string) error {
+	return k8serrors.NewForbidden(corev1.Resource("persistentvolumeclaims"), name, errors.New("exceeded quota: disks"))
+}
+
+// invalidPVCError is the API server's rejection of a PVC with an invalid spec.
+func invalidPVCError(name string) error {
+	return k8serrors.NewInvalid(corev1.SchemeGroupVersion.WithKind("PersistentVolumeClaim").GroupKind(), name,
+		field.ErrorList{field.Required(field.NewPath("spec", "accessModes"), "at least 1 access mode is required")})
+}
+
+// TestPVCErrorBlocksPodCreation verifies that no Pod is created while a PVC is
+// refused or could not be checked, because the Pod mounts its PVCs by name and
+// could get another Sandbox's PVC. The Pod is created once the PVC can be used.
 func TestPVCErrorBlocksPodCreation(t *testing.T) {
 	otherOwner := sandboxControllerRef("x-y")
 	otherOwner.UID = "other-uid"
@@ -7877,6 +7888,7 @@ func TestPVCErrorBlocksPodCreation(t *testing.T) {
 		name      string
 		pvcMeta   metav1.ObjectMeta
 		createErr error
+		getErr    error
 		wantErr   string
 	}{
 		{
@@ -7894,11 +7906,22 @@ func TestPVCErrorBlocksPodCreation(t *testing.T) {
 			wantErr: "is owned by",
 		},
 		{
-			// reconcilePVCs stops at the first error, so it never checks the
-			// refused PVC of the second template.
-			name:      "earlier template fails before the refused PVC is checked",
+			name:      "creating an earlier PVC fails for an unknown reason",
 			createErr: errors.New("PVC create failed"),
 			wantErr:   "PVC create failed",
+		},
+		{
+			// A quota error alone allows the Pod, but not while the PVC of the
+			// second template is refused.
+			name:      "earlier PVC is over quota and a later one is refused",
+			createErr: quotaError("first-y"),
+			wantErr:   "cannot adopt unowned PVC",
+		},
+		{
+			// A failed lookup is also Forbidden, but the PVC may exist.
+			name:    "PVC lookup is forbidden",
+			getErr:  k8serrors.NewForbidden(corev1.Resource("persistentvolumeclaims"), "data-x-y", errors.New("no access")),
+			wantErr: "failed to get PVC",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -7910,13 +7933,19 @@ func TestPVCErrorBlocksPodCreation(t *testing.T) {
 					EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "first"},
 				}}, sandbox.Spec.VolumeClaimTemplates...)
 			}
-			failCreate := true
+			failCreate, failGet := true, true
 			cl := newFakeClientWithInterceptor(interceptor.Funcs{
 				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 					if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && failCreate && tc.createErr != nil {
 						return tc.createErr
 					}
 					return c.Create(ctx, obj, opts...)
+				},
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && failGet && tc.getErr != nil {
+						return tc.getErr
+					}
+					return c.Get(ctx, key, obj, opts...)
 				},
 			}, sandbox, pvc)
 			r := newWbReconciler(t, cl, 0)
@@ -7949,10 +7978,175 @@ func TestPVCErrorBlocksPodCreation(t *testing.T) {
 			}
 
 			// Once the PVC in the way is gone, the next pass creates the Pod.
+			failGet = false
 			require.NoError(t, cl.Delete(t.Context(), pvc))
 			_, err = r.Reconcile(t.Context(), req)
 			require.NoError(t, err)
 			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{}))
+		})
+	}
+}
+
+// TestRejectedPVCStillCreatesPod verifies that the Pod is created when the API
+// server rejected its PVC. The Pod waits as Unschedulable, and a SandboxWarmPool
+// keeps an Unschedulable Sandbox but replaces one without a Pod.
+func TestRejectedPVCStillCreatesPod(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		createErr  error
+		wantErr    string // empty if a retry cannot succeed
+		wantReason string
+	}{
+		{name: "over quota", createErr: quotaError("data-x-y"), wantErr: "exceeded quota", wantReason: sandboxv1beta1.SandboxReasonReconcilerError},
+		{name: "invalid spec", createErr: invalidPVCError("data-x-y"), wantReason: sandboxv1beta1.SandboxReasonInvalidConfiguration},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sandbox, _ := refusedPVCSandbox()
+			cl := newFakeClientWithInterceptor(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+						return tc.createErr
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}, sandbox)
+			r := newWbReconciler(t, cl, 0)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sandbox)}
+
+			_, err := r.Reconcile(t.Context(), req)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{}))
+
+			live := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, live))
+			ready := meta.FindStatusCondition(live.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			require.Equal(t, metav1.ConditionFalse, ready.Status)
+			require.Equal(t, tc.wantReason, ready.Reason)
+		})
+	}
+}
+
+// TestInvalidPVCKeepsRetryingOtherPVC verifies that the permanent error of one
+// PVC does not stop the retries for the temporary error of another.
+func TestInvalidPVCKeepsRetryingOtherPVC(t *testing.T) {
+	sandbox, _ := refusedPVCSandbox()
+	sandbox.Spec.VolumeClaimTemplates = append(sandbox.Spec.VolumeClaimTemplates, sandboxv1beta1.PersistentVolumeClaimTemplate{
+		EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "second"},
+	})
+	cl := newFakeClientWithInterceptor(interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if pvc, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+				if pvc.Name == "second-y" {
+					return quotaError(pvc.Name)
+				}
+				return invalidPVCError(pvc.Name)
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	}, sandbox)
+	r := newWbReconciler(t, cl, 0)
+
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sandbox)})
+	require.ErrorContains(t, err, "exceeded quota")
+	require.NotContains(t, err.Error(), "accessModes")
+}
+
+// TestPVCGoingAwayIsCheckedAgainSoon verifies that a Sandbox waits a fixed time,
+// not the growing error backoff, for a PVC that is being deleted. The usual case
+// is a Sandbox that was deleted and created again with the same name.
+func TestPVCGoingAwayIsCheckedAgainSoon(t *testing.T) {
+	owner := func(name, apiVersion string) []metav1.OwnerReference {
+		ref := sandboxControllerRef(name)
+		ref.UID = "earlier-uid"
+		ref.APIVersion = apiVersion
+		return []metav1.OwnerReference{ref}
+	}
+	const sandboxAPI = "agents.x-k8s.io/v1beta1"
+	retained := map[string]string{sandboxv1beta1.SandboxRetainedNameHashAnnotation: NameHash("x-y")}
+
+	for _, tc := range []struct {
+		name        string
+		owners      []metav1.OwnerReference
+		annotations map[string]string
+		terminating bool
+		serviceErr  error
+		shutdownIn  time.Duration
+		wantWait    time.Duration // 0 if Reconcile must return an error
+	}{
+		{name: "earlier Sandbox with this name, PVC terminating", owners: owner("y", sandboxAPI), terminating: true, wantWait: pvcGoingAwayRequeue},
+		{name: "earlier Sandbox with this name, PVC not marked yet", owners: owner("y", sandboxAPI), wantWait: pvcGoingAwayRequeue},
+		{name: "earlier Sandbox with this name and an older API version", owners: owner("y", "agents.x-k8s.io/v1alpha1"), wantWait: pvcGoingAwayRequeue},
+		{name: "another Sandbox, PVC terminating", owners: owner("x-y", sandboxAPI), terminating: true, wantWait: pvcGoingAwayRequeue},
+		{name: "retained PVC terminating", annotations: retained, terminating: true, wantWait: pvcGoingAwayRequeue},
+		{name: "unowned PVC terminating", terminating: true, wantWait: pvcGoingAwayRequeue},
+		{name: "Sandbox expires much later", owners: owner("y", sandboxAPI), terminating: true, shutdownIn: time.Hour, wantWait: pvcGoingAwayRequeue},
+		{name: "another Sandbox, PVC in use", owners: owner("x-y", sandboxAPI)},
+		{name: "another kind of owner with this name", owners: owner("y", "example.com/v1")},
+		{name: "retained PVC", annotations: retained},
+		{name: "another error in the same pass", owners: owner("y", sandboxAPI), terminating: true, serviceErr: errors.New("service failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sandbox, pvc := refusedPVCSandbox()
+			sandbox.Spec.Service = new(true)
+			if tc.shutdownIn > 0 {
+				sandbox.Spec.ShutdownTime = &metav1.Time{Time: time.Now().Add(tc.shutdownIn)}
+			}
+			pvc.OwnerReferences, pvc.Annotations = tc.owners, tc.annotations
+			// The finalizer keeps the PVC in the fake client after a delete.
+			pvc.Finalizers = []string{"kubernetes.io/pvc-protection"}
+			cl := newFakeClientWithInterceptor(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*corev1.Service); ok && tc.serviceErr != nil {
+						return tc.serviceErr
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			}, sandbox, pvc)
+			if tc.terminating {
+				require.NoError(t, cl.Delete(t.Context(), pvc))
+			}
+			r := newWbReconciler(t, cl, 0)
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sandbox)}
+
+			result, err := r.Reconcile(t.Context(), req)
+			if tc.wantWait == 0 {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, tc.wantWait, result.RequeueAfter)
+			}
+			err = cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{})
+			require.True(t, k8serrors.IsNotFound(err), "no Pod may be created on a refused PVC, got: %v", err)
+
+			// The status still says what the Sandbox waits for.
+			live := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, live))
+			ready := meta.FindStatusCondition(live.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
+			require.NotNil(t, ready)
+			require.Equal(t, sandboxv1beta1.SandboxReasonReconcilerError, ready.Reason)
+			require.Contains(t, ready.Message, `PVC "data-x-y"`)
+
+			if tc.wantWait == 0 {
+				return
+			}
+			// Once the PVC is gone, the next pass creates a new one and the Pod.
+			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pvc), pvc))
+			pvc.Finalizers = nil
+			require.NoError(t, cl.Update(t.Context(), pvc))
+			if !tc.terminating {
+				require.NoError(t, cl.Delete(t.Context(), pvc))
+			}
+			_, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{}))
+			fresh := &corev1.PersistentVolumeClaim{}
+			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(pvc), fresh))
+			require.True(t, metav1.IsControlledBy(fresh, sandbox))
 		})
 	}
 }

@@ -685,6 +685,75 @@ func TestReconcilePool_RoutingConflictDoesNotEvictReadyMember(t *testing.T) {
 	}
 }
 
+// TestReconcilePool_HoldsSandboxOverPVCQuota runs the Sandbox controller and the
+// warm pool controller together. A pool member whose PVC exceeds a quota must be
+// held, because its replacement would exceed the same quota. The pool learns
+// this only from the Pod that the Sandbox controller creates.
+func TestReconcilePool_HoldsSandboxOverPVCQuota(t *testing.T) {
+	const poolName, namespace = "test-pool", "default"
+	template := createTemplate(namespace)
+	template.Spec.VolumeClaimTemplates = []sandboxv1beta1.PersistentVolumeClaimTemplate{{
+		EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "data"},
+	}}
+	pool := &extensionsv1beta1.SandboxWarmPool{
+		ObjectMeta: metav1.ObjectMeta{Name: poolName, Namespace: namespace, UID: "warmpool-uid"},
+		Spec: extensionsv1beta1.SandboxWarmPoolSpec{
+			Replicas:    new(int32(1)),
+			TemplateRef: extensionsv1beta1.SandboxTemplateRef{Name: template.Name},
+		},
+	}
+	sb := createPoolSandbox(poolName, namespace, sandboxcontrollers.NameHash(poolName), template, "-over-quota")
+	sb.UID = "sandbox-uid"
+	sb.Spec.VolumeClaimTemplates = template.Spec.VolumeClaimTemplates
+	sb.CreationTimestamp = metav1.Time{Time: time.Now().Add(-10 * time.Minute)}
+	sb.OwnerReferences = []metav1.OwnerReference{{
+		APIVersion: extensionsv1beta1.GroupVersion.String(), Kind: "SandboxWarmPool",
+		Name: poolName, UID: pool.UID, Controller: new(true),
+	}}
+
+	scheme := newTestScheme()
+	cl := fake.NewClientBuilder().WithScheme(scheme).
+		WithStatusSubresource(&sandboxv1beta1.Sandbox{}, &extensionsv1beta1.SandboxWarmPool{}).
+		WithIndex(&sandboxv1beta1.Sandbox{}, sandboxWarmPoolLabelIndex, sandboxWarmPoolLabelIndexer).
+		WithIndex(&corev1.Pod{}, ".metadata.labels["+sandboxv1beta1.SandboxNameHashLabel+"]", func(obj client.Object) []string {
+			return []string{obj.GetLabels()[sandboxv1beta1.SandboxNameHashLabel]}
+		}).
+		WithObjects(template, pool, sb).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+					return k8serrors.NewForbidden(corev1.Resource("persistentvolumeclaims"), obj.GetName(), errors.New("exceeded quota: disks"))
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		}).Build()
+	core := sandboxcontrollers.SandboxReconciler{
+		Client: cl, Scheme: scheme, Tracer: asmetrics.NewNoOp(), ClusterDomain: "cluster.local",
+	}
+	recorder := events.NewFakeRecorder(20)
+	warm := SandboxWarmPoolReconciler{Client: cl, Scheme: scheme, MaxBatchSize: 1, Recorder: recorder}
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sb)}
+
+	_, err := core.Reconcile(t.Context(), req)
+	require.ErrorContains(t, err, "exceeded quota")
+
+	// The scheduler cannot place a Pod whose PVC does not exist.
+	pod := &corev1.Pod{}
+	require.NoError(t, cl.Get(t.Context(), req.NamespacedName, pod), "the Pod must exist for the pool to see why it waits")
+	pod.Status.Conditions = []corev1.PodCondition{{
+		Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable,
+		Message: `persistentvolumeclaim "data-` + sb.Name + `" not found`,
+	}}
+	require.NoError(t, cl.Status().Update(t.Context(), pod))
+	_, err = core.Reconcile(t.Context(), req)
+	require.ErrorContains(t, err, "exceeded quota")
+
+	_, err = warm.reconcilePool(t.Context(), pool)
+	require.NoError(t, err)
+	require.NoError(t, cl.Get(t.Context(), req.NamespacedName, &sandboxv1beta1.Sandbox{}), "the pool must hold a Sandbox over quota")
+	require.Contains(t, <-recorder.Events, reasonWarmPoolNotProgressing)
+}
+
 // TestReconcilePool_UnschedulableStuckGC: a non-Ready sandbox past the
 // readiness grace period whose backing pod is unschedulable must be HELD, not
 // deleted — deleting it would just create an equally unschedulable

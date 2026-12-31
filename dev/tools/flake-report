@@ -22,6 +22,8 @@ no failing testcase are resolved against the run's GCS artifacts first:
 aborted runs, stale-PR clone failures, and pre-test PR breakage (compile,
 vet, mypy, and generated-file gates, or an image build the PR itself broke) are
 reported separately instead of being counted as infra.
+An infra failure is filed only when it recurs: on two distinct PRs for a
+presubmit tab, or on two runs elsewhere.
 Per-test failures are not counted when the run was aborted, when a whole
 suite failed at once (broken fixture), or when the failing PR modified the
 test's own sources; such PR-local failures are listed but never filed. The
@@ -1115,10 +1117,16 @@ def analyze_tab(dashboard, tab, window, pr_files=None):
     infra = None
     if col_class:
         infra_cols = [i for i, c in col_class.items() if c == "infra"]
+        # One outage can fail a single PR's runs in every lane. Require the same
+        # spread a flaky test needs: two PRs on a presubmit tab, two runs elsewhere.
+        infra_prs = [pr_of(i) for i in infra_cols]
+        recurring = (len(set(infra_prs) - {None}) + infra_prs.count(None) >= 2
+                     if presubmit else len(infra_cols) >= 2)
         infra = {
             "tab": tab,
             "red_runs": len(col_class),
             "infra_runs": len(infra_cols),
+            "recurring": recurring,
             "aborted_runs": sum(1 for c in col_class.values() if c == "aborted"),
             "clone_failures": sum(
                 1 for c in col_class.values() if c == "clone_failure"),
@@ -1320,7 +1328,7 @@ def render_report(dashboard, flaky, consistent, infra, window, pr_local=(),
     else:
         lines.append("- none")
     lines += ["", "## Infrastructure failures (job failed before tests ran)"]
-    infra_tabs = [i for i in infra if i and i["infra_runs"]]
+    infra_tabs = [i for i in infra if i and i["infra_runs"] and i["recurring"]]
     if infra_tabs:
         for i in infra_tabs:
             lines.append(
@@ -1339,6 +1347,10 @@ def render_report(dashboard, flaky, consistent, infra, window, pr_local=(),
             lines.append(
                 f"- {i['tab']}: {i['aborted_runs']} red run(s) were aborted "
                 f"(superseded by a newer push or cancelled — not failures)")
+        if i.get("infra_runs") and not i.get("recurring"):
+            lines.append(
+                f"- {i['tab']}: {i['infra_runs']} red run(s) died before junit "
+                f"was written, but did not recur (not filed)")
         if i.get("clone_failures"):
             lines.append(
                 f"- {i['tab']}: {i['clone_failures']} red run(s) were "
@@ -1355,7 +1367,8 @@ def render_report(dashboard, flaky, consistent, infra, window, pr_local=(),
                 f"the report before acting on this tab")
         excluded_any = excluded_any or any(
             i.get(k) for k in ("aborted_runs", "clone_failures",
-                               "pretest_failures", "unknown_runs"))
+                               "pretest_failures", "unknown_runs")) or (
+            i.get("infra_runs") and not i.get("recurring"))
     if not excluded_any:
         lines.append("- none")
     return "\n".join(lines) + "\n"
@@ -1635,7 +1648,7 @@ def update_issues(repo, flaky, infra, dry_run, breakages=()):
                    "--label", "kind/flake", "--body", body)
 
     for i in infra:
-        if not i or not i["infra_runs"]:
+        if not i or not i["infra_runs"] or not i["recurring"]:
             continue
         if i.get("unknown_runs"):
             # Some red runs could not be classified, so the infra count is

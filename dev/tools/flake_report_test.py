@@ -603,7 +603,9 @@ class AnalyzeTabTest(unittest.TestCase):
                       report)
         self.assertIn("pre-test PR breakage", report)
         self.assertIn("were aborted", report)
-        self.assertIn("1 of 5 red runs", report)
+        self.assertIn("1 red run(s) died before junit was written, but did not "
+                      "recur (not filed)", report)
+        self.assertNotIn("1 of 5 red runs", report)
 
 
 class ShouldSkipForClosedTest(unittest.TestCase):
@@ -687,11 +689,18 @@ class UpdateIssuesClosedDedupTest(unittest.TestCase):
 
     def infra_finding(self, last_failure_ts):
         return {
-            "tab": "tab", "red_runs": 4, "infra_runs": 2, "aborted_runs": 0,
+            "tab": "tab", "red_runs": 4, "infra_runs": 2, "recurring": True,
+            "aborted_runs": 0,
             "clone_failures": 0, "pretest_failures": 0, "total_runs": 9,
             "last_failure_ts": last_failure_ts,
             "job_history": "https://prow.k8s.io/job-history/x",
         }
+
+    def test_infra_that_did_not_recur_is_not_filed(self):
+        finding = dict(self.infra_finding(self.CLOSED_MS + 1000), recurring=False)
+        with mock.patch.object(flake_report, "list_issues", return_value=[]):
+            self.assertEqual(flake_report.update_issues(
+                "org/repo", [], [finding], dry_run=True), [])
 
     def closed_issue(self, marker):
         return [{"number": 42, "body": f"{marker}\nold body",
@@ -1323,6 +1332,28 @@ class FalsePositiveFilterTest(unittest.TestCase):
             table, artifacts, dirs=two_prs, pr_files=lambda pr: ["pkg/f_test.go"])
         self.assertEqual(flaky, [])
         self.assertEqual([(p["test"], p["runs"]) for p in pr_local], [("pkg.TestF", 2)])
+
+    def test_infra_runs_of_one_pr_do_not_recur(self):
+        table = {
+            "query": self.QUERY,
+            "changelists": ["b0", "b1", "b2", "b3"],
+            "column_ids": ["b0", "b1", "b2", "b3"],
+            "timestamps": [400, 300, 200, 100],
+            "tests": [
+                {"name": "job.Overall", "statuses": rle([12, 1, 12, 1])},
+                {"name": "pkg.TestA", "statuses": rle([0, 1, 0, 1])},
+            ],
+        }
+        artifacts = {b: {"finished.json": {"result": "FAILURE", "revision": "x"},
+                         "clone-records.json": [{"failed": False}]}
+                     for b in ("b0", "b2")}
+        one_pr = {b: f"https://x/pr-logs/pull/o_r/7/job/{b}" for b in ("b0", "b2")}
+        (_, _, infra, _, _), _ = self.analyze(table, artifacts, dirs=one_pr)
+        self.assertEqual((infra["infra_runs"], infra["recurring"]), (2, False))
+        two_prs = {"b0": "https://x/pr-logs/pull/o_r/7/job/b0",
+                   "b2": "https://x/pr-logs/pull/o_r/8/job/b2"}
+        (_, _, infra, _, _), _ = self.analyze(table, artifacts, dirs=two_prs)
+        self.assertEqual((infra["infra_runs"], infra["recurring"]), (2, True))
 
     def test_flaky_cell_on_an_unresolved_presubmit_run_is_not_a_flake(self):
         # The PR of the run cannot be resolved. That does not make a

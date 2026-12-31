@@ -27,6 +27,8 @@ git clone https://github.com/google-gemini/computer-use-preview
 
 The `run-test-docker.sh` script provides a way to build and test the sandboxed agent locally using Docker. It supports both non-interactive and interactive modes.
 
+Last verified: non-interactive mode on Docker 29.7 (Linux), with `computer-use-preview` at `77c9797`.
+
 ### Flags
 
 - `--interactive`: Runs the script in interactive mode.
@@ -48,7 +50,15 @@ To run in non-interactive mode:
 The `tester.py` script acts as a client to interact with the python API server, sending a query to the `/agent` endpoint and printing the standard output, standard error, and exit code from the response.
 
 Usage:
-`python tester.py [ip] [port]`
+
+```bash
+# Local Docker mode, for example http://127.0.0.1:8080
+python tester.py <container_base_url>
+# Router mode
+python tester.py <router_base_url> <sandbox_id>
+```
+
+Without `GEMINI_API_KEY`, `tester.py` checks the health endpoint, then sends a query and checks that the agent reports an API key error.
 
 ### Interactive Mode
 

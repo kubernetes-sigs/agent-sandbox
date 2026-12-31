@@ -7878,8 +7878,9 @@ func invalidPVCError(name string) error {
 }
 
 // TestPVCErrorBlocksPodCreation verifies that no Pod is created while a PVC is
-// refused or could not be checked, because the Pod mounts its PVCs by name and
-// could get another Sandbox's PVC. The Pod is created once the PVC can be used.
+// refused, cannot be checked or cannot be created, because the Pod mounts its PVCs
+// by name and could get another Sandbox's PVC. The Pod is created once the PVC can
+// be used.
 func TestPVCErrorBlocksPodCreation(t *testing.T) {
 	otherOwner := sandboxControllerRef("x-y")
 	otherOwner.UID = "other-uid"
@@ -7911,11 +7912,9 @@ func TestPVCErrorBlocksPodCreation(t *testing.T) {
 			wantErr:   "PVC create failed",
 		},
 		{
-			// A quota error alone allows the Pod, but not while the PVC of the
-			// second template is refused.
-			name:      "earlier PVC is over quota and a later one is refused",
+			name:      "earlier PVC is over quota",
 			createErr: quotaError("first-y"),
-			wantErr:   "cannot adopt unowned PVC",
+			wantErr:   "exceeded quota",
 		},
 		{
 			// A failed lookup is also Forbidden, but the PVC may exist.
@@ -7965,7 +7964,11 @@ func TestPVCErrorBlocksPodCreation(t *testing.T) {
 			require.Contains(t, ready.Message, tc.wantErr)
 			scheduled := meta.FindStatusCondition(live.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodScheduled))
 			require.NotNil(t, scheduled)
-			require.Equal(t, sandboxv1beta1.SandboxReasonPodAbsent, scheduled.Reason)
+			if tc.createErr != nil {
+				require.Equal(t, sandboxv1beta1.SandboxReasonPVCCreateFailed, scheduled.Reason)
+			} else {
+				require.Equal(t, sandboxv1beta1.SandboxReasonPodAbsent, scheduled.Reason)
+			}
 
 			if tc.createErr != nil {
 				// The first template now succeeds, but the refused PVC of the
@@ -7987,24 +7990,58 @@ func TestPVCErrorBlocksPodCreation(t *testing.T) {
 	}
 }
 
-// TestRejectedPVCStillCreatesPod verifies that the Pod is created when the API
-// server rejected its PVC. The Pod waits as Unschedulable, and a SandboxWarmPool
-// keeps an Unschedulable Sandbox but replaces one without a Pod.
-func TestRejectedPVCStillCreatesPod(t *testing.T) {
+// TestPVCCreateFailedIsReported verifies that a Sandbox whose PVC cannot be
+// created gets no Pod and says why, so that a SandboxWarmPool holds it. The PVC
+// may exist after such an error: the lookup reads a cache, and the quota is
+// checked before the name.
+func TestPVCCreateFailedIsReported(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		createErr  error
-		wantErr    string // empty if a retry cannot succeed
-		wantReason string
+		name          string
+		createErr     error
+		suspended     bool
+		wantErr       string // empty if a retry cannot succeed
+		wantReady     string
+		wantScheduled string
 	}{
-		{name: "over quota", createErr: quotaError("data-x-y"), wantErr: "exceeded quota", wantReason: sandboxv1beta1.SandboxReasonReconcilerError},
-		{name: "invalid spec", createErr: invalidPVCError("data-x-y"), wantReason: sandboxv1beta1.SandboxReasonInvalidConfiguration},
+		{
+			name:          "over quota",
+			createErr:     quotaError("data-x-y"),
+			wantErr:       "exceeded quota",
+			wantReady:     sandboxv1beta1.SandboxReasonReconcilerError,
+			wantScheduled: sandboxv1beta1.SandboxReasonPVCCreateFailed,
+		},
+		{
+			name:          "invalid spec",
+			createErr:     invalidPVCError("data-x-y"),
+			wantReady:     sandboxv1beta1.SandboxReasonInvalidConfiguration,
+			wantScheduled: sandboxv1beta1.SandboxReasonPVCCreateFailed,
+		},
+		{
+			name:          "broken webhook",
+			createErr:     k8serrors.NewInternalError(errors.New("failed calling webhook")),
+			wantErr:       "failed calling webhook",
+			wantReady:     sandboxv1beta1.SandboxReasonReconcilerError,
+			wantScheduled: sandboxv1beta1.SandboxReasonPVCCreateFailed,
+		},
+		{
+			// A suspended Sandbox has no Pod anyway.
+			name:          "over quota while suspended",
+			createErr:     quotaError("data-x-y"),
+			suspended:     true,
+			wantErr:       "exceeded quota",
+			wantReady:     sandboxv1beta1.SandboxReasonReconcilerError,
+			wantScheduled: sandboxv1beta1.SandboxReasonPodAbsent,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sandbox, _ := refusedPVCSandbox()
+			if tc.suspended {
+				sandbox.Spec.OperatingMode = sandboxv1beta1.SandboxOperatingModeSuspended
+			}
+			failCreate := true
 			cl := newFakeClientWithInterceptor(interceptor.Funcs{
 				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-					if _, ok := obj.(*corev1.PersistentVolumeClaim); ok {
+					if _, ok := obj.(*corev1.PersistentVolumeClaim); ok && failCreate {
 						return tc.createErr
 					}
 					return c.Create(ctx, obj, opts...)
@@ -8019,41 +8056,33 @@ func TestRejectedPVCStillCreatesPod(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, tc.wantErr)
 			}
-			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{}))
+			err = cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{})
+			require.True(t, k8serrors.IsNotFound(err), "no Pod may be created without its PVC, got: %v", err)
 
 			live := &sandboxv1beta1.Sandbox{}
 			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, live))
 			ready := meta.FindStatusCondition(live.Status.Conditions, string(sandboxv1beta1.SandboxConditionReady))
 			require.NotNil(t, ready)
-			require.Equal(t, metav1.ConditionFalse, ready.Status)
-			require.Equal(t, tc.wantReason, ready.Reason)
+			require.Equal(t, tc.wantReady, ready.Reason)
+			scheduled := meta.FindStatusCondition(live.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodScheduled))
+			require.NotNil(t, scheduled)
+			require.Equal(t, metav1.ConditionFalse, scheduled.Status)
+			require.Equal(t, tc.wantScheduled, scheduled.Reason)
+
+			if tc.suspended {
+				return
+			}
+			// Once the PVC can be created, the next pass creates the Pod.
+			failCreate = false
+			_, err = r.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{}))
+			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, live))
+			scheduled = meta.FindStatusCondition(live.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodScheduled))
+			require.NotNil(t, scheduled)
+			require.NotEqual(t, sandboxv1beta1.SandboxReasonPVCCreateFailed, scheduled.Reason)
 		})
 	}
-}
-
-// TestInvalidPVCKeepsRetryingOtherPVC verifies that the permanent error of one
-// PVC does not stop the retries for the temporary error of another.
-func TestInvalidPVCKeepsRetryingOtherPVC(t *testing.T) {
-	sandbox, _ := refusedPVCSandbox()
-	sandbox.Spec.VolumeClaimTemplates = append(sandbox.Spec.VolumeClaimTemplates, sandboxv1beta1.PersistentVolumeClaimTemplate{
-		EmbeddedObjectMetadata: sandboxv1beta1.EmbeddedObjectMetadata{Name: "second"},
-	})
-	cl := newFakeClientWithInterceptor(interceptor.Funcs{
-		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
-			if pvc, ok := obj.(*corev1.PersistentVolumeClaim); ok {
-				if pvc.Name == "second-y" {
-					return quotaError(pvc.Name)
-				}
-				return invalidPVCError(pvc.Name)
-			}
-			return c.Create(ctx, obj, opts...)
-		},
-	}, sandbox)
-	r := newWbReconciler(t, cl, 0)
-
-	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sandbox)})
-	require.ErrorContains(t, err, "exceeded quota")
-	require.NotContains(t, err.Error(), "accessModes")
 }
 
 // TestPVCGoingAwayIsCheckedAgainSoon verifies that a Sandbox waits a fixed time,

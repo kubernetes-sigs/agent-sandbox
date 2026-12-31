@@ -687,8 +687,8 @@ func TestReconcilePool_RoutingConflictDoesNotEvictReadyMember(t *testing.T) {
 
 // TestReconcilePool_HoldsSandboxOverPVCQuota runs the Sandbox controller and the
 // warm pool controller together. A pool member whose PVC exceeds a quota must be
-// held, because its replacement would exceed the same quota. The pool learns
-// this only from the Pod that the Sandbox controller creates.
+// held, because its replacement would exceed the same quota. The Sandbox has no
+// Pod, so the pool learns this only from the reason in the Sandbox status.
 func TestReconcilePool_HoldsSandboxOverPVCQuota(t *testing.T) {
 	const poolName, namespace = "test-pool", "default"
 	template := createTemplate(namespace)
@@ -737,16 +737,8 @@ func TestReconcilePool_HoldsSandboxOverPVCQuota(t *testing.T) {
 	_, err := core.Reconcile(t.Context(), req)
 	require.ErrorContains(t, err, "exceeded quota")
 
-	// The scheduler cannot place a Pod whose PVC does not exist.
-	pod := &corev1.Pod{}
-	require.NoError(t, cl.Get(t.Context(), req.NamespacedName, pod), "the Pod must exist for the pool to see why it waits")
-	pod.Status.Conditions = []corev1.PodCondition{{
-		Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable,
-		Message: `persistentvolumeclaim "data-` + sb.Name + `" not found`,
-	}}
-	require.NoError(t, cl.Status().Update(t.Context(), pod))
-	_, err = core.Reconcile(t.Context(), req)
-	require.ErrorContains(t, err, "exceeded quota")
+	err = cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{})
+	require.True(t, k8serrors.IsNotFound(err), "the Sandbox must have no Pod, got: %v", err)
 
 	_, err = warm.reconcilePool(t.Context(), pool)
 	require.NoError(t, err)
@@ -1035,7 +1027,7 @@ func TestReconcilePool_UnschedulableStuckGC(t *testing.T) {
 
 // TestSandboxPodHoldPredicates pins the decision table of the mirrored-condition
 // reads directly, independent of reconcilePool. PodScheduled=False with reason
-// Unschedulable or SchedulingGated is a hold signal, and each reason belongs to
+// Unschedulable, PVCCreateFailed or SchedulingGated is a hold signal, and each reason belongs to
 // exactly one predicate so a held member is counted once. False with reason
 // PodAbsent and an Unknown status are the shapes the mirror uses for "Pod absent"
 // and "Pod state unknown", so both fall through to the stuck-sandbox path, as do
@@ -1086,6 +1078,11 @@ func TestSandboxPodHoldPredicates(t *testing.T) {
 		{
 			name:              "False/Unschedulable (waiting on capacity)",
 			conditions:        cond(metav1.ConditionFalse, corev1.PodReasonUnschedulable),
+			wantUnschedulable: true,
+		},
+		{
+			name:              "False/PVCCreateFailed (no Pod until its PVC can be created)",
+			conditions:        cond(metav1.ConditionFalse, sandboxv1beta1.SandboxReasonPVCCreateFailed),
 			wantUnschedulable: true,
 		},
 		{

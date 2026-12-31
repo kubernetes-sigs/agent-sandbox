@@ -583,14 +583,11 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 		allErrors = errors.Join(allErrors, err)
 	}
 
-	// Reconcile PVCs from volumeClaimTemplates. Record each error on its own, so
-	// that a permanent error on one PVC does not stop the retries for another.
+	// Reconcile PVCs from volumeClaimTemplates
 	pvcErr := r.reconcilePVCs(ctx, sandbox, nameHash)
-	for _, err := range unwrapJoined(pvcErr) {
-		recordChildErr(err)
-	}
+	recordChildErr(pvcErr)
 
-	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, pvcErrorAllowsPod(pvcErr), wd)
+	pod, recreateRequeue, podErr := r.reconcilePod(ctx, sandbox, nameHash, pvcErr == nil, wd)
 	if isMultipleSandboxPodsError(podErr) {
 		conditionErrors = errors.Join(conditionErrors, podErr)
 		r.recordMultiplePodsEvent(sandbox, podErr)
@@ -654,7 +651,7 @@ func (r *SandboxReconciler) computeConditions(sandbox *sandboxv1beta1.Sandbox, e
 		conditions = append(conditions, *finished)
 	}
 
-	conditions = append(conditions, r.computePodScheduledCondition(sandbox, pod, podErr))
+	conditions = append(conditions, r.computePodScheduledCondition(sandbox, err, pod, podErr))
 
 	conditions = append(conditions, r.computeReadyCondition(sandbox, err, svc, pod))
 
@@ -674,7 +671,10 @@ func (r *SandboxReconciler) computeConditions(sandbox *sandboxv1beta1.Sandbox, e
 // When the Pod is confirmed absent, the condition reports False with reason
 // PodAbsent. A Pod this Sandbox does not own counts as absent, so a foreign Pod
 // holding the name cannot leak its scheduling state into this Sandbox's status.
-func (r *SandboxReconciler) computePodScheduledCondition(sandbox *sandboxv1beta1.Sandbox, pod *corev1.Pod, podErr error) metav1.Condition {
+// If the Pod is absent because err contains a failed PVC creation, the reason is
+// PVCCreateFailed instead, which tells a SandboxWarmPool that a replacement would
+// fail the same way.
+func (r *SandboxReconciler) computePodScheduledCondition(sandbox *sandboxv1beta1.Sandbox, err error, pod *corev1.Pod, podErr error) metav1.Condition {
 	condition := metav1.Condition{
 		Type:               string(sandboxv1beta1.SandboxConditionPodScheduled),
 		ObservedGeneration: sandbox.Generation,
@@ -694,6 +694,11 @@ func (r *SandboxReconciler) computePodScheduledCondition(sandbox *sandboxv1beta1
 		condition.Status = metav1.ConditionFalse
 		condition.Reason = sandboxv1beta1.SandboxReasonPodAbsent
 		condition.Message = "Sandbox has no backing Pod"
+		suspended := sandbox.Spec.OperatingMode == sandboxv1beta1.SandboxOperatingModeSuspended
+		if _, ok := errors.AsType[*pvcCreateError](err); ok && pod == nil && !suspended {
+			condition.Reason = sandboxv1beta1.SandboxReasonPVCCreateFailed
+			condition.Message = "Pod is not created until its PVCs can be created"
+		}
 		return condition
 	}
 
@@ -1861,8 +1866,8 @@ func (r *SandboxReconciler) recordRecreateBackoffEvent(sandbox *sandboxv1beta1.S
 }
 
 // reconcilePod reconciles the Sandbox's Pod. It creates a missing Pod only if
-// canCreate is true. An existing Pod is reconciled either way.
-func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, canCreate bool, wd *writeDeferral) (*corev1.Pod, time.Duration, error) {
+// pvcsReconciled is true. An existing Pod is reconciled either way.
+func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string, pvcsReconciled bool, wd *writeDeferral) (*corev1.Pod, time.Duration, error) {
 	logger := log.FromContext(ctx)
 
 	// Start a child span of ReconcileSandbox
@@ -2146,11 +2151,12 @@ func (r *SandboxReconciler) reconcilePod(ctx context.Context, sandbox *sandboxv1
 		return reconcileExistingPod(pod)
 	}
 
-	// The Pod mounts its PVCs by name, so it would mount a PVC that reconcilePVCs
-	// refused, such as one retained for another Sandbox. The caller already
-	// reports the PVC error, so return no second error here.
-	if !canCreate {
-		logger.V(4).Info("Not creating Pod: a PVC was refused or could not be checked",
+	// The Pod mounts its PVCs by name, so after any PVC error it could mount one
+	// that belongs to another Sandbox. Even a PVC that could not be created may
+	// exist by the time the Pod starts. The caller already reports the PVC error,
+	// so return no second error here.
+	if !pvcsReconciled {
+		logger.V(4).Info("Not creating Pod: PVCs are not reconciled",
 			"Sandbox.Namespace", sandbox.Namespace, "Sandbox.Name", sandbox.Name)
 		return nil, 0, nil
 	}
@@ -2419,27 +2425,11 @@ func (r *SandboxReconciler) updatePodMetadata(ctx context.Context, pod *corev1.P
 	return updated
 }
 
-// reconcilePVCs reconciles the PVC of every volumeClaimTemplate and joins the
-// errors. It does not stop at the first error, because the Pod may be created
-// after some errors, and then every other PVC must have been checked.
-func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) error {
-	// Start a child span of ReconcileSandbox
-	ctx, end := r.Tracer.StartSpan(ctx, nil, "reconcilePVCs", nil)
-	defer end()
-
-	var allErrors error
-	for i := range sandbox.Spec.VolumeClaimTemplates {
-		allErrors = errors.Join(allErrors, r.reconcilePVC(ctx, sandbox, &sandbox.Spec.VolumeClaimTemplates[i], nameHash))
-	}
-	return allErrors
-}
-
-// refusedPVCError returns err, the reason why the Sandbox may not use pvc. It
-// wraps err in a pvcGoingAwayError if the PVC will soon be gone.
+// refusedPVCError returns the error for a PVC that the Sandbox may not use. It
+// is a pvcGoingAwayError if the PVC will soon be gone: it is being deleted, or
+// its owner is an earlier Sandbox with the same name, so that the garbage
+// collector deletes it.
 func refusedPVCError(pvc *corev1.PersistentVolumeClaim, sandbox *sandboxv1beta1.Sandbox, err error) error {
-	// Two Sandboxes in a namespace cannot have the same name at once. An owner
-	// with this Sandbox's name and another UID was deleted, and the garbage
-	// collector deletes its PVC.
 	owner := metav1.GetControllerOf(pvc)
 	ownerDeleted := owner != nil && owner.UID != sandbox.UID && owner.Name == sandbox.Name &&
 		schema.FromAPIVersionAndKind(owner.APIVersion, owner.Kind).GroupKind() == sandboxv1beta1.GroupVersion.WithKind(sandboxv1beta1.SandboxKind).GroupKind()
@@ -2449,144 +2439,148 @@ func refusedPVCError(pvc *corev1.PersistentVolumeClaim, sandbox *sandboxv1beta1.
 	return err
 }
 
-// reconcilePVC creates, adopts or releases the PVC of one volumeClaimTemplate.
-// It returns an error if the Sandbox may not use the PVC that has its name.
-func (r *SandboxReconciler) reconcilePVC(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, pvcTemplate *sandboxv1beta1.PersistentVolumeClaimTemplate, nameHash string) error {
+func (r *SandboxReconciler) reconcilePVCs(ctx context.Context, sandbox *sandboxv1beta1.Sandbox, nameHash string) error {
 	logger := log.FromContext(ctx)
+
+	// Start a child span of ReconcileSandbox
+	ctx, end := r.Tracer.StartSpan(ctx, nil, "reconcilePVCs", nil)
+	defer end()
 
 	retentionWhenDeleted := sandbox.Spec.PersistentVolumeClaimRetentionPolicy.EffectiveWhenDeleted()
 
-	pvc := &corev1.PersistentVolumeClaim{}
-	pvcName := pvcTemplate.Name + "-" + sandbox.Name
-	err := r.Get(ctx, types.NamespacedName{Name: pvcName, Namespace: sandbox.Namespace}, pvc)
-	if err == nil {
-		ownership, controllerRef := checkOwnership(pvc, sandbox)
-		switch ownership {
-		case resourceOwnedByOther:
-			logger.V(4).Info("Refusing to use PVC: PVC is owned by a different controller",
-				"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name,
-				"Owner.Kind", controllerRef.Kind, "Owner.Name", controllerRef.Name, "Owner.UID", controllerRef.UID)
-			return refusedPVCError(pvc, sandbox, fmt.Errorf("PVC %q is owned by %s/%s (UID: %s), not by sandbox %q",
-				pvcName, controllerRef.Kind, controllerRef.Name, controllerRef.UID, sandbox.Name))
-
-		case resourceUnowned:
-			isAdoptablePool := pvc.Labels != nil && pvc.Labels[sandboxv1beta1.SandboxAdoptableLabel] == "true"
-			hasTrackingLabel := pvc.Labels != nil && pvc.Labels[sandboxv1beta1.SandboxNameHashLabel] == nameHash
-			retainedHash, isRetained := pvc.Annotations[sandboxv1beta1.SandboxRetainedNameHashAnnotation]
-			retainedForSandbox := isRetained && retainedHash == nameHash
-			if isRetained && !retainedForSandbox {
-				// PVC names can collide across Sandboxes. The adoptable label does
-				// not let this Sandbox take or re-mark a PVC that another Sandbox
-				// retained.
-				logger.V(4).Info("Refusing to use PVC retained for a different Sandbox",
-					"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name, "RetainedAnnotation", sandboxv1beta1.SandboxRetainedNameHashAnnotation)
-				return refusedPVCError(pvc, sandbox, fmt.Errorf("cannot use PVC %q: its retained annotation (%q) names a different sandbox than %q",
-					pvcName, sandboxv1beta1.SandboxRetainedNameHashAnnotation, sandbox.Name))
-			}
-			if !isAdoptablePool && !hasTrackingLabel && !retainedForSandbox {
-				logger.V(4).Info("Refusing to use unowned PVC: missing pool authorization label, sandbox tracking label, or retained annotation",
+	for _, pvcTemplate := range sandbox.Spec.VolumeClaimTemplates {
+		pvc := &corev1.PersistentVolumeClaim{}
+		pvcName := pvcTemplate.Name + "-" + sandbox.Name
+		err := r.Get(ctx, types.NamespacedName{Name: pvcName, Namespace: sandbox.Namespace}, pvc)
+		if err == nil {
+			ownership, controllerRef := checkOwnership(pvc, sandbox)
+			switch ownership {
+			case resourceOwnedByOther:
+				logger.V(4).Info("Refusing to use PVC: PVC is owned by a different controller",
 					"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name,
-					"RequiredLabel", sandboxv1beta1.SandboxAdoptableLabel, "TrackingLabel", sandboxv1beta1.SandboxNameHashLabel,
-					"RetainedAnnotation", sandboxv1beta1.SandboxRetainedNameHashAnnotation)
-				return refusedPVCError(pvc, sandbox, fmt.Errorf("cannot adopt unowned PVC %q: missing required pool authorization label (%q), sandbox tracking label (%q), or retained annotation (%q)",
-					pvcName, sandboxv1beta1.SandboxAdoptableLabel, sandboxv1beta1.SandboxNameHashLabel, sandboxv1beta1.SandboxRetainedNameHashAnnotation))
-			}
+					"Owner.Kind", controllerRef.Kind, "Owner.Name", controllerRef.Name, "Owner.UID", controllerRef.UID)
+				return refusedPVCError(pvc, sandbox, fmt.Errorf("PVC %q is owned by %s/%s (UID: %s), not by sandbox %q",
+					pvcName, controllerRef.Kind, controllerRef.Name, controllerRef.UID, sandbox.Name))
 
-			if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
-				logger.V(4).Info("Using unowned PVC without adopting because retention policy is Retain", "PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
-				// A non-controller owner reference to this sandbox would still
-				// make the PVC a garbage-collection dependent; drop it too.
-				return r.releaseRetainedPVC(ctx, sandbox, pvc, nameHash)
-			}
-
-			// A downgrade to a controller without PVC retention support drops
-			// the whole policy. Only an explicit Delete, or the adoptable label,
-			// lets a Sandbox take ownership of a PVC retained for it.
-			explicitDelete := sandbox.Spec.PersistentVolumeClaimRetentionPolicy != nil &&
-				sandbox.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyDelete
-			if retainedForSandbox && !isAdoptablePool && !explicitDelete {
-				logger.V(4).Info("Using retained PVC without adopting it; set whenDeleted to Delete or label the PVC adoptable to let this Sandbox take ownership",
-					"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name, "AdoptableLabel", sandboxv1beta1.SandboxAdoptableLabel)
-				return nil
-			}
-
-			canAdopt, err := r.sandboxCanAdopt(ctx, sandbox)
-			if err != nil {
-				return err
-			}
-			if !canAdopt {
-				logger.V(4).Info("Refusing to adopt unowned PVC: Sandbox is gone or being deleted",
-					"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
-				return nil
-			}
-
-			logger.Info("Adopting unowned PVC", "PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
-
-			// The optimistic lock makes the patch fail with a conflict if another
-			// writer changed the PVC after the Get, instead of overwriting its owner
-			// references.
-			patch := client.MergeFromWithOptions(pvc.DeepCopy(), client.MergeFromWithOptimisticLock{})
-			// An adopted PVC is no longer retained. Drop the retained annotation.
-			// If the PVC was retained for this sandbox, restore its tracking label.
-			delete(pvc.Annotations, sandboxv1beta1.SandboxRetainedNameHashAnnotation)
-			if retainedForSandbox {
-				if pvc.Labels == nil {
-					pvc.Labels = make(map[string]string)
+			case resourceUnowned:
+				isAdoptablePool := pvc.Labels != nil && pvc.Labels[sandboxv1beta1.SandboxAdoptableLabel] == "true"
+				hasTrackingLabel := pvc.Labels != nil && pvc.Labels[sandboxv1beta1.SandboxNameHashLabel] == nameHash
+				retainedHash, isRetained := pvc.Annotations[sandboxv1beta1.SandboxRetainedNameHashAnnotation]
+				retainedForSandbox := isRetained && retainedHash == nameHash
+				if isRetained && !retainedForSandbox {
+					// PVC names can collide across Sandboxes. The adoptable label does
+					// not let this Sandbox take or re-mark a PVC that another Sandbox
+					// retained.
+					logger.V(4).Info("Refusing to use PVC retained for a different Sandbox",
+						"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name, "RetainedAnnotation", sandboxv1beta1.SandboxRetainedNameHashAnnotation)
+					return refusedPVCError(pvc, sandbox, fmt.Errorf("cannot use PVC %q: its retained annotation (%q) names a different sandbox than %q",
+						pvcName, sandboxv1beta1.SandboxRetainedNameHashAnnotation, sandbox.Name))
 				}
-				pvc.Labels[sandboxv1beta1.SandboxNameHashLabel] = nameHash
+				if !isAdoptablePool && !hasTrackingLabel && !retainedForSandbox {
+					logger.V(4).Info("Refusing to use unowned PVC: missing pool authorization label, sandbox tracking label, or retained annotation",
+						"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name,
+						"RequiredLabel", sandboxv1beta1.SandboxAdoptableLabel, "TrackingLabel", sandboxv1beta1.SandboxNameHashLabel,
+						"RetainedAnnotation", sandboxv1beta1.SandboxRetainedNameHashAnnotation)
+					return refusedPVCError(pvc, sandbox, fmt.Errorf("cannot adopt unowned PVC %q: missing required pool authorization label (%q), sandbox tracking label (%q), or retained annotation (%q)",
+						pvcName, sandboxv1beta1.SandboxAdoptableLabel, sandboxv1beta1.SandboxNameHashLabel, sandboxv1beta1.SandboxRetainedNameHashAnnotation))
+				}
+
+				if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
+					logger.V(4).Info("Using unowned PVC without adopting because retention policy is Retain", "PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
+					// A non-controller owner reference to this sandbox would still
+					// make the PVC a garbage-collection dependent; drop it too.
+					if err := r.releaseRetainedPVC(ctx, sandbox, pvc, nameHash); err != nil {
+						return err
+					}
+					continue
+				}
+
+				// A downgrade to a controller without PVC retention support drops
+				// the whole policy. Only an explicit Delete, or the adoptable label,
+				// lets a Sandbox take ownership of a PVC retained for it.
+				explicitDelete := sandbox.Spec.PersistentVolumeClaimRetentionPolicy != nil &&
+					sandbox.Spec.PersistentVolumeClaimRetentionPolicy.WhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyDelete
+				if retainedForSandbox && !isAdoptablePool && !explicitDelete {
+					logger.V(4).Info("Using retained PVC without adopting it; set whenDeleted to Delete or label the PVC adoptable to let this Sandbox take ownership",
+						"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name, "AdoptableLabel", sandboxv1beta1.SandboxAdoptableLabel)
+					continue
+				}
+
+				canAdopt, err := r.sandboxCanAdopt(ctx, sandbox)
+				if err != nil {
+					return err
+				}
+				if !canAdopt {
+					logger.V(4).Info("Refusing to adopt unowned PVC: Sandbox is gone or being deleted",
+						"PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
+					continue
+				}
+
+				logger.Info("Adopting unowned PVC", "PVC.Name", pvcName, "Sandbox.Name", sandbox.Name)
+
+				// The optimistic lock makes the patch fail with a conflict if another
+				// writer changed the PVC after the Get, instead of overwriting its owner
+				// references.
+				patch := client.MergeFromWithOptions(pvc.DeepCopy(), client.MergeFromWithOptimisticLock{})
+				// An adopted PVC is no longer retained. Drop the retained annotation.
+				// If the PVC was retained for this sandbox, restore its tracking label.
+				delete(pvc.Annotations, sandboxv1beta1.SandboxRetainedNameHashAnnotation)
+				if retainedForSandbox {
+					if pvc.Labels == nil {
+						pvc.Labels = make(map[string]string)
+					}
+					pvc.Labels[sandboxv1beta1.SandboxNameHashLabel] = nameHash
+				}
+				if err := ctrl.SetControllerReference(sandbox, pvc, r.Scheme); err != nil {
+					return fmt.Errorf("SetControllerReference for PVC failed: %w", err)
+				}
+				if err := r.Patch(ctx, pvc, patch); err != nil {
+					return fmt.Errorf("failed to patch PVC with owner reference: %w", err)
+				}
+
+			case resourceOwnedBySandbox:
+				if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
+					if err := r.releaseRetainedPVC(ctx, sandbox, pvc, nameHash); err != nil {
+						return err
+					}
+				}
 			}
+			continue
+		}
+
+		if !k8serrors.IsNotFound(err) {
+			logger.Error(err, "Failed to get PVC")
+			return fmt.Errorf("failed to get PVC: %w", err)
+		}
+
+		pvcLabels := maps.Clone(pvcTemplate.Labels)
+		if pvcLabels == nil {
+			pvcLabels = make(map[string]string)
+		}
+
+		logger.Info("Creating a new PVC", "PVC.Namespace", sandbox.Namespace, "PVC.Name", pvcName)
+		pvc = &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        pvcName,
+				Namespace:   sandbox.Namespace,
+				Annotations: maps.Clone(pvcTemplate.Annotations),
+				Labels:      pvcLabels,
+			},
+			Spec: pvcTemplate.Spec,
+		}
+		if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
+			// A retained PVC gets no owner and no tracking label. See releaseRetainedPVC.
+			markPVCRetained(pvc, nameHash)
+		} else {
+			pvcLabels[sandboxv1beta1.SandboxNameHashLabel] = nameHash
 			if err := ctrl.SetControllerReference(sandbox, pvc, r.Scheme); err != nil {
 				return fmt.Errorf("SetControllerReference for PVC failed: %w", err)
 			}
-			if err := r.Patch(ctx, pvc, patch); err != nil {
-				return fmt.Errorf("failed to patch PVC with owner reference: %w", err)
-			}
-
-		case resourceOwnedBySandbox:
-			if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
-				if err := r.releaseRetainedPVC(ctx, sandbox, pvc, nameHash); err != nil {
-					return err
-				}
-			}
 		}
-		return nil
-	}
-
-	if !k8serrors.IsNotFound(err) {
-		logger.Error(err, "Failed to get PVC")
-		return fmt.Errorf("failed to get PVC: %w", err)
-	}
-
-	pvcLabels := maps.Clone(pvcTemplate.Labels)
-	if pvcLabels == nil {
-		pvcLabels = make(map[string]string)
-	}
-
-	logger.Info("Creating a new PVC", "PVC.Namespace", sandbox.Namespace, "PVC.Name", pvcName)
-	pvc = &corev1.PersistentVolumeClaim{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        pvcName,
-			Namespace:   sandbox.Namespace,
-			Annotations: maps.Clone(pvcTemplate.Annotations),
-			Labels:      pvcLabels,
-		},
-		Spec: pvcTemplate.Spec,
-	}
-	if retentionWhenDeleted == sandboxv1beta1.PersistentVolumeClaimRetentionPolicyRetain {
-		// A retained PVC gets no owner and no tracking label. See releaseRetainedPVC.
-		markPVCRetained(pvc, nameHash)
-	} else {
-		pvcLabels[sandboxv1beta1.SandboxNameHashLabel] = nameHash
-		if err := ctrl.SetControllerReference(sandbox, pvc, r.Scheme); err != nil {
-			return fmt.Errorf("SetControllerReference for PVC failed: %w", err)
+		if err := r.Create(ctx, pvc, client.FieldOwner(sandboxControllerFieldOwner)); err != nil {
+			logger.Error(err, "Failed to create PVC", "PVC.Namespace", sandbox.Namespace, "PVC.Name", pvcName)
+			return &pvcCreateError{err: err}
 		}
-	}
-	if err := r.Create(ctx, pvc, client.FieldOwner(sandboxControllerFieldOwner)); err != nil {
-		logger.Error(err, "Failed to create PVC", "PVC.Namespace", sandbox.Namespace, "PVC.Name", pvcName)
-		if k8serrors.IsForbidden(err) || k8serrors.IsInvalid(err) {
-			return &pvcRejectedError{err: err}
-		}
-		return err
 	}
 	return nil
 }

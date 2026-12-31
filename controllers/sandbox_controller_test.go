@@ -7999,7 +7999,8 @@ func TestPVCCreateFailedIsReported(t *testing.T) {
 		name          string
 		createErr     error
 		suspended     bool
-		wantErr       string // empty if a retry cannot succeed
+		wantErr       string // empty if the error must not cause a backoff retry
+		wantWait      time.Duration
 		wantReady     string
 		wantScheduled string
 	}{
@@ -8013,8 +8014,16 @@ func TestPVCCreateFailedIsReported(t *testing.T) {
 		{
 			name:          "invalid spec",
 			createErr:     invalidPVCError("data-x-y"),
+			wantWait:      pvcInvalidRequeue,
 			wantReady:     sandboxv1beta1.SandboxReasonInvalidConfiguration,
 			wantScheduled: sandboxv1beta1.SandboxReasonPVCCreateFailed,
+		},
+		{
+			name:          "invalid spec while suspended",
+			createErr:     invalidPVCError("data-x-y"),
+			suspended:     true,
+			wantReady:     sandboxv1beta1.SandboxReasonInvalidConfiguration,
+			wantScheduled: sandboxv1beta1.SandboxReasonPodAbsent,
 		},
 		{
 			name:          "broken webhook",
@@ -8050,7 +8059,8 @@ func TestPVCCreateFailedIsReported(t *testing.T) {
 			r := newWbReconciler(t, cl, 0)
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(sandbox)}
 
-			_, err := r.Reconcile(t.Context(), req)
+			result, err := r.Reconcile(t.Context(), req)
+			require.Equal(t, tc.wantWait, result.RequeueAfter)
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 			} else {
@@ -8074,8 +8084,9 @@ func TestPVCCreateFailedIsReported(t *testing.T) {
 			}
 			// Once the PVC can be created, the next pass creates the Pod.
 			failCreate = false
-			_, err = r.Reconcile(t.Context(), req)
+			result, err = r.Reconcile(t.Context(), req)
 			require.NoError(t, err)
+			require.Zero(t, result.RequeueAfter)
 			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, &corev1.Pod{}))
 			require.NoError(t, cl.Get(t.Context(), req.NamespacedName, live))
 			scheduled = meta.FindStatusCondition(live.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodScheduled))

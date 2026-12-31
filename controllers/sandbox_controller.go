@@ -549,6 +549,11 @@ const namespaceTerminatingRequeue = 30 * time.Second
 // that is being deleted is gone.
 const pvcGoingAwayRequeue = 2 * time.Second
 
+// pvcInvalidRequeue is how long to wait before trying again after the API server
+// rejected a new PVC as Invalid. Only somebody else can repair that, for example
+// by creating the PVC or changing an admission policy.
+const pvcInvalidRequeue = 30 * time.Second
+
 type childResourceConflictError struct {
 	err error
 }
@@ -626,6 +631,15 @@ func (r *SandboxReconciler) reconcileChildResources(ctx context.Context, sandbox
 	// compute and set overall conditions
 	for _, condition := range r.computeConditions(sandbox, conditionErrors, svc, pod, podErr) {
 		meta.SetStatusCondition(&sandbox.Status.Conditions, condition)
+	}
+
+	// An Invalid error is not in allErrors, so it causes no retry, and the
+	// controller does not watch PVCs. Without a Pod, nothing else would notice
+	// that the PVC can be created or exists now.
+	scheduled := meta.FindStatusCondition(sandbox.Status.Conditions, string(sandboxv1beta1.SandboxConditionPodScheduled))
+	if allErrors == nil && scheduled != nil && scheduled.Reason == sandboxv1beta1.SandboxReasonPVCCreateFailed &&
+		(recreateRequeue == 0 || pvcInvalidRequeue < recreateRequeue) {
+		recreateRequeue = pvcInvalidRequeue
 	}
 
 	return recreateRequeue, allErrors

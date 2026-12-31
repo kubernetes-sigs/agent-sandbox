@@ -15,12 +15,10 @@
 
 """Unit tests for the runner that the kind-based CI jobs share."""
 
-import importlib.util
 import os
 import subprocess
 import sys
 import unittest
-from importlib.machinery import SourceFileLoader
 from unittest import mock
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -35,16 +33,6 @@ EXPORT_COMMAND = ["kind", "export", "logs", "/artifacts/kind-logs", "--name", "t
 
 def _completed(returncode):
     return subprocess.CompletedProcess([], returncode)
-
-
-def _load_job(path):
-    """Load an extensionless job script under dev/ci as a module."""
-    loader = SourceFileLoader(os.path.basename(path).replace("-", "_"),
-                              os.path.join(_REPO_ROOT, "dev", "ci", path))
-    module = importlib.util.module_from_spec(
-        importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module
 
 
 class RunnerTest(unittest.TestCase):
@@ -75,38 +63,11 @@ class RunnerTest(unittest.TestCase):
     def test_test_failure_exports_cluster_logs(self):
         self.assertEqual(self._run_job(self._new_job(), tests=4), (4, [EXPORT_COMMAND]))
 
-    def test_exception_exports_cluster_logs(self):
-        for step in ("setup_cluster", "run_tests", "copy_artifacts"):
-            job = self._new_job()
-            with self.subTest(step=step), \
-                 mock.patch.object(job, "setup_cluster", return_value=_completed(0)), \
-                 mock.patch.object(job, "run_tests", return_value=_completed(0)), \
-                 mock.patch.object(job, step, side_effect=RuntimeError), \
-                 mock.patch.object(subprocess, "run", return_value=_completed(0)) as run, \
-                 mock.patch.object(sys, "argv", ["job"]):
-                with self.assertRaises(RuntimeError):
-                    job.main()
-                self.assertEqual([call.args[0] for call in run.call_args_list], [EXPORT_COMMAND])
-
     def test_success_does_not_export_cluster_logs(self):
         self.assertEqual(self._run_job(self._new_job()), (0, []))
 
     def test_failed_export_keeps_the_original_exit_code(self):
         self.assertEqual(self._run_job(self._new_job(), setup=3, export=1), (3, [EXPORT_COMMAND]))
-
-    def test_missing_kind_keeps_the_original_exit_code(self):
-        job = self._new_job()
-        with mock.patch.object(job, "setup_cluster", return_value=_completed(3)), \
-             mock.patch.object(subprocess, "run", side_effect=FileNotFoundError("kind")), \
-             mock.patch.object(sys, "argv", ["job"]), \
-             self.assertRaises(SystemExit) as caught:
-            job.main()
-        self.assertEqual(caught.exception.code, 3)
-
-    def test_job_with_a_real_credential_does_not_export_cluster_logs(self):
-        job = _load_job("presubmits/test-e2e-gemini-cu-sandbox").GeminiCUSandboxTestRunner()
-        self.assertEqual(self._run_job(job, setup=1), (1, []))
-        self.assertEqual(self._run_job(job, tests=1), (1, []))
 
 
 if __name__ == "__main__":

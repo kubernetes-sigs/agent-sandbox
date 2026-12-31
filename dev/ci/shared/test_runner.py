@@ -41,11 +41,12 @@ class RunnerTest(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def _run_job(self, job, setup=0, tests=0, export=0):
+    def _run_job(self, setup=0, tests=0, export=0):
         """Run a job whose steps return the given exit codes.
 
         Return the exit code of the job and the commands that it ran.
         """
+        job = runner.TestRunner("test-cluster", "job under test")
         with mock.patch.object(job, "setup_cluster", return_value=_completed(setup)), \
              mock.patch.object(job, "run_tests", return_value=_completed(tests)), \
              mock.patch.object(subprocess, "run", return_value=_completed(export)) as run, \
@@ -54,20 +55,17 @@ class RunnerTest(unittest.TestCase):
             job.main()
         return caught.exception.code, [call.args[0] for call in run.call_args_list]
 
-    def _new_job(self):
-        return runner.TestRunner("test-cluster", "job under test")
-
     def test_setup_failure_exports_cluster_logs(self):
-        self.assertEqual(self._run_job(self._new_job(), setup=3), (3, [EXPORT_COMMAND]))
+        self.assertEqual(self._run_job(setup=3), (3, [EXPORT_COMMAND]))
 
     def test_test_failure_exports_cluster_logs(self):
-        self.assertEqual(self._run_job(self._new_job(), tests=4), (4, [EXPORT_COMMAND]))
+        self.assertEqual(self._run_job(tests=4), (4, [EXPORT_COMMAND]))
 
     def test_success_does_not_export_cluster_logs(self):
-        self.assertEqual(self._run_job(self._new_job()), (0, []))
+        self.assertEqual(self._run_job(), (0, []))
 
     def test_failed_export_keeps_the_original_exit_code(self):
-        self.assertEqual(self._run_job(self._new_job(), setup=3, export=1), (3, [EXPORT_COMMAND]))
+        self.assertEqual(self._run_job(setup=3, export=1), (3, [EXPORT_COMMAND]))
 
 
 if __name__ == "__main__":

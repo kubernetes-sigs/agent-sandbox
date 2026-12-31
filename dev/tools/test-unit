@@ -113,6 +113,13 @@ PYTHON_TEST_SUITES = [
         "extra_packages": ["fastapi", "httpx", "python-multipart"],
     },
     {
+        "name": "gemini-cu-sandbox",
+        # The tests mock the agent subprocess, so they skip requirements.txt,
+        # which pins the image's browser-agent stack.
+        "dir": os.path.join("examples", "gemini-cu-sandbox"),
+        "extra_packages": ["fastapi", "httpx"],
+    },
+    {
         "name": "jupyterlab-analytics-tool",
         # main.py is a FastAPI server. The tests call it in-process and mock
         # the subprocess calls, so they skip requirements.txt, which pins the

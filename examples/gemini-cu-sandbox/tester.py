@@ -51,20 +51,18 @@ def test_agent_without_api_key(base_url, headers):
         
         response_json = response.json()
         
-        # The agent should exit gracefully (exit code 0) even without an API key.
-        assert response_json['exit_code'] == 0, f"Expected exit code 0, but got {response_json['exit_code']}"
-        
-        # The error about the missing API key should be in stdout.
-        stdout = response_json['stdout']
+        # A missing key fails on stderr; a rejected key exits 0 with the error on stdout.
+        output = response_json['stdout'] + response_json['stderr']
         api_key_error_present = (
-            "API key not valid" in stdout or
-            "GEMINI_API_KEY" in stdout or
-            "PERMISSION_DENIED" in stdout or
-            "DefaultCredentialsError" in stdout
+            "No API key was provided" in output or
+            "API key not valid" in output or
+            "GEMINI_API_KEY" in output or
+            "PERMISSION_DENIED" in output or
+            "DefaultCredentialsError" in output
         )
-        assert api_key_error_present, "Expected an API key-related error in stdout, but it was not found."
-        
-        print("Test successful: Agent exited gracefully with expected API key error message.")
+        assert api_key_error_present, "Expected an API key-related error in the output, but it was not found."
+
+        print("Test successful: Agent reported the expected API key error.")
         
     except (requests.exceptions.RequestException, AssertionError) as e:
         print(f"An error occurred during agent command test (without API key): {e}")
@@ -110,7 +108,7 @@ if __name__ == "__main__":
         sandbox_id = sys.argv[2]
         headers = {"X-Sandbox-ID": sandbox_id,
                    "X-Sandbox-Namespace": "default",
-                   "X-Sandbox-Port": "8080"}
+                   "X-Sandbox-Port": "8888"}
     elif len(sys.argv) == 2:
         # Local Docker mode
         print("--- Running in Local Docker Mode ---")
@@ -122,7 +120,6 @@ if __name__ == "__main__":
         sys.exit(1)
 
     test_health_check(base_url, headers)
-    print(os.environ.get("GEMINI_API_KEY"))
     if os.environ.get("GEMINI_API_KEY"):
         test_agent_with_api_key(base_url, headers)
     else:

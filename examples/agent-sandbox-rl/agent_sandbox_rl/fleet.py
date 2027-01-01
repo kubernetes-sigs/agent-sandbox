@@ -34,6 +34,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+from datetime import datetime
 from collections.abc import Mapping
 from typing import Optional
 from collections.abc import Callable
@@ -1716,26 +1717,43 @@ class SandboxFleet:
   _SNAPSHOT_LIST_TIMEOUT = (3, 10)      # (connect, read) seconds
 
   def _snapshot_uids_by_label(self, handle: SandboxHandle, cluster) -> list[str]:
-    """The uids of ``handle``'s PodSnapshots, listed by the sandbox's name-hash
-    label with a short request timeout. The engine's own ``list()`` resolves the
-    sandbox through the SDK object with no timeout; this reads the Sandbox's
-    ``status.labelSelector`` and the PodSnapshots directly, both bounded, so a
-    release never waits on the sandbox it is releasing."""
+    """List PodSnapshots by the name hash in ``status.selector``.
+
+    The snapshot policy groups by name hash. It need not copy the pod's
+    Sandbox UID label. Bound both API calls so release never waits on the pod.
+    """
+    from k8s_agent_sandbox.utils import extract_sandbox_name_hash
+
     sb = cluster.custom_api.get_namespaced_custom_object(
         constants.SANDBOX_GROUP, constants.SANDBOX_VERSION, cluster.namespace,
         constants.SANDBOXES_PLURAL, handle.sandbox_id,
         _request_timeout=self._SNAPSHOT_LIST_TIMEOUT)
-    selector = ((sb or {}).get("status") or {}).get("labelSelector")
-    if not selector:
-      raise FleetError(f"sandbox {handle.sandbox_id!r} has no status.labelSelector "
-                       "yet; its snapshots cannot be listed by label")
+    name_hash = extract_sandbox_name_hash(sb or {})
+    if not name_hash:
+      raise FleetError(f"sandbox {handle.sandbox_id!r} has no name hash in status.selector")
+    selector = f"{constants.SANDBOX_NAME_HASH_LABEL}={name_hash}"
     resp = cluster.custom_api.list_namespaced_custom_object(
         constants.PODSNAPSHOT_GROUP, constants.PODSNAPSHOT_VERSION, cluster.namespace,
         constants.PODSNAPSHOTS_PLURAL, label_selector=selector,
         _request_timeout=self._SNAPSHOT_LIST_TIMEOUT)
+    sandbox_meta = sb.get("metadata") or {}
+    started = sandbox_meta.get("creationTimestamp")
+    if started:
+      started = datetime.fromisoformat(started)
     uids = []
     for item in (resp or {}).get("items") or []:
-      name = (item.get("metadata") or {}).get("name")
+      metadata = item.get("metadata") or {}
+      # A previous Sandbox with the same name shares the hash.
+      owner = (metadata.get("labels") or {}).get(constants.SANDBOX_UID_LABEL)
+      if owner and owner != sandbox_meta.get("uid"):
+        continue
+      # Without a UID, only consider snapshots newer than this Sandbox.
+      # Equal or missing timestamps cannot distinguish same-name replacements.
+      if not owner:
+        created = metadata.get("creationTimestamp")
+        if not started or not created or datetime.fromisoformat(created) <= started:
+          continue
+      name = metadata.get("name")
       if name:
         uids.append(name)
     return uids

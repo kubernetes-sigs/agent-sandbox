@@ -5957,9 +5957,11 @@ func TestReconcileClearsRecreateBackoffWhenInactive(t *testing.T) {
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			key := types.NamespacedName{Namespace: "default", Name: strings.ReplaceAll(tc.name, " ", "-")}
+			uid := sandboxUID
 			var objects []runtime.Object
 			if tc.sandbox != nil {
 				key = types.NamespacedName{Namespace: tc.sandbox.Namespace, Name: tc.sandbox.Name}
+				uid = tc.sandbox.UID
 				objects = append(objects, tc.sandbox)
 			}
 			r := SandboxReconciler{
@@ -5968,7 +5970,7 @@ func TestReconcileClearsRecreateBackoffWhenInactive(t *testing.T) {
 				Tracer:        asmetrics.NewNoOp(),
 				ClusterDomain: "cluster.local",
 			}
-			r.recreateBackoff.recordFailure(key, sandboxUID, "failed-pod")
+			r.recreateBackoff.recordFailure(key, uid, "failed-pod")
 			require.True(t, r.recreateBackoff.has(key))
 
 			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})

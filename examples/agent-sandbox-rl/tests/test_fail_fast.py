@@ -717,6 +717,67 @@ def test_reap_rejects_an_empty_run_id(monkeypatch):
     reaper_mod.main(["--run-id", "", "--namespace", "ns"])
 
 
+def _pod_with_labels(name, labels):
+  return types.SimpleNamespace(metadata=types.SimpleNamespace(name=name, labels=labels))
+
+
+def test_orphan_sweep_lists_pods_once_per_run_for_many_live_claims(monkeypatch):
+  c = _linked_cluster()
+  monkeypatch.setattr(reaper_mod, "_cluster", lambda **kw: c)
+  runs = {f"run-{i}": {} for i in range(10)}
+  monkeypatch.setattr(reaper_mod, "find_orphan_runs", lambda *args, **kw: runs)
+  hash_key = constants.SANDBOX_NAME_HASH_LABEL
+  uid_key = constants.SANDBOX_UID_LABEL
+  claims = [{"status": {"sandbox": {"name": f"live-{i}"}}} for i in range(1000)]
+  sandboxes = [{"metadata": {"name": f"live-{i}"},
+                "status": {"selector": f"{uid_key}=uid-{i},{hash_key}={i}"}}
+               for i in range(1000)]
+
+  def objects(plural, sel=None, **kw):
+    if sel is None:
+      return {"sandboxes": sandboxes, "sandboxclaims": claims}.get(plural, [])
+    return []
+
+  def pods(ns, label_selector):
+    key, _, rid = label_selector.partition("=")
+    assert key == constants.POD_RUN_ID_LABEL
+    return types.SimpleNamespace(items=[
+        _pod_with_labels(f"keep-{rid}", {key: rid, hash_key: "999", uid_key: "uid-999"}),
+        _pod_with_labels(f"own-{rid}", {key: rid, hash_key: "999", uid_key: "uid-998"}),
+    ])
+
+  c.resources._list_objects.side_effect = objects
+  c.core_api.list_namespaced_pod.side_effect = pods
+  reaper_mod.reap_orphans(["active"])
+  assert c.core_api.list_namespaced_pod.call_count == len(runs)
+  assert [call.args[0] for call in c.core_api.delete_namespaced_pod.call_args_list] == [
+      f"own-{rid}" for rid in sorted(runs)]
+
+
+def test_protected_pods_keep_legacy_selectors_and_delegate_other_operators():
+  c = _linked_cluster()
+  other = "pool in (shared,live)"
+  protect = reaper_mod._PodProtection({"hash=one", other})
+  pods = [_pod_with_labels("legacy", {"hash": "one"}),
+          _pod_with_labels("shared", {"pool": "shared"}),
+          _pod_with_labels("unknown", None),
+          _pod_with_labels("own", {"hash": "two"})]
+  c.core_api.list_namespaced_pod.side_effect = [
+      types.SimpleNamespace(items=[pods[1]]), types.SimpleNamespace(items=pods)]
+  assert reaper_mod._delete_pods_except(c, "run=r", protect) == (1, 3)
+  assert [k.kwargs["label_selector"] for k in c.core_api.list_namespaced_pod.call_args_list] == [
+      other, "run=r"]
+  assert [k.args[0] for k in c.core_api.delete_namespaced_pod.call_args_list] == ["own"]
+
+
+def test_protected_pods_skip_forced_delete_if_fallback_list_fails():
+  c = _linked_cluster()
+  c.core_api.list_namespaced_pod.side_effect = client.ApiException(status=403)
+  protect = reaper_mod._PodProtection({"pool in (shared,live)"})
+  assert reaper_mod._delete_pods_except(c, "run=r", protect) == (0, 0)
+  c.core_api.delete_namespaced_pod.assert_not_called()
+
+
 def test_run_scoped_reap_keeps_pools_another_runs_claims_use():
   claimed_selector = ("agents.x-k8s.io/sandbox-name-hash=7777,"
                       "agents.x-k8s.io/sandbox-uid=claimed-uid")
@@ -738,14 +799,14 @@ def test_run_scoped_reap_keeps_pools_another_runs_claims_use():
            "status": {"selector": claimed_selector}}]
     return base(plural, sel, **kw)
   c.resources._list_objects.side_effect = _list
-  pods_by_selector = {
-      f"{constants.POD_RUN_ID_LABEL}=r": ["p-pool-a", "p-theirs", "p-own"],
-      "agents.x-k8s.io/warm-pool-sandbox=aaaa": ["p-pool-a"],
-      claimed_selector: ["p-theirs"],
-  }
-  c.core_api.list_namespaced_pod.side_effect = lambda ns, label_selector: types.SimpleNamespace(
-      items=[types.SimpleNamespace(metadata=types.SimpleNamespace(name=n))
-             for n in pods_by_selector.get(label_selector, [])])
+  run = {constants.POD_RUN_ID_LABEL: "r"}
+  c.core_api.list_namespaced_pod.return_value = types.SimpleNamespace(items=[
+      _pod_with_labels("p-pool-a", {**run, "agents.x-k8s.io/warm-pool-sandbox": "aaaa"}),
+      _pod_with_labels("p-theirs", {**run, constants.SANDBOX_NAME_HASH_LABEL: "7777",
+                                    constants.SANDBOX_UID_LABEL: "claimed-uid"}),
+      _pod_with_labels("p-own", {**run, constants.SANDBOX_NAME_HASH_LABEL: "7777",
+                                 constants.SANDBOX_UID_LABEL: "different-uid"}),
+  ])
   counts = reaper_mod._reap_with_cluster(c, "r", delete_pods=True,
                                          protect_claims_of=lambda rid: rid != "r")
   assert [k.args[0] for k in c.resources.delete_warmpool.call_args_list] == ["pool-b"]
@@ -760,6 +821,8 @@ def test_run_scoped_reap_keeps_pools_another_runs_claims_use():
   assert f"{constants.POD_RUN_ID_LABEL}=r" not in swept
   assert [k.args[0] for k in c.core_api.delete_namespaced_pod.call_args_list] == ["p-own"]
   assert "1 one by one, 2 kept for other runs" in counts["pods"]
+  c.core_api.list_namespaced_pod.assert_called_once_with(
+      "ns", label_selector=f"{constants.POD_RUN_ID_LABEL}=r")
 
 
 def test_run_scoped_reap_skips_the_forced_sweep_when_protected_pods_cannot_be_listed():

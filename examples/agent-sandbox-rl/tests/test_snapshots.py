@@ -316,7 +316,7 @@ def test_release_deletes_snapshots_only_when_asked(make_cluster):
   assert drop_engine.deleted == [("uid-1", 180)] and drop_engine.deleted_all == 0
   assert order == [("delete", True)]
   assert f.handles() == []
-  # listed by the Sandbox's own label selector, bounded, never through the engine
+  # PodSnapshotPolicy groups by name hash alone. The Sandbox selector also has a UID.
   kw = c.custom_api.list_namespaced_custom_object.call_args.kwargs
   assert kw["label_selector"] == "agents.x-k8s.io/sandbox-name-hash=abcd"
   assert kw["_request_timeout"] == (3, 10)
@@ -371,16 +371,53 @@ def test_release_keeps_snapshots_when_the_sandbox_has_no_selector_yet(make_clust
   f.load_tasks(["img"])
   h = f.acquire(f.tasks[0])
   h.sandbox = FakeSnapSandbox()
-  f.release(h, delete_snapshots=True)            # conftest default: no labelSelector
+  f.release(h, delete_snapshots=True)            # conftest default: no status.selector
   assert h.sandbox.snapshots is None and f.handles() == []
   assert any("could not list snapshots" in r.message for r in caplog.records)
   c.custom_api.list_namespaced_custom_object.assert_not_called()
 
 
-def _snapshots_by_label(c, uids, selector="agents.x-k8s.io/sandbox-name-hash=abcd"):
-  c.custom_api.get_namespaced_custom_object.return_value = {"status": {"labelSelector": selector}}
+def _snapshots_by_label(c, uids, selector=("agents.x-k8s.io/sandbox-uid=current,"
+                                         "agents.x-k8s.io/sandbox-name-hash=abcd")):
+  c.custom_api.get_namespaced_custom_object.return_value = {
+      "metadata": {"uid": "current", "creationTimestamp": "2026-08-02T00:00:00Z"},
+      "status": {"selector": selector}}
   c.custom_api.list_namespaced_custom_object.return_value = {
-      "items": [{"metadata": {"name": u}} for u in uids]}
+      "items": [{"metadata": {"name": u, "creationTimestamp": "2026-08-03T00:00:00Z",
+                              "labels": {constants.SANDBOX_NAME_HASH_LABEL: "abcd"}}}
+                for u in uids]}
+
+
+def test_snapshot_cleanup_skips_another_sandbox_uid(make_cluster):
+  c = make_cluster("solo")
+  f = _fleet(ClusterRegistry([c]))
+  _snapshots_by_label(c, ["ours", "previous", "hash-only"])
+  items = c.custom_api.list_namespaced_custom_object.return_value["items"]
+  items[0]["metadata"]["labels"][constants.SANDBOX_UID_LABEL] = "current"
+  items[1]["metadata"]["labels"][constants.SANDBOX_UID_LABEL] = "old"
+  assert f._snapshot_uids_by_label(types.SimpleNamespace(sandbox_id="sb"), c) == [
+      "ours", "hash-only"]
+
+
+def test_snapshot_cleanup_requires_newer_hash_only_snapshots(make_cluster):
+  c = make_cluster("solo")
+  f = _fleet(ClusterRegistry([c]))
+  _snapshots_by_label(c, ["old", "same", "unknown", "new"],
+                      selector="agents.x-k8s.io/sandbox-name-hash=abcd")
+  items = c.custom_api.list_namespaced_custom_object.return_value["items"]
+  items[0]["metadata"]["creationTimestamp"] = "2026-08-01T00:00:00Z"
+  items[1]["metadata"]["creationTimestamp"] = "2026-08-02T00:00:00+00:00"
+  del items[2]["metadata"]["creationTimestamp"]
+  assert f._snapshot_uids_by_label(types.SimpleNamespace(sandbox_id="sb"), c) == ["new"]
+
+
+def test_snapshot_cleanup_requires_the_name_hash(make_cluster):
+  c = make_cluster("solo")
+  f = _fleet(ClusterRegistry([c]))
+  _snapshots_by_label(c, ["other"], selector="agents.x-k8s.io/sandbox-uid=current")
+  with pytest.raises(FleetError, match="status.selector"):
+    f._snapshot_uids_by_label(types.SimpleNamespace(sandbox_id="sb"), c)
+  c.custom_api.list_namespaced_custom_object.assert_not_called()
 
 
 def _pod_restored(message):

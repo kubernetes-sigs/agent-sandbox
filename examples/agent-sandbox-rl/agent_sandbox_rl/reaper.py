@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 from collections.abc import Iterable
 from datetime import datetime, timezone
 
@@ -90,7 +91,7 @@ def _cluster(*, context, namespace, kubeconfig, in_cluster) -> Cluster:
 
 def _reap_with_cluster(cluster: Cluster, run_id: str | None, *,
                        delete_pods: bool, protect_claims_of=None,
-                       protection: tuple[set[str], set[str], set[str]] | None = None,
+                       protection: tuple[set[str], set[str], _PodProtection | None] | None = None,
                        sandbox_index: dict[str, str | None] | None = None) -> dict:
   """``run_id=None`` sweeps every managed run. ``protect_claims_of(rid)`` (rid
   may be None for an unlabelled claim) says whether a claim belongs to a run
@@ -115,8 +116,8 @@ def _reap_with_cluster(cluster: Cluster, run_id: str | None, *,
   # template here. Those still referenced by a protected run's claims stay.
   if protection is None:
     protection = (_in_use_elsewhere(cluster, protect_claims_of, sandbox_index=sandbox_index)
-                  if protect_claims_of else (set(), set(), set()))
-  protected_pools, protected_templates, protected_pod_selectors = protection
+                  if protect_claims_of else (set(), set(), None))
+  protected_pools, protected_templates, pod_protection = protection
   if protected_pools:
     logger.warning("reap(%s): keeping pool(s) %s and template(s) %s, still used by "
                    "another run's claims", run_id, sorted(protected_pools),
@@ -154,11 +155,11 @@ def _reap_with_cluster(cluster: Cluster, run_id: str | None, *,
   if delete_pods:
     swept = one_by_one = kept = 0
     for sel in [pod_selector, *sorted(pod_selectors)]:
-      if sel == pod_selector and protected_pod_selectors:
+      if sel == pod_selector and pod_protection:
         # Pool pods carry the run id of the run that created the pool, and keep it
         # after another run claims them, so the run-id sweep would reach pods
         # another run still uses. Delete this run's pods one by one, minus those.
-        deleted, skipped = _delete_pods_except(cluster, sel, protected_pod_selectors)
+        deleted, skipped = _delete_pods_except(cluster, sel, pod_protection)
         one_by_one += deleted
         kept += skipped
         continue
@@ -170,7 +171,7 @@ def _reap_with_cluster(cluster: Cluster, run_id: str | None, *,
       except Exception:  # noqa: BLE001
         logger.warning("reap: pod delete-collection failed for %s", sel, exc_info=True)
     counts["pods"] = f"requested (force) via {swept} selector(s)"
-    if protected_pod_selectors:
+    if pod_protection:
       counts["pods"] += f", {one_by_one} one by one, {kept} kept for other runs"
 
   logger.info("reap(%s): %s", run_id or "all-managed", counts)
@@ -255,14 +256,12 @@ def _sandbox_links(cluster: Cluster, selector: str, *,
 
 def _in_use_elsewhere(cluster: Cluster, protect_claims_of, *,
                       sandbox_index: dict[str, str | None] | None = None
-                      ) -> tuple[set[str], set[str], set[str]]:
+                      ) -> tuple[set[str], set[str], _PodProtection | None]:
   """What the claims for which ``protect_claims_of(claim_run_id)`` is true still
-  use: the pools they point at, those pools' templates, and the pod label
-  selectors of their pods (each such pool's ``status.selector`` and each such
-  claim's Sandbox ``status.selector``). Any claim in the namespace counts,
-  managed or not. When one of these lists fails the protection cannot be
-  established, so this raises `FleetError` and the caller deletes nothing: an
-  unknown claim set must not read as an empty one."""
+  use: the pools they point at, those pools' templates, and a pod protection
+  index built from pool and Sandbox ``status.selector`` values.
+  All claims in the namespace count. If a list fails, raise `FleetError`
+  before deleting anything. An unknown claim set cannot be treated as empty."""
   r = cluster.resources
   pools: set[str] = set()
   claimed: set[str] = set()
@@ -311,18 +310,44 @@ def _in_use_elsewhere(cluster: Cluster, protect_claims_of, *,
       raise FleetError(
           "reap: could not list sandboxes to find the pods another run's claims "
           f"still use ({sorted(claimed)}); nothing was deleted.") from exc
-  return pools, templates, pod_selectors
+  return pools, templates, _PodProtection(pod_selectors) if pod_selectors else None
+
+
+class _PodProtection:
+  """Index the controller's equality selectors once for the whole sweep."""
+
+  def __init__(self, selectors: set[str]):
+    # Group by label keys so a pod needs one lookup per selector shape (pool,
+    # name hash, or name hash plus UID), regardless of the number of claims.
+    self.by_keys: dict[tuple[str, ...], set[tuple[str, ...]]] = {}
+    self.other: set[str] = set()
+    for selector in selectors:
+      terms = []
+      for term in selector.split(","):
+        match = re.fullmatch(r"([a-zA-Z0-9_./-]+)\s*==?\s*([a-zA-Z0-9_.-]*)", term.strip())
+        if not match:
+          # Leave set-based and other operators to the Kubernetes API.
+          self.other.add(selector)
+          break
+        terms.append(match.groups())
+      else:
+        keys, values = zip(*sorted(terms))
+        self.by_keys.setdefault(keys, set()).add(values)
+
+  def matches(self, labels: dict[str, str]) -> bool:
+    return any(tuple(labels.get(key) for key in keys) in values
+               for keys, values in self.by_keys.items())
 
 
 def _delete_pods_except(cluster: Cluster, selector: str,
-                        protected_selectors: set[str]) -> tuple[int, int]:
-  """Force-delete the pods matching ``selector``, except those matching any of
-  ``protected_selectors``. Returns ``(deleted, kept)``. If the protected pods
-  cannot be listed nothing is deleted here: the claim and pool deletions still
-  cascade, and a forced delete must not guess which pods another run uses."""
+                        protection: _PodProtection) -> tuple[int, int]:
+  """List the run's pods once and exclude pods still in use by other runs.
+
+  If a list fails, skip the forced sweep. Claim and pool deletions still cascade.
+  """
   ns = cluster.namespace
   keep: set[str] = set()
-  for sel in sorted(protected_selectors):
+  for sel in sorted(protection.other):
     try:
       keep |= {p.metadata.name for p in
                cluster.core_api.list_namespaced_pod(ns, label_selector=sel).items}
@@ -338,7 +363,10 @@ def _delete_pods_except(cluster: Cluster, selector: str,
   deleted = kept = 0
   for pod in pods:
     name = pod.metadata.name
-    if name in keep:
+    # A run-labelled pod should always have labels. Keep it if the response
+    # is incomplete and we cannot check the protected selectors.
+    labels = getattr(pod.metadata, "labels", None)
+    if name in keep or not labels or protection.matches(labels):
       kept += 1
       continue
     try:

@@ -33,6 +33,7 @@ SANDBOXES_PLURAL = "sandboxes"
 
 # Annotations / labels.
 SANDBOX_NAME_HASH_LABEL = "agents.x-k8s.io/sandbox-name-hash"
+SANDBOX_UID_LABEL = "agents.x-k8s.io/sandbox-uid"
 
 # A warm sandbox pod must stay alive to be claimed and exec'd into. Task images
 # have their own entrypoint, so we override it to idle.

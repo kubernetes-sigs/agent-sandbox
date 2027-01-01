@@ -1497,19 +1497,6 @@ func (r *SandboxClaimReconciler) adoptSandboxFromCandidates(ctx context.Context,
 				resolved.DeepCopyInto(adopted)
 			}
 
-			logger.Info("Successfully adopted sandbox from warm pool", "sandbox", adopted.Name, "claim", claim.Name)
-
-			if r.Recorder != nil {
-				r.Recorder.Eventf(claim, nil, corev1.EventTypeNormal, "SandboxAdopted", "Adoption", "Adopted warm pool Sandbox %q", adopted.Name)
-			}
-
-			podCondition := "not_ready"
-			if isSandboxReady(adopted) {
-				podCondition = "ready"
-			}
-			templateName := r.resolveTemplateName(adopted)
-			asmetrics.RecordSandboxClaimCreation(claim.Namespace, templateName, asmetrics.LaunchTypeWarm, poolName, podCondition, claim.Labels[v1beta1.CreatedByLabel])
-
 			return true, nil
 		}()
 
@@ -1556,6 +1543,7 @@ func (r *SandboxClaimReconciler) validateAdoptionMetadata(ctx context.Context, c
 func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *extensionsv1beta1.SandboxClaim, adopted *v1beta1.Sandbox) error {
 	// Take a snapshot of the sandbox BEFORE we mutate it to generate a clean JSON Patch.
 	originalAdopted := adopted.DeepCopy()
+	poolName := getWarmPoolName(adopted)
 
 	templateHash := adopted.Labels[sandboxTemplateRefHash]
 	retainedWithoutTemplate := false
@@ -1661,6 +1649,19 @@ func (r *SandboxClaimReconciler) completeAdoption(ctx context.Context, claim *ex
 	if err := r.Patch(ctx, adopted, client.MergeFromWithOptions(originalAdopted, client.MergeFromWithOptimisticLock{})); err != nil {
 		return err
 	}
+
+	// Record only after an acknowledged transfer. Observing that the claim already
+	// owns the Sandbox does not tell whether the adoption was recorded before.
+	log.FromContext(ctx).Info("Successfully adopted sandbox from warm pool", "sandbox", adopted.Name, "claim", claim.Name)
+	if r.Recorder != nil {
+		r.Recorder.Eventf(claim, nil, corev1.EventTypeNormal, "SandboxAdopted", "Adoption", "Adopted warm pool Sandbox %q", adopted.Name)
+	}
+	podCondition := "not_ready"
+	if isSandboxReady(adopted) {
+		podCondition = "ready"
+	}
+	asmetrics.RecordSandboxClaimCreation(claim.Namespace, r.resolveTemplateName(adopted), asmetrics.LaunchTypeWarm, poolName, podCondition, claim.Labels[v1beta1.CreatedByLabel])
+
 	if retainedWithoutTemplate {
 		const note = "SandboxTemplate could not be read at handover; the Sandbox's PVCs are retained when it is deleted and must be cleaned up"
 		log.FromContext(ctx).Info(note, "claim", claim.Name, "sandbox", adopted.Name, "error", templateErr)

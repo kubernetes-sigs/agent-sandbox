@@ -4467,6 +4467,83 @@ func TestSandboxClaimCreationMetric(t *testing.T) {
 	})
 }
 
+// A failed ownership patch leaves the assignment on the claim, and a later pass
+// completes it. That adoption is recorded, and a stale cache does not repeat it.
+func TestSandboxClaimCreationMetric_AdoptionRetries(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		rejectPatch bool // the first Sandbox patch fails and is not persisted
+		staleCache  bool // the second pass reads the original Sandbox and gets a 409
+	}{
+		{name: "rejected patch is completed on retry", rejectPatch: true},
+		{name: "rejected patch is completed after a conflict", rejectPatch: true, staleCache: true},
+		{name: "stale cache after adoption does not count again", staleCache: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			asmetrics.SandboxClaimCreationTotal.Reset()
+
+			claim, template, pool, _ := newOptimisticLockTestObjects()
+			claim.Annotations = nil
+			warm := newPoolCandidateSandbox("warm-sb")
+			warm.Annotations = map[string]string{sandboxv1beta1.SandboxTemplateRefAnnotation: template.Name}
+			key := client.ObjectKeyFromObject(warm)
+			scheme := newScheme(t)
+			server := fake.NewClientBuilder().WithScheme(scheme).WithObjects(template, pool, claim, warm).WithStatusSubresource(claim).Build()
+			original := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, server.Get(ctx, key, original))
+
+			reject, stale, conflicts := tc.rejectPatch, false, 0
+			cached := interceptor.NewClient(server, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if sb, ok := obj.(*sandboxv1beta1.Sandbox); ok && stale {
+						original.DeepCopyInto(sb)
+						return nil
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*sandboxv1beta1.Sandbox); ok && reject {
+						reject = false
+						return k8errors.NewServiceUnavailable("patch rejected")
+					}
+					err := c.Patch(ctx, obj, patch, opts...)
+					if k8errors.IsConflict(err) {
+						conflicts++
+					}
+					return err
+				},
+			})
+			recorder := events.NewFakeRecorder(10)
+			r := &SandboxClaimReconciler{Client: cached, APIReader: server, Scheme: scheme, Recorder: recorder, WarmSandboxQueue: queue.NewSimpleSandboxQueue(), Tracer: asmetrics.NewNoOp()}
+			r.WarmSandboxQueue.Add(queue.GetNamespacedWarmPoolName(pool.Namespace, pool.Name), queue.SandboxKey{Namespace: warm.Namespace, Name: warm.Name})
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(claim)}
+
+			_, err := r.Reconcile(ctx, req)
+			require.Equal(t, tc.rejectPatch, err != nil, "first pass: %v", err)
+			current := &sandboxv1beta1.Sandbox{}
+			require.NoError(t, server.Get(ctx, key, current))
+			require.Equal(t, !tc.rejectPatch, metav1.IsControlledBy(current, claim))
+
+			if tc.staleCache {
+				metav1.SetMetaDataAnnotation(&current.ObjectMeta, "test", "changed") // advance the resourceVersion
+				require.NoError(t, server.Update(ctx, current))
+				stale = true
+			}
+			_, err = r.Reconcile(ctx, req)
+			require.NoError(t, err)
+			require.Equal(t, tc.staleCache, conflicts == 1)
+			require.NoError(t, server.Get(ctx, key, current))
+			require.True(t, metav1.IsControlledBy(current, claim))
+
+			require.InDelta(t, 1, testutil.ToFloat64(asmetrics.SandboxClaimCreationTotal.WithLabelValues(
+				claim.Namespace, template.Name, asmetrics.LaunchTypeWarm, pool.Name, "ready", "unknown")), 0)
+			require.Len(t, recorder.Events, 1)
+			require.Contains(t, <-recorder.Events, "SandboxAdopted")
+		})
+	}
+}
+
 func TestGetLaunchType(t *testing.T) {
 	testCases := []struct {
 		name    string

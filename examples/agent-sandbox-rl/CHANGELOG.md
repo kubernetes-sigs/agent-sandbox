@@ -6,6 +6,12 @@ All notable changes to `agent-sandbox-rl`. Format loosely follows
 ## [0.1.0.dev0] — unreleased
 
 ### Fixed
+- **The circuit breaker no longer aborts healthy runs with the default config.**
+  Its ceiling covered only the planned warm replicas. `overcommit_factor` is now off by
+  default (0 instead of 1.5); set `max_live_sandboxes` for an explicit cap. If you do set
+  the factor, the expected count includes the run's concurrency. Terminating pods are no
+  longer counted. A derived ceiling can still trip when released sandboxes pile up faster
+  than Kubernetes deletes them.
 - **Concurrent first acquires build one `SandboxClient` per cluster.**
   `Cluster.sandbox_client` was built lazily with no lock, so a step of threads
   acquiring at once on a fresh fleet each built a client and loaded the kubeconfig

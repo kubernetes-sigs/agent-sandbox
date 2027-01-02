@@ -418,7 +418,8 @@ class AsyncSandboxFleet:
             shards_per_image=shards_per_image, claim_concurrency=claim_concurrency)
     if self._fleet.plan_ is None:              # give the circuit breaker a footprint
       await self.plan()
-    expected = self._fleet.plan_.total_replicas if self._fleet.plan_ else None
+    # The pools refill behind claimed sandboxes, so both count as intended.
+    expected = self._fleet.plan_.total_replicas + conc if self._fleet.plan_ else None
     with self._fleet.overcommit_guard(expected), obs.run(strategy) as report:
       self._fleet.report = report
       try:

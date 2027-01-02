@@ -786,7 +786,8 @@ class Resources:
     return self._list(constants.SANDBOXES_PLURAL, label_selector,
                       group=constants.SANDBOX_GROUP, version=constants.SANDBOX_VERSION)
 
-  def count_pods(self, label_selector: str | None = None) -> int:
+  def count_pods(self, label_selector: str | None = None, *,
+                 include_terminating: bool = True) -> int:
     """Count pods matching ``label_selector`` in this namespace (the run's live
     footprint) **without transferring the full pod list** — the circuit breaker
     polls this repeatedly and the target scale is tens of thousands of pods.
@@ -796,23 +797,30 @@ class Resources:
     lists — the apiserver deliberately returns nil for any label/field predicate
     (``PrepareContinueToken``) — and the breaker always polls with a run-id selector,
     so beyond one page we page through in bounded chunks counting ``len(items)`` only
-    (never transferring the whole list in a single response)."""
+    (never transferring the whole list in a single response).
+
+    ``include_terminating=False`` skips pods that are already being deleted."""
+    def _count(items) -> int:
+      if include_terminating:
+        return len(items)
+      return sum(1 for p in items if p.metadata.deletion_timestamp is None)
+
     kwargs = {"label_selector": label_selector} if label_selector else {}
     resp = self.core_api.list_namespaced_pod(namespace=self.namespace, limit=1, **kwargs)
     meta = resp.metadata
     remaining = getattr(meta, "remaining_item_count", None)
-    if remaining is not None:
+    if remaining is not None and include_terminating:
       return len(resp.items) + remaining     # selector-less fast path
     cont = getattr(meta, "_continue", None)
     if not cont:
-      return len(resp.items)                 # single page holds the whole set
+      return _count(resp.items)              # single page holds the whole set
     # Selector query with >1 page (no count hint): paginate. Bounds per-request
     # payload + client memory at scale instead of one giant filtered list.
-    total = len(resp.items)
+    total = _count(resp.items)
     while cont:
       resp = self.core_api.list_namespaced_pod(
           namespace=self.namespace, limit=500, _continue=cont, **kwargs)
-      total += len(resp.items)
+      total += _count(resp.items)
       cont = getattr(resp.metadata, "_continue", None)
     return total
 

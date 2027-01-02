@@ -250,11 +250,12 @@ class FleetConfig(BaseModel):
   # --sandbox-warm-pool-concurrent-workers <= 10. 0 = warm all at once (old behavior).
   warm_create_budget: int = 1000
   # --- runaway safeguards (see plans/sdk-runaway-safeguards.md) ------------- #
-  # Circuit breaker (#1, fail-safe): abort + teardown if live sandboxes this run
+  # Circuit breaker (#1, opt-in): abort + teardown if live sandboxes this run
   # owns exceed the safe ceiling — min(expected × overcommit_factor,
-  # max_live_sandboxes). Keys off *intent*, so it catches accidental over-creation
-  # (runaway/orphan/#1215) not a large-but-intended run. 0/None on factor disables.
-  overcommit_factor: float = 1.5
+  # max_live_sandboxes). The factor is off by default (0): the client cannot tell
+  # how fast the cluster deletes pods, so a healthy run can exceed a derived ceiling,
+  # and the over-creation it guarded against (#1215) is fixed since v0.5.4.
+  overcommit_factor: float = 0
   max_live_sandboxes: int | None = None      # optional absolute hard ceiling
   breaker_poll_s: float = 5.0
   # Trip only after the ceiling is breached for this many *consecutive* polls, so a

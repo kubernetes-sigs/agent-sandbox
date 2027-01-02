@@ -256,12 +256,13 @@ class SandboxFleet:
     The Sandbox controller does not copy the run-id label onto Sandbox CRs, so we
     count pods instead — the pod template carries the run id (as
     POD_RUN_ID_LABEL), so this reflects the actual live footprint, including
-    #1215 over-creation."""
+    #1215 over-creation. Terminating pods are not counted: released sandboxes
+    stay in that state for the whole grace period on a healthy run."""
     sel = self.pod_run_selector()
     n = 0
     for c in self.registry:
       try:
-        n += c.resources.count_pods(label_selector=sel)
+        n += c.resources.count_pods(label_selector=sel, include_terminating=False)
       except Exception as e:  # noqa: BLE001 — a transient list error must not crash the breaker
         # Fail open (don't crash the poll) but surface it: the breaker under-counts
         # this poll, so operators can see when it's blind (e.g. apiserver 429s).
@@ -2102,7 +2103,8 @@ class SandboxFleet:
             use_session=use_session, scale_on_hold=scale_on_hold)
     if self.plan_ is None:
       self.plan()                             # give the circuit breaker a footprint
-    expected = self.plan_.total_replicas if self.plan_ else None
+    # The pools refill behind claimed sandboxes, so both count as intended.
+    expected = self.plan_.total_replicas + conc if self.plan_ else None
     with self.overcommit_guard(expected), self._obs.run(strategy) as report:
       self.report = report
       try:

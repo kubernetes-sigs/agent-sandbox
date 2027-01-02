@@ -150,6 +150,21 @@ def test_count_pods_paginates_when_no_hint():
   assert all(c.kwargs["label_selector"] == "run=x" for c in calls)
 
 
+def test_count_pods_can_skip_terminating_pods():
+  r = _res()
+  live = MagicMock(); live.metadata.deletion_timestamp = None
+  dying = MagicMock(); dying.metadata.deletion_timestamp = "2026-01-01T00:00:00Z"
+  p0 = MagicMock(items=[dying])
+  p0.metadata.remaining_item_count = None
+  p0.metadata._continue = "tok1"
+  p1 = MagicMock(items=[live, dying, live])
+  p1.metadata.remaining_item_count = None
+  p1.metadata._continue = None
+  r.core_api.list_namespaced_pod.side_effect = [p0, p1, p0, p1]
+  assert r.count_pods(label_selector="run=x", include_terminating=False) == 2
+  assert r.count_pods(label_selector="run=x") == 4      # teardown checks still see them
+
+
 def test_live_owned_count_counts_pods_by_run_id(make_cluster):
   c = make_cluster("solo")
   c.resources.count_pods.return_value = 7
@@ -159,6 +174,7 @@ def test_live_owned_count_counts_pods_by_run_id(make_cluster):
   # Keyed off the pod run-id label: the CR label (run_selector) never reaches pods.
   assert kw["label_selector"] == f.pod_run_selector()
   assert kw["label_selector"] == f"{constants.POD_RUN_ID_LABEL}={f.run_id}"
+  assert kw["include_terminating"] is False    # released pods linger for their grace period
 
 
 # --- #9: enabled tripwire with a missing baseline quarantines (not skip) --- #

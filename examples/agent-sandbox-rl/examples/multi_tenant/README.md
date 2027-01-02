@@ -206,7 +206,7 @@ before it starts:
 
 The sandboxes run `sleep infinity`, which ignores SIGTERM, so the template
 sets `terminationGracePeriodSeconds: 1`; otherwise every released sandbox
-lingers 30 s and keeps counting against the quota and the breaker.
+lingers 30 s and keeps counting against the quota.
 
 ## On GKE
 

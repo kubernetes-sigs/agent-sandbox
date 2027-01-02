@@ -632,10 +632,12 @@ spread across nodes) instead of a single node's (None = conservative single-node
 bound; the capacity planner sets it from the probed node count).
 
 **Runaway safeguards** (see `plans/sdk-runaway-safeguards.md`): `overcommit_factor`
-(1.5) + `max_live_sandboxes` (None) — the **circuit breaker**: if live sandboxes this
-run owns exceed `min(expected × factor, max_live_sandboxes)`, where `expected` is the
-planned warm replicas plus the run's concurrency, the fleet tears down and
-raises `FleetOvercommitError` (catches accidental over-creation; `factor=0` disables;
+(0) + `max_live_sandboxes` (None) — the **circuit breaker**, off until you set one of
+them: if live sandboxes this run owns exceed `min(expected × factor,
+max_live_sandboxes)`, where `expected` is the planned warm replicas plus the run's
+concurrency, the fleet tears down and raises `FleetOvercommitError` (catches accidental
+over-creation; prefer `max_live_sandboxes`, because a healthy run can exceed
+`expected × factor` when the cluster deletes pods slowly;
 off when `run_id` is set, see [above](#concurrent-runs-on-one-cluster));
 `breaker_poll_s` (5.0). `install_teardown_hooks` (True) installs atexit/SIGINT/SIGTERM
 teardown on graceful exits (normal return, exceptions, `SIGINT`/`SIGTERM`) — these are

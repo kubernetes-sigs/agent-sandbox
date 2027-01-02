@@ -67,7 +67,7 @@ TENANT_LABEL = "agent-sandbox-rl/tenant"
 EXPERIMENT_LABEL = "agent-sandbox-rl/experiment"
 # A released sandbox runs `sleep infinity`, which ignores SIGTERM, so without
 # this its pod lingers for the default 30 s grace period and keeps counting
-# against the quota and the fleet's circuit breaker.
+# against the quota.
 TERMINATION_GRACE_S = 1
 _NAME = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 

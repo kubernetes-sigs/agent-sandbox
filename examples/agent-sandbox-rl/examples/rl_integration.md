@@ -89,12 +89,12 @@ results = fleet.run(rollout_fn, strategy="naive", concurrency=500,
   async twin. `shards_per_image=K` runs K sandboxes/image in parallel (saturate a small
   image set); `claim_concurrency=N` staged-claims to stay under the apiserver.
 
-### Safeguards at scale (on by default)
+### Safeguards at scale
 Large/deep warm pools can stress the warm-pool controller (on releases ≤ v0.5.3, the
 [#1215](https://github.com/kubernetes-sigs/agent-sandbox/issues/1215) over-creation churn —
 fixed in v0.5.4 by [#1266](https://github.com/kubernetes-sigs/agent-sandbox/pull/1266));
-the SDK is fail-safe by default:
-- **Circuit breaker** — `FleetConfig.overcommit_factor` (1.5) / `max_live_sandboxes`: if
+the SDK has these safeguards, on by default unless marked opt-in:
+- **Circuit breaker** (opt-in) — `FleetConfig.max_live_sandboxes` / `overcommit_factor`: if
   live sandboxes exceed the ceiling, the fleet tears down and raises `FleetOvercommitError`
   (catches accidental over-creation — runaway / orphan).
 - **Guaranteed teardown + reaper** — every resource is labelled with `fleet.run_id`;

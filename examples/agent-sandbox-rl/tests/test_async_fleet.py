@@ -253,7 +253,8 @@ async def test_async_teardown_verify_reaches_the_sync_fleet(make_cluster, monkey
 
 async def test_run_does_not_trip_breaker_when_pools_refill_behind_claims(make_cluster, monkeypatch):
   from agent_sandbox_rl import ClusterRegistry
-  f = _fleet(ClusterRegistry([make_cluster("solo")]), max_concurrent=4, breaker_poll_s=0.02)
+  f = _fleet(ClusterRegistry([make_cluster("solo")]), max_concurrent=4,
+             overcommit_factor=1.5, breaker_poll_s=0.02)
   f.load_tasks(["i1", "i2"] * 4)
   sync = f._fleet
   monkeypatch.setattr(sync, "live_owned_count",

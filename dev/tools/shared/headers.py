@@ -18,6 +18,7 @@ import os
 import fnmatch
 import argparse
 import datetime
+import re
 import subprocess
 
 # The license header to apply
@@ -35,6 +36,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 """
+
+COPYRIGHT_YEAR_RE = re.compile(r"Copyright (\d{4}) The Kubernetes Authors")
 
 # Mapping of file extensions to their comment syntax
 # (line_prefix, block_start, block_end)
@@ -159,8 +162,27 @@ def has_license_header(file_path):
         return True # Skip file on error
 
 
-def apply_license_header(file_path, header_text, dry_run=False):
-    """Applies the license header to a single file if it doesn't have one."""
+def committed_copyright_year(root_dir, rel_path):
+    """Returns the copyright year of the file at HEAD, or None if it has none."""
+    result = subprocess.run(
+        ["git", "-C", root_dir, "show", f"HEAD:./{rel_path}"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    if result.returncode != 0:
+        # The file is new, or the repository has no commits yet.
+        return None
+    match = COPYRIGHT_YEAR_RE.search(result.stdout[:4096].decode("utf-8", errors="replace"))
+    return match.group(1) if match else None
+
+
+def apply_license_header(root_dir, rel_path, dry_run=False):
+    """
+    Applies the license header to a single file if it doesn't have one.
+
+    Code generators rewrite files without their header. Such a file keeps the
+    year it has at HEAD, so that generating it again in a later year does not
+    change it. Only a new file gets the current year.
+    """
+    file_path = os.path.join(root_dir, rel_path)
 
     file_extension = file_extension_magic(file_path)
     if not file_extension:
@@ -177,7 +199,8 @@ def apply_license_header(file_path, header_text, dry_run=False):
         # print(f"Skipping (unsupported extension): {file_path}")
         return
 
-    formatted_header = format_header(header_text, style)
+    year = committed_copyright_year(root_dir, rel_path) or datetime.datetime.now().year
+    formatted_header = format_header(APACHE_HEADER.format(year=year), style)
     if not formatted_header:
         # print(f"Skipping (could not format header): {file_path}")
         return
@@ -274,9 +297,6 @@ def apply_headers_to_tree(root_dir, excludes=None, dry_run=False):
     skipping git-ignored files and respecting excludes. Excludes are matched
     against file paths; to exclude a directory, end the pattern with "/**".
     """
-    year = datetime.datetime.now().year
-    header_text = APACHE_HEADER.format(year=year)
-
     all_excludes = DEFAULT_EXCLUDES + (excludes or [])
     print(f"Excluding patterns: {all_excludes}")
 
@@ -292,4 +312,4 @@ def apply_headers_to_tree(root_dir, excludes=None, dry_run=False):
         # be outside the repo.
         if os.path.realpath(full_path) != full_path or not os.path.isfile(full_path):
             continue
-        apply_license_header(full_path, header_text, dry_run)
+        apply_license_header(real_root, rel_path, dry_run)

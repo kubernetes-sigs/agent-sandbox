@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import datetime
 import os
 import shutil
 import subprocess
@@ -135,6 +136,34 @@ class ApplyHeadersToTreeTest(unittest.TestCase):
             self.assertTrue(has_header("tracked.go"))
             self.assertTrue(has_header("untracked.py"))
             self.assertFalse(has_header("pkg/node_modules/dep/index.js"))
+
+    def test_regenerated_file_keeps_committed_year(self):
+        with tempfile.TemporaryDirectory() as root:
+            def write(rel_path, content):
+                with open(os.path.join(root, rel_path), "w") as f:
+                    f.write(content)
+
+            def first_line(rel_path):
+                with open(os.path.join(root, rel_path)) as f:
+                    return f.readline().rstrip("\n")
+
+            write("generated.go", "// Copyright 2020 The Kubernetes Authors.\n\npackage main\n")
+            write("no_header.go", "package main\n")
+            subprocess.run(["git", "init", "-q", root], check=True)
+            subprocess.run(["git", "-C", root, "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", root, "-c", "user.name=test", "-c", "user.email=test@example.com",
+                 "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"], check=True)
+            # A generator rewrites the file without its header.
+            write("generated.go", "package main\n\nvar x int\n")
+            write("new.go", "package main\n")
+
+            apply_headers_to_tree(root)
+
+            this_year = datetime.datetime.now().year
+            self.assertEqual(first_line("generated.go"), "// Copyright 2020 The Kubernetes Authors.")
+            self.assertEqual(first_line("no_header.go"), f"// Copyright {this_year} The Kubernetes Authors.")
+            self.assertEqual(first_line("new.go"), f"// Copyright {this_year} The Kubernetes Authors.")
 
 
 if __name__ == "__main__":
